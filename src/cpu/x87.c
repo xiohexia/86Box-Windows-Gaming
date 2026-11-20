@@ -594,14 +594,38 @@ x87_divide_fast(double num, double den, double *res, unsigned *flags)
     union { double d; uint64_t u; } a = { .d = num }, b = { .d = den }, q, ulp;
     const unsigned ea = (unsigned) (a.u >> 52) & 0x7ff;
     const unsigned eb = (unsigned) (b.u >> 52) & 0x7ff;
-    double r;
-    int    up;
+    const unsigned rc = (cpu_state.npxc >> 10) & 3;
+    double         r;
+    int            up;
 
-    if ((cpu_state.npxc & 0xc00) || (ea < 553) || (ea > 1493) || (eb < 553) || (eb > 1493))
+    if ((ea < 553) || (ea > 1493) || (eb < 553) || (eb > 1493))
         return 0;
     q.d = num / den;
     if (!(q.u & UINT64_C(0x000fffffffffffff)))
         return 0;
+
+    if (rc != 0) {
+        const int neg          = (int) (q.u >> 63);
+        const int round_up_mag = ((rc + (unsigned) neg) == 2);
+        const unsigned pc      = cpu_state.npxc & 0x300;
+
+        if (pc == 0x000) { /* 24 bits */
+            const unsigned q_exp = (unsigned) ((q.u >> 52) & 0x7ff);
+            union { double d; uint64_t u; } out;
+            uint64_t trunc_u;
+
+            if (!(q.u & UINT64_C(0x1fffffff)) || (q_exp < 897) || (q_exp > 1149))
+                return 0;
+            trunc_u = q.u & ~UINT64_C(0x1fffffff);
+            out.u   = round_up_mag ? (trunc_u + UINT64_C(0x20000000)) : trunc_u;
+            *res    = out.d;
+            *flags  = FPU_SW_Precision | (round_up_mag ? FPU_SW_C1 : 0);
+            return 1;
+        }
+        if (pc != 0x200) /* 64-bit directed rounding goes to software divide */
+            return 0;
+    }
+
 #    if defined(FP_FAST_FMA) || defined(__FP_FAST_FMA)
     r = fma(-q.d, den, num);
 #    else
@@ -621,8 +645,24 @@ x87_divide_fast(double num, double den, double *res, unsigned *flags)
         r  = (num - p) - e;
     }
 #    endif
-    /* |x| > |q|: x - q has the quotient's sign */
+    /* |x| < |q|: q rounded up in magnitude relative to exact x */
     up = (r != 0.0) && (signbit(r) != signbit(num));
+
+    if (rc != 0) { /* 53 bits, directed rounding */
+        const int neg          = (int) (q.u >> 63);
+        const int round_up_mag = ((rc + (unsigned) neg) == 2);
+        union { double d; uint64_t u; } out;
+
+        if (r == 0.0) {
+            *res   = q.d;
+            *flags = 0;
+            return 1;
+        }
+        out.u  = up ? (round_up_mag ? q.u : (q.u - 1)) : (round_up_mag ? (q.u + 1) : q.u);
+        *res   = out.d;
+        *flags = FPU_SW_Precision | (round_up_mag ? FPU_SW_C1 : 0);
+        return 1;
+    }
 
     switch (cpu_state.npxc & 0x300) {
         case 0x000: /* 24 bits */

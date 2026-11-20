@@ -1159,6 +1159,19 @@ codegen_fpu_rc_ready(ir_data_t *ir)
 #endif
 }
 
+/* FDIV under non-nearest RC is compiled inline at 24-bit precision (where the
+   53-bit host quotient brackets the 24-bit result directly); 53/64-bit RC!=0
+   stays with the interpreter's x87_legacy_divide(). */
+int
+codegen_fpu_fdiv_ready(ir_data_t *ir)
+{
+#ifdef CODEGEN_BACKEND_HAS_FPU_RC
+    if (!(cpu_state.npxc & 0x300))
+        return codegen_fpu_rc_ready(ir);
+#endif
+    return codegen_fpu_rc_nearest(ir);
+}
+
 /* Whether the interpreter's fetch of len bytes at addr, an instruction's or
    a prefix's first byte, reads from the block's second page, and where it
    first does (*walk): addr, or the page's first byte, which a read split at

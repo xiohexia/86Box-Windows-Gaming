@@ -859,6 +859,49 @@ codegen_FDIV_FLAGS_JSLOW_DEST(codeblock_t *block, uop_t *uop)
     if (!(REG_IS_L(dest_size) && REG_IS_D(q_size) && REG_IS_D(num_size) && REG_IS_D(den_size)))
         fatal("FDIV_FLAGS_JSLOW_DEST %02x %02x %02x %02x\n", uop->dest_reg_a_real, uop->src_reg_a_real, uop->src_reg_b_real, uop->src_reg_c_real);
 
+    if (pc24 && (block->status & CPU_STATUS_FPU_RC_NZ)) {
+        uint32_t *fail_exp;
+        uint32_t *fail_exact;
+
+        /* Directed rounding at 24-bit precision: q_reg is the host round-to-
+           nearest 53-bit quotient. When q is normal in single precision and
+           not on an exact 24-bit boundary (low 29 bits != 0), the exact
+           quotient lies strictly between adjacent 24-bit floats, so PE is set
+           and C1 (round up in magnitude) is ((rc + neg) == 2). The following
+           uop_FROUND_PC converts q_reg under MXCSR = new_fp_control. */
+        host_x86_MOVZX_REG_ABS_32_16(block, REG_ECX, &cpu_state.npxc);
+        host_x86_TEST32_REG_IMM(block, REG_ECX, FPU_SW_Precision);
+        fail_pe = host_x86_JZ_long(block);
+
+        host_x86_MOVQ_REG_XREG(block, REG_RSI, q_reg);
+        host_x86_MOV64_REG_REG(block, REG_RDI, REG_RSI);
+        host_x86_SHR64_IMM(block, REG_RDI, 52);
+        host_x86_AND32_REG_IMM(block, REG_EDI, 0x7ff);
+        host_x86_SUB32_REG_IMM(block, REG_EDI, 897);
+        host_x86_CMP32_REG_IMM(block, REG_EDI, 1149 - 897);
+        fail_exp = host_x86_JNBE_long(block);
+
+        host_x86_TEST32_REG_IMM(block, REG_ESI, 0x1fffffff);
+        fail_exact = host_x86_JZ_long(block);
+
+        host_x86_SHR32_IMM(block, REG_ECX, 10);
+        host_x86_AND32_REG_IMM(block, REG_ECX, 3);
+        host_x86_SHR64_IMM(block, REG_RSI, 63);
+        host_x86_ADD32_REG_REG(block, REG_ECX, REG_ESI);
+        host_x86_MOV32_REG_IMM(block, dest_reg, FPU_SW_Precision | FPU_SW_C1);
+        host_x86_MOV32_REG_IMM(block, REG_EDI, FPU_SW_Precision);
+        host_x86_CMP32_REG_IMM(block, REG_ECX, 2);
+        host_x86_CMOVNZ32_REG_REG(block, dest_reg, REG_EDI);
+        ok = host_x86_JMP_long(block);
+
+        *fail_pe    = (uintptr_t) &block_write_data[block_pos] - ((uintptr_t) fail_pe + 4);
+        *fail_exp   = (uintptr_t) &block_write_data[block_pos] - ((uintptr_t) fail_exp + 4);
+        *fail_exact = (uintptr_t) &block_write_data[block_pos] - ((uintptr_t) fail_exact + 4);
+        uop->p      = host_x86_JMP_long(block);
+        *ok         = (uintptr_t) &block_write_data[block_pos] - ((uintptr_t) ok + 4);
+        return 0;
+    }
+
     w[0] = REG_XMM_TEMP;
     for (int c = REG_XMM1; (c <= REG_XMM7) && (nr_w < 5); c++) {
         if ((c != q_reg) && (c != num_reg) && (c != den_reg))
