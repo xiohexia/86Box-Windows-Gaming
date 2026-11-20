@@ -86,6 +86,8 @@ uint32_t codegen_allocator_guest_pc_at(const void *p);
 #if defined(__x86_64__) || defined(_M_X64)
 /* Name the shared runtime routine (block 0) containing a host address. */
 const char *codegen_stub_name_at(const void *p);
+/* Return base and byte length of codegen_link_rout (NULL/0 if unavailable). */
+void codegen_link_rout_info(const void **base, size_t *size);
 #endif
 bool codegen_allocator_can_branch_imm14(const uint8_t *src_insn_addr, const void *dst);
 bool codegen_allocator_can_branch_imm19(const uint8_t *src_insn_addr, const void *dst);

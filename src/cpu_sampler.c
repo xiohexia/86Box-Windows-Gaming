@@ -58,6 +58,7 @@ typedef struct {
  * to a side file on every report so offline scripts can aggregate by function.
  */
 static samp_ent_t samp_host_cum[CPUSAMP_TAB_SIZE];
+static samp_ent_t samp_stub_cum[CPUSAMP_TAB_SIZE];
 
 static samp_ent_t samp_host[CPUSAMP_TAB_SIZE];     /* RIP outside the code cache */
 static samp_ent_t samp_guest[CPUSAMP_TAB_SIZE];    /* guest pc of the running block */
@@ -157,6 +158,7 @@ samp_thread_fn(LPVOID unused)
                     samp_in_cache++;
                     samp_stub++;
                     samp_record(samp_stubaddr, rip);
+                    samp_record(samp_stub_cum, rip);
                 } else if (gpc == CODEGEN_HOST_PC_STALE) {
                     samp_in_cache++;
                     samp_stale++;
@@ -377,6 +379,45 @@ cpusamp_report(FILE *f)
             fclose(hf);
         }
     }
+
+#    if defined(USE_DYNAREC) && (defined(__x86_64__) || defined(_M_X64))
+    {
+        const char *lpath = getenv("CPUSAMP_LINKFILE");
+        if (lpath && lpath[0]) {
+            const void *lbase = NULL;
+            size_t      lsize = 0;
+            codegen_link_rout_info(&lbase, &lsize);
+            if (lbase && lsize) {
+                static int dumped_bin = 0;
+                uint64_t   lb         = (uint64_t) (uintptr_t) lbase;
+                FILE      *lf         = fopen(lpath, "w");
+
+                if (!dumped_bin) {
+                    char  binpath[512];
+                    FILE *bf;
+                    snprintf(binpath, sizeof(binpath), "%s.bin", lpath);
+                    bf = fopen(binpath, "wb");
+                    if (bf) {
+                        fwrite(lbase, 1, lsize, bf);
+                        fclose(bf);
+                        dumped_bin = 1;
+                    }
+                }
+                if (lf) {
+                    fprintf(lf, "# link_rout offset  samples (size=%llu)\n", (unsigned long long) lsize);
+                    for (int i = 0; i < CPUSAMP_TAB_SIZE; i++) {
+                        uint64_t k = samp_stub_cum[i].key;
+                        if (samp_stub_cum[i].count && (k >= lb) && (k < (lb + lsize)))
+                            fprintf(lf, "%llx %llu\n",
+                                    (unsigned long long) (k - lb),
+                                    (unsigned long long) samp_stub_cum[i].count);
+                    }
+                    fclose(lf);
+                }
+            }
+        }
+    }
+#    endif
 }
 
 void

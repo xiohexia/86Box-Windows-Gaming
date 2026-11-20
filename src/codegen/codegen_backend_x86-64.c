@@ -80,6 +80,7 @@ static void *codegen_ss_charged[EXIT_CHARGED_SS];
 codegen_link_slot_t codegen_link_slots[BLOCK_SIZE][CODEGEN_LINK_SLOTS];
 
 static void *codegen_link_rout;
+static void *codegen_link_rout_end;
 /*Exits emitted so far for the block being compiled; each gets its own slot*/
 static int link_site;
 #    endif
@@ -2560,6 +2561,7 @@ build_link_routine(codeblock_t *block)
         fatal("build_link_routine - too many miss branches\n");
     for (int c = 0; c < nr_miss; c++)
         rx_patch(miss[c], miss_dest);
+    codegen_link_rout_end = rx_here();
 }
 #    endif
 
@@ -2773,6 +2775,21 @@ codegen_stub_name_at(const void *p)
 }
 
 void
+codegen_link_rout_info(const void **base, size_t *size)
+{
+#    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
+    if (codegen_link_rout && codegen_link_rout_end &&
+        ((const uint8_t *) codegen_link_rout_end > (const uint8_t *) codegen_link_rout)) {
+        *base = codegen_link_rout;
+        *size = (size_t) ((const uint8_t *) codegen_link_rout_end - (const uint8_t *) codegen_link_rout);
+        return;
+    }
+#    endif
+    *base = NULL;
+    *size = 0;
+}
+
+void
 codegen_set_rounding_mode(int mode)
 {
     cpu_state.new_fp_control = (cpu_state.old_fp_control & ~0x6000) | (mode << 13);
@@ -2821,6 +2838,7 @@ codegen_backend_prologue(codeblock_t *block)
 {
     block_pos = BLOCK_START; /*Entry code*/
     codegen_mem_slow_reset();
+    codegen_backend_mxcsr_reset();
     host_x86_PUSH(block, REG_RBX);
     host_x86_PUSH(block, REG_RBP);
 #ifdef _WIN64

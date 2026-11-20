@@ -1124,6 +1124,41 @@ codegen_fpu_rc_nearest(ir_data_t *ir)
     return 1;
 }
 
+/* Like codegen_fpu_rc_nearest(), but also permits non-nearest rounding modes on
+   backends that switch MXCSR to cpu_state.new_fp_control for FPU ops. */
+int
+codegen_fpu_rc_ready(ir_data_t *ir)
+{
+#ifdef CODEGEN_BACKEND_HAS_FPU_RC
+    int jump_uop;
+
+    if (!((cpu_state.npxc >> 10) & 3))
+        return codegen_fpu_rc_nearest(ir);
+    if (!codegen_fpu_class_dirty)
+        return 1;
+    codegen_fpu_class_dirty = 0;
+    codegen_accumulate_flush(ir);
+    uop_MOV_IMM(ir, IREG_pc, codegen_instr_pc);
+    uop_MOVZX(ir, IREG_temp0, IREG_NPXC);
+    /* Must still be in RC != 0 class. */
+    uop_AND_IMM(ir, IREG_temp1, IREG_temp0, 0xc00);
+    uop_CMP_IMM_JZ(ir, IREG_temp1, 0, codegen_exit_rout);
+    /* Must still be in the same PC24 class. */
+    uop_AND_IMM(ir, IREG_temp1, IREG_temp0, 0x300);
+    if (!(cpu_state.npxc & 0x300)) {
+        jump_uop = uop_CMP_IMM_JZ_DEST(ir, IREG_temp1, 0);
+        uop_JMP(ir, codegen_exit_rout);
+        codegen_exit_stamp(ir, EXIT_FAULT_HELD);
+        uop_set_jump_dest(ir, jump_uop);
+    } else {
+        uop_CMP_IMM_JZ(ir, IREG_temp1, 0, codegen_exit_rout);
+    }
+    return 1;
+#else
+    return codegen_fpu_rc_nearest(ir);
+#endif
+}
+
 /* Whether the interpreter's fetch of len bytes at addr, an instruction's or
    a prefix's first byte, reads from the block's second page, and where it
    first does (*walk): addr, or the page's first byte, which a read split at

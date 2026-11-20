@@ -1309,6 +1309,75 @@ codegen_FP_CONTROL_SET(codeblock_t *block, uop_t *uop)
 #    endif
     return 0;
 }
+static int codegen_mxcsr_is_new = 0;
+
+void
+codegen_backend_mxcsr_reset(void)
+{
+    codegen_mxcsr_is_new = 0;
+}
+
+void
+codegen_backend_mxcsr_flush(codeblock_t *block)
+{
+    if (codegen_mxcsr_is_new) {
+        host_x86_LDMXCSR(block, &cpu_state.old_fp_control);
+        codegen_mxcsr_is_new = 0;
+    }
+}
+
+static inline void
+codegen_mxcsr_use_new(codeblock_t *block)
+{
+    if ((block->status & CPU_STATUS_FPU_RC_NZ) && !codegen_mxcsr_is_new) {
+        host_x86_LDMXCSR(block, &cpu_state.new_fp_control);
+        codegen_mxcsr_is_new = 1;
+    }
+}
+
+int
+codegen_backend_mxcsr_uop_preserves(uint32_t type)
+{
+    if (type & (UOP_TYPE_BARRIER | UOP_TYPE_JUMP | UOP_TYPE_JUMP_DEST | UOP_TYPE_COLD))
+        return 0;
+    if ((type & UOP_MASK) == (UOP_MEM_STORE_SINGLE & UOP_MASK))
+        return 1; /* flushes right after CVTSD2SS, before codegen_mem_store() */
+    if (type & UOP_TYPE_ORDER_BARRIER)
+        return 0;
+    switch (type & UOP_MASK) {
+        case UOP_FADD & UOP_MASK:
+        case UOP_FMUL & UOP_MASK:
+        case UOP_FSUB & UOP_MASK:
+        case UOP_FSQRT & UOP_MASK:
+        case UOP_FROUND_S & UOP_MASK:
+        case UOP_MOV & UOP_MASK:
+        case UOP_MOV_IMM & UOP_MASK:
+        case UOP_MOVZX & UOP_MASK:
+        case UOP_MOVSX & UOP_MASK:
+        case UOP_ADD & UOP_MASK:
+        case UOP_ADD_IMM & UOP_MASK:
+        case UOP_SUB & UOP_MASK:
+        case UOP_SUB_IMM & UOP_MASK:
+        case UOP_AND & UOP_MASK:
+        case UOP_AND_IMM & UOP_MASK:
+        case UOP_OR & UOP_MASK:
+        case UOP_OR_IMM & UOP_MASK:
+        case UOP_XOR & UOP_MASK:
+        case UOP_XOR_IMM & UOP_MASK:
+        case UOP_SHL_IMM & UOP_MASK:
+        case UOP_SHR_IMM & UOP_MASK:
+        case UOP_SAR_IMM & UOP_MASK:
+        case UOP_FABS & UOP_MASK:
+        case UOP_FCHS & UOP_MASK:
+        case UOP_FCOM & UOP_MASK:
+        case UOP_FTST & UOP_MASK:
+        case UOP_INVALID & UOP_MASK:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 static int
 codegen_FSQRT(codeblock_t *block, uop_t *uop)
 {
@@ -1318,6 +1387,7 @@ codegen_FSQRT(codeblock_t *block, uop_t *uop)
     int src_size_a = IREG_GET_SIZE(uop->src_reg_a_real);
 
     if (REG_IS_D(dest_size) && REG_IS_D(src_size_a)) {
+        codegen_mxcsr_use_new(block);
         host_x86_SQRTSD_XREG_XREG(block, dest_reg, src_reg_a);
     }
 #    ifdef RECOMPILER_DEBUG
@@ -1335,6 +1405,7 @@ codegen_FROUND_S(codeblock_t *block, uop_t *uop)
     int src_size_a = IREG_GET_SIZE(uop->src_reg_a_real);
 
     if (REG_IS_D(dest_size) && REG_IS_D(src_size_a)) {
+        codegen_mxcsr_use_new(block);
         host_x86_CVTSD2SS_XREG_XREG(block, REG_XMM_TEMP, src_reg_a);
         host_x86_CVTSS2SD_XREG_XREG(block, dest_reg, REG_XMM_TEMP);
     }
@@ -1383,6 +1454,7 @@ codegen_FADD(codeblock_t *block, uop_t *uop)
     int src_size_b = IREG_GET_SIZE(uop->src_reg_b_real);
 
     if (REG_IS_D(dest_size) && REG_IS_D(src_size_a) && REG_IS_D(src_size_b) && dest_reg == src_reg_a) {
+        codegen_mxcsr_use_new(block);
         host_x86_ADDSD_XREG_XREG(block, dest_reg, src_reg_b);
     }
 #    ifdef RECOMPILER_DEBUG
@@ -1453,8 +1525,10 @@ codegen_FMUL(codeblock_t *block, uop_t *uop)
     int src_size_b = IREG_GET_SIZE(uop->src_reg_b_real);
 
     if (REG_IS_D(dest_size) && REG_IS_D(src_size_a) && REG_IS_D(src_size_b) && dest_reg == src_reg_a) {
+        codegen_mxcsr_use_new(block);
         host_x86_MULSD_XREG_XREG(block, dest_reg, src_reg_b);
     } else if (REG_IS_D(dest_size) && REG_IS_D(src_size_a) && REG_IS_D(src_size_b)) {
+        codegen_mxcsr_use_new(block);
         host_x86_MOVQ_XREG_XREG(block, REG_XMM_TEMP, src_reg_a);
         host_x86_MULSD_XREG_XREG(block, REG_XMM_TEMP, src_reg_b);
         host_x86_MOVQ_XREG_XREG(block, dest_reg, REG_XMM_TEMP);
@@ -1476,8 +1550,10 @@ codegen_FSUB(codeblock_t *block, uop_t *uop)
     int src_size_b = IREG_GET_SIZE(uop->src_reg_b_real);
 
     if (REG_IS_D(dest_size) && REG_IS_D(src_size_a) && REG_IS_D(src_size_b) && dest_reg == src_reg_a) {
+        codegen_mxcsr_use_new(block);
         host_x86_SUBSD_XREG_XREG(block, dest_reg, src_reg_b);
     } else if (REG_IS_D(dest_size) && REG_IS_D(src_size_a) && REG_IS_D(src_size_b)) {
+        codegen_mxcsr_use_new(block);
         host_x86_MOVQ_XREG_XREG(block, REG_XMM_TEMP, src_reg_a);
         host_x86_SUBSD_XREG_XREG(block, REG_XMM_TEMP, src_reg_b);
         host_x86_MOVQ_XREG_XREG(block, dest_reg, REG_XMM_TEMP);
@@ -2217,7 +2293,9 @@ codegen_MEM_STORE_SINGLE(codeblock_t *block, uop_t *uop)
     host_x86_LEA_REG_REG(block, REG_ESI, seg_reg, addr_reg);
     if (uop->imm_data)
         host_x86_ADD32_REG_IMM(block, REG_ESI, uop->imm_data);
+    codegen_mxcsr_use_new(block);
     host_x86_CVTSD2SS_XREG_XREG(block, REG_XMM_TEMP, src_reg);
+    codegen_backend_mxcsr_flush(block);
     codegen_mem_store(block, uop, MEM_SINGLE, codegen_mem_store_single);
 
     return 0;

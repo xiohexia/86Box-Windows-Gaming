@@ -911,6 +911,7 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
           those loads and before anything this uop writes back, which the
           path that skips the region has to write too*/
         if (c == cold_dest) {
+            codegen_backend_mxcsr_flush(block);
             if (cold_rejoin)
                 codegen_reg_cold_rejoin(block);
             else {
@@ -928,17 +929,21 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
             at_cold   = 1;
         }
 #endif
-        if (uop->type & UOP_TYPE_BARRIER)
+        if (uop->type & UOP_TYPE_BARRIER) {
+            codegen_backend_mxcsr_flush(block);
             codegen_reg_flush_invalidate(ir, block);
+        }
 #ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
         /*The jumps left memory current: what the path that falls through
           holds back since then is stored on that path, before the join*/
 #    ifdef CODEGEN_BACKEND_HAS_COLD_REGION
-        else if ((uop->type & UOP_TYPE_JUMP_DEST) && !at_cold)
+        else if ((uop->type & UOP_TYPE_JUMP_DEST) && !at_cold) {
 #    else
-        else if (uop->type & UOP_TYPE_JUMP_DEST)
+        else if (uop->type & UOP_TYPE_JUMP_DEST) {
 #    endif
+            codegen_backend_mxcsr_flush(block);
             codegen_reg_flush(ir, block);
+        }
 #endif
 
 #ifdef CODEGEN_BACKEND_HAS_COLD_REGION
@@ -946,6 +951,7 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 #else
         if (uop->type & UOP_TYPE_JUMP_DEST) {
 #endif
+            codegen_backend_mxcsr_flush(block);
             uop_t *uop_dest = uop;
 
             while (uop_dest->jump_list_next != -1) {
@@ -956,6 +962,8 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 
         if ((uop->type & UOP_MASK) == UOP_INVALID)
             continue;
+        if (!codegen_backend_mxcsr_uop_preserves(uop->type))
+            codegen_backend_mxcsr_flush(block);
 #if defined(CODEGEN_BACKEND_HAS_COLD_REGION) && !defined(RELEASE_BUILD)
         codegen_cold_check(ir, uop, c, cold_start, cold_dest);
         if (cold_dest != -1) {
@@ -1079,6 +1087,7 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
         }
     }
 
+    codegen_backend_mxcsr_flush(block);
     codegen_reg_flush_invalidate(ir, block);
 
     if (jump_target_at_end != -1) {
