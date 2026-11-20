@@ -107,6 +107,7 @@
 #include <86box/plat_dir.h>
 #include <86box/version.h>
 #include <86box/gdbstub.h>
+#include <86box/cpu_profile.h>
 #include <86box/debugger.h>
 #include <86box/automation.h>
 #include <86box/pc_block.h>
@@ -2166,6 +2167,8 @@ pc_reset_hard(void)
 void
 pc_close(UNUSED(thread_t *ptr))
 {
+    cpuprof_close();
+
     /* Wait a while so things can shut down. */
     plat_delay_ms(200);
 
@@ -2252,6 +2255,7 @@ pc_run(void)
     /* Run a block of code: a millisecond (or ten) of the CPU's cycles, the
        remainder carried over (pc_block.h). */
     startblit();
+    CPUPROF_SET(target_hz, (uint64_t) cpu_s->rspeed);
     /* In an ACPI sleeping state the CPU stays stopped and only the timers
        run, until a wake event. */
     if (acpi_sleeping && !debugger_stopped())
@@ -2270,6 +2274,10 @@ pc_run(void)
 #endif
     joystick_process(0); // Gameport 0
     endblit();
+
+    /* First call is on the emulation thread, which is the one to sample. */
+    cpusamp_attach();
+    cpuprof_frame();
 
     /* Done with this frame, update statistics. */
     if (++framecountx >= (force_10ms ? 100 : 1000)) {

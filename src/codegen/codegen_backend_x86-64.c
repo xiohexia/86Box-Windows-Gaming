@@ -2709,6 +2709,69 @@ codegen_backend_init(void)
     cpu_state.trunc_fp_control = cpu_state.old_fp_control | 0x6000;
 }
 
+/*
+ * Name the shared runtime routine in block 0 containing host address `p`.
+ * Routines are emitted sequentially in codegen_backend_init(), so the owning
+ * routine is the one with the highest start address <= p.
+ */
+const char *
+codegen_stub_name_at(const void *p)
+{
+    static const struct {
+        void      **addr;
+        const char *name;
+    } stubs[] = {
+        {     &codegen_mem_load_byte,    "mem_load_byte" },
+        {     &codegen_mem_load_word,    "mem_load_word" },
+        {     &codegen_mem_load_long,    "mem_load_long" },
+        {     &codegen_mem_load_quad,    "mem_load_quad" },
+        {   &codegen_mem_load_single,  "mem_load_single" },
+        {   &codegen_mem_load_double,  "mem_load_double" },
+        {  &codegen_mem_load_word_ea, "mem_load_word_ea" },
+        {  &codegen_mem_load_long_ea, "mem_load_long_ea" },
+        {    &codegen_mem_store_byte,   "mem_store_byte" },
+        {    &codegen_mem_store_word,   "mem_store_word" },
+        {    &codegen_mem_store_long,   "mem_store_long" },
+        {    &codegen_mem_store_quad,   "mem_store_quad" },
+        {  &codegen_mem_store_single, "mem_store_single" },
+        {  &codegen_mem_store_double, "mem_store_double" },
+        {          &codegen_gpf_rout,         "gpf_rout" },
+        {         &codegen_exit_rout,        "exit_rout" },
+        {           &codegen_ss_rout,          "ss_rout" },
+        {   &codegen_exit_charged[0],     "exit_charged" },
+        {    &codegen_gpf_charged[0],      "gpf_charged" },
+        {     &codegen_ss_charged[0],       "ss_charged" },
+        { &codegen_rep_rout[0][0][0],    "rep_movsb_a16" },
+        { &codegen_rep_rout[0][0][1],    "rep_movsb_a32" },
+        { &codegen_rep_rout[0][1][0],    "rep_movsw_a16" },
+        { &codegen_rep_rout[0][1][1],    "rep_movsw_a32" },
+        { &codegen_rep_rout[0][2][0],    "rep_movsl_a16" },
+        { &codegen_rep_rout[0][2][1],    "rep_movsl_a32" },
+        { &codegen_rep_rout[1][0][0],    "rep_stosb_a16" },
+        { &codegen_rep_rout[1][0][1],    "rep_stosb_a32" },
+        { &codegen_rep_rout[1][1][0],    "rep_stosw_a16" },
+        { &codegen_rep_rout[1][1][1],    "rep_stosw_a32" },
+        { &codegen_rep_rout[1][2][0],    "rep_stosl_a16" },
+        { &codegen_rep_rout[1][2][1],    "rep_stosl_a32" },
+#    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
+        {         &codegen_link_rout,        "link_rout" },
+#    endif
+    };
+    const char    *best      = "block 0 (unknown)";
+    const uint8_t *best_addr = NULL;
+    const uint8_t *ptr       = (const uint8_t *) p;
+
+    for (size_t i = 0; i < (sizeof(stubs) / sizeof(stubs[0])); i++) {
+        const uint8_t *a = (const uint8_t *) *stubs[i].addr;
+
+        if (a && (a <= ptr) && (!best_addr || (a > best_addr))) {
+            best_addr = a;
+            best      = stubs[i].name;
+        }
+    }
+    return best;
+}
+
 void
 codegen_set_rounding_mode(int mode)
 {

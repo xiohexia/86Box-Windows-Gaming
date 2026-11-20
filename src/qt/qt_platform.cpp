@@ -640,7 +640,8 @@ plat_mmap(size_t size, uint8_t executable, uint8_t* large)
     if (large)
         *large = 0;
 #if defined Q_OS_WINDOWS
-    static bool priv_tried = false;
+    static bool priv_tried   = false;
+    static bool priv_granted = false;
     if (!priv_tried) {
         priv_tried = true;
         HANDLE tok;
@@ -649,13 +650,19 @@ plat_mmap(size_t size, uint8_t executable, uint8_t* large)
             tp.PrivilegeCount   = 1;
             if (LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &tp.Privileges[0].Luid)) {
                 tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                SetLastError(ERROR_SUCCESS);
                 AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+                priv_granted = (GetLastError() == ERROR_SUCCESS);
             }
             CloseHandle(tok);
         }
+        if (!priv_granted)
+            pclog("Large pages unavailable: this account does not hold the \"Lock pages in "
+                  "memory\" privilege (SeLockMemoryPrivilege). Grant it in secpol.msc under "
+                  "Local Policies -> User Rights Assignment, then log out and back in.\n");
     }
     const size_t lp = GetLargePageMinimum();
-    if (lp) {
+    if (lp && priv_granted) {
         const size_t rounded = (size + lp - 1) & ~(lp - 1);
         void* p = VirtualAlloc(nullptr, rounded, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
         if (p) {
@@ -663,6 +670,8 @@ plat_mmap(size_t size, uint8_t executable, uint8_t* large)
                 *large = 1;
             return p;
         }
+        pclog("Large page allocation of %llu bytes failed (error %lu); falling back to 4K pages.\n",
+              (unsigned long long) rounded, GetLastError());
     }
     return VirtualAlloc(NULL, size, MEM_COMMIT, executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
 #elif defined Q_OS_UNIX

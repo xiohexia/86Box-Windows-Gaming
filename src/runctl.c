@@ -25,6 +25,7 @@
 #include <86box/automation.h>
 #include <86box/debugger.h>
 #include <86box/gdbstub.h>
+#include <86box/cpu_profile.h>
 #include <86box/io.h>
 #include <86box/timer.h>
 #include <86box/nvr.h>
@@ -548,7 +549,8 @@ runctl_thread_run_loop(void (*pass)(void))
             debt_ns = quantum_ns;
 
         automation_poll();
-        if (((debt_ns >= quantum_ns) || (runctl_mode() == RUN_MODE_FAST)) && !dopause) {
+        const int fast_mode = (runctl_mode() == RUN_MODE_FAST) || cpuprof_unthrottle();
+        if (((debt_ns >= quantum_ns) || fast_mode) && !dopause) {
             /* One pc_run() per pass. No burst catch-up (a loop of quanta): it
                overshoots after dips and amplifies <100/>100 speed oscillation. */
 #ifdef USE_INSTRUMENT
@@ -574,7 +576,7 @@ runctl_thread_run_loop(void (*pass)(void))
                 frames     = 0;
             }
 
-            if ((runctl_mode() != RUN_MODE_FAST) && (debt_ns >= quantum_ns))
+            if (!fast_mode && (debt_ns >= quantum_ns))
                 debt_ns -= quantum_ns;
             else
                 debt_ns = 0; /* fast forward, including unpaced automation steps, must not cause catch-up later */

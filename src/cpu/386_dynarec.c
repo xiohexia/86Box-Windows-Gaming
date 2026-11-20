@@ -33,6 +33,7 @@
 #include <86box/plat_unused.h>
 #include <86box/gdbstub.h>
 #include <86box/debugger.h>
+#include <86box/cpu_profile.h>
 #ifdef USE_DYNAREC
 #    include "codegen.h"
 #    include "codegen_backend.h"
@@ -805,6 +806,7 @@ exec386_dynarec_dyn(const int dbg)
            also catch any page faults at this stage */
         valid_block = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
         if (!valid_block) {
+            CPUPROF_COUNT(hash_miss, 1);
             /* Walk page tree to see if we find the correct block. Whatever
                the page's code-present bits say: a flush clears them over the
                blocks it puts on the dirty list, which stay in the tree, and
@@ -970,6 +972,7 @@ exec386_dynarec_dyn(const int dbg)
 
         block->used   = 1; /* run: the eviction sweep passes it over once */
         block->runs_left >>= 1; /* reached via block->data */
+        CPUPROF_COUNT(blocks_executed, 1);
         /* A reset the slice's timer run raised after the previous block
            left the flag set; the instructions that test it in the block
            (RDTSC, RDMSR, OUT) must see only a reset raised by this one. */
@@ -1018,6 +1021,7 @@ exec386_dynarec_dyn(const int dbg)
         codegen_record_faulted = 0;
         codegen_block_start_recompile(block);
         codegen_in_recompile = 1;
+        CPUPROF_COUNT(blocks_compiled, 1);
 
         while (!cpu_block_end) {
             oldcs  = CS;
@@ -1152,6 +1156,7 @@ exec386_dynarec_dyn(const int dbg)
 
         codegen_record_faulted = 0;
         codegen_block_init(phys_addr);
+        CPUPROF_COUNT(blocks_marked, 1);
 
         while (!cpu_block_end) {
             oldcs  = CS;
@@ -1527,7 +1532,15 @@ exec386_dynarec_common(int32_t cycs, const int dbg)
             }
         }
 
-        cycles_main -= (cycles_start - cycles);
+        {
+            int32_t ran = cycles_start - cycles;
+
+            cycles_main -= ran;
+            if (ran > 0) {
+                CPUPROF_COUNT(guest_cycles, (uint64_t) ran);
+                CPUPROF_COUNT(guest_cycles_total, (uint64_t) ran);
+            }
+        }
     }
 }
 

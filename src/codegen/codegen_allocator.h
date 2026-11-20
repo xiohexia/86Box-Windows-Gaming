@@ -75,6 +75,18 @@ void codegen_allocator_written(const uint8_t *ptr, uint32_t len);
    - codegen_allocator_can_branch_imm26(): validates AArch64 B/BL immediate
      branch range/alignment from a source instruction address to target. */
 bool codegen_allocator_contains_host_ptr(const void *p);
+/* Sentinels returned by codegen_allocator_guest_pc_at(); valid guest PCs
+   within a translated block cannot collide with these. */
+#define CODEGEN_HOST_PC_ELSEWHERE 0xffffffffu
+#define CODEGEN_HOST_PC_STALE     0xfffffffeu
+#define CODEGEN_HOST_PC_STUB      0xfffffffdu /* shared runtime in block 0 */
+/* Map a host instruction pointer inside the code cache back to the guest
+   address whose translation contains it. Suspend the emulation thread first. */
+uint32_t codegen_allocator_guest_pc_at(const void *p);
+#if defined(__x86_64__) || defined(_M_X64)
+/* Name the shared runtime routine (block 0) containing a host address. */
+const char *codegen_stub_name_at(const void *p);
+#endif
 bool codegen_allocator_can_branch_imm14(const uint8_t *src_insn_addr, const void *dst);
 bool codegen_allocator_can_branch_imm19(const uint8_t *src_insn_addr, const void *dst);
 bool codegen_allocator_can_branch_imm26(const uint8_t *src_insn_addr, const void *dst);

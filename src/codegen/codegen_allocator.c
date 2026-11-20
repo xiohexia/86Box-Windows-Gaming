@@ -399,6 +399,32 @@ codegen_allocator_contains_host_ptr(const void *p)
     return (ptr >= base) && (ptr < (base + size));
 }
 
+uint32_t
+codegen_allocator_guest_pc_at(const void *p)
+{
+    const uint8_t *ptr = (const uint8_t *) p;
+    size_t         off;
+    int            nr;
+
+    if (!mem_block_alloc || !ptr)
+        return CODEGEN_HOST_PC_ELSEWHERE;
+    if ((ptr < mem_block_alloc) || (ptr >= (mem_block_alloc + (size_t) MEM_BLOCK_NR * MEM_BLOCK_SIZE)))
+        return CODEGEN_HOST_PC_ELSEWHERE;
+
+    off = (size_t) (ptr - mem_block_alloc);
+    nr  = mem_blocks[off / MEM_BLOCK_SIZE].code_block;
+
+    /* Block 0 holds the shared runtime routines built in codegen_backend_init():
+       load/store helpers, REP loops, link routine, and GPF/SS/exit stubs. */
+    if (nr == 0)
+        return CODEGEN_HOST_PC_STUB;
+
+    if ((nr < 0) || (nr >= BLOCK_SIZE) || !codeblock[nr].valid)
+        return CODEGEN_HOST_PC_STALE;
+
+    return codeblock[nr].pc;
+}
+
 bool
 codegen_allocator_can_branch_imm14(const uint8_t *src_insn_addr, const void *dst)
 {

@@ -30,6 +30,8 @@ add_executable(86Box
     debugger.c
     debugger_register.c
     config.c
+    cpu_profile.c
+    cpu_sampler.c
     timer.c
     io.c
     acpi.c
@@ -93,6 +95,18 @@ endif()
 
 if(DYNAREC)
     add_compile_definitions(USE_DYNAREC)
+endif()
+
+if(CPU_PROFILER OR CPU_SAMPLER)
+    add_compile_definitions(ENABLE_CPU_PROFILER)
+endif()
+
+if(CPU_SAMPLER)
+    add_compile_definitions(ENABLE_CPU_SAMPLER)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        # Override Release's -g0 so offline addr2line resolves static/inlined functions.
+        add_compile_options(-g1)
+    endif()
 endif()
 
 if(DISCORD)

@@ -135,6 +135,8 @@ include(CompilerFlags)
 #      ------       -----------                                                  ----
 option(RELEASE      "Release build"                                              OFF)
 option(DYNAREC      "Dynamic recompiler"                                         ON)
+option(CPU_PROFILER "Emulation-thread throughput counters and A/B harness"       OFF)
+option(CPU_SAMPLER  "Host-level 1 kHz RIP sampling profiler (Windows)"           OFF)
 option(OPENAL       "OpenAL"                                                     ON)
 option(RTMIDI       "RtMidi"                                                     ON)
 option(FLUIDSYNTH   "FluidSynth"                                                 ON)

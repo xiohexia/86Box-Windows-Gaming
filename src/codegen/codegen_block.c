@@ -7,6 +7,7 @@
 #include <86box/mem.h>
 #include <86box/plat_unused.h>
 #include <86box/timer.h>
+#include <86box/cpu_profile.h>
 
 #include "x86.h"
 #include "x86_flags.h"
@@ -748,11 +749,16 @@ block_free_list_get(void)
             block->flags &= ~CODEBLOCK_IN_DIRTY_LIST;
             delete_dirty_block(block);
             block_free_list = get_block_nr(block);
+            CPUPROF_COUNT(reclaim_dirty, 1);
             break;
         }
         /*Free list is empty - free up a block*/
-        if (!codegen_purge_purgable_list())
+        if (codegen_purge_purgable_list())
+            CPUPROF_COUNT(reclaim_purge, 1);
+        else {
             codegen_delete_random_block(0);
+            CPUPROF_COUNT(reclaim_clock, 1);
+        }
     }
 
     block           = &codeblock[block_free_list];
