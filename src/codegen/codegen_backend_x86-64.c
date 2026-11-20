@@ -83,6 +83,31 @@ static void *codegen_link_rout;
 static void *codegen_link_rout_end;
 /*Exits emitted so far for the block being compiled; each gets its own slot*/
 static int link_site;
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+#            define CODEGEN_DIRECT_NONE 0xffffffffu
+
+typedef struct codegen_direct_site_t {
+    uint8_t *patch_addr;   /* 0xE9 JMP rel32 in source block, or NULL */
+    uint32_t target_pc;    /* compile-time constant exit_pc */
+    uint32_t target_block; /* currently patched target block_nr, or NONE */
+    uint32_t prev_in;      /* doubly-linked list on target_block */
+    uint32_t next_in;
+    uint32_t prev_xp;      /* doubly-linked list of active cross-page chains */
+    uint32_t next_xp;
+    uint8_t  is_xpage;     /* 1 if currently in the cross-page active list */
+} codegen_direct_site_t;
+
+static codegen_direct_site_t codegen_direct_sites[BLOCK_SIZE * CODEGEN_LINK_SLOTS];
+static uint64_t              codegen_direct_eligible[(BLOCK_SIZE * CODEGEN_LINK_SLOTS + 63) / 64];
+static uint32_t              codegen_direct_in_head[BLOCK_SIZE];
+static uint32_t              codegen_direct_xpage_head = CODEGEN_DIRECT_NONE;
+static uint8_t              *codegen_direct_entry[BLOCK_SIZE];
+static int                   direct_exit_valid;
+static uint32_t              direct_exit_pc;
+#        endif
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+static void emit_disarm_if_events(codeblock_t *block);
+#        endif
 #    endif
 
 host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS] = {
@@ -293,6 +318,9 @@ build_load_routine(codeblock_t *block, int size, int is_float, int ea_rule)
 #    endif
     host_x86_POP(block, REG_RDX);
     host_x86_POP(block, REG_RAX);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
+#    endif
     host_x86_MOVZX_REG_ABS_32_8(block, REG_ESI, &cpu_state.abrt);
     host_x86_RET(block);
 
@@ -503,18 +531,22 @@ build_store_tracked(codeblock_t *block, int size, uint32_t **to_c)
     for (int c = 1; c < 4; c++)
         jump_long_here(fast_skip[c]);
 
-    /*A page not yet on the evict list goes on it when the store hits code*/
-    host_x86_MOV32_REG_BASE_OFFSET(block, REG_EDI, REG_RSI, offsetof(page_t, evict_prev));
-    host_x86_CMP32_REG_IMM(block, REG_EDI, EVICT_NOT_IN_LIST);
-    done[1] = host_x86_JNZ_long(block);
+    /*Only disarm direct chaining and add to evict list when the store hits
+      compiled code, not data sharing the same 4 KB page.*/
     host_x86_MOV64_REG_BASE_OFFSET(block, REG_RDI, REG_RSI, offsetof(page_t, code_present_mask));
     host_x86_TEST64_REG(block, REG_RDI, REG_R10);
     add_evict = host_x86_JNZ_long(block);
     host_x86_MOV64_REG_BASE_OFFSET(block, REG_RDI, REG_RSI, offsetof(page_t, byte_code_present_mask));
     host_x86_MOV64_REG_BASE_INDEX_SHIFT(block, REG_RDI, REG_RDI, REG_R8, 3);
     host_x86_TEST64_REG(block, REG_RDI, REG_R11);
-    done[2] = host_x86_JZ_long(block);
+    done[1] = host_x86_JZ_long(block);
     jump_long_here(add_evict);
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
+#        endif
+    host_x86_MOV32_REG_BASE_OFFSET(block, REG_EDI, REG_RSI, offsetof(page_t, evict_prev));
+    host_x86_CMP32_REG_IMM(block, REG_EDI, EVICT_NOT_IN_LIST);
+    done[2] = host_x86_JNZ_long(block);
     host_x86_PUSH(block, REG_RAX);
     host_x86_PUSH(block, REG_RDX);
 #        if _WIN64
@@ -615,11 +647,12 @@ static void
 build_store_routine(codeblock_t *block, int size, int is_float)
 {
     uint8_t  *branch_offset;
-    uint8_t  *misaligned_offset = NULL;
     uint8_t  *c_path;
 #    if !defined(USE_GDBSTUB)
     uint32_t *misaligned_long  = NULL;
     uint32_t *misaligned_entry = NULL;
+#    else
+    uint8_t  *misaligned_offset = NULL;
 #    endif
 
     /*In - ECX = data, ESI = address
@@ -650,12 +683,12 @@ build_store_routine(codeblock_t *block, int size, int is_float)
     if (size != 1) {
         host_x86_TEST32_REG_IMM(block, REG_EDI, size - 1);
 #    if !defined(USE_GDBSTUB)
-        /*The tracked path lies between this jump and the C path*/
-        if (size <= 4 && !is_float)
-            misaligned_long = host_x86_JNZ_long(block);
-        else
+        /*The tracked path or emit_disarm_if_events lies between this jump and
+          the misaligned path; use rel32 so it never overflows int8_t.*/
+        misaligned_long = host_x86_JNZ_long(block);
+#    else
+        misaligned_offset = host_x86_JNZ_short(block);
 #    endif
-            misaligned_offset = host_x86_JNZ_short(block);
     }
     host_x86_CMP64_REG_IMM(block, REG_RSI, (uint32_t) -1);
     branch_offset = host_x86_JZ_short(block);
@@ -734,6 +767,9 @@ build_store_routine(codeblock_t *block, int size, int is_float)
 #    else
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x8);
 #    endif
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    emit_disarm_if_events(block);
+#    endif
     host_x86_POP(block, REG_RDX);
     host_x86_POP(block, REG_RAX);
     host_x86_MOVZX_REG_ABS_32_8(block, REG_ESI, &cpu_state.abrt);
@@ -741,14 +777,14 @@ build_store_routine(codeblock_t *block, int size, int is_float)
 
     if (size != 1) {
 #    if !defined(USE_GDBSTUB)
-        if (misaligned_long) {
-            /*At most 117 bytes, in one chunk for the short jumps*/
-            codegen_alloc(block, 0x90);
-            jump_long_here(misaligned_long);
+        /*At most 117 bytes, in one chunk for the short jumps*/
+        codegen_alloc(block, 0x90);
+        jump_long_here(misaligned_long);
+        if (misaligned_entry)
             jump_long_here(misaligned_entry);
-        } else
+#    else
+        *misaligned_offset = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) misaligned_offset) - 1;
 #    endif
-            *misaligned_offset = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) misaligned_offset) - 1;
         build_store_misaligned(block, size, is_float, c_path);
     }
 }
@@ -770,34 +806,34 @@ routine_start(codeblock_t *block, int size)
 static void
 build_loadstore_routines(codeblock_t *block)
 {
-    codegen_mem_load_byte = routine_start(block, 0x80);
+    codegen_mem_load_byte = routine_start(block, 0xa0);
     build_load_routine(block, 1, 0, 0);
-    codegen_mem_load_word = routine_start(block, 0xc0);
+    codegen_mem_load_word = routine_start(block, 0xe0);
     build_load_routine(block, 2, 0, 0);
-    codegen_mem_load_long = routine_start(block, 0xc0);
+    codegen_mem_load_long = routine_start(block, 0xe0);
     build_load_routine(block, 4, 0, 0);
-    codegen_mem_load_quad = routine_start(block, 0xc0);
+    codegen_mem_load_quad = routine_start(block, 0xe0);
     build_load_routine(block, 8, 0, 0);
-    codegen_mem_load_single = routine_start(block, 0xc0);
+    codegen_mem_load_single = routine_start(block, 0xe0);
     build_load_routine(block, 4, 1, 0);
-    codegen_mem_load_double = routine_start(block, 0xc0);
+    codegen_mem_load_double = routine_start(block, 0xe0);
     build_load_routine(block, 8, 1, 0);
-    codegen_mem_load_word_ea = routine_start(block, 0x80);
+    codegen_mem_load_word_ea = routine_start(block, 0xa0);
     build_load_routine(block, 2, 0, 1);
-    codegen_mem_load_long_ea = routine_start(block, 0x80);
+    codegen_mem_load_long_ea = routine_start(block, 0xa0);
     build_load_routine(block, 4, 0, 1);
 
-    codegen_mem_store_byte = routine_start(block, 0x80);
+    codegen_mem_store_byte = routine_start(block, 0xe0);
     build_store_routine(block, 1, 0);
-    codegen_mem_store_word = routine_start(block, 0xe0);
+    codegen_mem_store_word = routine_start(block, 0x120);
     build_store_routine(block, 2, 0);
-    codegen_mem_store_long = routine_start(block, 0xe0);
+    codegen_mem_store_long = routine_start(block, 0x120);
     build_store_routine(block, 4, 0);
-    codegen_mem_store_quad = routine_start(block, 0xe0);
+    codegen_mem_store_quad = routine_start(block, 0x120);
     build_store_routine(block, 8, 0);
-    codegen_mem_store_single = routine_start(block, 0xe0);
+    codegen_mem_store_single = routine_start(block, 0x120);
     build_store_routine(block, 4, 1);
-    codegen_mem_store_double = routine_start(block, 0xe0);
+    codegen_mem_store_double = routine_start(block, 0x120);
     build_store_routine(block, 8, 1);
 }
 
@@ -1473,6 +1509,9 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
 #    endif
     rx_mov_ri64(block, REG_RAX, (uint64_t) (uintptr_t) run_func);
     rx_rr(block, 0, 0, 0xff, 2, REG_RAX); /*CALL RAX*/
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
+#    endif
     /*The call does not keep R8-R11 and has stepped the guest registers and
       the cycle count, so they are read back*/
     rx_load_regs(block, is_stos, a32);
@@ -2156,6 +2195,28 @@ lx_abs(codeblock_t *block, int p66, int w, uint16_t op, int reg, void *p)
     }
 }
 
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+/*Disarm direct chaining only if a slow-path store raised an event; leaves
+  chaining armed across pure VRAM/MMIO writes (e.g. SVGA planar blits).
+  Clobbers RAX and R11.*/
+static void
+emit_disarm_if_events(codeblock_t *block)
+{
+    int32_t *clean;
+
+    rx_rm(block, 0, 0, 0x0fb7, REG_RAX, REG_RBP, rx_state(&cpu_state.abrt)); /*abrt + smi_line*/
+    lx_abs(block, 0, 0, 0x0b, REG_RAX, &cpu_dr_armed);
+    lx_abs(block, 0, 1, 0x0b, REG_RAX, &x86_was_reset);         /*+ flush_pending*/
+    lx_abs(block, 0, 1, 0x0b, REG_RAX, &cpu_init);              /*+ new_ne*/
+    lx_abs(block, 0, 1, 0x0b, REG_RAX, &cpu_force_interpreter); /*+ override_dynarec*/
+    lx_abs(block, 0, 1, 0x0b, REG_RAX, &cpu_stpclk);            /*+ throttle_run*/
+    lx_abs(block, 0, 1, 0x0b, REG_RAX, &nmi);                   /*+ irq (irq_pad == 0)*/
+    clean = rx_jcc(block, RX_CC_Z);
+    host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
+    rx_patch(clean, rx_here());
+}
+#        endif
+
 /*Entered by a jump from the end of a block, with RAX = the exit's slot and
   RBP = &cpu_state + 128. Repeats what exec386_dynarec() and
   exec386_dynarec_dyn() do between that block and the next one, assuming
@@ -2358,6 +2419,17 @@ build_link_routine(codeblock_t *block)
     lx_abs(block, 0, 1, 0x89, REG_R10, &tsc);
     lx_abs(block, 0, 1, 0x89, REG_R10, &tsc_old);
     lx_abs(block, 0, 0, 0x89, REG_R14, &cycles_old);
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    /*Re-arm direct-chain stop = max(0, cycles_old - (timer_target - new_tsc)):
+      all link_rout checks passed, so no event is pending and timer_target > R10.*/
+    lx_abs(block, 0, 1, 0x8b, REG_R9, &timer_target);
+    rx_rr(block, 0, 1, 0x29, REG_R10, REG_R9);  /*SUB R9, R10 (rem > 0)*/
+    rx_rr(block, 0, 0, 0x31, REG_RCX, REG_RCX); /*XOR ECX, ECX*/
+    rx_rr(block, 0, 0, 0x89, REG_R14, REG_RDX); /*MOV EDX, R14D (zero-extended)*/
+    rx_rr(block, 0, 1, 0x29, REG_R9, REG_RDX);  /*SUB RDX, R9*/
+    rx_rr(block, 0, 0, 0x0f43, REG_RCX, REG_RDX); /*CMOVAE ECX, EDX*/
+    rx_rm(block, 0, 0, 0x89, REG_RCX, REG_RBP, rx_state(&cpu_state.chain_stop));
+#        endif
     rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBP, rx_state(&cpu_state.seg_cs.seg));
     lx_abs(block, 1, 0, 0x89, REG_RCX, &oldcs);
     rx_rm(block, 0, 0, 0x0fb6, REG_RCX, REG_RBP, rx_state(&cpu_state.seg_cs.access));
@@ -2701,6 +2773,9 @@ codegen_backend_init(void)
 
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
     build_link_routine(block);
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    codegen_direct_init();
+#        endif
 #    endif
 
     block_write_data = NULL;
@@ -2860,6 +2935,9 @@ codegen_backend_prologue(codeblock_t *block)
     if (block_pos != BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET)
         fatal("codegen_backend_prologue - link entry at %i\n", block_pos);
     link_site = 0;
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    direct_exit_valid = 0;
+#        endif
 #    endif
     host_x86_MOV64_REG_IMM(block, REG_RBP, ((uintptr_t) &cpu_state) + 128);
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
@@ -2886,6 +2964,215 @@ codegen_backend_prologue(codeblock_t *block)
         host_x86_MOV64_REG_IMM(block, REG_R12, ((uintptr_t) ram) + 2147483648ULL);
 }
 
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+void
+codegen_direct_exit_set(int valid, uint32_t target_pc)
+{
+    direct_exit_valid = valid;
+    direct_exit_pc    = target_pc;
+}
+
+void
+codegen_direct_init(void)
+{
+    memset(codegen_direct_eligible, 0, sizeof(codegen_direct_eligible));
+    codegen_direct_xpage_head = CODEGEN_DIRECT_NONE;
+    for (uint32_t c = 0; c < BLOCK_SIZE; c++) {
+        codegen_direct_in_head[c] = CODEGEN_DIRECT_NONE;
+        codegen_direct_entry[c]   = NULL;
+    }
+    for (uint32_t c = 0; c < (BLOCK_SIZE * CODEGEN_LINK_SLOTS); c++) {
+        codegen_direct_sites[c].patch_addr   = NULL;
+        codegen_direct_sites[c].target_pc    = 0;
+        codegen_direct_sites[c].target_block = CODEGEN_DIRECT_NONE;
+        codegen_direct_sites[c].prev_in      = CODEGEN_DIRECT_NONE;
+        codegen_direct_sites[c].next_in      = CODEGEN_DIRECT_NONE;
+        codegen_direct_sites[c].prev_xp      = CODEGEN_DIRECT_NONE;
+        codegen_direct_sites[c].next_xp      = CODEGEN_DIRECT_NONE;
+        codegen_direct_sites[c].is_xpage     = 0;
+    }
+}
+
+static inline void
+codegen_direct_xp_remove(codegen_direct_site_t *s)
+{
+    if (!s->is_xpage)
+        return;
+    if (s->prev_xp != CODEGEN_DIRECT_NONE)
+        codegen_direct_sites[s->prev_xp].next_xp = s->next_xp;
+    else
+        codegen_direct_xpage_head = s->next_xp;
+    if (s->next_xp != CODEGEN_DIRECT_NONE)
+        codegen_direct_sites[s->next_xp].prev_xp = s->prev_xp;
+    s->prev_xp  = CODEGEN_DIRECT_NONE;
+    s->next_xp  = CODEGEN_DIRECT_NONE;
+    s->is_xpage = 0;
+}
+
+static void
+codegen_direct_unlink_site(uint32_t site)
+{
+    codegen_direct_site_t *s   = &codegen_direct_sites[site];
+    const uint32_t         dst = s->target_block;
+
+    if (dst == CODEGEN_DIRECT_NONE)
+        return;
+    if (s->patch_addr != NULL) {
+        const int32_t zero = 0;
+        memcpy(s->patch_addr + 1, &zero, sizeof(zero));
+    }
+    if (s->prev_in != CODEGEN_DIRECT_NONE)
+        codegen_direct_sites[s->prev_in].next_in = s->next_in;
+    else
+        codegen_direct_in_head[dst] = s->next_in;
+    if (s->next_in != CODEGEN_DIRECT_NONE)
+        codegen_direct_sites[s->next_in].prev_in = s->prev_in;
+    codegen_direct_xp_remove(s);
+    s->target_block = CODEGEN_DIRECT_NONE;
+    s->prev_in      = CODEGEN_DIRECT_NONE;
+    s->next_in      = CODEGEN_DIRECT_NONE;
+}
+
+void
+codegen_direct_unlink_target(uint32_t dst_nr)
+{
+    uint32_t site = codegen_direct_in_head[dst_nr];
+
+    codegen_direct_in_head[dst_nr] = CODEGEN_DIRECT_NONE;
+    while (site != CODEGEN_DIRECT_NONE) {
+        codegen_direct_site_t *s    = &codegen_direct_sites[site];
+        const uint32_t         next = s->next_in;
+
+        if (s->patch_addr != NULL) {
+            const int32_t zero = 0;
+            memcpy(s->patch_addr + 1, &zero, sizeof(zero));
+        }
+        codegen_direct_xp_remove(s);
+        s->target_block = CODEGEN_DIRECT_NONE;
+        s->prev_in      = CODEGEN_DIRECT_NONE;
+        s->next_in      = CODEGEN_DIRECT_NONE;
+        site            = next;
+    }
+}
+
+void
+codegen_direct_unlink_xpage(void)
+{
+    while (codegen_direct_xpage_head != CODEGEN_DIRECT_NONE)
+        codegen_direct_unlink_site(codegen_direct_xpage_head);
+}
+
+void
+codegen_direct_clear_block(uint32_t src_nr)
+{
+    codegen_direct_unlink_target(src_nr);
+    codegen_direct_entry[src_nr] = NULL;
+    for (uint32_t c = 0; c < CODEGEN_LINK_SLOTS; c++) {
+        const uint32_t site = src_nr * CODEGEN_LINK_SLOTS + c;
+
+        if (codegen_direct_eligible[site >> 6] & (1ull << (site & 63))) {
+            codegen_direct_unlink_site(site);
+            codegen_direct_sites[site].patch_addr = NULL;
+            codegen_direct_sites[site].target_pc  = 0;
+            codegen_direct_eligible[site >> 6] &= ~(1ull << (site & 63));
+        }
+    }
+}
+
+void
+codegen_direct_unlink_all(void)
+{
+    for (uint32_t c = 0; c < BLOCK_SIZE; c++) {
+        if (codegen_direct_in_head[c] != CODEGEN_DIRECT_NONE)
+            codegen_direct_unlink_target(c);
+    }
+}
+
+void
+codegen_direct_reset_all(void)
+{
+    codegen_direct_unlink_all();
+    codegen_direct_init();
+}
+
+void
+codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block)
+{
+    const uint32_t         site   = (uint32_t) (from - &codegen_link_slots[0][0]);
+    const uint32_t         src_nr = site / CODEGEN_LINK_SLOTS;
+    const uint32_t         dst_nr = get_block_nr(block);
+    const codeblock_t     *src;
+    codegen_direct_site_t *s;
+    uint8_t               *entry;
+    int32_t                rel;
+    int                    xpage;
+
+    /* Fast L2-resident bitmap filter before touching cold metadata arrays. */
+    if (!(codegen_direct_eligible[site >> 6] & (1ull << (site & 63))))
+        return;
+    if (block->page_mask2 || (block->flags & (CODEBLOCK_NO_IMMEDIATES | CODEBLOCK_CHECKED)) || (block->runs_left > 1))
+        return;
+    s = &codegen_direct_sites[site];
+    if (s->target_block == dst_nr)
+        return;
+    entry = codegen_direct_entry[dst_nr];
+    if ((s->patch_addr == NULL) || (entry == NULL))
+        return;
+    src = &codeblock[src_nr];
+    if ((s->target_pc != cpu_state.pc) || (block->_cs != src->_cs) || (block->status != src->status))
+        return;
+    xpage = (((block->phys ^ src->phys) & ~0xfffu) || ((block->pc ^ src->pc) & ~0xfffu)) ? 1 : 0;
+    if (xpage && (cr0 >> 31) && (CPL != 3))
+        return;
+    if (s->target_block != CODEGEN_DIRECT_NONE)
+        codegen_direct_unlink_site(site);
+
+    rel = (int32_t) ((intptr_t) entry - (intptr_t) (s->patch_addr + 5));
+    memcpy(s->patch_addr + 1, &rel, sizeof(rel));
+
+    s->target_block = dst_nr;
+    s->prev_in      = CODEGEN_DIRECT_NONE;
+    s->next_in      = codegen_direct_in_head[dst_nr];
+    if (s->next_in != CODEGEN_DIRECT_NONE)
+        codegen_direct_sites[s->next_in].prev_in = site;
+    codegen_direct_in_head[dst_nr] = site;
+    if (xpage) {
+        s->is_xpage = 1;
+        s->prev_xp  = CODEGEN_DIRECT_NONE;
+        s->next_xp  = codegen_direct_xpage_head;
+        if (s->next_xp != CODEGEN_DIRECT_NONE)
+            codegen_direct_sites[s->next_xp].prev_xp = site;
+        codegen_direct_xpage_head = site;
+    }
+}
+
+static void
+codegen_direct_emit_entry(codeblock_t *block)
+{
+    const uint32_t nr         = get_block_nr(block);
+    uint8_t       *link_entry = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
+
+    if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
+        codegen_direct_entry[nr] = NULL;
+        return;
+    }
+    if (!(block->flags & CODEBLOCK_STATIC_TOP)) {
+        codegen_direct_entry[nr] = link_entry;
+        return;
+    }
+    /* Static-TOP target: verify (cpu_state.TOP & 7) == block->TOP before
+       entering link_entry. On mismatch (at most once in the block's life),
+       exit cleanly to C which recompiles it with dynamic TOP. */
+    codegen_alloc(block, 32);
+    codegen_direct_entry[nr] = &block_write_data[block_pos];
+    host_x86_MOV32_REG_ABS(block, REG_EAX, &cpu_state.TOP);
+    host_x86_AND32_REG_IMM(block, REG_EAX, 7);
+    host_x86_CMP32_REG_IMM(block, REG_EAX, block->TOP);
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_exit_rout);
+    host_x86_JMP(block, link_entry);
+}
+#    endif
+
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
 /*Leave the block with every register written back and cpu_state.pc set, as
   at its end. The link routine returns through the same register restores on
@@ -2895,8 +3182,32 @@ codegen_backend_prologue(codeblock_t *block)
 void
 codegen_link_exit(codeblock_t *block)
 {
-    codegen_link_slot_t *slot = &codegen_link_slots[get_block_nr(block)][link_site++ % CODEGEN_LINK_SLOTS];
+    const int            idx  = link_site++;
+    codegen_link_slot_t *slot = &codegen_link_slots[get_block_nr(block)][idx % CODEGEN_LINK_SLOTS];
 
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    if (direct_exit_valid && (idx < CODEGEN_LINK_SLOTS)) {
+        static const uint8_t   jle_5[2] = { 0x7e, 0x05 }; /* JLE +5 over 5-byte JMP rel32 */
+        const uint32_t         site     = get_block_nr(block) * CODEGEN_LINK_SLOTS + (uint32_t) idx;
+        codegen_direct_site_t *s        = &codegen_direct_sites[site];
+
+        codegen_alloc(block, 64);
+        host_x86_MOV32_REG_ABS(block, REG_EAX, &cpu_state._cycles);
+        rx_rm(block, 0, 0, 0x3b, REG_RAX, REG_RBP, rx_state(&cpu_state.chain_stop));
+        rx_bytes(block, jle_5, 2);
+        s->patch_addr   = &block_write_data[block_pos];
+        s->target_pc    = direct_exit_pc;
+        s->target_block = CODEGEN_DIRECT_NONE;
+        s->prev_in      = CODEGEN_DIRECT_NONE;
+        s->next_in      = CODEGEN_DIRECT_NONE;
+        s->prev_xp      = CODEGEN_DIRECT_NONE;
+        s->next_xp      = CODEGEN_DIRECT_NONE;
+        s->is_xpage     = 0;
+        codegen_direct_eligible[site >> 6] |= (1ull << (site & 63));
+        rx_jmp(block); /* 0xE9 0x00000000: falls through to slow_exit until patched */
+    }
+    direct_exit_valid = 0;
+#        endif
     host_x86_MOV64_REG_ADDR(block, REG_RAX, slot);
     host_x86_JMP(block, codegen_link_rout);
 }
@@ -2910,6 +3221,9 @@ codegen_backend_epilogue(codeblock_t *block)
         codegen_link_exit(block);
         codegen_mem_slow_emit(block);
         codegen_lazy_stubs_emit(block);
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        codegen_direct_emit_entry(block);
+#        endif
         return;
     }
 #    endif

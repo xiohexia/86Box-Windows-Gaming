@@ -16,9 +16,9 @@
   and link_gen changes whenever the target block is freed, recompiled or has
   any field below changed.*/
 
-/*Three per block, one each for its end and two mid-block exits; a fourth
+/*Four per block, covering its end and three mid-block exits; a fifth
   exit shares the first.*/
-#define CODEGEN_LINK_SLOTS 3
+#define CODEGEN_LINK_SLOTS 4
 
 typedef struct codegen_link_slot_t {
     uint32_t     exit_pc;     /*cpu_state.pc at the exit*/
@@ -115,6 +115,10 @@ extern void codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, ui
 extern void codegen_link_block_changed(codeblock_t *block);
 /*Empty every slot.*/
 extern void codegen_link_reset(void);
+
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+extern void codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block);
+#    endif
 
 #endif
 

@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -16,6 +17,16 @@ pc_timer_t *timer_head = NULL;
 
 /* Are we initialized? */
 int timer_inited = 0;
+
+#ifdef USE_DYNAREC
+#    define timer_target_set(v)          \
+        do {                             \
+            timer_target         = (v);  \
+            cpu_state.chain_stop = INT32_MAX; \
+        } while (0)
+#else
+#    define timer_target_set(v) (timer_target = (v))
+#endif
 
 static void timer_advance_ex(pc_timer_t *timer, int start);
 
@@ -36,7 +47,7 @@ timer_enable(pc_timer_t *timer)
     if (!timer_head) {
         timer_head = timer;
         timer->next = timer->prev = NULL;
-        timer_target = timer_head->ts_integer;
+        timer_target_set(timer_head->ts_integer);
         return;
     }
 
@@ -55,7 +66,7 @@ timer_enable(pc_timer_t *timer)
                 timer->prev->next = timer;
             else {
                 timer_head = timer;
-                timer_target = timer_head->ts_integer;
+                timer_target_set(timer_head->ts_integer);
             }
             return;
         }
@@ -140,7 +151,7 @@ timer_process(void)
         }
     }
 
-    timer_target = timer_head->ts_integer;
+    timer_target_set(timer_head->ts_integer);
 }
 
 void
@@ -162,14 +173,14 @@ timer_close(void)
     }
 
     timer_head   = NULL;
-    timer_target = 0;
+    timer_target_set(0);
     timer_inited = 0;
 }
 
 void
 timer_init(void)
 {
-    timer_target = 0ULL;
+    timer_target_set(0ULL);
     tsc          = 0;
 
     /* Initialise the CPU-independent timer */
@@ -280,7 +291,7 @@ timer_set_new_tsc(uint64_t new_tsc)
     }
 
     timer = timer_head;
-    timer_target = new_tsc + (int64_t)(timer_get_ts_int(timer_head) - (uint64_t)tsc);
+    timer_target_set(new_tsc + (int64_t)(timer_get_ts_int(timer_head) - (uint64_t)tsc));
 
     while (timer) {
         int64_t offset_from_current_tsc = (int64_t)(timer_get_ts_int(timer) - (uint64_t)tsc);

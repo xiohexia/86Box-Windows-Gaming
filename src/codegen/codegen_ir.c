@@ -835,6 +835,12 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
     int cold_last_type = 0;
 #    endif
 #endif
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    int      env_dirty        = (block->flags & CODEBLOCK_NO_IMMEDIATES) ? 1 : 0;
+    int      pc_known         = 0;
+    uint32_t pc_val           = 0;
+    int      cycles_decreased = 0;
+#endif
 
     flags_unroll_nr = 0;
     if (codegen_unroll_count) {
@@ -889,6 +895,44 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
     codegen_flags_dead_note_ops(ir);
     codegen_reg_process_dead_list(ir);
     codegen_flags_dead_pass(ir, codegen_unroll_count ? codegen_unroll_start : 0, unroll_end);
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    if (!env_dirty) {
+        for (c = 0; c < ir->wr_pos; c++) {
+            const uop_t   *u = &ir->uops[c];
+            const uint32_t t = u->type & UOP_MASK;
+
+            if (t == UOP_INVALID)
+                continue;
+            if ((t == (UOP_FP_CONTROL_SET & UOP_MASK)) || (t == (UOP_LOAD_SEG & UOP_MASK))) {
+                env_dirty = 1;
+                break;
+            }
+            if (!ir_reg_is_invalid(u->dest_reg_a)) {
+                if (ir_reg_is(u->dest_reg_a, IREG_NPXC)) {
+                    env_dirty = 1;
+                    break;
+                }
+                if (ir_reg_is(u->dest_reg_a, IREG_flags)) {
+                    /* Only flag writes that can modify T_FLAG or I_FLAG matter for
+                       direct chaining (POPF, IRET, STI, CLI); inline flags_rebuild,
+                       SAHF, STC/CLC/STD/CLD/BT/IMUL only touch arithmetic/D flags. */
+                    if ((t == (UOP_MOV & UOP_MASK)) ||
+                        ((t == (UOP_OR_IMM & UOP_MASK)) && (u->imm_data & (T_FLAG | I_FLAG))) ||
+                        ((t == (UOP_AND_IMM & UOP_MASK)) && ((~u->imm_data) & (T_FLAG | I_FLAG))) ||
+                        ((t == (UOP_XOR_IMM & UOP_MASK)) && (u->imm_data & (T_FLAG | I_FLAG)))) {
+                        env_dirty = 1;
+                        break;
+                    }
+                } else if (ir_reg_is(u->dest_reg_a, IREG_eflags)) {
+                    if (!((t == (UOP_AND_IMM & UOP_MASK)) && ((u->imm_data & 0xffffu) == ((uint16_t) ~RF_FLAG)))) {
+                        env_dirty = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+#endif
     block_write_data = codeblock_allocator_get_ptr(block->head_mem_block);
     block_pos        = 0;
     codegen_backend_prologue(block);
@@ -927,11 +971,17 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
             }
             cold_dest = -1;
             at_cold   = 1;
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+            pc_known = 0;
+#    endif
         }
 #endif
         if (uop->type & UOP_TYPE_BARRIER) {
             codegen_backend_mxcsr_flush(block);
             codegen_reg_flush_invalidate(ir, block);
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+            pc_known = 0;
+#endif
         }
 #ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
         /*The jumps left memory current: what the path that falls through
@@ -952,6 +1002,9 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
         if (uop->type & UOP_TYPE_JUMP_DEST) {
 #endif
             codegen_backend_mxcsr_flush(block);
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+            pc_known = 0;
+#endif
             uop_t *uop_dest = uop;
 
             while (uop_dest->jump_list_next != -1) {
@@ -962,6 +1015,26 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 
         if ((uop->type & UOP_MASK) == UOP_INVALID)
             continue;
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        if (!ir_reg_is_invalid(uop->dest_reg_a)) {
+            if (ir_reg_is(uop->dest_reg_a, IREG_pc)) {
+                if ((uop->type & UOP_MASK) == (UOP_MOV_IMM & UOP_MASK)) {
+                    pc_known = 1;
+                    pc_val   = (uint32_t) uop->imm_data;
+                } else {
+                    pc_known = 0;
+                }
+            } else if (ir_reg_is(uop->dest_reg_a, IREG_cycles)
+#    ifdef CODEGEN_BACKEND_HAS_COLD_REGION
+                       && (cold_dest == -1)
+#    endif
+            ) {
+                if ((((uop->type & UOP_MASK) == (UOP_ADD_IMM & UOP_MASK)) && ((int32_t) uop->imm_data < 0)) ||
+                    (((uop->type & UOP_MASK) == (UOP_SUB_IMM & UOP_MASK)) && ((int32_t) uop->imm_data > 0)))
+                    cycles_decreased = 1;
+            }
+        }
+#endif
         if (!codegen_backend_mxcsr_uop_preserves(uop->type))
             codegen_backend_mxcsr_flush(block);
 #if defined(CODEGEN_BACKEND_HAS_COLD_REGION) && !defined(RELEASE_BUILD)
@@ -1038,6 +1111,12 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
             if (!uop_handlers[uop->type & UOP_MASK])
                 fatal("!uop_handlers[uop->type & UOP_MASK] %08x\n", uop->type);
 #endif
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+            if (((uop->type & UOP_MASK) == (UOP_JMP & UOP_MASK)) && (uop->p == codegen_exit_rout)) {
+                const int ok = !env_dirty && pc_known && (cycles_decreased || (uop->imm_data2 < 0));
+                codegen_direct_exit_set(ok, pc_val);
+            }
+#endif
             uop_handlers[uop->type & UOP_MASK](block, uop);
 #ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
             codegen_lazy_site = NULL;
@@ -1101,6 +1180,12 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
         }
     }
 
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    {
+        const int ok = !env_dirty && pc_known && (jump_target_at_end == -1) && cycles_decreased;
+        codegen_direct_exit_set(ok, pc_val);
+    }
+#endif
     codegen_backend_epilogue(block);
     block_write_data = NULL;
 #if 0

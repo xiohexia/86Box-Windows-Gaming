@@ -665,11 +665,18 @@ mem_ap_walked(const mem_ap_entry_t *e, uint32_t addr)
     mem_logical_addr = 0xffffffff;
 }
 
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
+extern void codegen_direct_unlink_xpage(void);
+#endif
+
 static void
 flush_read_lookup(void)
 {
     /* The page tables may have changed (CR3 load, INVLPG), so the last walk
        no longer describes them. */
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
+    codegen_direct_unlink_xpage();
+#endif
     mmu_walk_page        = 0xffffffff;
     mmu_walk_prev_page   = 0xffffffff;
     readlookup_ring0_num = 0;
@@ -3177,8 +3184,13 @@ mem_phys_written(uint32_t addr, uint32_t len)
 
             page->dirty_mask |= mask;
             page->byte_dirty_mask[c] |= bytes;
-            if (((page->code_present_mask & mask) || (page->byte_code_present_mask[c] & bytes)) && !page_in_evict_list(page))
-                page_add_to_evict_list(page);
+            if ((page->code_present_mask & mask) || (page->byte_code_present_mask[c] & bytes)) {
+#ifdef USE_DYNAREC
+                cpu_state.chain_stop = INT32_MAX;
+#endif
+                if (!page_in_evict_list(page))
+                    page_add_to_evict_list(page);
+            }
         }
     }
 }
@@ -3509,11 +3521,21 @@ mem_write_ramb_page(uint32_t addr, uint8_t val, page_t *page)
 
         page->mem[addr & 0xfff] = val;
         page->dirty_mask |= mask;
-        if ((page->code_present_mask & mask) && !page_in_evict_list(page))
-            page_add_to_evict_list(page);
+        if (page->code_present_mask & mask) {
+#    ifdef USE_DYNAREC
+            cpu_state.chain_stop = INT32_MAX;
+#    endif
+            if (!page_in_evict_list(page))
+                page_add_to_evict_list(page);
+        }
         page->byte_dirty_mask[byte_offset] |= byte_mask;
-        if ((page->byte_code_present_mask[byte_offset] & byte_mask) && !page_in_evict_list(page))
-            page_add_to_evict_list(page);
+        if (page->byte_code_present_mask[byte_offset] & byte_mask) {
+#    ifdef USE_DYNAREC
+            cpu_state.chain_stop = INT32_MAX;
+#    endif
+            if (!page_in_evict_list(page))
+                page_add_to_evict_list(page);
+        }
     }
 }
 
@@ -3536,19 +3558,34 @@ mem_write_ramw_page(uint32_t addr, uint16_t val, page_t *page)
             mask |= (mask << 1);
         *(uint16_t *) &page->mem[addr & 0xfff] = val;
         page->dirty_mask |= mask;
-        if ((page->code_present_mask & mask) && !page_in_evict_list(page))
-            page_add_to_evict_list(page);
+        if (page->code_present_mask & mask) {
+#    ifdef USE_DYNAREC
+            cpu_state.chain_stop = INT32_MAX;
+#    endif
+            if (!page_in_evict_list(page))
+                page_add_to_evict_list(page);
+        }
         if ((addr & PAGE_BYTE_MASK_MASK) == PAGE_BYTE_MASK_MASK) {
             page->byte_dirty_mask[byte_offset + 1] |= 1;
-            if ((page->byte_code_present_mask[byte_offset + 1] & 1) && !page_in_evict_list(page))
-                page_add_to_evict_list(page);
+            if (page->byte_code_present_mask[byte_offset + 1] & 1) {
+#    ifdef USE_DYNAREC
+                cpu_state.chain_stop = INT32_MAX;
+#    endif
+                if (!page_in_evict_list(page))
+                    page_add_to_evict_list(page);
+            }
         } else
             byte_mask |= (byte_mask << 1);
 
         page->byte_dirty_mask[byte_offset] |= byte_mask;
 
-        if ((page->byte_code_present_mask[byte_offset] & byte_mask) && !page_in_evict_list(page))
-            page_add_to_evict_list(page);
+        if (page->byte_code_present_mask[byte_offset] & byte_mask) {
+#    ifdef USE_DYNAREC
+            cpu_state.chain_stop = INT32_MAX;
+#    endif
+            if (!page_in_evict_list(page))
+                page_add_to_evict_list(page);
+        }
     }
 }
 
@@ -3572,14 +3609,24 @@ mem_write_raml_page(uint32_t addr, uint32_t val, page_t *page)
         *(uint32_t *) &page->mem[addr & 0xfff] = val;
         page->dirty_mask |= mask;
         page->byte_dirty_mask[byte_offset] |= byte_mask;
-        if (!page_in_evict_list(page) && ((page->code_present_mask & mask) || (page->byte_code_present_mask[byte_offset] & byte_mask)))
-            page_add_to_evict_list(page);
+        if ((page->code_present_mask & mask) || (page->byte_code_present_mask[byte_offset] & byte_mask)) {
+#    ifdef USE_DYNAREC
+            cpu_state.chain_stop = INT32_MAX;
+#    endif
+            if (!page_in_evict_list(page))
+                page_add_to_evict_list(page);
+        }
         if ((addr & PAGE_BYTE_MASK_MASK) > (PAGE_BYTE_MASK_MASK - 3)) {
             uint32_t byte_mask_2 = 0xf >> (4 - (addr & 3));
 
             page->byte_dirty_mask[byte_offset + 1] |= byte_mask_2;
-            if ((page->byte_code_present_mask[byte_offset + 1] & byte_mask_2) && !page_in_evict_list(page))
-                page_add_to_evict_list(page);
+            if (page->byte_code_present_mask[byte_offset + 1] & byte_mask_2) {
+#    ifdef USE_DYNAREC
+                cpu_state.chain_stop = INT32_MAX;
+#    endif
+                if (!page_in_evict_list(page))
+                    page_add_to_evict_list(page);
+            }
         }
     }
 }
@@ -3616,8 +3663,13 @@ mem_phys_written_range(uint32_t addr, uint32_t len)
                     if ((page->code_present_mask & mask) || (page->byte_code_present_mask[c] & bytes))
                         code = 1;
                 }
-                if (code && !page_in_evict_list(page))
-                    page_add_to_evict_list(page);
+                if (code) {
+#ifdef USE_DYNAREC
+                    cpu_state.chain_stop = INT32_MAX;
+#endif
+                    if (!page_in_evict_list(page))
+                        page_add_to_evict_list(page);
+                }
             }
         }
         addr += n;

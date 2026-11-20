@@ -76,7 +76,18 @@ void codegen_lazy_stubs_emit(codeblock_t *block);
    and a link's, goes through (codegen_entry_check). A backend without it
    leaves every block tracked by writes. */
 #    define CODEGEN_BACKEND_HAS_ENTRY_CHECK
+/* Direct intra-page block chaining: eligible constant-PC intra-page exits
+   bypass link_rout via a patched JMP rel32 after checking cycles > chain_stop,
+   and are unlinked on block invalidation/eviction/reset. */
+#    define CODEGEN_BACKEND_HAS_DIRECT_CHAIN
 void codegen_link_exit(codeblock_t *block);
+void codegen_direct_exit_set(int valid, uint32_t target_pc);
+void codegen_direct_init(void);
+void codegen_direct_reset_all(void);
+void codegen_direct_unlink_all(void);
+void codegen_direct_unlink_xpage(void);
+void codegen_direct_unlink_target(uint32_t dst_nr);
+void codegen_direct_clear_block(uint32_t src_nr);
 /* 0: blocks end with the plain return and the loop never links them. */
 extern int codegen_block_link;
 #endif

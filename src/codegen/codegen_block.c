@@ -460,6 +460,9 @@ codegen_link_reset(void)
 #    ifdef CODEGEN_BACKEND_HAS_LINK_SETS
     link_sets_reset();
 #    endif
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    codegen_direct_unlink_all();
+#    endif
 }
 
 void
@@ -468,6 +471,9 @@ codegen_link_block_changed(codeblock_t *block)
     if (!codegen_block_link)
         return;
 
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    codegen_direct_unlink_target(get_block_nr(block));
+#    endif
     link_gen_last++;
     if (!link_gen_last) {
         /*Wrapped. Empty every slot and renumber every block, so no value
@@ -484,6 +490,9 @@ codegen_link_block_changed(codeblock_t *block)
 static void
 link_slots_clear(codeblock_t *block)
 {
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    codegen_direct_clear_block(get_block_nr(block));
+#    endif
 #    ifdef CODEGEN_BACKEND_HAS_LINK_SETS
     for (int c = 0; c < CODEGEN_LINK_SLOTS; c++)
         link_site_release(get_block_nr(block) * CODEGEN_LINK_SLOTS + c);
@@ -548,6 +557,9 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
     slot->page_mask  = block->page_mask;
     slot->dirty_mask = block->dirty_mask;
     slot->entry      = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    codegen_direct_patch(from, block);
+#    endif
 }
 #else
 const int codegen_has_block_link = 0;
@@ -786,6 +798,9 @@ codegen_init(void)
     dirty_list_size                               = 0;
 #ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
     codegen_link_reset();
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    codegen_direct_reset_all();
+#    endif
 #endif
 #ifdef DEBUG_EXTRA
     memset(instr_counts, 0, sizeof(instr_counts));
@@ -825,6 +840,9 @@ codegen_reset(void)
     }
 #ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
     codegen_link_reset();
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    codegen_direct_reset_all();
+#    endif
     codegen_block_link = cpu_dyn_block_link;
 #endif
 }
@@ -1284,6 +1302,9 @@ codegen_delete_random_block(int required_mem_block)
 
             if (block->valid && block->used) {
                 block->used = 0;
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+                codegen_direct_unlink_target((uint32_t) block_nr);
+#endif
                 block_nr    = (block_nr + 1) & BLOCK_MASK;
                 continue;
             }
@@ -1984,6 +2005,9 @@ codegen_block_restore_version(codeblock_t *block)
         block_version_owner_sync(block_nr);
 #ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
         codegen_link_block_changed(block);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        codegen_direct_clear_block(block_nr);
+#    endif
 #endif
         return 1;
     }

@@ -411,6 +411,9 @@ static int
 codegen_CALL_FUNC(codeblock_t *block, uop_t *uop)
 {
     host_x86_CALL(block, uop->p);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
+#    endif
 
     return 0;
 }
@@ -428,6 +431,9 @@ codegen_CALL_FUNC_ORDERED(codeblock_t *block, uop_t *uop)
     host_x86_SUB64_REG_IMM(block, REG_RSP, 0x20);
 #    endif
     host_x86_CALL(block, uop->p);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
+#    endif
 #    if _WIN64
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x20);
 #    endif
@@ -474,6 +480,9 @@ codegen_CALL_FUNC_RESULT(codeblock_t *block, uop_t *uop)
         fatal("CALL_FUNC_RESULT %02x\n", uop->dest_reg_a_real);
 #    endif
     host_x86_CALL(block, uop->p);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
+#    endif
     host_x86_MOV32_REG_REG(block, dest_reg, REG_EAX);
 
     return 0;
@@ -488,6 +497,9 @@ codegen_CALL_INSTRUCTION_FUNC(codeblock_t *block, uop_t *uop)
     host_x86_MOV32_REG_IMM(block, REG_EDI, uop->imm_data);
 #    endif
     host_x86_CALL(block, uop->p);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
+#    endif
     host_x86_TEST32_REG(block, REG_EAX, REG_EAX);
     codegen_exit_Jcc(block, uop, codegen_exit_rout, host_x86_JNZ_long, host_x86_JZ_long);
 
@@ -1345,6 +1357,9 @@ codegen_FP_CONTROL_SET(codeblock_t *block, uop_t *uop)
         host_x86_MOV32_ABS_REG(block, &cpu_state.new_fp_control, REG_ECX);
         host_x86_MOV32_ABS_IMM(block, &fpu_ferr, 0);
         host_x86_MOV32_ABS_IMM(block, &fpu_ignne, 0);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
+#    endif
     }
 #    ifdef RECOMPILER_DEBUG
     else
@@ -1818,6 +1833,9 @@ codegen_LOAD_SEG(codeblock_t *block, uop_t *uop)
         host_x86_CALL(block, (void *) loadseg_pm_fast);
     else
         host_x86_CALL(block, (void *) loadseg);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
+#    endif
     host_x86_TEST32_REG(block, REG_EAX, REG_EAX);
     codegen_exit_Jcc(block, uop, codegen_exit_rout, host_x86_JNZ_long, host_x86_JZ_long);
 

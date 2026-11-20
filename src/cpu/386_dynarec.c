@@ -576,6 +576,7 @@ update_tsc(void)
         if (TIMER_VAL_LESS_THAN_VAL(timer_target, (uint64_t) tsc))
             timer_process();
     }
+    cpu_state.chain_stop = INT32_MAX;
 }
 
 /* The TSC is about to be set to new_tsc (WRMSR), after update_tsc(). The
@@ -977,6 +978,23 @@ exec386_dynarec_dyn(const int dbg)
            left the flag set; the instructions that test it in the block
            (RDTSC, RDMSR, OUT) must see only a reset raised by this one. */
         x86_was_reset = 0;
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        {
+            const int64_t rem = (int64_t) (timer_target - (uint64_t) tsc_old);
+
+            if (cpu_state.abrt || smi_line || cpu_dr_armed || cpu_flush_pending ||
+                cpu_init || new_ne || cpu_force_interpreter || cpu_override_dynarec ||
+                cpu_stpclk || cpu_throttle_run || nmi || (cpu_state.flags & T_FLAG) ||
+                ((cpu_state.flags & I_FLAG) && cpu_events.irq) || (tsc != tsc_old) || (rem <= 0)) {
+                cpu_state.chain_stop = INT32_MAX;
+            } else if (rem < (int64_t) cycles_old) {
+                const int32_t stop   = cycles_old - (int32_t) rem;
+                cpu_state.chain_stop = (stop > 0) ? stop : 0;
+            } else {
+                cpu_state.chain_stop = 0;
+            }
+        }
+#    endif
         inrecomp = 1;
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
         /* A block compiled without links returns nothing. */

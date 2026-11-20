@@ -326,6 +326,11 @@ typedef struct {
        part is what the displacement's bytes on that page add to eaaddr */
     uint32_t handover_walk;
     uint32_t handover_walk_part;
+
+    /* Cycle threshold below which direct-chained exits drop back to link_rout
+       (max(0, cycles_old - (timer_target - tsc_old)), or INT32_MAX when
+       disarmed by an event, slow-path C call, dirty store, or timer update). */
+    int32_t chain_stop;
 #endif
 } cpu_state_t;
 
