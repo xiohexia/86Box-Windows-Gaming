@@ -2217,6 +2217,74 @@ banshee_write_linear_w(uint32_t addr, uint16_t val, void *priv)
     *(uint16_t *) &svga->vram[addr & svga->vram_mask] = val;
 }
 
+static __attribute__((noinline)) void
+banshee_cmdfifo_write(voodoo_t *voodoo, uint32_t addr)
+{
+    if (addr == voodoo->cmdfifo_base && !voodoo->cmdfifo_holecount) {
+        /*Reset pointers*/
+        voodoo->cmdfifo_amin = voodoo->cmdfifo_base;
+        voodoo->cmdfifo_amax = voodoo->cmdfifo_base;
+        voodoo->cmdfifo_depth_wr++;
+        voodoo_wake_fifo_thread(voodoo);
+    } else if (voodoo->cmdfifo_holecount) {
+        voodoo->cmdfifo_holecount--;
+        if (!voodoo->cmdfifo_holecount) {
+            /*Filled in holes, resume normal operation*/
+            voodoo->cmdfifo_depth_wr += ((voodoo->cmdfifo_amax - voodoo->cmdfifo_amin) >> 2);
+            voodoo->cmdfifo_amin = voodoo->cmdfifo_amax;
+            voodoo_wake_fifo_thread(voodoo);
+        }
+    } else if (addr == voodoo->cmdfifo_amax + 4) {
+        /*In-order write*/
+        voodoo->cmdfifo_amin = addr;
+        voodoo->cmdfifo_amax = addr;
+        voodoo->cmdfifo_depth_wr++;
+        voodoo_wake_fifo_thread(voodoo);
+    } else {
+        /*Out-of-order write*/
+        if (addr < voodoo->cmdfifo_amin) {
+            /*Reset back to start. Note that write is still out of order!*/
+            voodoo->cmdfifo_amin = voodoo->cmdfifo_base - 4;
+        }
+        voodoo->cmdfifo_amax      = addr;
+        voodoo->cmdfifo_holecount = ((voodoo->cmdfifo_amax - voodoo->cmdfifo_amin) >> 2) - 1;
+    }
+}
+
+static __attribute__((noinline)) void
+banshee_cmdfifo2_write(voodoo_t *voodoo, uint32_t addr)
+{
+    if (addr == voodoo->cmdfifo_base_2 && !voodoo->cmdfifo_holecount_2) {
+        /*Reset pointers*/
+        voodoo->cmdfifo_amin_2 = voodoo->cmdfifo_base_2;
+        voodoo->cmdfifo_amax_2 = voodoo->cmdfifo_base_2;
+        voodoo->cmdfifo_depth_wr_2++;
+        voodoo_wake_fifo_thread(voodoo);
+    } else if (voodoo->cmdfifo_holecount_2) {
+        voodoo->cmdfifo_holecount_2--;
+        if (!voodoo->cmdfifo_holecount_2) {
+            /*Filled in holes, resume normal operation*/
+            voodoo->cmdfifo_depth_wr_2 += ((voodoo->cmdfifo_amax_2 - voodoo->cmdfifo_amin_2) >> 2);
+            voodoo->cmdfifo_amin_2 = voodoo->cmdfifo_amax_2;
+            voodoo_wake_fifo_thread(voodoo);
+        }
+    } else if (addr == voodoo->cmdfifo_amax_2 + 4) {
+        /*In-order write*/
+        voodoo->cmdfifo_amin_2 = addr;
+        voodoo->cmdfifo_amax_2 = addr;
+        voodoo->cmdfifo_depth_wr_2++;
+        voodoo_wake_fifo_thread(voodoo);
+    } else {
+        /*Out-of-order write*/
+        if (addr < voodoo->cmdfifo_amin_2) {
+            /*Reset back to start. Note that write is still out of order!*/
+            voodoo->cmdfifo_amin_2 = voodoo->cmdfifo_base_2 - 4;
+        }
+        voodoo->cmdfifo_amax_2      = addr;
+        voodoo->cmdfifo_holecount_2 = ((voodoo->cmdfifo_amax_2 - voodoo->cmdfifo_amin_2) >> 2) - 1;
+    }
+}
+
 static void
 banshee_write_linear_l(uint32_t addr, uint32_t val, void *priv)
 {
@@ -2225,7 +2293,7 @@ banshee_write_linear_l(uint32_t addr, uint32_t val, void *priv)
     svga_t    *svga    = &banshee->svga;
     int        timing;
 
-    if (addr & 3) {
+    if (UNLIKELY(addr & 3)) {
         banshee_write_linear_w(addr, val, priv);
         banshee_write_linear_w(addr + 2, val >> 16, priv);
         return;
@@ -2238,10 +2306,6 @@ banshee_write_linear_l(uint32_t addr, uint32_t val, void *priv)
     cycles -= timing;
     voodoo->last_write_addr = addr;
 
-#if 0
-    if (val)
-        banshee_log("write_linear_l: addr=%08x val=%08x  %08x\n", addr, val, voodoo->tile_base);
-#endif
     addr &= svga->decode_mask;
     if (addr >= voodoo->tile_base) {
         int x;
@@ -2252,125 +2316,19 @@ banshee_write_linear_l(uint32_t addr, uint32_t val, void *priv)
         y = addr >> voodoo->tile_stride_shift;
 
         addr = voodoo->tile_base + (x & 127) + ((x >> 7) * 128 * 32) + ((y & 31) * 128) + (y >> 5) * voodoo->tile_x_real;
-#if 0
-        banshee_log("  Tile %08x->%08x->%08x->%08x %i %i  tile_x=%i\n", old_addr, addr_off, addr2, addr, x, y, voodoo->tile_x_real);
-#endif
     }
 
-    if (addr >= svga->vram_max)
+    if (UNLIKELY(addr >= svga->vram_max))
         return;
 
     cycles -= svga->monitor->mon_video_timing_write_l;
 
     svga->changedvram[addr >> 12]                     = changeframecount;
     *(uint32_t *) &svga->vram[addr & svga->vram_mask] = val;
-    if (voodoo->cmdfifo_enabled && addr >= voodoo->cmdfifo_base && addr < voodoo->cmdfifo_end) {
-#if 0
-        banshee_log("CMDFIFO write %08x %08x  old amin=%08x amax=%08x hlcnt=%i depth_wr=%i rp=%08x\n", addr, val, voodoo->cmdfifo_amin, voodoo->cmdfifo_amax, voodoo->cmdfifo_holecount, voodoo->cmdfifo_depth_wr, voodoo->cmdfifo_rp);
-#endif
-        if (addr == voodoo->cmdfifo_base && !voodoo->cmdfifo_holecount) {
-#if 0
-            if (voodoo->cmdfifo_holecount)
-                fatal("CMDFIFO reset pointers while outstanding holes\n");
-#endif
-            /*Reset pointers*/
-            voodoo->cmdfifo_amin = voodoo->cmdfifo_base;
-            voodoo->cmdfifo_amax = voodoo->cmdfifo_base;
-            voodoo->cmdfifo_depth_wr++;
-            voodoo_wake_fifo_thread(voodoo);
-        } else if (voodoo->cmdfifo_holecount) {
-#if 0
-            if ((addr <= voodoo->cmdfifo_amin && voodoo->cmdfifo_amin != -4) || addr >= voodoo->cmdfifo_amax)
-                fatal("CMDFIFO holecount write outside of amin/amax - amin=%08x amax=%08x holecount=%i\n", voodoo->cmdfifo_amin, voodoo->cmdfifo_amax, voodoo->cmdfifo_holecount);
-            banshee_log("holecount %i\n", voodoo->cmdfifo_holecount);
-#endif
-            voodoo->cmdfifo_holecount--;
-            if (!voodoo->cmdfifo_holecount) {
-                /*Filled in holes, resume normal operation*/
-                voodoo->cmdfifo_depth_wr += ((voodoo->cmdfifo_amax - voodoo->cmdfifo_amin) >> 2);
-                voodoo->cmdfifo_amin = voodoo->cmdfifo_amax;
-                voodoo_wake_fifo_thread(voodoo);
-#if 0
-                banshee_log("hole filled! amin=%08x amax=%08x added %i words\n", voodoo->cmdfifo_amin, voodoo->cmdfifo_amax, words_to_add);
-#endif
-            }
-        } else if (addr == voodoo->cmdfifo_amax + 4) {
-            /*In-order write*/
-            voodoo->cmdfifo_amin = addr;
-            voodoo->cmdfifo_amax = addr;
-            voodoo->cmdfifo_depth_wr++;
-            voodoo_wake_fifo_thread(voodoo);
-        } else {
-            /*Out-of-order write*/
-            if (addr < voodoo->cmdfifo_amin) {
-                /*Reset back to start. Note that write is still out of order!*/
-                voodoo->cmdfifo_amin = voodoo->cmdfifo_base - 4;
-            }
-#if 0
-            else if (addr < voodoo->cmdfifo_amax)
-                fatal("Out-of-order write really out of order\n");
-#endif
-            voodoo->cmdfifo_amax      = addr;
-            voodoo->cmdfifo_holecount = ((voodoo->cmdfifo_amax - voodoo->cmdfifo_amin) >> 2) - 1;
-#if 0
-            banshee_log("CMDFIFO out of order: amin=%08x amax=%08x holecount=%i\n", voodoo->cmdfifo_amin, voodoo->cmdfifo_amax, voodoo->cmdfifo_holecount);
-#endif
-        }
-    }
-
-    if (voodoo->cmdfifo_enabled_2 && addr >= voodoo->cmdfifo_base_2 && addr < voodoo->cmdfifo_end_2) {
-#if 0
-        banshee_log("CMDFIFO write %08x %08x  old amin=%08x amax=%08x hlcnt=%i depth_wr=%i rp=%08x\n", addr, val, voodoo->cmdfifo_amin, voodoo->cmdfifo_amax, voodoo->cmdfifo_holecount, voodoo->cmdfifo_depth_wr, voodoo->cmdfifo_rp);
-#endif
-        if (addr == voodoo->cmdfifo_base_2 && !voodoo->cmdfifo_holecount_2) {
-#if 0
-            if (voodoo->cmdfifo_holecount)
-                fatal("CMDFIFO reset pointers while outstanding holes\n");
-#endif
-            /*Reset pointers*/
-            voodoo->cmdfifo_amin_2 = voodoo->cmdfifo_base_2;
-            voodoo->cmdfifo_amax_2 = voodoo->cmdfifo_base_2;
-            voodoo->cmdfifo_depth_wr_2++;
-            voodoo_wake_fifo_thread(voodoo);
-        } else if (voodoo->cmdfifo_holecount_2) {
-#if 0
-            if ((addr <= voodoo->cmdfifo_amin && voodoo->cmdfifo_amin != -4) || addr >= voodoo->cmdfifo_amax)
-                fatal("CMDFIFO holecount write outside of amin/amax - amin=%08x amax=%08x holecount=%i\n", voodoo->cmdfifo_amin, voodoo->cmdfifo_amax, voodoo->cmdfifo_holecount);
-            banshee_log("holecount %i\n", voodoo->cmdfifo_holecount);
-#endif
-            voodoo->cmdfifo_holecount_2--;
-            if (!voodoo->cmdfifo_holecount_2) {
-                /*Filled in holes, resume normal operation*/
-                voodoo->cmdfifo_depth_wr_2 += ((voodoo->cmdfifo_amax_2 - voodoo->cmdfifo_amin_2) >> 2);
-                voodoo->cmdfifo_amin_2 = voodoo->cmdfifo_amax_2;
-                voodoo_wake_fifo_thread(voodoo);
-#if 0
-                banshee_log("hole filled! amin=%08x amax=%08x added %i words\n", voodoo->cmdfifo_amin, voodoo->cmdfifo_amax, words_to_add);
-#endif
-            }
-        } else if (addr == voodoo->cmdfifo_amax_2 + 4) {
-            /*In-order write*/
-            voodoo->cmdfifo_amin_2 = addr;
-            voodoo->cmdfifo_amax_2 = addr;
-            voodoo->cmdfifo_depth_wr_2++;
-            voodoo_wake_fifo_thread(voodoo);
-        } else {
-            /*Out-of-order write*/
-            if (addr < voodoo->cmdfifo_amin_2) {
-                /*Reset back to start. Note that write is still out of order!*/
-                voodoo->cmdfifo_amin_2 = voodoo->cmdfifo_base_2 - 4;
-            }
-#if 0
-            else if (addr < voodoo->cmdfifo_amax)
-                fatal("Out-of-order write really out of order\n");
-#endif
-            voodoo->cmdfifo_amax_2      = addr;
-            voodoo->cmdfifo_holecount_2 = ((voodoo->cmdfifo_amax_2 - voodoo->cmdfifo_amin_2) >> 2) - 1;
-#if 0
-            banshee_log("CMDFIFO out of order: amin=%08x amax=%08x holecount=%i\n", voodoo->cmdfifo_amin, voodoo->cmdfifo_amax, voodoo->cmdfifo_holecount);
-#endif
-        }
-    }
+    if (UNLIKELY(voodoo->cmdfifo_enabled && ((addr - voodoo->cmdfifo_base) < (voodoo->cmdfifo_end - voodoo->cmdfifo_base))))
+        banshee_cmdfifo_write(voodoo, addr);
+    if (UNLIKELY(voodoo->cmdfifo_enabled_2 && ((addr - voodoo->cmdfifo_base_2) < (voodoo->cmdfifo_end_2 - voodoo->cmdfifo_base_2))))
+        banshee_cmdfifo2_write(voodoo, addr);
 }
 
 void

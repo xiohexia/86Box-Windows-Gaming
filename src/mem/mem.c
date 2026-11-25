@@ -221,6 +221,62 @@ typedef struct mem_ap_entry_t {
 static mem_ap_entry_t mem_ap[MEM_AP_ENTRIES];
 static int            mem_ap_used;
 
+/* Direct-mapped TLB for external non-AGP MMIO/VRAM pages (e.g. PCI video
+   framebuffers and MMIO registers). External device handlers never use
+   readlookup2/writelookup2 (which only hold RAM) and charge no page-walk
+   cycles, so caching (virt_page -> phys_page, handler, priv, ring3_ok) avoids
+   redundant 2-level page walks and mapping lookups on every access.
+   Invalidated in O(1) via atomic epochs on flush_read_lookup /
+   flush_write_lookup / resetreadlookup, and checked against mem_mapping_gen
+   and CPL on every hit. CPU thread fills/reads; device threads may bump
+   epochs/gen. */
+#define MEM_MMIO_ENTRIES 256
+#define MEM_MMIO_VALID   0x00100000u
+
+typedef struct mem_mmio_w_entry_t {
+    uint64_t epoch;
+    uint32_t tag;
+    uint32_t gen;
+    uint32_t phys_base;
+    uint32_t ring3_ok;
+    void (*write_l)(uint32_t addr, uint32_t val, void *priv);
+    void (*write_w)(uint32_t addr, uint16_t val, void *priv);
+    void (*write_b)(uint32_t addr, uint8_t val, void *priv);
+    void *priv;
+} mem_mmio_w_entry_t;
+
+typedef struct mem_mmio_r_entry_t {
+    uint64_t epoch;
+    uint32_t tag;
+    uint32_t gen;
+    uint32_t phys_base;
+    uint32_t ring3_ok;
+    uint32_t (*read_l)(uint32_t addr, void *priv);
+    uint16_t (*read_w)(uint32_t addr, void *priv);
+    uint8_t (*read_b)(uint32_t addr, void *priv);
+    void *priv;
+} mem_mmio_r_entry_t;
+
+static mem_mmio_w_entry_t mem_mmio_w[MEM_MMIO_ENTRIES];
+static mem_mmio_r_entry_t mem_mmio_r[MEM_MMIO_ENTRIES];
+static _Atomic uint64_t   mem_mmio_w_epoch = 1;
+static _Atomic uint64_t   mem_mmio_r_epoch = 1;
+
+static __inline void
+mem_mmio_w_invalidate(void)
+{
+    atomic_fetch_add_explicit(&mem_mmio_w_epoch, 1, memory_order_relaxed);
+}
+
+static __inline void
+mem_mmio_r_invalidate(void)
+{
+    atomic_fetch_add_explicit(&mem_mmio_r_epoch, 1, memory_order_relaxed);
+}
+
+static void mem_mmio_w_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t ring3_ok);
+static void mem_mmio_r_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t ring3_ok);
+
 static void
 mem_ap_clear(void)
 {
@@ -263,6 +319,8 @@ void
 resetreadlookup(void)
 {
     mem_ap_clear();
+    mem_mmio_r_invalidate();
+    mem_mmio_w_invalidate();
     mmut_hit_r  = (uintptr_t) LOOKUP_INV;
     mmut_hit_r2 = (uintptr_t) LOOKUP_INV;
     mmut_hit_w  = (uintptr_t) LOOKUP_INV;
@@ -675,6 +733,7 @@ flush_read_lookup(void)
 {
     /* The page tables may have changed (CR3 load, INVLPG), so the last walk
        no longer describes them. */
+    mem_mmio_r_invalidate();
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
     codegen_direct_unlink_xpage();
 #endif
@@ -706,6 +765,7 @@ static void
 flush_write_lookup(void)
 {
     mem_ap_clear();
+    mem_mmio_w_invalidate();
     writelookup_ring0_num = 0;
     if (is_cpu_thread)
         mmut_hit_w = (uintptr_t) LOOKUP_INV;
@@ -1694,10 +1754,25 @@ readmembl(uint32_t addr)
 {
     mem_mapping_t *map;
     uint64_t       a;
+    uint32_t       va;
 
     /* A held entry, as the table's hit before the call. */
     if (UNLIKELY(mem_held_num) && mem_held_before_call(addr, 0) && ((mem_held_hit = mem_held_r(addr)) != (uintptr_t) LOOKUP_INV))
         return *(uint8_t *) (mem_held_hit + addr);
+
+#ifndef USE_GDBSTUB
+    if (LIKELY(!cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
+        const mem_mmio_r_entry_t *mr = &mem_mmio_r[(addr >> 12) & (MEM_MMIO_ENTRIES - 1)];
+        if ((mr->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+            (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed)) &&
+            (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+            ((CPL != 3) || mr->ring3_ok) &&
+            mr->read_b) {
+            high_page = 0;
+            return mr->read_b(mr->phys_base | (addr & 0xfff), mr->priv);
+        }
+    }
+#endif
 
     GDBSTUB_MEM_ACCESS(addr, GDBSTUB_MEM_READ, 1);
     if (cpu_dr_armed)
@@ -1708,6 +1783,7 @@ readmembl(uint32_t addr)
 
     high_page = 0;
 
+    va = addr;
     if (cr0 >> 31) {
         a      = mmutranslate_read(addr);
         addr64 = (uint32_t) a;
@@ -1718,8 +1794,17 @@ readmembl(uint32_t addr)
     addr = (uint32_t) (addr64 & mem_read_rammask(addr));
 
     map = read_mapping[addr >> MEM_GRANULARITY_BITS];
-    if (map && map->read_b)
-        return map->read_b(addr, map->priv);
+    if (map && map->read_b) {
+#ifndef USE_GDBSTUB
+        uint32_t r_ok = ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31) && !cpu_dr_armed && !cpl_override && !mem_a20_reset_line_fetch && (mmu_walk_page == (va >> 12))) ? (((mmu_walk_flags & 4) == 4) ? 2 : 1) : 0;
+#endif
+        uint8_t ret = map->read_b(addr, map->priv);
+#ifndef USE_GDBSTUB
+        if (UNLIKELY(r_ok) && !agpgart_is_aperture(map))
+            mem_mmio_r_fill(va, addr, map, r_ok == 2);
+#endif
+        return ret;
+    }
 
     return 0xff;
 }
@@ -1729,12 +1814,28 @@ writemembl(uint32_t addr, uint8_t val)
 {
     mem_mapping_t *map;
     uint64_t       a;
+    uint32_t       va;
 
     /* A held entry, as the table's hit before the call. */
     if (UNLIKELY(mem_held_num) && mem_held_before_call(addr, 0) && ((mem_held_hit = mem_held_w(addr)) != (uintptr_t) LOOKUP_INV)) {
         *(uint8_t *) (mem_held_hit + addr) = val;
         return;
     }
+
+#ifndef USE_GDBSTUB
+    if (LIKELY(!cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
+        const mem_mmio_w_entry_t *mw = &mem_mmio_w[(addr >> 12) & (MEM_MMIO_ENTRIES - 1)];
+        if ((mw->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+            (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed)) &&
+            (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+            ((CPL != 3) || mw->ring3_ok) &&
+            mw->write_b) {
+            high_page = 0;
+            mw->write_b(mw->phys_base | (addr & 0xfff), val, mw->priv);
+            return;
+        }
+    }
+#endif
 
     GDBSTUB_MEM_ACCESS(addr, GDBSTUB_MEM_WRITE, 1);
     if (cpu_dr_armed)
@@ -1750,6 +1851,7 @@ writemembl(uint32_t addr, uint8_t val)
         return;
     }
 
+    va = addr;
     if (cr0 >> 31) {
         a      = mmutranslate_write(addr);
         addr64 = (uint32_t) a;
@@ -1760,8 +1862,16 @@ writemembl(uint32_t addr, uint8_t val)
     addr = (uint32_t) (addr64 & rammask);
 
     map = write_mapping[addr >> MEM_GRANULARITY_BITS];
-    if (map && map->write_b)
+    if (map && map->write_b) {
+#ifndef USE_GDBSTUB
+        uint32_t w_ok = ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31) && !cpu_dr_armed && !cpl_override && (mmu_walk_page == (va >> 12)) && (mmu_walk_flags & 2) && !mmu_walk_wp_exempted(va)) ? (((mmu_walk_flags & 6) == 6) ? 2 : 1) : 0;
+#endif
         map->write_b(addr, val, map->priv);
+#ifndef USE_GDBSTUB
+        if (UNLIKELY(w_ok) && !agpgart_is_aperture(map))
+            mem_mmio_w_fill(va, addr, map, w_ok == 2);
+#endif
+    }
 }
 
 /* The physical address of an aligned access whose translate step walked
@@ -1934,10 +2044,25 @@ readmemwl(uint32_t addr)
 {
     mem_mapping_t *map;
     uint64_t       a;
+    uint32_t       va;
 
     /* A held entry, as the table's hit before the call. */
     if (UNLIKELY(mem_held_num) && mem_held_before_call(addr, 1) && ((mem_held_hit = mem_held_r(addr)) != (uintptr_t) LOOKUP_INV))
         return *(uint16_t *) (mem_held_hit + addr);
+
+#ifndef USE_GDBSTUB
+    if (LIKELY(!(addr & 1) && !cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
+        const mem_mmio_r_entry_t *mr = &mem_mmio_r[(addr >> 12) & (MEM_MMIO_ENTRIES - 1)];
+        if ((mr->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+            (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed)) &&
+            (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+            ((CPL != 3) || mr->ring3_ok) &&
+            mr->read_w) {
+            high_page = 0;
+            return mr->read_w(mr->phys_base | (addr & 0xfff), mr->priv);
+        }
+    }
+#endif
 
     addr64a[0] = addr;
     addr64a[1] = addr + 1;
@@ -1975,6 +2100,7 @@ readmemwl(uint32_t addr)
             return *(uint16_t *) (mem_held_hit + addr);
     }
 
+    va = addr;
     if (cr0 >> 31) {
         a          = mmutranslate_read(addr);
         addr64a[0] = (uint32_t) a;
@@ -1988,8 +2114,17 @@ readmemwl(uint32_t addr)
 
     map = read_mapping[addr >> MEM_GRANULARITY_BITS];
 
-    if (map && map->read_w)
-        return map->read_w(addr, map->priv);
+    if (map && map->read_w) {
+#ifndef USE_GDBSTUB
+        uint32_t r_ok = ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31) && !cpu_dr_armed && !cpl_override && !mem_a20_reset_line_fetch && (mmu_walk_page == (va >> 12))) ? (((mmu_walk_flags & 4) == 4) ? 2 : 1) : 0;
+#endif
+        uint16_t ret = map->read_w(addr, map->priv);
+#ifndef USE_GDBSTUB
+        if (UNLIKELY(r_ok) && !agpgart_is_aperture(map))
+            mem_mmio_r_fill(va, addr, map, r_ok == 2);
+#endif
+        return ret;
+    }
 
     if (map && map->read_b) {
         return map->read_b(addr, map->priv) | ((uint16_t) (map->read_b(addr + 1, map->priv)) << 8);
@@ -2010,6 +2145,21 @@ writememwl(uint32_t addr, uint16_t val)
         *(uint16_t *) (mem_held_hit + addr) = val;
         return;
     }
+
+#ifndef USE_GDBSTUB
+    if (LIKELY(!(addr & 1) && !cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
+        const mem_mmio_w_entry_t *mw = &mem_mmio_w[(addr >> 12) & (MEM_MMIO_ENTRIES - 1)];
+        if ((mw->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+            (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed)) &&
+            (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+            ((CPL != 3) || mw->ring3_ok) &&
+            mw->write_w) {
+            high_page = 0;
+            mw->write_w(mw->phys_base | (addr & 0xfff), val, mw->priv);
+            return;
+        }
+    }
+#endif
 
     addr64a[0] = addr;
     addr64a[1] = addr + 1;
@@ -2087,9 +2237,18 @@ writememwl(uint32_t addr, uint16_t val)
     map = write_mapping[addr >> MEM_GRANULARITY_BITS];
 
     if (map && map->write_w) {
+#ifndef USE_GDBSTUB
+        uint32_t w_ok = ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31) && !cpu_dr_armed && !cpl_override && (mmu_walk_page == (va >> 12)) && (mmu_walk_flags & 2) && !mmu_walk_wp_exempted(va)) ? (((mmu_walk_flags & 6) == 6) ? 2 : 1) : 0;
+#endif
         map->write_w(addr, val, map->priv);
-        if ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31) && agpgart_is_aperture(map))
-            mem_ap_fill(va);
+        if ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31)) {
+            if (agpgart_is_aperture(map))
+                mem_ap_fill(va);
+#ifndef USE_GDBSTUB
+            else if (UNLIKELY(w_ok))
+                mem_mmio_w_fill(va, addr, map, w_ok == 2);
+#endif
+        }
         return;
     }
 
@@ -2241,10 +2400,25 @@ readmemll(uint32_t addr)
     mem_mapping_t *map;
     int            i;
     uint64_t       a = 0x0000000000000000ULL;
+    uint32_t       va;
 
     /* A held entry, as the table's hit before the call. */
     if (UNLIKELY(mem_held_num) && mem_held_before_call(addr, 3) && ((mem_held_hit = mem_held_r(addr)) != (uintptr_t) LOOKUP_INV))
         return *(uint32_t *) (mem_held_hit + addr);
+
+#ifndef USE_GDBSTUB
+    if (LIKELY(!(addr & 3) && !cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
+        const mem_mmio_r_entry_t *mr = &mem_mmio_r[(addr >> 12) & (MEM_MMIO_ENTRIES - 1)];
+        if ((mr->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+            (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed)) &&
+            (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+            ((CPL != 3) || mr->ring3_ok) &&
+            mr->read_l) {
+            high_page = 0;
+            return mr->read_l(mr->phys_base | (addr & 0xfff), mr->priv);
+        }
+    }
+#endif
 
     for (i = 0; i < 4; i++)
         addr64a[i] = (uint64_t) (addr + i);
@@ -2295,6 +2469,7 @@ readmemll(uint32_t addr)
             return *(uint32_t *) (mem_held_hit + addr);
     }
 
+    va = addr;
     if (cr0 >> 31) {
         a          = mmutranslate_read(addr);
         addr64a[0] = (uint32_t) a;
@@ -2307,8 +2482,17 @@ readmemll(uint32_t addr)
 
     map = read_mapping[addr >> MEM_GRANULARITY_BITS];
 
-    if (map && map->read_l)
-        return map->read_l(addr, map->priv);
+    if (map && map->read_l) {
+#ifndef USE_GDBSTUB
+        uint32_t r_ok = ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31) && !cpu_dr_armed && !cpl_override && !mem_a20_reset_line_fetch && (mmu_walk_page == (va >> 12))) ? (((mmu_walk_flags & 4) == 4) ? 2 : 1) : 0;
+#endif
+        uint32_t ret = map->read_l(addr, map->priv);
+#ifndef USE_GDBSTUB
+        if (UNLIKELY(r_ok) && !agpgart_is_aperture(map))
+            mem_mmio_r_fill(va, addr, map, r_ok == 2);
+#endif
+        return ret;
+    }
 
     if (map && map->read_w)
         return map->read_w(addr, map->priv) | ((uint32_t) (map->read_w(addr + 2, map->priv)) << 16);
@@ -2332,6 +2516,21 @@ writememll(uint32_t addr, uint32_t val)
         *(uint32_t *) (mem_held_hit + addr) = val;
         return;
     }
+
+#ifndef USE_GDBSTUB
+    if (LIKELY(!(addr & 3) && !cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
+        const mem_mmio_w_entry_t *mw = &mem_mmio_w[(addr >> 12) & (MEM_MMIO_ENTRIES - 1)];
+        if ((mw->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+            (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed)) &&
+            (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+            ((CPL != 3) || mw->ring3_ok) &&
+            mw->write_l) {
+            high_page = 0;
+            mw->write_l(mw->phys_base | (addr & 0xfff), val, mw->priv);
+            return;
+        }
+    }
+#endif
 
     for (i = 0; i < 4; i++)
         addr64a[i] = (uint64_t) (addr + i);
@@ -2420,9 +2619,18 @@ writememll(uint32_t addr, uint32_t val)
     map = write_mapping[addr >> MEM_GRANULARITY_BITS];
 
     if (map && map->write_l) {
+#ifndef USE_GDBSTUB
+        uint32_t w_ok = ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31) && !cpu_dr_armed && !cpl_override && (mmu_walk_page == (va >> 12)) && (mmu_walk_flags & 2) && !mmu_walk_wp_exempted(va)) ? (((mmu_walk_flags & 6) == 6) ? 2 : 1) : 0;
+#endif
         map->write_l(addr, val, map->priv);
-        if ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31) && agpgart_is_aperture(map))
-            mem_ap_fill(va);
+        if ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31)) {
+            if (agpgart_is_aperture(map))
+                mem_ap_fill(va);
+#ifndef USE_GDBSTUB
+            else if (UNLIKELY(w_ok))
+                mem_mmio_w_fill(va, addr, map, w_ok == 2);
+#endif
+        }
         return;
     }
     if (map && map->write_w) {
@@ -3014,6 +3222,50 @@ mem_ap_fill(uint32_t addr)
     mem_ap_used = 1;
 
 done:
+    mem_mapping_unlock();
+}
+
+static __attribute__((noinline)) void
+mem_mmio_w_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t ring3_ok)
+{
+    if (cpu_state.abrt || !(cr0 >> 31) || cpu_dr_armed || cpl_override)
+        return;
+
+    mem_mapping_lock();
+    if (write_mapping[pa >> MEM_GRANULARITY_BITS] == map) {
+        mem_mmio_w_entry_t *e = &mem_mmio_w[(va >> 12) & (MEM_MMIO_ENTRIES - 1)];
+        e->tag       = (va >> 12) | MEM_MMIO_VALID;
+        e->epoch     = atomic_load_explicit(&mem_mmio_w_epoch, memory_order_acquire);
+        e->gen       = atomic_load_explicit(&mem_mapping_gen, memory_order_acquire);
+        e->phys_base = pa & ~0xfffu;
+        e->ring3_ok  = ring3_ok;
+        e->write_l   = map->write_l;
+        e->write_w   = map->write_w;
+        e->write_b   = map->write_b;
+        e->priv      = map->priv;
+    }
+    mem_mapping_unlock();
+}
+
+static __attribute__((noinline)) void
+mem_mmio_r_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t ring3_ok)
+{
+    if (cpu_state.abrt || !(cr0 >> 31) || cpu_dr_armed || cpl_override || mem_a20_reset_line_fetch)
+        return;
+
+    mem_mapping_lock();
+    if (read_mapping[pa >> MEM_GRANULARITY_BITS] == map) {
+        mem_mmio_r_entry_t *e = &mem_mmio_r[(va >> 12) & (MEM_MMIO_ENTRIES - 1)];
+        e->tag       = (va >> 12) | MEM_MMIO_VALID;
+        e->epoch     = atomic_load_explicit(&mem_mmio_r_epoch, memory_order_acquire);
+        e->gen       = atomic_load_explicit(&mem_mapping_gen, memory_order_acquire);
+        e->phys_base = pa & ~0xfffu;
+        e->ring3_ok  = ring3_ok;
+        e->read_l    = map->read_l;
+        e->read_w    = map->read_w;
+        e->read_b    = map->read_b;
+        e->priv      = map->priv;
+    }
     mem_mapping_unlock();
 }
 
