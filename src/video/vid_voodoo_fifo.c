@@ -30,6 +30,7 @@
 #include <86box/device.h>
 #include <86box/plat.h>
 #include <86box/thread.h>
+#include <86box/cpu_profile.h>
 #include <86box/video.h>
 #include <86box/vid_svga.h>
 #include <86box/vid_voodoo_common.h>
@@ -502,7 +503,8 @@ enum {
 void
 voodoo_fifo_thread(void *param)
 {
-    voodoo_t *voodoo = (voodoo_t *) param;
+    voodoo_t *voodoo    = (voodoo_t *) param;
+    int       samp_slot = cpusamp_register_thread("voodoo_fifo");
 
     while (voodoo->fifo_thread_run) {
         thread_set_event(voodoo->fifo_not_full_event);
@@ -1111,4 +1113,5 @@ voodoo_fifo_thread(void *param)
         thread_release_mutex(voodoo->fifo_mutex);
         voodoo->voodoo_busy = 0;
     }
+    cpusamp_unregister_thread(samp_slot);
 }

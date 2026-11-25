@@ -33,6 +33,7 @@
 #include <86box/device.h>
 #include <86box/plat.h>
 #include <86box/thread.h>
+#include <86box/cpu_profile.h>
 #include <86box/video.h>
 #include <86box/vid_svga.h>
 #include <86box/vid_voodoo_common.h>
@@ -1793,6 +1794,11 @@ static void
 render_thread(void *param, int odd_even)
 {
     voodoo_t *voodoo = (voodoo_t *) param;
+    char      tname[24];
+    int       samp_slot;
+
+    snprintf(tname, sizeof(tname), "voodoo_render%d", odd_even);
+    samp_slot = cpusamp_register_thread(tname);
 
     while (voodoo->render_thread_run[odd_even]) {
         thread_set_event(voodoo->render_not_full_event[odd_even]);
@@ -1834,6 +1840,7 @@ render_thread(void *param, int odd_even)
         }
 #endif
     }
+    cpusamp_unregister_thread(samp_slot);
 }
 
 void

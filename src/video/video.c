@@ -47,6 +47,7 @@
 #include <86box/video.h>
 #include <86box/vid_svga.h>
 #include <86box/automation.h>
+#include <86box/cpu_profile.h>
 
 #include <minitrace/minitrace.h>
 
@@ -417,7 +418,8 @@ video_transform_copy(void *__restrict _Dst, const void *__restrict _Src, size_t 
 static void
 blit_thread(void *param)
 {
-    blit_data_t *data = param;
+    blit_data_t *data      = param;
+    int          samp_slot = cpusamp_register_thread("video_blit");
 
 #ifdef __APPLE__
     /* The emulation thread blocks on this thread twice per displayed
@@ -437,6 +439,7 @@ blit_thread(void *param)
         MTR_END("video", "blit_thread");
         thread_set_event(data->blit_complete);
     }
+    cpusamp_unregister_thread(samp_slot);
 }
 
 void

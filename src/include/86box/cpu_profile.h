@@ -6,8 +6,9 @@
  *
  *          This file is part of the 86Box distribution.
  *
- *          Emulation-thread throughput counters, in-process A/B harness,
- *          and host-level 1 kHz RIP sampling profiler.
+ *          Emulation-thread throughput counters, subsystem telemetry,
+ *          in-process A/B harness, and multi-thread callstack sampling
+ *          profiler.
  *
  *          Everything here compiles to nothing unless ENABLE_CPU_PROFILER
  *          or ENABLE_CPU_SAMPLER is defined (CMake: -DCPU_PROFILER=ON /
@@ -16,6 +17,7 @@
 #ifndef EMU_CPU_PROFILE_H
 #define EMU_CPU_PROFILE_H
 
+#include <stddef.h>
 #include <stdio.h>
 
 #ifdef __cplusplus
@@ -27,11 +29,27 @@ extern void cpusamp_attach(void); /* call from the emulation thread */
 extern void cpusamp_stop(void);
 extern void cpusamp_report(FILE *f);
 extern void cpusamp_reset(void);
+extern void cpusamp_reset_all(void);
+extern void cpusamp_set_paused(int paused);
+extern int  cpusamp_register_thread(const char *name);
+extern void cpusamp_unregister_thread(int slot);
+extern int  cpusamp_dump_dir(const char *dir);
+extern void cpusamp_summary_json(char *buf, size_t bufsz);
 #else
 static __inline void cpusamp_attach(void) { }
 static __inline void cpusamp_stop(void) { }
 static __inline void cpusamp_report(FILE *f) { (void) f; }
 static __inline void cpusamp_reset(void) { }
+static __inline void cpusamp_reset_all(void) { }
+static __inline void cpusamp_set_paused(int paused) { (void) paused; }
+static __inline int  cpusamp_register_thread(const char *name) { (void) name; return -1; }
+static __inline void cpusamp_unregister_thread(int slot) { (void) slot; }
+static __inline int  cpusamp_dump_dir(const char *dir) { (void) dir; return 0; }
+static __inline void cpusamp_summary_json(char *buf, size_t bufsz)
+{
+    if (buf && bufsz)
+        buf[0] = '\0';
+}
 #endif
 
 #ifdef ENABLE_CPU_PROFILER
@@ -50,6 +68,12 @@ typedef struct cpuprof_state_t {
     uint64_t reclaim_purge;
     uint64_t reclaim_clock;
 
+    /* Subsystem telemetry (cold-path counters). */
+    uint64_t mmu_walks;
+    uint64_t direct_patches;
+    uint64_t direct_unlinks_xpage;
+    uint64_t direct_unlinks_target;
+
     /* Emulated guest cycles (window and cumulative for fixed-workload anchoring). */
     uint64_t guest_cycles;
     uint64_t guest_cycles_total;
@@ -63,8 +87,8 @@ typedef struct cpuprof_state_t {
 extern cpuprof_state_t cpuprof;
 
 /*
- * A/B arm, flipped at every report window when CPUPROF_AB=1.
- * Alternating inside a single process eliminates cross-process layout/ASLR noise.
+ * A/B arm, flipped at every report window when CPUPROF_AB=1 (or controlled
+ * directly via automation `prof ab A|B|off`).
  */
 extern int cpuprof_ab_arm;
 
@@ -74,6 +98,12 @@ extern void cpuprof_close(void);
 extern void cpuprof_frame(void);
 /* Force a report now. */
 extern void cpuprof_report(void);
+/* Reset window + cumulative counters and sampler tables (for automation). */
+extern void cpuprof_reset_all(void);
+/* Control A/B arm manually (-1 = disable AB mode, 0 = arm A, 1 = arm B). */
+extern void cpuprof_set_ab(int arm);
+/* Dump detailed files (if dir != NULL) and format JSON summary into buf. */
+extern void cpuprof_dump_json(char *buf, size_t bufsz, const char *dir);
 
 /* Non-zero when CPUPROF_UNTHROTTLE=1: run flat out so MHz reports raw throughput. */
 extern int cpuprof_unthrottle(void);
@@ -90,6 +120,14 @@ static __inline void cpuprof_init(void) { }
 static __inline void cpuprof_close(void) { }
 static __inline void cpuprof_frame(void) { }
 static __inline void cpuprof_report(void) { }
+static __inline void cpuprof_reset_all(void) { }
+static __inline void cpuprof_set_ab(int arm) { (void) arm; }
+static __inline void cpuprof_dump_json(char *buf, size_t bufsz, const char *dir)
+{
+    (void) dir;
+    if (buf && bufsz)
+        buf[0] = '\0';
+}
 static __inline int  cpuprof_unthrottle(void) { return 0; }
 
 #endif /* ENABLE_CPU_PROFILER */

@@ -41,6 +41,7 @@
 #include <86box/rom.h>
 #include <86box/gdbstub.h>
 #include <86box/thread.h>
+#include <86box/cpu_profile.h>
 #ifdef USE_DYNAREC
 #    include "codegen_public.h"
 #else
@@ -937,6 +938,7 @@ mmutranslatereal_normal(uint32_t addr, int rw)
     if (cpu_state.abrt)
         return 0xffffffffffffffffULL;
 
+    CPUPROF_COUNT(mmu_walks, 1);
     addr2 = ((cr3 & ~0xfff) + ((addr >> 20) & 0xffc));
     temp = temp2 = rammap(addr2);
     if (!(temp & 1)) {
@@ -1135,6 +1137,7 @@ mmutranslate_noabrt_normal(uint32_t addr, int rw)
     if (cpu_state.abrt)
         return 0xffffffffffffffffULL;
 
+    CPUPROF_COUNT(mmu_walks, 1);
     addr2 = ((cr3 & ~0xfff) + ((addr >> 20) & 0xffc));
     temp = temp2 = rammap(addr2);
 

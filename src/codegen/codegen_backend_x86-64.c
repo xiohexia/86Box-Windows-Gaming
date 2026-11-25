@@ -7,6 +7,7 @@
 #    include "cpu.h"
 #    include <86box/mem.h>
 #    include <86box/plat.h>
+#    include <86box/cpu_profile.h>
 
 #    include "codegen.h"
 #    include "codegen_allocator.h"
@@ -3043,6 +3044,7 @@ codegen_direct_unlink_target(uint32_t dst_nr)
         codegen_direct_site_t *s    = &codegen_direct_sites[site];
         const uint32_t         next = s->next_in;
 
+        CPUPROF_COUNT(direct_unlinks_target, 1);
         if (s->patch_addr != NULL) {
             const int32_t zero = 0;
             memcpy(s->patch_addr + 1, &zero, sizeof(zero));
@@ -3058,8 +3060,10 @@ codegen_direct_unlink_target(uint32_t dst_nr)
 void
 codegen_direct_unlink_xpage(void)
 {
-    while (codegen_direct_xpage_head != CODEGEN_DIRECT_NONE)
+    while (codegen_direct_xpage_head != CODEGEN_DIRECT_NONE) {
+        CPUPROF_COUNT(direct_unlinks_xpage, 1);
         codegen_direct_unlink_site(codegen_direct_xpage_head);
+    }
 }
 
 void
@@ -3129,6 +3133,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block)
 
     rel = (int32_t) ((intptr_t) entry - (intptr_t) (s->patch_addr + 5));
     memcpy(s->patch_addr + 1, &rel, sizeof(rel));
+    CPUPROF_COUNT(direct_patches, 1);
 
     s->target_block = dst_nr;
     s->prev_in      = CODEGEN_DIRECT_NONE;

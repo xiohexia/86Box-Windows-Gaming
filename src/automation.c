@@ -90,6 +90,7 @@ typedef int sock_t;
 #include <86box/serial.h>
 #include <86box/automation.h>
 #include <86box/runctl.h>
+#include <86box/cpu_profile.h>
 #include <zstd.h>
 #ifdef USE_GDBSTUB
 #    include <86box/gdbstub.h>
@@ -2798,6 +2799,46 @@ handle_request(char *line)
             }
         } else
             respond_error("usage: usb ports | usb plug <port> <path> | usb unplug <port>");
+    } else if (!strcmp(argv[0], "prof") && (argc >= 2)) {
+#ifdef ENABLE_CPU_PROFILER
+        if (!strcmp(argv[1], "reset") && (argc == 2)) {
+            cpuprof_reset_all();
+            respond_ok_time();
+        } else if (!strcmp(argv[1], "pause") && (argc == 2)) {
+            cpusamp_set_paused(1);
+            respond_ok_time();
+        } else if (!strcmp(argv[1], "resume") && (argc == 2)) {
+            cpusamp_set_paused(0);
+            respond_ok_time();
+        } else if (!strcmp(argv[1], "ab") && (argc == 3)) {
+            if (!strcmp(argv[2], "A") || !strcmp(argv[2], "a") || !strcmp(argv[2], "0")) {
+                cpuprof_set_ab(0);
+                respond_ok_time();
+            } else if (!strcmp(argv[2], "B") || !strcmp(argv[2], "b") || !strcmp(argv[2], "1")) {
+                cpuprof_set_ab(1);
+                respond_ok_time();
+            } else if (!strcmp(argv[2], "off")) {
+                cpuprof_set_ab(-1);
+                respond_ok_time();
+            } else {
+                respond_error("usage: prof ab A|B|off");
+            }
+        } else if (!strcmp(argv[1], "dump") && ((argc == 2) || (argc == 3))) {
+            char        jbuf[2048];
+            const char *dir = (argc == 3) ? rest[2] : NULL;
+            jbuf[0]         = '\0';
+            cpuprof_dump_json(jbuf, sizeof(jbuf), dir);
+            respond_ok_time();
+            if (jbuf[0]) {
+                resp.len--; /* reopen the JSON object */
+                sb_printf(&resp, ",%s}", jbuf);
+            }
+        } else {
+            respond_error("usage: prof reset | pause | resume | ab A|B|off | dump [<dir>]");
+        }
+#else
+        respond_error("built without CPU_PROFILER");
+#endif
     } else if (!strcmp(argv[0], "reset") && (argc == 2) && !strcmp(argv[1], "hard")) {
         pc_reset_hard();
         respond_ok_time();
