@@ -49,6 +49,9 @@
 #include <86box/vid_voodoo_regs.h>
 #include <86box/vid_voodoo_render.h>
 #include <86box/vid_voodoo_texture.h>
+#if defined(__SSE2__)
+#    include <emmintrin.h>
+#endif
 
 #define ROM_BANSHEE                 "roms/video/voodoo/Pci_sg.rom"
 #define ROM_BANSHEE_AGP             "roms/video/voodoo/Agp_sg.rom"
@@ -159,6 +162,14 @@ typedef struct banshee_t {
     uint8_t irq_state;
 
     bool chroma_key_enabled;
+
+    uint32_t clut16_r[32];
+    uint32_t clut16_g[64];
+    uint32_t clut16_b[32];
+    uint32_t clut16_sel;
+    int      clut16_lut_map;
+    uint8_t  clut16_dirty;
+    uint8_t  clut16_linear;
 
     void *i2c, *i2c_ddc, *ddc;
 } banshee_t;
@@ -406,6 +417,8 @@ banshee_out(uint16_t addr, uint8_t val, void *priv)
         default:
             break;
     }
+    if ((addr == 0x3c9) || (addr == 0x3c6))
+        banshee->clut16_dirty = 1;
     svga_out(addr, val, svga);
 }
 
@@ -501,37 +514,73 @@ banshee_updatemapping(banshee_t *banshee)
     mem_mapping_set_addr(&banshee->reg_mapping_high, banshee->memBaseAddr0 + 0xc00000, 20 << 20);
 }
 
-uint32_t
-banshee_conv_16to32(svga_t* svga, uint16_t color, UNUSED(uint8_t bpp))
+static __attribute__((noinline)) void
+banshee_update_clut16(svga_t *svga)
 {
     banshee_t *banshee = (banshee_t *) svga->priv;
-    uint32_t ret = 0x00000000;
-    uint16_t src_b = (color & 0x1f) << 3;
-    uint16_t src_g = (color & 0x7e0) >> 3;
-    uint16_t src_r = (color & 0xf800) >> 8;
+    int        lut_map = svga->lut_map;
+    uint32_t   sel     = banshee->vidProcCfg & VIDPROCCFG_DESKTOP_CLUT_SEL;
+    uint8_t    linear  = 1;
 
-    if (banshee->vidProcCfg & VIDPROCCFG_DESKTOP_CLUT_SEL) {
-        src_b += 256;
-        src_g += 256;
-        src_r += 256;
+    if (lut_map) {
+        const uint32_t *pal = &svga->pallook[sel ? 256 : 0];
+        for (uint32_t i = 0; i < 32; i++) {
+            uint32_t b = getcolr(pal[i << 3]);
+            uint32_t r = getcolb(pal[i << 3]);
+            banshee->clut16_b[i] = b | 0xff000000u;
+            banshee->clut16_r[i] = r << 16;
+            if ((b != (i << 3)) || (r != (i << 3)))
+                linear = 0;
+        }
+        for (uint32_t i = 0; i < 64; i++) {
+            uint32_t g = getcolg(pal[i << 2]);
+            banshee->clut16_g[i] = g << 8;
+            if (g != (i << 2))
+                linear = 0;
+        }
+    } else {
+        linear = 0;
+        for (uint32_t i = 0; i < 32; i++) {
+            banshee->clut16_b[i] = video_16to32[i] & 0xff0000ffu;
+            banshee->clut16_r[i] = video_16to32[i << 11] & 0x00ff0000u;
+        }
+        for (uint32_t i = 0; i < 64; i++)
+            banshee->clut16_g[i] = video_16to32[i << 5] & 0x0000ff00u;
     }
 
-    if (svga->lut_map) {
-        uint8_t b = getcolr(svga->pallook[src_b]);
-        uint8_t g = getcolg(svga->pallook[src_g]);
-        uint8_t r = getcolb(svga->pallook[src_r]);
-        ret = (video_16to32[color] & 0xFF000000) | makecol(r, g, b);
-    } else
-        ret = video_16to32[color];
+    banshee->clut16_lut_map = lut_map;
+    banshee->clut16_sel     = sel;
+    banshee->clut16_linear  = linear;
+    banshee->clut16_dirty   = 0;
+}
 
-    return ret;
+static __inline void
+banshee_ensure_clut16(svga_t *svga)
+{
+    banshee_t *banshee = (banshee_t *) svga->priv;
+
+    if (UNLIKELY(banshee->clut16_dirty ||
+                 (banshee->clut16_lut_map != svga->lut_map) ||
+                 (banshee->clut16_sel != (banshee->vidProcCfg & VIDPROCCFG_DESKTOP_CLUT_SEL))))
+        banshee_update_clut16(svga);
+}
+
+uint32_t
+banshee_conv_16to32(svga_t *svga, uint16_t color, UNUSED(uint8_t bpp))
+{
+    banshee_t *banshee = (banshee_t *) svga->priv;
+
+    banshee_ensure_clut16(svga);
+    return banshee->clut16_r[color >> 11] |
+           banshee->clut16_g[(color >> 5) & 63] |
+           banshee->clut16_b[color & 31];
 }
 
 static void
 banshee_render_16bpp_tiled(svga_t *svga)
 {
     banshee_t *banshee = (banshee_t *) svga->priv;
-    uint32_t  *p = &(svga->monitor->target_buffer->line[svga->displine + svga->y_add])[svga->x_add];
+    uint32_t  *p       = &(svga->monitor->target_buffer->line[svga->displine + svga->y_add])[svga->x_add];
     uint32_t   addr;
     int        drawn = 0;
 
@@ -548,14 +597,52 @@ banshee_render_16bpp_tiled(svga_t *svga)
     if (addr >= svga->vram_max)
         return;
 
+    banshee_ensure_clut16(svga);
+    const uint32_t *cr     = banshee->clut16_r;
+    const uint32_t *cg     = banshee->clut16_g;
+    const uint32_t *cb     = banshee->clut16_b;
+    const uint8_t   linear = banshee->clut16_linear;
+    const int       force  = svga->hwcursor_on || svga->overlay_on;
+#if defined(__SSE2__)
+    const __m128i mask_1f   = _mm_set1_epi16(0x001f);
+    const __m128i mask_fc00 = _mm_set1_epi16((short) 0xfc00);
+    const __m128i mask_f800 = _mm_set1_epi16((short) 0xf800);
+    const __m128i mask_ff00 = _mm_set1_epi16((short) 0xff00);
+#endif
+
     for (int x = 0; x < svga->hdisp; x += 64) {
-        if (svga->hwcursor_on || svga->overlay_on)
+        if (force)
             svga->changedvram[addr >> 12] = 2;
         if (svga->changedvram[addr >> 12] || svga->fullchange) {
-            const uint16_t *vram_p = (uint16_t *) &svga->vram[addr & svga->vram_display_mask];
+            const uint16_t *vram_p = (const uint16_t *) &svga->vram[addr & svga->vram_display_mask];
 
-            for (uint8_t xx = 0; xx < 64; xx++)
-                *p++ = banshee_conv_16to32(svga, *vram_p++, 16);
+#if defined(__SSE2__)
+            if (linear) {
+                for (int xx = 0; xx < 64; xx += 8) {
+                    __m128i pix = _mm_loadu_si128((const __m128i *) (vram_p + xx));
+                    __m128i b   = _mm_slli_epi16(_mm_and_si128(pix, mask_1f), 3);
+                    __m128i g   = _mm_and_si128(_mm_slli_epi16(pix, 5), mask_fc00);
+                    __m128i bg  = _mm_or_si128(b, g);
+                    __m128i ra  = _mm_or_si128(_mm_srli_epi16(_mm_and_si128(pix, mask_f800), 8), mask_ff00);
+                    _mm_storeu_si128((__m128i *) (p + xx), _mm_unpacklo_epi16(bg, ra));
+                    _mm_storeu_si128((__m128i *) (p + xx + 4), _mm_unpackhi_epi16(bg, ra));
+                }
+                p += 64;
+            } else
+#endif
+            {
+                for (int xx = 0; xx < 64; xx += 4) {
+                    uint16_t c0 = vram_p[xx];
+                    uint16_t c1 = vram_p[xx + 1];
+                    uint16_t c2 = vram_p[xx + 2];
+                    uint16_t c3 = vram_p[xx + 3];
+                    p[xx]       = cr[c0 >> 11] | cg[(c0 >> 5) & 63] | cb[c0 & 31];
+                    p[xx + 1]   = cr[c1 >> 11] | cg[(c1 >> 5) & 63] | cb[c1 & 31];
+                    p[xx + 2]   = cr[c2 >> 11] | cg[(c2 >> 5) & 63] | cb[c2 & 31];
+                    p[xx + 3]   = cr[c3 >> 11] | cg[(c3 >> 5) & 63] | cb[c3 & 31];
+                }
+                p += 64;
+            }
 
             drawn = 1;
         } else
@@ -889,6 +976,7 @@ banshee_ext_outl(uint16_t addr, uint32_t val, void *priv)
             break;
         case DAC_dacData:
             svga->pallook[banshee->dacAddr] = val & 0xffffff;
+            banshee->clut16_dirty           = 1;
             svga->fullchange                = changeframecount;
             break;
 
@@ -901,6 +989,7 @@ banshee_ext_outl(uint16_t addr, uint32_t val, void *priv)
             svga->hwcursor.ena       = val & VIDPROCCFG_HWCURSOR_ENA;
             svga->fullchange         = changeframecount;
             svga->lut_map            = !(val & VIDPROCCFG_DESKTOP_CLUT_BYPASS) && (svga->bpp < 24);
+            banshee->clut16_dirty    = 1;
             svga_recalctimings(svga);
             break;
 
@@ -3485,6 +3574,7 @@ banshee_init_common(const device_t *info, const char *fn, const int has_sgram,
     banshee->ddc     = ddc_init(i2c_gpio_get_bus(banshee->i2c_ddc));
 
     banshee->svga.conv_16to32 = banshee_conv_16to32;
+    banshee->clut16_dirty     = 1;
 
     switch (type) {
         case TYPE_BANSHEE:
