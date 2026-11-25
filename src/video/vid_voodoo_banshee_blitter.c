@@ -124,7 +124,7 @@ bansheeblt_log(const char *fmt, ...)
 #    define bansheeblt_log(fmt, ...)
 #endif
 
-static int
+static __inline int
 colorkey(voodoo_t *voodoo, uint32_t src, int src_notdst, int color_format)
 {
     uint32_t min = src_notdst ? voodoo->banshee_blt.srcColorkeyMin : voodoo->banshee_blt.dstColorkeyMin;
@@ -172,19 +172,48 @@ colorkey(voodoo_t *voodoo, uint32_t src, int src_notdst, int color_format)
     }
 }
 
-static uint32_t
+static __inline uint32_t
 MIX(voodoo_t *voodoo, uint32_t dest, uint32_t src, uint32_t pattern, int colour_format_src, int colour_format_dest)
 {
     int      rop_nr = 0;
     uint32_t result = 0;
     uint32_t rop;
 
-    if (colorkey(voodoo, src, 1, colour_format_src))
-        rop_nr |= 2;
-    if (colorkey(voodoo, dest, 0, colour_format_dest))
-        rop_nr |= 1;
+    if (UNLIKELY(voodoo->banshee_blt.commandExtra & (CMDEXTRA_SRC_COLORKEY | CMDEXTRA_DST_COLORKEY))) {
+        if (colorkey(voodoo, src, 1, colour_format_src))
+            rop_nr |= 2;
+        if (colorkey(voodoo, dest, 0, colour_format_dest))
+            rop_nr |= 1;
+    }
 
     rop = voodoo->banshee_blt.rops[rop_nr];
+
+    switch (rop) {
+        case 0xcc: /* SRCCOPY */
+            return src;
+        case 0xf0: /* PATCOPY */
+            return pattern;
+        case 0xaa: /* NOP */
+            return dest;
+        case 0x00: /* BLACKNESS */
+            return 0;
+        case 0xff: /* WHITENESS */
+            return 0xffffffffu;
+        case 0x55: /* DSTINVERT */
+            return ~dest;
+        case 0x33: /* NOTSRCCOPY */
+            return ~src;
+        case 0x66: /* SRCINVERT */
+            return src ^ dest;
+        case 0x88: /* SRCAND */
+            return src & dest;
+        case 0xee: /* SRCPAINT */
+            return src | dest;
+        case 0x5a: /* PATINVERT */
+            return pattern ^ dest;
+        default:
+            break;
+    }
 
     if (rop & 0x01)
         result |= (~pattern & ~src & ~dest);
@@ -206,7 +235,7 @@ MIX(voodoo_t *voodoo, uint32_t dest, uint32_t src, uint32_t pattern, int colour_
     return result;
 }
 
-static uint32_t
+static __inline uint32_t
 get_addr(voodoo_t *voodoo, int x, int y, int src_notdst, uint32_t src_stride)
 {
     uint32_t stride    = src_notdst ? src_stride : voodoo->banshee_blt.dst_stride;
@@ -590,7 +619,87 @@ do_screen_to_screen_line(voodoo_t *voodoo, uint8_t *src_p, const uintptr_t src_a
     if ((voodoo->banshee_blt.srcFormat & SRC_FORMAT_COL_MASK) == (voodoo->banshee_blt.dstFormat & DST_FORMAT_COL_MASK)) {
         /*No conversion required*/
         if (dst_y >= clip->y_min && dst_y < clip->y_max) {
-            int     dst_x        = voodoo->banshee_blt.dstX;
+            int            dst_x       = voodoo->banshee_blt.dstX;
+            const uint32_t dst_fmt     = voodoo->banshee_blt.dstFormat & DST_FORMAT_COL_MASK;
+            const int      dir_neg     = use_x_dir && (voodoo->banshee_blt.command & COMMAND_DX);
+            const int      src_is_vram = (((uintptr_t) src_p) - src_addr) == (uintptr_t) voodoo->vram;
+
+            /* Fast path for 16bpp left-to-right SRCCOPY without colorkey or mono pattern transparency. */
+            if ((dst_fmt == DST_FORMAT_COL_16_BPP) && !dir_neg && !use_pattern_trans &&
+                !(voodoo->banshee_blt.commandExtra & (CMDEXTRA_SRC_COLORKEY | CMDEXTRA_DST_COLORKEY)) &&
+                (voodoo->banshee_blt.rops[0] == 0xcc) &&
+                (!src_is_vram || (voodoo->banshee_blt.srcY != dst_y) || (voodoo->banshee_blt.srcBaseAddr != voodoo->banshee_blt.dstBaseAddr) || (dst_x <= src_x))) {
+                int start_x = 0;
+                int end_x   = voodoo->banshee_blt.dstSizeX;
+
+                if (dst_x < clip->x_min)
+                    start_x = clip->x_min - dst_x;
+                if ((dst_x + end_x) > clip->x_max)
+                    end_x = clip->x_max - dst_x;
+
+                if (start_x >= end_x) {
+                    voodoo->banshee_blt.cur_x = voodoo->banshee_blt.dstSizeX;
+                    voodoo->banshee_blt.srcY += (voodoo->banshee_blt.command & COMMAND_DY) ? -1 : 1;
+                    voodoo->banshee_blt.dstY += (voodoo->banshee_blt.command & COMMAND_DY) ? -1 : 1;
+                    return;
+                }
+                if (((src_x + start_x) >= 0) && ((dst_x + start_x) >= 0)) {
+                    const int      dst_tiled  = voodoo->banshee_blt.dstBaseAddr_tiled;
+                    const uint32_t fb_mask    = voodoo->fb_mask;
+                    const uint32_t dst_y_base = dst_tiled
+                        ? (voodoo->banshee_blt.dstBaseAddr + ((dst_y & 31) * 128) + ((dst_y >> 5) * voodoo->banshee_blt.dst_stride))
+                        : (voodoo->banshee_blt.dstBaseAddr + (dst_y * voodoo->banshee_blt.dst_stride));
+                    if (!(dst_y_base & 1u)) {
+                        int cx = start_x;
+
+                        while (cx < end_x) {
+                            const int sx    = src_x + cx;
+                            const int dx    = dst_x + cx;
+                            int       chunk = end_x - cx;
+
+                            if (src_tiled) {
+                                const int srem = 64 - (sx & 63);
+                                if (srem < chunk)
+                                    chunk = srem;
+                            }
+                            if (dst_tiled) {
+                                const int drem = 64 - (dx & 63);
+                                if (drem < chunk)
+                                    chunk = drem;
+                            }
+
+                            const int      src_x_byte = sx * 2;
+                            const int      src_off    = src_tiled ? ((src_x_byte & 127) + ((src_x_byte >> 7) * 128 * 32)) : src_x_byte;
+                            const int      dst_x_byte = dx * 2;
+                            const uint32_t dst_addr   = (dst_y_base + (dst_tiled ? ((dst_x_byte & 127) + ((dst_x_byte >> 7) * 128 * 32)) : dst_x_byte)) & fb_mask;
+
+                            if (!dst_tiled) {
+                                const int page_rem = (int) ((0x1000u - (dst_addr & 0xfffu)) >> 1);
+                                if (page_rem < chunk)
+                                    chunk = page_rem;
+                            }
+
+                            if (!src_is_vram || ((src_addr + (uintptr_t) src_off + (uintptr_t) ((chunk - 1) * 2)) <= voodoo->vram_max)) {
+                                memmove(&voodoo->vram[dst_addr], &src_p[src_off], (size_t) chunk * 2);
+                                voodoo->changedvram[dst_addr >> 12] = changeframecount;
+                            } else if ((src_addr + (uintptr_t) src_off) <= voodoo->vram_max) {
+                                const int avail = (int) (((voodoo->vram_max - (src_addr + (uintptr_t) src_off)) >> 1) + 1);
+                                if (avail > 0) {
+                                    memmove(&voodoo->vram[dst_addr], &src_p[src_off], (size_t) avail * 2);
+                                    voodoo->changedvram[dst_addr >> 12] = changeframecount;
+                                }
+                            }
+
+                            cx += chunk;
+                        }
+                        voodoo->banshee_blt.cur_x = voodoo->banshee_blt.dstSizeX;
+                        voodoo->banshee_blt.srcY += (voodoo->banshee_blt.command & COMMAND_DY) ? -1 : 1;
+                        voodoo->banshee_blt.dstY += (voodoo->banshee_blt.command & COMMAND_DY) ? -1 : 1;
+                        return;
+                    }
+                }
+            }
+
             int     pat_x        = voodoo->banshee_blt.patoff_x + voodoo->banshee_blt.dstX;
             uint8_t pattern_mask = pattern_mono[pat_y & 7];
 
