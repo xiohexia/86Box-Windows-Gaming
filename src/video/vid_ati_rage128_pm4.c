@@ -75,6 +75,7 @@
 #include <86box/vid_svga.h>
 #include <86box/vid_ati_rage128.h>
 #include <86box/vid_ati_rage128_regs.h>
+#include <86box/cpu_profile.h>
 
 /* Largest type-3 body the header can encode: COUNT [29:16] holds the
    body length minus 1 (SDK: Type 3 CCE Packet, p. F-9 / PDF 299), so
@@ -583,14 +584,40 @@ rage128_pm4_bus_read_block(rage128_t *dev, uint32_t vm, uint8_t *dst, uint32_t l
     {
         r128_bus_span_t sp = { 0 };
 
-        for (uint32_t o = 0; o < len; o += 4) { /* PCI GART: pages are scattered */
-            uint32_t v;
+        for (uint32_t o = 0; o < len;) { /* PCI GART: pages are scattered */
+            uint32_t bus_addr = vm + o;
+            uint32_t rem      = len - o;
 
-            if (!rage128_pm4_span_read(dev, &sp, vm + o, &v)) {
-                rage128_cap_in_block = 0;
-                return 0;
+            if (!sp.n || sp.next != bus_addr) {
+                if (!rage128_pm4_span_resolve(dev, bus_addr, &sp)) {
+                    sp.n                 = 0;
+                    rage128_cap_in_block = 0;
+                    return 0;
+                }
             }
-            memcpy(dst + o, &v, (len - o >= 4) ? 4u : (len - o));
+            if (sp.mode != 2 && sp.p && rem >= 4) {
+                uint32_t chunk = rem >> 2;
+                uint32_t bytes;
+
+                if (chunk > sp.n)
+                    chunk = sp.n;
+                bytes = chunk << 2;
+                memcpy(dst + o, sp.p, bytes);
+                sp.p += bytes;
+                sp.phys += bytes;
+                sp.next += bytes;
+                sp.n -= chunk;
+                o += bytes;
+            } else {
+                uint32_t v;
+
+                if (!rage128_pm4_span_read(dev, &sp, bus_addr, &v)) {
+                    rage128_cap_in_block = 0;
+                    return 0;
+                }
+                memcpy(dst + o, &v, (rem >= 4) ? 4u : rem);
+                o += 4;
+            }
         }
     }
     rage128_cap_in_block = 0;
@@ -998,20 +1025,56 @@ rage128_pm4_splice_ib(rage128_t *dev, uint32_t wr, uint32_t off, uint32_t n,
     prev_fetch         = rage128_ring_fetch;
     rage128_ring_fetch = 1;
     /* The span lives after the reserve wait above; nothing in the loop
-       can wait, so one resolve per page covers the body. */
+       can wait, so one resolve per page covers the body. Copy each
+       contiguous host-RAM page span in bulk rather than one dword at a
+       time. */
     r128_bus_span_t sp = { 0 };
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t v;
+    for (uint32_t i = 0; i < n;) {
+        uint32_t bus_addr = rage128_pm4_vm_addr(dev, off + i * 4);
 
-        if (!rage128_pm4_span_read(dev, &sp, rage128_pm4_vm_addr(dev, off + i * 4), &v)) {
-            pclog("[r128 pm4] IB splice dead bus: off=%08x n=%u at=%u\n", off, n, i);
-            rage128_ring_fetch = prev_fetch;
-            return wr - i; /* nothing is published yet: drop the partial body */
+        if (!sp.n || sp.next != bus_addr) {
+            if (!rage128_pm4_span_resolve(dev, bus_addr, &sp)) {
+                sp.n = 0;
+                pclog("[r128 pm4] IB splice dead bus: off=%08x n=%u at=%u\n", off, n, i);
+                rage128_ring_fetch = prev_fetch;
+                return wr - i; /* nothing is published yet: drop the partial body */
+            }
         }
-        dev->cce_fifo[wr & RAGE128_CCE_FIFO_MASK]      = v;
-        dev->cce_fifo_rptr[wr & RAGE128_CCE_FIFO_MASK] = rptr;
-        dev->cce_fifo_tag[wr & RAGE128_CCE_FIFO_MASK]  = RAGE128_CCE_TAG_IB;
-        wr++;
+        if (sp.mode != 2 && sp.p) {
+            uint32_t  idx    = wr & RAGE128_CCE_FIFO_MASK;
+            uint32_t  to_end = RAGE128_CCE_FIFO_DWORDS - idx;
+            uint32_t  chunk  = n - i;
+            uint32_t *rp;
+
+            if (chunk > sp.n)
+                chunk = sp.n;
+            if (chunk > to_end)
+                chunk = to_end;
+            memcpy(&dev->cce_fifo[idx], sp.p, (size_t) chunk * 4);
+            rp = &dev->cce_fifo_rptr[idx];
+            for (uint32_t j = 0; j < chunk; j++)
+                rp[j] = rptr;
+            memset(&dev->cce_fifo_tag[idx], RAGE128_CCE_TAG_IB, chunk);
+            sp.p += chunk * 4;
+            sp.phys += chunk * 4;
+            sp.next += chunk * 4;
+            sp.n -= chunk;
+            wr += chunk;
+            i += chunk;
+        } else {
+            uint32_t v;
+
+            if (!rage128_pm4_span_read(dev, &sp, bus_addr, &v)) {
+                pclog("[r128 pm4] IB splice dead bus: off=%08x n=%u at=%u\n", off, n, i);
+                rage128_ring_fetch = prev_fetch;
+                return wr - i; /* nothing is published yet: drop the partial body */
+            }
+            dev->cce_fifo[wr & RAGE128_CCE_FIFO_MASK]      = v;
+            dev->cce_fifo_rptr[wr & RAGE128_CCE_FIFO_MASK] = rptr;
+            dev->cce_fifo_tag[wr & RAGE128_CCE_FIFO_MASK]  = RAGE128_CCE_TAG_IB;
+            wr++;
+            i++;
+        }
     }
     rage128_ring_fetch = prev_fetch;
     return wr;
@@ -1928,6 +1991,7 @@ rage128_cce_thread(void *priv)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
     rage128_on_cce_thread = 1;
+    int samp_slot = cpusamp_register_thread("r128_cce");
 
     int did_work = 0; /* a packet completed since the last idle transition */
 
@@ -2107,6 +2171,7 @@ rage128_cce_thread(void *priv)
         atomic_store(&dev->cce_executing, 0);
     }
     rage128_cap_run_flush(dev); /* this thread's pending capture run */
+    cpusamp_unregister_thread(samp_slot);
 }
 
 void

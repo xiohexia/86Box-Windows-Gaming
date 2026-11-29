@@ -71,6 +71,7 @@
 #include <86box/vid_svga.h>
 #include <86box/vid_ati_rage128.h>
 #include <86box/vid_ati_rage128_regs.h>
+#include <86box/cpu_profile.h>
 
 #define RB_TRI         0
 #define RB_LINE        1
@@ -197,6 +198,9 @@ rb_worker_thread(void *priv)
        over the workers. */
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
+    char tname[32];
+    snprintf(tname, sizeof(tname), "r128_rast%d", w->id);
+    int samp_slot = cpusamp_register_thread(tname);
     for (;;) {
         thread_wait_event(w->wake, -1);
         thread_reset_event(w->wake);
@@ -237,6 +241,7 @@ rb_worker_thread(void *priv)
         }
         thread_set_event(w->done);
     }
+    cpusamp_unregister_thread(samp_slot);
 }
 
 void

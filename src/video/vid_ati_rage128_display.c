@@ -37,6 +37,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 #include <86box/86box.h>
 #include <86box/device.h>
 #include <86box/io.h>
@@ -49,6 +52,7 @@
 #include "cpu.h"
 #include <86box/vid_ati_rage128.h>
 #include <86box/vid_ati_rage128_regs.h>
+#include <86box/cpu_profile.h>
 
 /* Guest CPU name and speed for the telemetry header. It lives here
    because the segment macros in cpu.h clash with the GPU file, which
@@ -1059,7 +1063,8 @@ rage128_conv_line(const rage128_t *dev, const uint8_t *src, uint32_t *dst,
 static void
 rage128_conv_thread(void *priv)
 {
-    rage128_t *dev = (rage128_t *) priv;
+    rage128_t *dev       = (rage128_t *) priv;
+    int        samp_slot = cpusamp_register_thread("r128_conv");
 
     while (1) {
         thread_wait_event(dev->conv_wake, -1);
@@ -1080,6 +1085,7 @@ rage128_conv_thread(void *priv)
         }
         atomic_store(&dev->conv_busy, 0);
     }
+    cpusamp_unregister_thread(samp_slot);
 }
 
 void
@@ -1183,6 +1189,36 @@ static void
 rage128_conv_line16(const rage128_t *dev, const uint8_t *src, uint32_t *dst,
                     uint32_t count)
 {
+    if (dev->lut_identity) {
+        uint32_t x = 0;
+#ifdef __SSE2__
+        const __m128i m_b  = _mm_set1_epi16(0x001f);
+        const __m128i m_g  = _mm_set1_epi16(0x07e0);
+        const __m128i m_r  = _mm_set1_epi16((short) 0xf800);
+        const __m128i m_ff = _mm_set1_epi16((short) 0xff00);
+
+        for (; x + 8 <= count; x += 8) {
+            __m128i v  = _mm_loadu_si128((const __m128i *) (src + x * 2));
+            __m128i b  = _mm_slli_epi16(_mm_and_si128(v, m_b), 3);
+            __m128i g  = _mm_slli_epi16(_mm_and_si128(v, m_g), 5);
+            __m128i bg = _mm_or_si128(b, g);
+            __m128i ar = _mm_or_si128(_mm_srli_epi16(_mm_and_si128(v, m_r), 8), m_ff);
+            _mm_storeu_si128((__m128i *) (dst + x), _mm_unpacklo_epi16(bg, ar));
+            _mm_storeu_si128((__m128i *) (dst + x + 4), _mm_unpackhi_epi16(bg, ar));
+        }
+#endif
+        for (; x < count; x++) {
+            uint16_t c;
+
+            memcpy(&c, src + x * 2, 2);
+            dst[x] = ((uint32_t) (c & 0x1f) << 3)
+                | ((uint32_t) ((c >> 5) & 0x3f) << 10)
+                | ((uint32_t) ((c >> 11) & 0x1f) << 19)
+                | 0xff000000u;
+        }
+        return;
+    }
+
     for (uint32_t x = 0; x < count; x++) {
         uint16_t c;
 
