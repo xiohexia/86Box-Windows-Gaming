@@ -776,15 +776,6 @@ exec386_dynarec_dyn(const int dbg)
     link_from = NULL;
 #    endif
 
-    /* Code in device memory (a BIOS copying a routine into video memory) is
-       fetched through the device's read handlers, and nothing tracks writes
-       there, so it is interpreted every time rather than kept in a block. */
-    if (!cpu_state.abrt && (_mem_exec[phys_addr >> MEM_GRANULARITY_BITS] == NULL)) {
-        exec386_dynarec_int();
-        return;
-    }
-    cpu_fetch_device = 0;
-
     /* Refresh before the lookup AND before a fresh compile: the old
        dynarec skips the lookup on an empty hash slot, and the new block
        still takes its key from cpu_cur_status. Stored only when the bits
@@ -794,32 +785,69 @@ exec386_dynarec_dyn(const int dbg)
     if ((cpu_cur_status & (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ)) != fpu_status)
         cpu_cur_status = (cpu_cur_status & ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ)) | fpu_status;
 
-    if (!cpu_state.abrt)
+    if (cpu_state.abrt)
+        cpu_fetch_device = 0;
+    else
     {
         const uint32_t key_w[2] = { cs + cpu_state.pc, cs };
         uint64_t       key;
 
         memcpy(&key, key_w, sizeof(key));
 
-        /* Block must match current CS, PC, code segment size,
-           and physical address. The physical address check will
-           also catch any page faults at this stage */
-#    ifdef CODEGEN_HASH_2WAY
-        const uint32_t hbase = HASH_BASE(phys_addr, cpu_cur_status);
-        block                = &codeblock[codeblock_hash[hbase]];
-        valid_block          = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
-        if (__builtin_expect(!valid_block, 0)) {
-            codeblock_t *block1 = &codeblock[codeblock_hash[hbase + 1]];
+#    if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && (defined(__amd64__) || defined(_M_X64))
+        /* L1-hot bypass: on timer/slice/CR3 returns from link_rout, `from` was
+           just touched by link_rout and already holds the target block_nr.
+           Skip both _mem_exec[] and codeblock_hash[] when gen and mem_exec_gen
+           still match and the full block key verifies. */
+        if (from && from->entry && (from->exit_pc == cpu_state.pc) && (from->exit_cs == cs)
+            && (from->mem_exec_gen == mem_exec_gen)
+            && (codegen_block_hot[from->block_nr].gen == from->gen)) {
+            codeblock_t *fb = &codeblock[from->block_nr];
 
-            valid_block = (codeblock_pc_cs(block1) == key) && (block1->phys == phys_addr) && !((block1->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block1->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
-            if (valid_block)
-                block = block1;
+            if ((codeblock_pc_cs(fb) == key) && (fb->phys == phys_addr)
+                && !((fb->status ^ cpu_cur_status) & CPU_STATUS_FLAGS)
+                && ((fb->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK))) {
+                block       = fb;
+                valid_block = 1;
+            }
         }
-#    else
-        int hash = HASH(phys_addr);
-        block    = &codeblock[codeblock_hash[hash]];
-        valid_block = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
 #    endif
+        if (!valid_block) {
+            /* Code in device memory (a BIOS copying a routine into video memory) is
+               fetched through the device's read handlers, and nothing tracks writes
+               there, so it is interpreted every time rather than kept in a block. */
+            if (_mem_exec[phys_addr >> MEM_GRANULARITY_BITS] == NULL) {
+                exec386_dynarec_int();
+                return;
+            }
+            /* Block must match current CS, PC, code segment size,
+               and physical address. The physical address check will
+               also catch any page faults at this stage */
+#    ifdef CODEGEN_HASH_2WAY
+            const uint32_t hbase = HASH_BASE(phys_addr, cpu_cur_status);
+            const uint32_t htag  = HASH_TAG(phys_addr, cpu_cur_status);
+            const uint32_t nr0   = (codeblock_hash[hbase].tag == htag) ? codeblock_hash[hbase].nr : BLOCK_INVALID;
+            const uint32_t nr1   = (codeblock_hash[hbase + 1].tag == htag) ? codeblock_hash[hbase + 1].nr : BLOCK_INVALID;
+            const uint32_t nr    = nr0 ? nr0 : nr1;
+
+            if (__builtin_expect(nr != BLOCK_INVALID, 1)) {
+                block       = &codeblock[nr];
+                valid_block = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
+                if (__builtin_expect(!valid_block && nr0 && nr1, 0)) {
+                    codeblock_t *block1 = &codeblock[nr1];
+
+                    valid_block = (codeblock_pc_cs(block1) == key) && (block1->phys == phys_addr) && !((block1->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block1->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
+                    if (valid_block)
+                        block = block1;
+                }
+            }
+#    else
+            int hash = HASH(phys_addr);
+            block    = &codeblock[codeblock_hash[hash]];
+            valid_block = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
+#    endif
+        }
+        cpu_fetch_device = 0;
         if (__builtin_expect(!valid_block, 0)) {
             CPUPROF_COUNT(hash_miss, 1);
             /* Walk page tree to see if we find the correct block. Whatever
@@ -1180,7 +1208,7 @@ exec386_dynarec_dyn(const int dbg)
     } else if (!cpu_state.abrt) {
         /* Mark block but do not recompile */
         start_pc                 = cs + cpu_state.pc;
-        const int max_block_size = (block->flags & CODEBLOCK_BYTE_MASK) ? ((128 - 25) - (start_pc & 0x3f)) : 1000;
+        const int max_block_size = (block && (block->flags & CODEBLOCK_BYTE_MASK)) ? ((128 - 25) - (start_pc & 0x3f)) : 1000;
 
         cpu_block_end = 0;
         x86_was_reset = 0;

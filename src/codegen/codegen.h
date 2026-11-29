@@ -116,7 +116,16 @@ typedef struct codeblock_t {
 
 extern codeblock_t *codeblock;
 
+#if defined(__amd64__) || defined(_M_X64)
+typedef struct codeblock_hash_entry_t {
+    uint32_t tag;
+    uint32_t nr;
+} codeblock_hash_entry_t;
+
+extern codeblock_hash_entry_t *codeblock_hash;
+#else
 extern uint32_t *codeblock_hash;
+#endif
 
 extern uint8_t *block_write_data;
 

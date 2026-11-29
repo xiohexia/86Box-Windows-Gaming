@@ -9,20 +9,21 @@
 #define BLOCK_START 0
 
 #define CODEGEN_HASH_2WAY
-#define HASH_SIZE     0x40000
-#define HASH_MASK     0x3ffff
-#define HASH_SET_MASK 0x1ffff
+#define HASH_SIZE     0x10000
+#define HASH_MASK     0xffff
+#define HASH_SET_MASK 0x7fff
 
-/* Two-way set-associative block hash (128K sets x 2 ways = 1 MB): takes bits
-   above 128K and mixes CPU_STATUS_FLAGS (USE32, PMODE, FPU_PC24, FPU_RC_NZ)
-   so same-phys status variants and 128K-aliased blocks do not evict each other
-   or break link_rout's hash pointer check. */
+/* Tagged two-way set-associative block hash (32K sets x 2 ways x 8 B = 512 KB,
+   L2-resident): storing a phys+status tag beside nr picks way 0 vs way 1 from
+   the same 16-byte cache line without dereferencing 25 MB codeblock[]. */
 #define HASH_BASE(phys, status)                                                                 \
-    (((((uint32_t) (phys)) ^ (((uint32_t) (phys)) >> 17)                                        \
-       ^ (((uint32_t) ((status) & CPU_STATUS_FLAGS)) << 9))                                     \
+    (((((uint32_t) (phys)) ^ (((uint32_t) (phys)) >> 15)                                        \
+       ^ (((uint32_t) ((status) & CPU_STATUS_FLAGS)) << 8))                                     \
       & HASH_SET_MASK)                                                                          \
      << 1)
-#define HASH(l) (((l) ^ ((l) >> 17)) & 0x1ffff)
+#define HASH_TAG(phys, status)                                                                  \
+    (((uint32_t) (phys)) ^ (((uint32_t) ((status) & CPU_STATUS_FLAGS)) << 16))
+#define HASH(l) (((l) ^ ((l) >> 15)) & 0x7fff)
 
 #define BLOCK_MAX   0x3c0
 

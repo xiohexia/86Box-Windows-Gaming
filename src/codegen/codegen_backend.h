@@ -63,17 +63,21 @@ codegen_hash_insert(uint32_t phys, uint16_t status, uint32_t nr)
 {
     static uint32_t evict_rr = 0;
     const uint32_t  base     = HASH_BASE(phys, status);
+    const uint32_t  htag     = HASH_TAG(phys, status);
 
-    if ((codeblock_hash[base] == nr) || (codeblock_hash[base + 1] == nr))
+    if ((codeblock_hash[base].nr == nr) || (codeblock_hash[base + 1].nr == nr))
         return;
-    if (codeblock_hash[base] == BLOCK_INVALID)
-        codeblock_hash[base] = nr;
-    else if (codeblock_hash[base + 1] == BLOCK_INVALID)
-        codeblock_hash[base + 1] = nr;
-    else {
-        uint32_t *slot   = &codeblock_hash[base + (evict_rr++ & 1u)];
-        uint32_t  old_nr = *slot;
-        *slot            = nr;
+    if (codeblock_hash[base].nr == BLOCK_INVALID) {
+        codeblock_hash[base].tag = htag;
+        codeblock_hash[base].nr  = nr;
+    } else if (codeblock_hash[base + 1].nr == BLOCK_INVALID) {
+        codeblock_hash[base + 1].tag = htag;
+        codeblock_hash[base + 1].nr  = nr;
+    } else {
+        codeblock_hash_entry_t *slot   = &codeblock_hash[base + (evict_rr++ & 1u)];
+        uint32_t                old_nr = slot->nr;
+        slot->tag                      = htag;
+        slot->nr                       = nr;
 #    if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && (defined(__amd64__) || defined(_M_X64))
         if ((old_nr != BLOCK_INVALID) && (old_nr != nr))
             codegen_link_gen_bump(old_nr);
@@ -89,10 +93,14 @@ codegen_hash_remove(uint32_t phys, uint16_t status, uint32_t nr)
 {
     const uint32_t base = HASH_BASE(phys, status);
 
-    if (codeblock_hash[base] == nr)
-        codeblock_hash[base] = BLOCK_INVALID;
-    if (codeblock_hash[base + 1] == nr)
-        codeblock_hash[base + 1] = BLOCK_INVALID;
+    if (codeblock_hash[base].nr == nr) {
+        codeblock_hash[base].tag = 0;
+        codeblock_hash[base].nr  = BLOCK_INVALID;
+    }
+    if (codeblock_hash[base + 1].nr == nr) {
+        codeblock_hash[base + 1].tag = 0;
+        codeblock_hash[base + 1].nr  = BLOCK_INVALID;
+    }
 }
 
 static inline uint32_t *
@@ -100,10 +108,10 @@ codegen_hash_find_slot(uint32_t phys, uint16_t status, uint32_t nr)
 {
     const uint32_t base = HASH_BASE(phys, status);
 
-    if (codeblock_hash[base] == nr)
-        return &codeblock_hash[base];
-    if (codeblock_hash[base + 1] == nr)
-        return &codeblock_hash[base + 1];
+    if (codeblock_hash[base].nr == nr)
+        return &codeblock_hash[base].nr;
+    if (codeblock_hash[base + 1].nr == nr)
+        return &codeblock_hash[base + 1].nr;
     return NULL;
 }
 #else

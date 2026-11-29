@@ -2292,35 +2292,40 @@ build_link_routine(codeblock_t *block)
     void    *irq_done;
     void    *xlat_2_done;
     void    *miss_dest;
-    int32_t *key_miss[2];
+    int32_t *key_miss;
     void    *key_done;
 
     /*Start in a fresh chunk, so the hit path has no chunk-linking jumps*/
     codegen_alloc(block, BLOCK_MAX - JMP_LEN_BYTES);
     codegen_link_rout = rx_here();
 
-    /*RBX = exit slot (or matching set entry), ESI = cs + pc, R15 = entry.
-      RAX stays the original primary slot untouched for miss_dest.*/
+    /*RBX = exit slot (or matching set entry), ESI = cs + pc, R8 = pc | cs<<32,
+      R15 = entry. Single 64-bit key compare saves one branch and pre-builds R8
+      for key_miss. RAX stays the original primary slot untouched for miss_dest.*/
     rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.pc));
     rx_rm(block, 0, 0, 0x8b, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_cs.base));
     rx_rr(block, 0, 0, 0x89, REG_RCX, REG_RSI); /*MOV ESI, ECX*/
     rx_rr(block, 0, 0, 0x01, REG_RDX, REG_RSI); /*ADD ESI, EDX*/
+    rx_rr(block, 0, 1, 0x89, REG_RDX, REG_R8);  /*MOV R8, RDX*/
+    host_x86_SHL64_IMM(block, REG_R8, 32);
+    rx_rr(block, 0, 1, 0x09, REG_RCX, REG_R8);  /*OR R8, RCX*/
     rx_rr(block, 0, 1, 0x89, REG_RAX, REG_RBX); /*MOV RBX, RAX*/
-    rx_rm(block, 0, 0, 0x3b, REG_RCX, REG_RBX, LINK_SLOT(exit_pc));
-    key_miss[0] = rx_jcc(block, RX_CC_NZ);
-    rx_rm(block, 0, 0, 0x3b, REG_RDX, REG_RBX, LINK_SLOT(exit_cs));
-    key_miss[1] = rx_jcc(block, RX_CC_NZ);
-    key_done    = rx_here();
+    rx_rm(block, 0, 1, 0x3b, REG_R8, REG_RBX, LINK_SLOT(exit_pc));
+    key_miss = rx_jcc(block, RX_CC_NZ);
+    key_done = rx_here();
     rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RBX, LINK_SLOT(entry));
     rx_rr(block, 0, 1, 0x85, REG_R15, REG_R15);
     miss[nr_miss++] = rx_jcc(block, RX_CC_Z);
 
-    /*L2-resident codegen_block_hot[block_nr] lookup (512 KB vs 12.6 MB
-      codeblock[]): loads gen (low 32) and used|runs_left (high 32) in one
-      64-bit load into RDI, keeping R13 = block_nr for rare/used_set paths.*/
+    /*Overlap two independent L2 loads in flight simultaneously:
+      1) RDI = codegen_block_hot[block_nr] (gen + used|runs_left)
+      2) R12 = *slot->dirty_mask (pages[p].dirty_mask, always valid RAM pointer)
+      while checking _cycles > chain_stop before consuming either load.*/
     rx_rm(block, 0, 0, 0x8b, REG_R13, REG_RBX, LINK_SLOT(block_nr));
     rx_mov_ri64(block, REG_R11, (uint64_t) (uintptr_t) codegen_block_hot);
     rx_rm_index(block, 0, 1, 0x8b, REG_RDI, REG_R11, REG_R13, 3);
+    rx_rm(block, 0, 1, 0x8b, REG_R12, REG_RBX, LINK_SLOT(dirty_mask));
+    rx_rm(block, 0, 1, 0x8b, REG_R12, REG_R12, 0);
     rx_rm(block, 0, 0, 0x3b, REG_RDI, REG_RBX, LINK_SLOT(gen));
     miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
 
@@ -2338,6 +2343,13 @@ build_link_routine(codeblock_t *block)
 #        endif
     after_gate = rx_here();
 
+    /*Issue load #3 (RDX = readlookup2[(cs + pc) >> 12]) early so it overlaps
+      with the status/npxc and CR0 checks before being compared against xlat_val.*/
+    rx_rr(block, 0, 0, 0x89, REG_RSI, REG_RDX); /*MOV EDX, ESI*/
+    rx_shift_ri(block, 5, REG_RDX, 12);
+    rx_mov_ri64(block, REG_R11, (uint64_t) (uintptr_t) readlookup2);
+    rx_bytes(block, load_xlat, 4);
+
     /*Status and FPU rounding as when the slot was filled, compared as one word.*/
     lx_abs(block, 0, 0, 0x0fb7, REG_R9, &cpu_cur_status);
     rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBP, rx_state(&cpu_state.npxc));
@@ -2348,19 +2360,15 @@ build_link_routine(codeblock_t *block)
     rx_test_ri(block, REG_R9, ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ));
     miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
 
-    /*CR0[31:30] (PG|CD) and direct readlookup2[(cs + pc) >> 12] check.
+    /*CR0[31:30] (PG|CD) check and consume preloaded readlookup2 entry in RDX.
       R9D keeps CR0 >> 30 (bit 1 = PG) for rare_flags below.*/
     rx_rm(block, 0, 0, 0x8b, REG_R9, REG_RBP, rx_state(&cpu_state.CR0.l));
     rx_shift_ri(block, 5, REG_R9, 30);
-    rx_rm(block, 0, 0, 0x0fb6, REG_RDX, REG_RBX, LINK_SLOT(cr0_top2));
-    rx_rr(block, 0, 0, 0x39, REG_RDX, REG_R9); /*CMP R9D, EDX*/
+    rx_rm(block, 0, 0, 0x0fb6, REG_RCX, REG_RBX, LINK_SLOT(cr0_top2));
+    rx_rr(block, 0, 0, 0x39, REG_RCX, REG_R9); /*CMP R9D, ECX*/
     miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
     rx_test_ri(block, REG_R9, 2);
     no_paging_fast = rx_jcc(block, RX_CC_Z);
-    rx_rr(block, 0, 0, 0x89, REG_RSI, REG_RDX); /*MOV EDX, ESI*/
-    rx_shift_ri(block, 5, REG_RDX, 12);
-    rx_mov_ri64(block, REG_R11, (uint64_t) (uintptr_t) readlookup2);
-    rx_bytes(block, load_xlat, 4);
     rx_rm(block, 0, 1, 0x3b, REG_RDX, REG_RBX, LINK_SLOT(xlat_val));
     miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
     xlat_fast_done  = rx_here();
@@ -2370,10 +2378,8 @@ build_link_routine(codeblock_t *block)
     rx_rm(block, 0, 0, 0x3b, REG_RDX, REG_RBX, LINK_SLOT(mem_exec_gen));
     miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
 
-    /*Self-modifying-code dirty check (from 64-byte slot RBX, already in L1).*/
-    rx_rm(block, 0, 1, 0x8b, REG_RDX, REG_RBX, LINK_SLOT(dirty_mask));
-    rx_rm(block, 0, 1, 0x8b, REG_RDX, REG_RDX, 0);
-    rx_rm(block, 0, 1, 0x85, REG_RDX, REG_RBX, LINK_SLOT(page_mask));
+    /*Consume preloaded *dirty_mask in R12 against slot->page_mask.*/
+    rx_rm(block, 0, 1, 0x85, REG_R12, REG_RBX, LINK_SLOT(page_mask));
     miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
 
     /*Static FPU TOP check.*/
@@ -2586,15 +2592,10 @@ build_link_routine(codeblock_t *block)
     rx_rr(block, 0, 0, 0x21, REG_RCX, REG_RDX); /*AND EDX, ECX*/
     rx_patch(rx_jmp(block), xlat_2_done);
 
-    /*Key mismatch, with ECX = pc, EDX = CS base, ESI = cs + pc (preserved!):
-      read set index directly from RBX->set (already in L1 cache line, zero
-      codegen_link_site_set[] miss!) and probe the 7 packed keys in cache line 0.*/
-    rx_patch(key_miss[0], rx_here());
-    rx_patch(key_miss[1], rx_here());
-    /*R8 = pc | (cs << 32)*/
-    rx_rr(block, 0, 1, 0x89, REG_RDX, REG_R8); /*MOV R8, RDX*/
-    host_x86_SHL64_IMM(block, REG_R8, 32);
-    rx_rr(block, 0, 1, 0x09, REG_RCX, REG_R8); /*OR R8, RCX*/
+    /*Key mismatch, with R8 = pc | (cs << 32) already built and ESI = cs + pc:
+      read set index directly from RBX->set (already in L1 cache line) and
+      probe the 7 packed keys in cache line 0.*/
+    rx_patch(key_miss, rx_here());
     /*R9D = slot->set (valid set numbers are 1..CODEGEN_LINK_SETS - 1)*/
     rx_rm(block, 0, 0, 0x0fb7, REG_R9, REG_RBX, LINK_SLOT(set));
     rx_rr(block, 0, 0, 0x89, REG_R9, REG_R10); /*MOV R10D, R9D*/
@@ -2667,12 +2668,12 @@ codegen_backend_init(void)
     uint8_t      large_hash = 0;
 
     codeblock      = plat_mmap(BLOCK_SIZE * sizeof(codeblock_t), 0, &large_block);
-    codeblock_hash = plat_mmap(HASH_SIZE * sizeof(uint32_t), 0, &large_hash);
+    codeblock_hash = plat_mmap(HASH_SIZE * sizeof(*codeblock_hash), 0, &large_hash);
 
     if (large_block)
         pclog("Allocated %llu bytes of large pages for codeblock pointers\n", (unsigned long long) (BLOCK_SIZE * sizeof(codeblock_t)));
     if (large_hash)
-        pclog("Allocated %llu bytes of large pages for codeblock hashes\n", (unsigned long long) (HASH_SIZE * sizeof(uint32_t)));
+        pclog("Allocated %llu bytes of large pages for codeblock hashes\n", (unsigned long long) (HASH_SIZE * sizeof(*codeblock_hash)));
 
     for (c = 0; c < BLOCK_SIZE; c++)
         codeblock[c].valid = 0;

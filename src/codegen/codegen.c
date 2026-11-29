@@ -103,7 +103,11 @@ int has_ea;
 extern uint32_t codegen_endpc;
 
 codeblock_t *codeblock;
-uint32_t    *codeblock_hash;
+#if defined(__amd64__) || defined(_M_X64)
+codeblock_hash_entry_t *codeblock_hash;
+#else
+uint32_t *codeblock_hash;
+#endif
 
 void (*codegen_timing_start)(void);
 void (*codegen_timing_prefix)(uint8_t prefix, uint32_t fetchdat);
