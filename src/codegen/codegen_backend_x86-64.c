@@ -100,6 +100,7 @@ typedef struct codegen_direct_site_t {
 
 static codegen_direct_site_t codegen_direct_sites[BLOCK_SIZE * CODEGEN_LINK_SLOTS];
 static uint64_t              codegen_direct_eligible[(BLOCK_SIZE * CODEGEN_LINK_SLOTS + 63) / 64];
+static uint64_t              codegen_direct_patched[(BLOCK_SIZE * CODEGEN_LINK_SLOTS + 63) / 64];
 static uint32_t              codegen_direct_in_head[BLOCK_SIZE];
 static uint32_t              codegen_direct_xpage_head = CODEGEN_DIRECT_NONE;
 static uint8_t              *codegen_direct_entry[BLOCK_SIZE];
@@ -3010,6 +3011,7 @@ void
 codegen_direct_init(void)
 {
     memset(codegen_direct_eligible, 0, sizeof(codegen_direct_eligible));
+    memset(codegen_direct_patched, 0, sizeof(codegen_direct_patched));
     codegen_direct_xpage_head = CODEGEN_DIRECT_NONE;
     for (uint32_t c = 0; c < BLOCK_SIZE; c++) {
         codegen_direct_in_head[c] = CODEGEN_DIRECT_NONE;
@@ -3065,6 +3067,7 @@ codegen_direct_unlink_site(uint32_t site)
     s->target_block = CODEGEN_DIRECT_NONE;
     s->prev_in      = CODEGEN_DIRECT_NONE;
     s->next_in      = CODEGEN_DIRECT_NONE;
+    codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
 }
 
 void
@@ -3086,6 +3089,7 @@ codegen_direct_unlink_target(uint32_t dst_nr)
         s->target_block = CODEGEN_DIRECT_NONE;
         s->prev_in      = CODEGEN_DIRECT_NONE;
         s->next_in      = CODEGEN_DIRECT_NONE;
+        codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
         site            = next;
     }
 }
@@ -3116,6 +3120,7 @@ codegen_direct_unlink_xpage(void)
             s->target_block = CODEGEN_DIRECT_NONE;
             s->prev_in      = CODEGEN_DIRECT_NONE;
             s->next_in      = CODEGEN_DIRECT_NONE;
+            codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
         }
         s->prev_xp  = CODEGEN_DIRECT_NONE;
         s->next_xp  = CODEGEN_DIRECT_NONE;
@@ -3158,19 +3163,20 @@ codegen_direct_reset_all(void)
 }
 
 void
-codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block)
+codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst_nr)
 {
     const uint32_t         site   = (uint32_t) (from - &codegen_link_slots[0][0]);
+    const uint64_t         mask   = 1ull << (site & 63);
     const uint32_t         src_nr = site / CODEGEN_LINK_SLOTS;
-    const uint32_t         dst_nr = get_block_nr(block);
     const codeblock_t     *src;
     codegen_direct_site_t *s;
     uint8_t               *entry;
     int32_t                rel;
     int                    xpage;
 
-    /* Fast L2-resident bitmap filter before touching cold metadata arrays. */
-    if (!(codegen_direct_eligible[site >> 6] & (1ull << (site & 63))))
+    /* Fast L2-resident bitmap filter: skip ineligible sites and sites already
+       patched to their unique constant-PC target before touching cold arrays. */
+    if (!((codegen_direct_eligible[site >> 6] & ~codegen_direct_patched[site >> 6]) & mask))
         return;
     if (block->page_mask2 || (block->flags & (CODEBLOCK_NO_IMMEDIATES | CODEBLOCK_CHECKED)) || (block->runs_left > 1))
         return;
@@ -3194,6 +3200,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block)
     CPUPROF_COUNT(direct_patches, 1);
 
     s->target_block = dst_nr;
+    codegen_direct_patched[site >> 6] |= mask;
     s->prev_in      = CODEGEN_DIRECT_NONE;
     s->next_in      = codegen_direct_in_head[dst_nr];
     if (s->next_in != CODEGEN_DIRECT_NONE)
@@ -3267,6 +3274,7 @@ codegen_link_exit(codeblock_t *block)
         s->next_xp      = CODEGEN_DIRECT_NONE;
         s->is_xpage     = 0;
         codegen_direct_eligible[site >> 6] |= (1ull << (site & 63));
+        codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
         rx_jmp(block); /* 0xE9 0x00000000: falls through to slow_exit until patched */
     }
     direct_exit_valid = 0;

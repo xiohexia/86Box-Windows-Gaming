@@ -117,7 +117,7 @@ extern void codegen_link_block_changed(codeblock_t *block);
 extern void codegen_link_reset(void);
 
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-extern void codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block);
+extern void codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst_nr);
 #    endif
 
 #endif

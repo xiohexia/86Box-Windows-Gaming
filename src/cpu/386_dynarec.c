@@ -808,7 +808,7 @@ exec386_dynarec_dyn(const int dbg)
         const uint32_t hbase = HASH_BASE(phys_addr, cpu_cur_status);
         block                = &codeblock[codeblock_hash[hbase]];
         valid_block          = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
-        if (!valid_block) {
+        if (__builtin_expect(!valid_block, 0)) {
             codeblock_t *block1 = &codeblock[codeblock_hash[hbase + 1]];
 
             valid_block = (codeblock_pc_cs(block1) == key) && (block1->phys == phys_addr) && !((block1->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block1->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
@@ -820,7 +820,7 @@ exec386_dynarec_dyn(const int dbg)
         block    = &codeblock[codeblock_hash[hash]];
         valid_block = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
 #    endif
-        if (!valid_block) {
+        if (__builtin_expect(!valid_block, 0)) {
             CPUPROF_COUNT(hash_miss, 1);
             /* Walk page tree to see if we find the correct block. Whatever
                the page's code-present bits say: a flush clears them over the
