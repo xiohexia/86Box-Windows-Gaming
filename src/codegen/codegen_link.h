@@ -21,28 +21,46 @@
 #define CODEGEN_LINK_SLOTS 4
 
 #if defined(__amd64__) || defined(_M_X64)
+#    define LINK_SLOT_FLAG_TWO_PAGE  1u
+#    define LINK_SLOT_FLAG_CHK_DIRTY 2u
+
+/* Compact 8-byte L2-resident hot block metadata (512 KB for 64K blocks vs
+   12.6 MB for codeblock[]): link_rout reads gen, used, and runs_left in a
+   single 64-bit load without ever touching codeblock[]. */
+typedef struct codegen_block_hot_t {
+    uint32_t gen;       /* 0..3: block link generation */
+    uint8_t  used;      /* 4:    eviction sweep marker (1 = run since sweep) */
+    uint8_t  runs_left; /* 5:    SMC thrash countdown */
+    uint16_t pad;       /* 6..7: always 0 */
+} codegen_block_hot_t;
+
+extern codegen_block_hot_t codegen_block_hot[BLOCK_SIZE];
+extern void                codegen_link_gen_bump(uint32_t nr);
+
 /* 64-byte single-cache-line slot on x86-64:
-   - block->link_gen++ on hash eviction replaces *slot->hash dereference
-   - mem_exec_gen replaces *slot->mem_exec dereference
-   - dirty_mask and page_mask are read directly from target block (already in L1)
-   - power-of-2 size (64 B) turns key_miss site/entry indexing into single shifts */
+   - block_nr indexes L2-resident codegen_block_hot[] (zero codeblock[] loads!)
+   - dirty_mask and page_mask live inline in this cache line
+   - vpage = (exit_cs + exit_pc) >> 12 is computed in registers for readlookup2
+   - set index lives inline (eliminates 512 KB codegen_link_site_set[] miss)
+   - power-of-2 size (64 B) keeps set indexing shift-only */
 typedef struct codegen_link_slot_t {
-    uint32_t     exit_pc;      /*cpu_state.pc at the exit*/
-    uint32_t     exit_cs;      /*CS base at the exit*/
-    uint8_t     *entry;        /*Link entry of the target; NULL = empty slot*/
-    codeblock_t *block;        /*Target block*/
-    uint32_t     gen;          /*block->link_gen when the slot was filled*/
-    uint16_t     status;       /*cpu_cur_status after the FPU refresh*/
-    uint16_t     npxc;         /*cpu_state.npxc & 0x0f00*/
-    uint32_t     cr0_bits;     /*cr0 & 0xc0000000 (CD can only be clear here)*/
-    uint32_t     mem_exec_gen; /*mem_exec_gen when the slot was filled*/
-    uintptr_t   *xlat;         /*&readlookup2[virt >> 12], compared when paging is on*/
-    uintptr_t    xlat_val;     /*readlookup2[virt >> 12], never (int)-1*/
-    uint32_t     rammask;      /*rammask, compared when paging is off*/
-    uint8_t      top_mask;     /*7 if the block has a static TOP, otherwise 0*/
-    uint8_t      top;          /*block->TOP if top_mask is 7, otherwise 0*/
-    uint8_t      two_page;     /*1 if block->page_mask2 is set*/
-    uint8_t      pad;          /*pad to 64 bytes*/
+    uint32_t   exit_pc;      /*  0.. 3: cpu_state.pc at the exit */
+    uint32_t   exit_cs;      /*  4.. 7: CS base at the exit */
+    uint8_t   *entry;        /*  8..15: Link entry of the target; NULL = empty slot */
+    uint32_t   block_nr;     /* 16..19: target block index into codegen_block_hot[] */
+    uint32_t   gen;          /* 20..23: expected codegen_block_hot[block_nr].gen */
+    uint16_t   status;       /* 24..25: cpu_cur_status after the FPU refresh */
+    uint16_t   npxc;         /* 26..27: cpu_state.npxc & 0x0f00 */
+    uint32_t   mem_exec_gen; /* 28..31: expected mem_exec_gen */
+    uintptr_t  xlat_val;     /* 32..39: readlookup2[vpage] (or rammask when !paging) */
+    uint64_t  *dirty_mask;   /* 40..47: target block->dirty_mask */
+    uint64_t   page_mask;    /* 48..55: target block->page_mask */
+    uint8_t    cr0_top2;     /* 56:     (cr0 >> 30) & 3 (PG|CD) */
+    uint8_t    flags;        /* 57:     LINK_SLOT_FLAG_TWO_PAGE | LINK_SLOT_FLAG_CHK_DIRTY */
+    uint16_t   set;          /* 58..59: set index in codegen_link_sets (0 = none) */
+    uint8_t    top_mask;     /* 60:     7 if the block has a static TOP, otherwise 0 */
+    uint8_t    top;          /* 61:     block->TOP if top_mask is 7, otherwise 0 */
+    uint16_t   pad;          /* 62..63: pad to 64 bytes */
 } codegen_link_slot_t;
 #else
 typedef struct codegen_link_slot_t {
@@ -156,6 +174,50 @@ extern void codegen_link_reset(void);
 extern void codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst_nr);
 #    endif
 
+#endif
+
+#if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && (defined(__amd64__) || defined(_M_X64))
+static inline uint8_t
+codegen_block_get_used(const codeblock_t *b)
+{
+    return codegen_block_hot[(uint32_t) (b - codeblock)].used;
+}
+static inline void
+codegen_block_set_used(const codeblock_t *b, uint8_t v)
+{
+    codegen_block_hot[(uint32_t) (b - codeblock)].used = v;
+}
+static inline uint8_t
+codegen_block_get_runs_left(const codeblock_t *b)
+{
+    return codegen_block_hot[(uint32_t) (b - codeblock)].runs_left;
+}
+static inline void
+codegen_block_set_runs_left(const codeblock_t *b, uint8_t v)
+{
+    codegen_block_hot[(uint32_t) (b - codeblock)].runs_left = v;
+}
+#else
+static inline uint8_t
+codegen_block_get_used(const codeblock_t *b)
+{
+    return b->used;
+}
+static inline void
+codegen_block_set_used(codeblock_t *b, uint8_t v)
+{
+    b->used = v;
+}
+static inline uint8_t
+codegen_block_get_runs_left(const codeblock_t *b)
+{
+    return b->runs_left;
+}
+static inline void
+codegen_block_set_runs_left(codeblock_t *b, uint8_t v)
+{
+    b->runs_left = v;
+}
 #endif
 
 #endif

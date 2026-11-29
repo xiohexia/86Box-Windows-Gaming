@@ -985,8 +985,8 @@ exec386_dynarec_dyn(const int dbg)
         void (*code)(void) = (void *) &block->data[BLOCK_START];
 #    endif
 
-        block->used   = 1; /* run: the eviction sweep passes it over once */
-        block->runs_left >>= 1; /* reached via block->data */
+        codegen_block_set_used(block, 1); /* run: the eviction sweep passes it over once */
+        codegen_block_set_runs_left(block, codegen_block_get_runs_left(block) >> 1); /* reached via block->data */
         CPUPROF_COUNT(blocks_executed, 1);
         /* A reset the slice's timer run raised after the previous block
            left the flag set; the instructions that test it in the block

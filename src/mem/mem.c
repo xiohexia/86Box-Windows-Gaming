@@ -1093,7 +1093,11 @@ mmutranslatereal_normal(uint32_t addr, int rw)
             return 0xffffffffffffffffULL;
         }
 
-        rammap(addr2) |= (rw ? 0x60 : 0x20);
+        {
+            const uint32_t ad = rw ? 0x60u : 0x20u;
+            if ((temp & ad) != ad)
+                rammap(addr2) = temp | ad;
+        }
         mmu_walk_prev_page  = mmu_walk_page;
         mmu_walk_prev_flags = mmu_walk_flags;
         mmu_walk_prev_frame = mmu_walk_frame;
@@ -1121,8 +1125,13 @@ mmutranslatereal_normal(uint32_t addr, int rw)
         return 0xffffffffffffffffULL;
     }
 
-    rammap(addr2) |= 0x20;
-    rammap((temp2 & ~0xfff) + ((addr >> 10) & 0xffc)) |= (rw ? 0x60 : 0x20);
+    if (!(temp2 & 0x20u))
+        rammap(addr2) = temp2 | 0x20u;
+    {
+        const uint32_t ad = rw ? 0x60u : 0x20u;
+        if ((temp & ad) != ad)
+            rammap((temp2 & ~0xfff) + ((addr >> 10) & 0xffc)) = temp | ad;
+    }
     mmu_walk_prev_page  = mmu_walk_page;
     mmu_walk_prev_flags = mmu_walk_flags;
     mmu_walk_prev_frame = mmu_walk_frame;

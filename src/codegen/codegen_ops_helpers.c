@@ -12,6 +12,7 @@
 #include "codegen.h"
 #include "codegen_accumulate.h"
 #include "codegen_backend.h"
+#include "codegen_link.h"
 #include "codegen_ir.h"
 #include "codegen_ir_defs.h"
 #include "codegen_reg.h"
@@ -1160,7 +1161,7 @@ codegen_can_unroll_full(codeblock_t *block, ir_data_t *ir, UNUSED(uint32_t next_
     codegen_ir_set_unroll(max_unroll, start, first_instruction);
     /*Each run goes round the loop several times: one run from block->data
       pays for the compile (codeblock_t::runs_left).*/
-    block->runs_left = 1;
+    codegen_block_set_runs_left(block, 1);
 
     return 1;
 }

@@ -1042,19 +1042,18 @@ rage128_pm4_splice_ib(rage128_t *dev, uint32_t wr, uint32_t off, uint32_t n,
             }
         }
         if (sp.mode != 2 && sp.p) {
-            uint32_t  idx    = wr & RAGE128_CCE_FIFO_MASK;
-            uint32_t  to_end = RAGE128_CCE_FIFO_DWORDS - idx;
-            uint32_t  chunk  = n - i;
-            uint32_t *rp;
+            uint32_t idx    = wr & RAGE128_CCE_FIFO_MASK;
+            uint32_t to_end = RAGE128_CCE_FIFO_DWORDS - idx;
+            uint32_t chunk  = n - i;
 
             if (chunk > sp.n)
                 chunk = sp.n;
             if (chunk > to_end)
                 chunk = to_end;
             memcpy(&dev->cce_fifo[idx], sp.p, (size_t) chunk * 4);
-            rp = &dev->cce_fifo_rptr[idx];
-            for (uint32_t j = 0; j < chunk; j++)
-                rp[j] = rptr;
+            /* TAG_IB entries are consumed by rage128_cce_get_ib (never reading
+               cce_fifo_rptr), and rage128_cce_pop skips cce_fifo_rptr on TAG_IB
+               since the preceding submit packet already set cce_retire_pending. */
             memset(&dev->cce_fifo_tag[idx], RAGE128_CCE_TAG_IB, chunk);
             sp.p += chunk * 4;
             sp.phys += chunk * 4;
@@ -1744,7 +1743,7 @@ rage128_cce_get(rage128_t *dev, uint32_t *val)
        from it only after the whole packet has run, so a draw's buffer is
        not reported done to the host's read-pointer copy before it has
        been drawn. */
-    {
+    if (dev->cce_pop_tag != RAGE128_CCE_TAG_IB) {
         uint32_t rr = dev->cce_fifo_rptr[rd & RAGE128_CCE_FIFO_MASK];
         if (rr != 0xffffffffu)
             dev->cce_retire_pending = rr;
@@ -1753,6 +1752,9 @@ rage128_cce_get(rage128_t *dev, uint32_t *val)
                     (rr != 0xffffffffu) ? 'D' : 'J', *val);
             rage128_cap_tick(dev);
         }
+    } else if (dev->cap_file) {
+        fprintf(dev->cap_file, "D %08x\n", *val);
+        rage128_cap_tick(dev);
     }
     atomic_store_explicit(&dev->cce_fifo_rd, rd + 1, memory_order_release);
     return 1;

@@ -377,6 +377,10 @@ int codegen_block_link = 1;
   gets back a value a slot may still hold for it.*/
 static uint32_t link_gen_last = 0;
 
+#    if defined(__amd64__) || defined(_M_X64)
+codegen_block_hot_t codegen_block_hot[BLOCK_SIZE] __attribute__((aligned(64)));
+#    endif
+
 #    ifdef CODEGEN_BACKEND_HAS_LINK_SETS
 codegen_link_set_t codegen_link_sets[CODEGEN_LINK_SETS] __attribute__((aligned(64)));
 
@@ -439,6 +443,7 @@ link_set_keep(codegen_link_slot_t *slot)
 #        if defined(__aarch64__) || defined(_M_ARM64)
         slot->set = set->e[1].set = set->e[2].set = codegen_link_site_set[site];
 #        elif defined(__amd64__) || defined(_M_X64)
+        slot->set = codegen_link_site_set[site];
         for (int c = 0; c < CODEGEN_LINK_SET_WAYS; c++)
             set->key[c] = ~0ULL;
         set->key[0] = (uint64_t) slot->exit_pc | ((uint64_t) slot->exit_cs << 32);
@@ -488,25 +493,59 @@ codegen_link_reset(void)
 #    endif
 }
 
+#    if defined(__amd64__) || defined(_M_X64)
+/*Bump only a block's link_gen (e.g. on 2-way codeblock_hash eviction), without
+  tearing down valid direct-chain jumps that still target the block.*/
 void
-codegen_link_block_changed(codeblock_t *block)
+codegen_link_gen_bump(uint32_t nr)
 {
     if (!codegen_block_link)
         return;
 
+    link_gen_last++;
+    if (!link_gen_last) {
+        codegen_link_reset();
+        for (int c = 0; c < BLOCK_SIZE; c++) {
+            link_gen_last++;
+            codeblock[c].link_gen    = link_gen_last;
+            codegen_block_hot[c].gen = link_gen_last;
+        }
+        link_gen_last++;
+    }
+    codeblock[nr].link_gen    = link_gen_last;
+    codegen_block_hot[nr].gen = link_gen_last;
+}
+#    endif
+
+void
+codegen_link_block_changed(codeblock_t *block)
+{
+    const uint32_t nr = get_block_nr(block);
+
+    if (!codegen_block_link)
+        return;
+
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    codegen_direct_unlink_target(get_block_nr(block));
+    codegen_direct_unlink_target(nr);
 #    endif
     link_gen_last++;
     if (!link_gen_last) {
         /*Wrapped. Empty every slot and renumber every block, so no value
           given out before the wrap can come back to the same block.*/
         codegen_link_reset();
-        for (int c = 0; c < BLOCK_SIZE; c++)
-            codeblock[c].link_gen = ++link_gen_last;
+        for (int c = 0; c < BLOCK_SIZE; c++) {
+            link_gen_last++;
+            codeblock[c].link_gen = link_gen_last;
+#    if defined(__amd64__) || defined(_M_X64)
+            codegen_block_hot[c].gen = link_gen_last;
+#    endif
+        }
         link_gen_last++;
     }
     block->link_gen = link_gen_last;
+#    if defined(__amd64__) || defined(_M_X64)
+    codegen_block_hot[nr].gen = link_gen_last;
+#    endif
 }
 
 /*Empty the slots used by the block's own exits.*/
@@ -558,38 +597,45 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
 #    if defined(__amd64__) || defined(_M_X64)
     if (!_mem_exec[phys >> MEM_GRANULARITY_BITS])
         return;
-    if (slot->entry && (slot->block == block) && (slot->gen == block->link_gen)
-        && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
-        && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
-        && (slot->cr0_bits == (cr0 & 0xc0000000)) && (slot->rammask == rammask)
-        && (slot->xlat == xlat) && (slot->xlat_val == xlat_val)
-        && (slot->mem_exec_gen == mem_exec_gen)) {
+    {
+        const uint32_t  gen      = codegen_block_hot[nr].gen;
+        const uintptr_t xval     = (cr0 >> 31) ? xlat_val : (uintptr_t) rammask;
+        const uint8_t   cr0_top2 = (uint8_t) (cr0 >> 30);
+        const uint8_t   sflags   = (uint8_t) ((block->page_mask2 ? LINK_SLOT_FLAG_TWO_PAGE : 0u)
+                                              | (block->chk_dirty ? LINK_SLOT_FLAG_CHK_DIRTY : 0u));
+
+        if (slot->entry && (slot->block_nr == nr) && (slot->gen == gen)
+            && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
+            && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
+            && (slot->cr0_top2 == cr0_top2) && (slot->xlat_val == xval)
+            && (slot->mem_exec_gen == mem_exec_gen) && (slot->flags == sflags)) {
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-        codegen_direct_patch(from, block, nr);
+            codegen_direct_patch(from, block, nr);
 #        endif
-        return;
-    }
+            return;
+        }
 #        ifdef CODEGEN_BACKEND_HAS_LINK_SETS
-    if (slot->entry && ((slot->exit_pc != cpu_state.pc) || (slot->exit_cs != cs)))
-        link_set_keep(slot);
+        if (slot->entry && ((slot->exit_pc != cpu_state.pc) || (slot->exit_cs != cs)))
+            link_set_keep(slot);
 #        endif
 
-    slot->entry        = NULL;
-    slot->exit_pc      = cpu_state.pc;
-    slot->exit_cs      = cs;
-    slot->block        = block;
-    slot->gen          = block->link_gen;
-    slot->status       = cpu_cur_status;
-    slot->npxc         = cpu_state.npxc & 0x0f00;
-    slot->cr0_bits     = cr0 & 0xc0000000;
-    slot->mem_exec_gen = mem_exec_gen;
-    slot->xlat         = xlat;
-    slot->xlat_val     = xlat_val;
-    slot->rammask      = rammask;
-    slot->top_mask     = (block->flags & CODEBLOCK_STATIC_TOP) ? 7 : 0;
-    slot->top          = (block->flags & CODEBLOCK_STATIC_TOP) ? block->TOP : 0;
-    slot->two_page     = !!block->page_mask2;
-    slot->entry        = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
+        slot->entry        = NULL;
+        slot->exit_pc      = cpu_state.pc;
+        slot->exit_cs      = cs;
+        slot->block_nr     = nr;
+        slot->gen          = gen;
+        slot->status       = cpu_cur_status;
+        slot->npxc         = cpu_state.npxc & 0x0f00;
+        slot->mem_exec_gen = mem_exec_gen;
+        slot->xlat_val     = xval;
+        slot->dirty_mask   = block->dirty_mask;
+        slot->page_mask    = block->page_mask;
+        slot->cr0_top2     = cr0_top2;
+        slot->flags        = sflags;
+        slot->top_mask     = (block->flags & CODEBLOCK_STATIC_TOP) ? 7 : 0;
+        slot->top          = (block->flags & CODEBLOCK_STATIC_TOP) ? block->TOP : 0;
+        slot->entry        = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
+    }
 #    else
     if (slot->entry && (slot->block == block) && (slot->gen == block->link_gen)
         && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
@@ -795,8 +841,8 @@ block_recycle_stale(void)
 
         if (!block_nr || (block_nr == block_current) || !block->valid || (block->flags & CODEBLOCK_IN_DIRTY_LIST))
             continue;
-        if (block->used) {
-            block->used = 0;
+        if (codegen_block_get_used(block)) {
+            codegen_block_set_used(block, 0);
             continue;
         }
         block_clock_hand = (block_nr + 1) & BLOCK_MASK;
@@ -1223,7 +1269,7 @@ invalidate_block(codeblock_t *block)
        strikes instead. One that was only marked, never compiled, cost
        nothing extra and tells neither. */
     if (block->flags & CODEBLOCK_WAS_RECOMPILED) {
-        if (block->runs_left) {
+        if (codegen_block_get_runs_left(block)) {
             if (block->smc_strikes < SMC_THRASH_MAX_STRIKES)
                 block->smc_strikes++;
             if (block->smc_strikes >= SMC_THRASH_STRIKE_THRESHOLD)
@@ -1371,8 +1417,8 @@ codegen_delete_random_block(int required_mem_block)
         if (block_nr && block_nr != block_current) {
             codeblock_t *block = &codeblock[block_nr];
 
-            if (block->valid && block->used) {
-                block->used = 0;
+            if (block->valid && codegen_block_get_used(block)) {
+                codegen_block_set_used(block, 0);
 #ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
                 codegen_direct_unlink_target((uint32_t) block_nr);
 #endif
@@ -1643,8 +1689,8 @@ codegen_block_start_recompile(codeblock_t *block)
        flat may compile a block marked with it not flat, and narrowing the
        bits would leave every later non-flat visit a new block. */
     block->status = (cpu_cur_status & ~CPU_STATUS_MASK) | (block->status & CPU_STATUS_MASK);
-    block->used   = 1; /* new: not the next thing the eviction sweep takes */
-    block->runs_left = SMC_THRASH_RUN_MASK; /* not yet run from block->data */
+    codegen_block_set_used(block, 1); /* new: not the next thing the eviction sweep takes */
+    codegen_block_set_runs_left(block, SMC_THRASH_RUN_MASK); /* not yet run from block->data */
 
     block->page_mask = block->page_mask2 = 0;
     block->ins                           = 0;
@@ -2068,7 +2114,7 @@ codegen_block_restore_version(codeblock_t *block)
         /* Restoring a kept version is cheap (a few memcmp calls), unlike a
            real recompile: do not let it count as an SMC-thrash strike if
            it gets invalidated again before being run often from block->data. */
-        block->runs_left      = 0;
+        codegen_block_set_runs_left(block, 0);
         codegen_block_generate_end_mask_recompile();
         add_to_block_list(block);
         block_version_owner_sync(block_nr);
@@ -2163,7 +2209,7 @@ block_version_put_back(codeblock_t *block)
         block->TOP            = v->TOP;
         block->dirty_mask2    = NULL;
         block->flags          = (block->flags & ~(CODEBLOCK_HAS_FPU | CODEBLOCK_STATIC_TOP)) | v->flags | CODEBLOCK_WAS_RECOMPILED;
-        block->runs_left      = 0;
+        codegen_block_set_runs_left(block, 0);
         if (block == block_checked_cooldown_block) {
             block->smc_cooldown_until    = block_checked_cooldown;
             block_checked_cooldown_block = NULL;
@@ -2193,7 +2239,7 @@ block_checked_invalidate(codeblock_t *block)
 {
     uint64_t cooldown = block->smc_cooldown_until;
 
-    if (block->runs_left) {
+    if (codegen_block_get_runs_left(block)) {
         if (block->smc_strikes < SMC_THRASH_MAX_STRIKES)
             block->smc_strikes++;
         if (block->smc_strikes >= SMC_THRASH_STRIKE_THRESHOLD)
