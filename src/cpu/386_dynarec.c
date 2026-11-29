@@ -765,11 +765,10 @@ __attribute__((always_inline)) static inline void
 #endif
 exec386_dynarec_dyn(const int dbg)
 {
-    uint32_t start_pc  = 0;
-    uint32_t phys_addr = get_phys(cs + cpu_state.pc);
-    int      hash      = HASH(phys_addr);
-    codeblock_t *block = &codeblock[codeblock_hash[hash]];
-    int valid_block = 0;
+    uint32_t     start_pc  = 0;
+    uint32_t     phys_addr = get_phys(cs + cpu_state.pc);
+    codeblock_t *block     = NULL;
+    int          valid_block = 0;
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
     /* Only a path that ends in compiled code sets it again. */
     codegen_link_slot_t *from = link_from;
@@ -805,7 +804,22 @@ exec386_dynarec_dyn(const int dbg)
         /* Block must match current CS, PC, code segment size,
            and physical address. The physical address check will
            also catch any page faults at this stage */
+#    ifdef CODEGEN_HASH_2WAY
+        const uint32_t hbase = HASH_BASE(phys_addr, cpu_cur_status);
+        block                = &codeblock[codeblock_hash[hbase]];
+        valid_block          = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
+        if (!valid_block) {
+            codeblock_t *block1 = &codeblock[codeblock_hash[hbase + 1]];
+
+            valid_block = (codeblock_pc_cs(block1) == key) && (block1->phys == phys_addr) && !((block1->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block1->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
+            if (valid_block)
+                block = block1;
+        }
+#    else
+        int hash = HASH(phys_addr);
+        block    = &codeblock[codeblock_hash[hash]];
         valid_block = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
+#    endif
         if (!valid_block) {
             CPUPROF_COUNT(hash_miss, 1);
             /* Walk page tree to see if we find the correct block. Whatever
@@ -818,7 +832,7 @@ exec386_dynarec_dyn(const int dbg)
                 valid_block = (codeblock_pc_cs(new_block) == key) && (new_block->phys == phys_addr) && !((new_block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((new_block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
                 if (valid_block) {
                     block = new_block;
-                    codeblock_hash[hash] = get_block_nr(block);
+                    codegen_hash_insert(phys_addr, cpu_cur_status, get_block_nr(block));
                 }
             }
         }

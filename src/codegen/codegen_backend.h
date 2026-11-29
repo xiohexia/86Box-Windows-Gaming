@@ -52,4 +52,71 @@ typedef struct host_reg_def_t {
 extern host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS];
 extern host_reg_def_t codegen_host_fp_reg_list[CODEGEN_HOST_FP_REGS];
 
+#ifdef CODEGEN_HASH_2WAY
+static inline void
+codegen_hash_insert(uint32_t phys, uint16_t status, uint32_t nr)
+{
+    static uint32_t evict_rr = 0;
+    const uint32_t  base     = HASH_BASE(phys, status);
+
+    if ((codeblock_hash[base] == nr) || (codeblock_hash[base + 1] == nr))
+        return;
+    if (codeblock_hash[base] == BLOCK_INVALID)
+        codeblock_hash[base] = nr;
+    else if (codeblock_hash[base + 1] == BLOCK_INVALID)
+        codeblock_hash[base + 1] = nr;
+    else
+        codeblock_hash[base + (evict_rr++ & 1u)] = nr;
+}
+
+static inline void
+codegen_hash_remove(uint32_t phys, uint16_t status, uint32_t nr)
+{
+    const uint32_t base = HASH_BASE(phys, status);
+
+    if (codeblock_hash[base] == nr)
+        codeblock_hash[base] = BLOCK_INVALID;
+    if (codeblock_hash[base + 1] == nr)
+        codeblock_hash[base + 1] = BLOCK_INVALID;
+}
+
+static inline uint32_t *
+codegen_hash_find_slot(uint32_t phys, uint16_t status, uint32_t nr)
+{
+    const uint32_t base = HASH_BASE(phys, status);
+
+    if (codeblock_hash[base] == nr)
+        return &codeblock_hash[base];
+    if (codeblock_hash[base + 1] == nr)
+        return &codeblock_hash[base + 1];
+    return NULL;
+}
+#else
+static inline void
+codegen_hash_insert(uint32_t phys, uint16_t status, uint32_t nr)
+{
+    (void) status;
+    codeblock_hash[HASH(phys)] = nr;
+}
+
+static inline void
+codegen_hash_remove(uint32_t phys, uint16_t status, uint32_t nr)
+{
+    const uint32_t h = HASH(phys);
+
+    (void) status;
+    if (codeblock_hash[h] == nr)
+        codeblock_hash[h] = BLOCK_INVALID;
+}
+
+static inline uint32_t *
+codegen_hash_find_slot(uint32_t phys, uint16_t status, uint32_t nr)
+{
+    const uint32_t h = HASH(phys);
+
+    (void) status;
+    return (codeblock_hash[h] == nr) ? &codeblock_hash[h] : NULL;
+}
+#endif
+
 #endif

@@ -8,14 +8,21 @@
 #define BLOCK_MASK  0x1ffff
 #define BLOCK_START 0
 
-#define HASH_SIZE   0x20000
-#define HASH_MASK   0x1ffff
+#define CODEGEN_HASH_2WAY
+#define HASH_SIZE     0x40000
+#define HASH_MASK     0x3ffff
+#define HASH_SET_MASK 0x1ffff
 
-/* The block hash takes the physical address's bits above 128K too: with the
-   low 17 alone, code at the same offset in different 128K regions (the
-   kernel's and a driver's, two processes' copies) fought for one slot and
-   went to the tree walk each time. */
-#define HASH(l)     (((l) ^ ((l) >> 17)) & 0x1ffff)
+/* Two-way set-associative block hash (128K sets x 2 ways = 1 MB): takes bits
+   above 128K and mixes CPU_STATUS_FLAGS (USE32, PMODE, FPU_PC24, FPU_RC_NZ)
+   so same-phys status variants and 128K-aliased blocks do not evict each other
+   or break link_rout's hash pointer check. */
+#define HASH_BASE(phys, status)                                                                 \
+    (((((uint32_t) (phys)) ^ (((uint32_t) (phys)) >> 17)                                        \
+       ^ (((uint32_t) ((status) & CPU_STATUS_FLAGS)) << 9))                                     \
+      & HASH_SET_MASK)                                                                          \
+     << 1)
+#define HASH(l) (((l) ^ ((l) >> 17)) & 0x1ffff)
 
 #define BLOCK_MAX   0x3c0
 

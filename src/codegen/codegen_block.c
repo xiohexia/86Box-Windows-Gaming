@@ -52,7 +52,6 @@ uint32_t op_old_pc;
 uint32_t recomp_page = -1;
 
 int        block_current = 0;
-static int block_num;
 int        block_pos;
 
 uint32_t codegen_endpc;
@@ -511,7 +510,8 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
     /*Only a compiled block the hash already points to.*/
     if ((block->flags & (CODEBLOCK_WAS_RECOMPILED | CODEBLOCK_IN_DIRTY_LIST)) != CODEBLOCK_WAS_RECOMPILED)
         return;
-    if (codeblock_hash[HASH(phys)] != get_block_nr(block))
+    uint32_t *hslot = codegen_hash_find_slot(phys, block->status, get_block_nr(block));
+    if (hslot == NULL)
         return;
     if (cr0 >> 31) {
         /*The routine can only redo the translation from readlookup2.*/
@@ -549,7 +549,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
     slot->xlat       = xlat;
     slot->xlat_val   = xlat_val;
     slot->mem_exec   = &_mem_exec[phys >> MEM_GRANULARITY_BITS];
-    slot->hash       = &codeblock_hash[HASH(phys)];
+    slot->hash       = hslot;
     slot->block_nr   = get_block_nr(block);
     slot->top_mask   = (block->flags & CODEBLOCK_STATIC_TOP) ? 7 : 0;
     slot->top        = (block->flags & CODEBLOCK_STATIC_TOP) ? block->TOP : 0;
@@ -1201,8 +1201,7 @@ delete_block(codeblock_t *block)
 {
     uint32_t old_pc = block->pc;
 
-    if (block == &codeblock[codeblock_hash[HASH(block->phys)]])
-        codeblock_hash[HASH(block->phys)] = BLOCK_INVALID;
+    codegen_hash_remove(block->phys, block->status, get_block_nr(block));
 
 #ifndef RELEASE_BUILD
     if (!block->valid)
@@ -1224,8 +1223,7 @@ delete_block(codeblock_t *block)
 static void
 delete_dirty_block(codeblock_t *block)
 {
-    if (block == &codeblock[codeblock_hash[HASH(block->phys)]])
-        codeblock_hash[HASH(block->phys)] = BLOCK_INVALID;
+    codegen_hash_remove(block->phys, block->status, get_block_nr(block));
 
 #ifndef RELEASE_BUILD
     if (!block->valid)
@@ -1480,8 +1478,7 @@ codegen_block_init(uint32_t phys_addr)
 #endif
     block_current = get_block_nr(block);
 
-    block_num                 = HASH(phys_addr);
-    codeblock_hash[block_num] = block_current;
+    codegen_hash_insert(phys_addr, cpu_cur_status, block_current);
 #ifdef CODEGEN_BACKEND_HAS_ENTRY_CHECK
     if (block == block_checked_cooldown_block)
         block_checked_cooldown_block = NULL;
@@ -1526,7 +1523,6 @@ codegen_block_start_recompile(codeblock_t *block)
     if (!page->block)
         mem_flush_write_page(block->phys, cs + cpu_state.pc);
 
-    block_num     = HASH(block->phys);
     block_current = get_block_nr(block); // block->pnt;
 
 #ifndef RELEASE_BUILD
