@@ -1427,11 +1427,11 @@ rop0F01_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op
     }
 
     if (reg == 0x38) {
-        /*INVLPG: the address is not used, as in the op. The flush can remap
-          the page the block runs from: the next block is looked up through
-          the tables*/
-        uop_CALL_FUNC(ir, flushmmucache_pc);
-        uop_CALL_FUNC(ir, flushmmucache_nopc);
+        /*INVLPG: invalidate only the target linear page (4 KB paging),
+          falling back to a full flush under PSE/PAE or held entries.*/
+        uop_ADD(ir, IREG_temp0, ireg_seg_base(target_seg), IREG_eaaddr);
+        uop_LOAD_FUNC_ARG_REG(ir, 0, IREG_temp0);
+        uop_CALL_FUNC(ir, flushmmucache_page);
         CPU_BLOCK_END();
         return op_pc + 1;
     }

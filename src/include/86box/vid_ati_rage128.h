@@ -940,6 +940,12 @@ typedef struct rage128_t {
     uint32_t lut_r[256];
     uint32_t lut_g[256];
     uint32_t lut_b[256];
+    /* Compact 5-6-5 channel tables for non-identity 16 bpp ramps: 512 bytes
+       total (8 cache lines vs. 48 for lut_r/g/b), with alpha pre-OR'd into
+       lut16_r so each pixel needs no shift on the index or final OR. */
+    uint32_t lut16_r[32];
+    uint32_t lut16_g[64];
+    uint32_t lut16_b[32];
     /* Frame conversion on a worker thread for frames scanned from a
        present snapshot. At vsync the snapshot choice wakes a worker that
        converts the snapshot, which does not change while shown, into

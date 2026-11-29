@@ -726,6 +726,7 @@ mem_ap_walked(const mem_ap_entry_t *e, uint32_t addr)
 
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
 extern void codegen_direct_unlink_xpage(void);
+extern void codegen_direct_unlink_xpage_vpage(uint32_t vpage);
 #endif
 
 static void
@@ -823,6 +824,69 @@ flushmmucache_nopc(void)
 {
     flush_read_lookup();
     flush_write_lookup();
+}
+
+void
+flushmmucache_page(uint32_t addr)
+{
+    const uint32_t vpage = addr >> 12;
+
+    if (!(cr0 >> 31))
+        return;
+    /* Large pages (PSE/PAE) or held entries fall back to full flush. */
+    if ((cr4 & (CR4_PSE | CR4_PAE)) || mem_held_num) {
+        flushmmucache_pc();
+        flushmmucache_nopc();
+        return;
+    }
+
+    mmuflush++;
+    if (pccache == vpage) {
+        pccache  = (uint32_t) 0xffffffff;
+        pccache2 = (uint8_t *) 0xffffffff;
+    }
+#ifdef USE_DYNAREC
+    if ((get_phys_virt >> 12) == vpage)
+        get_phys_phys = 0xffffffff;
+#    if (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
+    codegen_direct_unlink_xpage_vpage(vpage);
+#    endif
+#endif
+    mem_ap_clear();
+    mem_mmio_r_invalidate();
+    mem_mmio_w_invalidate();
+    if (mmu_walk_page == vpage)
+        mmu_walk_page = 0xffffffff;
+    if (mmu_walk_prev_page == vpage)
+        mmu_walk_prev_page = 0xffffffff;
+    if (is_cpu_thread) {
+        if (mmut_hit_r_page == vpage)
+            mmut_hit_r = (uintptr_t) LOOKUP_INV;
+        if (mmut_hit_r2_page == vpage)
+            mmut_hit_r2 = (uintptr_t) LOOKUP_INV;
+        if (mmut_hit_w_page == vpage)
+            mmut_hit_w = (uintptr_t) LOOKUP_INV;
+    }
+    if ((readlookup2[vpage] != (uintptr_t) LOOKUP_INV)
+        || (readlookup2[vpage | 1048576] != (uintptr_t) LOOKUP_INV)) {
+        readlookup2[vpage]           = LOOKUP_INV;
+        readlookup2[vpage | 1048576] = LOOKUP_INV;
+        readlookup_fetch[vpage]      = 0;
+        for (int set = 0; set < 2; set++) {
+            for (int c = set << 8; c < ((set << 8) + readl_used[set]); c++) {
+                if (readlookup[c] == (int) vpage)
+                    readlookup[c] = 0xffffffff;
+            }
+        }
+    }
+    if ((writelookup2[vpage] != (uintptr_t) LOOKUP_INV) || (page_lookup[vpage] != NULL)) {
+        writelookup2[vpage] = LOOKUP_INV;
+        page_lookup[vpage]  = NULL;
+        for (int c = 0; c < writel_used; c++) {
+            if (writelookup[c] == (int) vpage)
+                writelookup[c] = 0xffffffff;
+        }
+    }
 }
 
 static void
@@ -2420,9 +2484,18 @@ readmemll(uint32_t addr)
     }
 #endif
 
+#ifdef USE_GDBSTUB
     for (i = 0; i < 4; i++)
         addr64a[i] = (uint64_t) (addr + i);
-    if (cpu_dr_armed)
+#else
+    addr64a[0] = (uint64_t) addr;
+    if (UNLIKELY((addr & 3) || cpu_dr_armed)) {
+        addr64a[1] = (uint64_t) (addr + 1);
+        addr64a[2] = (uint64_t) (addr + 2);
+        addr64a[3] = (uint64_t) (addr + 3);
+    }
+#endif
+    if (UNLIKELY(cpu_dr_armed))
         for (i = 0; i < 4; i++)
             mem_debug_check_addr(addr + i, read_type);
     GDBSTUB_MEM_ACCESS_FAST(addr64a, GDBSTUB_MEM_READ, 4);
@@ -2532,9 +2605,18 @@ writememll(uint32_t addr, uint32_t val)
     }
 #endif
 
+#ifdef USE_GDBSTUB
     for (i = 0; i < 4; i++)
         addr64a[i] = (uint64_t) (addr + i);
-    if (cpu_dr_armed)
+#else
+    addr64a[0] = (uint64_t) addr;
+    if (UNLIKELY((addr & 3) || cpu_dr_armed)) {
+        addr64a[1] = (uint64_t) (addr + 1);
+        addr64a[2] = (uint64_t) (addr + 2);
+        addr64a[3] = (uint64_t) (addr + 3);
+    }
+#endif
+    if (UNLIKELY(cpu_dr_armed))
         for (i = 0; i < 4; i++)
             mem_debug_check_addr(addr + i, 2);
     GDBSTUB_MEM_ACCESS_FAST(addr64a, GDBSTUB_MEM_WRITE, 4);

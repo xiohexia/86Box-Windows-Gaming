@@ -389,8 +389,10 @@ const uint8_t codegen_link_set_mtf[6][4] = {
     { 1, 3, 4 },
     { 1, 3, 5 }
 };
+#        if !defined(__amd64__) && !defined(_M_X64)
 /*The least recently used entry of each order*/
 static const uint8_t link_set_lru[6] = { 2, 1, 2, 0, 1, 0 };
+#        endif
 
 uint16_t        codegen_link_site_set[BLOCK_SIZE * CODEGEN_LINK_SLOTS];
 static uint16_t link_set_free[CODEGEN_LINK_SETS];
@@ -436,11 +438,32 @@ link_set_keep(codegen_link_slot_t *slot)
         memset(set, 0, sizeof(codegen_link_set_t));
 #        if defined(__aarch64__) || defined(_M_ARM64)
         slot->set = set->e[1].set = set->e[2].set = codegen_link_site_set[site];
+#        elif defined(__amd64__) || defined(_M_X64)
+        for (int c = 0; c < CODEGEN_LINK_SET_WAYS; c++)
+            set->key[c] = ~0ULL;
+        set->key[0] = (uint64_t) slot->exit_pc | ((uint64_t) slot->exit_cs << 32);
+        set->order  = 1;
 #        endif
         set->e[0] = *slot;
         return;
     }
     set = &codegen_link_sets[codegen_link_site_set[site]];
+#        if defined(__amd64__) || defined(_M_X64)
+    {
+        const uint64_t cur_key = (uint64_t) cpu_state.pc | ((uint64_t) cs << 32);
+
+        for (n = 0; n < CODEGEN_LINK_SET_WAYS; n++) {
+            if (set->key[n] == cur_key)
+                break;
+        }
+        if (n == CODEGEN_LINK_SET_WAYS) {
+            n          = set->order;
+            set->order = (uint8_t) ((n + 1 >= CODEGEN_LINK_SET_WAYS) ? 0 : (n + 1));
+        }
+        set->key[n] = (uint64_t) slot->exit_pc | ((uint64_t) slot->exit_cs << 32);
+        set->e[n]   = *slot;
+    }
+#        else
     for (n = 0; n < 3; n++) {
         if ((set->e[n].exit_pc == cpu_state.pc) && (set->e[n].exit_cs == cs))
             break;
@@ -449,6 +472,7 @@ link_set_keep(codegen_link_slot_t *slot)
         n = link_set_lru[set->order];
     set->e[n]  = *slot;
     set->order = codegen_link_set_mtf[set->order][n];
+#        endif
 }
 #    endif
 

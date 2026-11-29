@@ -1028,6 +1028,12 @@ rage128_lut_update(rage128_t *dev)
         if (((i & 3) == 0) && (dev->lut_g[i] != ((uint32_t) i << 8)))
             id16 = 0;
     }
+    for (int i = 0; i < 32; i++) {
+        dev->lut16_b[i] = dev->lut_b[i << 3];
+        dev->lut16_r[i] = dev->lut_r[i << 3] | 0xff000000u;
+    }
+    for (int i = 0; i < 64; i++)
+        dev->lut16_g[i] = dev->lut_g[i << 2];
     dev->lut_identity   = id;
     dev->lut16_identity = id16;
     dev->lut_dirty      = 0;
@@ -1082,13 +1088,13 @@ rage128_conv_thread(void *priv)
         thread_reset_event(dev->conv_wake);
         if (!dev->conv_run)
             break;
-        if (!atomic_load(&dev->conv_busy))
+        if (!atomic_load_explicit(&dev->conv_busy, memory_order_acquire))
             continue;
         for (uint32_t r = 0; r < dev->conv_lines; r++) {
             const uint8_t *src;
             uint32_t      *dst;
 
-            if (atomic_load(&dev->conv_stale) || !dev->conv_run)
+            if (atomic_load_explicit(&dev->conv_stale, memory_order_relaxed) || !dev->conv_run)
                 break;
             src = &dev->svga.vram[(dev->conv_base + r * dev->conv_stride)
                                   & dev->svga.vram_display_mask];
@@ -1097,9 +1103,9 @@ rage128_conv_thread(void *priv)
                 rage128_conv_line16(dev, src, dst, dev->conv_count);
             else
                 rage128_conv_line(dev, src, dst, dev->conv_count);
-            atomic_store(&dev->conv_done, (int) r + 1);
+            atomic_store_explicit(&dev->conv_done, (int) r + 1, memory_order_release);
         }
-        atomic_store(&dev->conv_busy, 0);
+        atomic_store_explicit(&dev->conv_busy, 0, memory_order_release);
     }
     cpusamp_unregister_thread(samp_slot);
 }
@@ -1170,10 +1176,11 @@ rage128_render_32bpp_fast(svga_t *svga)
            a palette write (conv_stale) no row is taken from the worker.
            R128_CONV_VERIFY (conv_verify) converts the line here as well
            and logs any difference. */
-        if (dev->conv_active && dev->conv_bpp == 32 && !atomic_load(&dev->conv_stale)
+        if (dev->conv_active && dev->conv_bpp == 32
+            && !atomic_load_explicit(&dev->conv_stale, memory_order_relaxed)
             && row < dev->conv_lines && count == dev->conv_count
             && base == ((dev->conv_base + row * dev->conv_stride) & svga->vram_display_mask)
-            && (int) row < atomic_load(&dev->conv_done)) {
+            && (int) row < atomic_load_explicit(&dev->conv_done, memory_order_acquire)) {
             const uint8_t *crow = &dev->conv_buf[(size_t) row * count * 4];
 
             if (dev->conv_verify) {
@@ -1235,12 +1242,32 @@ rage128_conv_line16(const rage128_t *dev, const uint8_t *src, uint32_t *dst,
         return;
     }
 
-    for (uint32_t x = 0; x < count; x++) {
-        uint16_t c;
+    {
+        const uint32_t *lb = dev->lut16_b;
+        const uint32_t *lg = dev->lut16_g;
+        const uint32_t *lr = dev->lut16_r;
+        uint32_t        x  = 0;
 
-        memcpy(&c, src + x * 2, 2);
-        dst[x] = dev->lut_b[(c & 0x1f) << 3] | dev->lut_g[((c >> 5) & 0x3f) << 2]
-            | dev->lut_r[((c >> 11) & 0x1f) << 3] | 0xff000000u;
+        for (; x + 4 <= count; x += 4) {
+            uint64_t q;
+
+            memcpy(&q, src + x * 2, 8);
+            uint32_t c0 = (uint32_t) q;
+            uint32_t c1 = (uint32_t) (q >> 16);
+            uint32_t c2 = (uint32_t) (q >> 32);
+            uint32_t c3 = (uint32_t) (q >> 48);
+
+            dst[x + 0] = lb[c0 & 0x1f] | lg[(c0 >> 5) & 0x3f] | lr[(c0 >> 11) & 0x1f];
+            dst[x + 1] = lb[c1 & 0x1f] | lg[(c1 >> 5) & 0x3f] | lr[(c1 >> 11) & 0x1f];
+            dst[x + 2] = lb[c2 & 0x1f] | lg[(c2 >> 5) & 0x3f] | lr[(c2 >> 11) & 0x1f];
+            dst[x + 3] = lb[c3 & 0x1f] | lg[(c3 >> 5) & 0x3f] | lr[(c3 >> 11) & 0x1f];
+        }
+        for (; x < count; x++) {
+            uint16_t c;
+
+            memcpy(&c, src + x * 2, 2);
+            dst[x] = lb[c & 0x1f] | lg[(c >> 5) & 0x3f] | lr[c >> 11];
+        }
     }
 }
 
@@ -1331,10 +1358,11 @@ rage128_render_16bpp_fast(svga_t *svga)
             uint32_t row    = (uint32_t) svga->displine;
             int      served = 0;
 
-            if (dev->conv_active && dev->conv_bpp == 16 && !atomic_load(&dev->conv_stale)
+            if (dev->conv_active && dev->conv_bpp == 16
+                && !atomic_load_explicit(&dev->conv_stale, memory_order_relaxed)
                 && row < dev->conv_lines && count == dev->conv_count
                 && base == ((dev->conv_base + row * dev->conv_stride) & svga->vram_display_mask)
-                && (int) row < atomic_load(&dev->conv_done)) {
+                && (int) row < atomic_load_explicit(&dev->conv_done, memory_order_acquire)) {
                 memcpy(p, &dev->conv_buf[(size_t) row * count * 4], (size_t) count * 4);
                 dev->conv_rows_win++;
                 served = 1;
@@ -2112,7 +2140,8 @@ rage128_vsync_callback(svga_t *svga)
             && (dev->svga_render_orig == svga_render_32bpp_highres
                 || dev->svga_render_orig == svga_render_16bpp_highres)
             && svga->hdisp > 0 && (svga->hdisp + svga->scrollcache) >= 0
-            && svga->dispend > 0 && !atomic_load(&dev->conv_busy)) {
+            && svga->dispend > 0
+            && !atomic_load_explicit(&dev->conv_busy, memory_order_acquire)) {
             int      cbpp   = (dev->svga_render_orig == svga_render_16bpp_highres) ? 16 : 32;
             uint32_t ccount = (cbpp == 16)
                 ? (((uint32_t) (svga->hdisp + svga->scrollcache) + 8) & ~7u)
@@ -2145,9 +2174,9 @@ rage128_vsync_callback(svga_t *svga)
                     dev->conv_stride = stride;
                     dev->conv_count  = ccount;
                     dev->conv_lines  = lines;
-                    atomic_store(&dev->conv_done, 0);
-                    atomic_store(&dev->conv_stale, 0);
-                    atomic_store(&dev->conv_busy, 1);
+                    atomic_store_explicit(&dev->conv_done, 0, memory_order_relaxed);
+                    atomic_store_explicit(&dev->conv_stale, 0, memory_order_relaxed);
+                    atomic_store_explicit(&dev->conv_busy, 1, memory_order_release);
                     dev->conv_active = 1;
                     thread_set_event(dev->conv_wake);
                 }

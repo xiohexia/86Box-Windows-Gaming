@@ -75,12 +75,23 @@ extern codegen_link_slot_t codegen_link_slots[BLOCK_SIZE][CODEGEN_LINK_SLOTS];
   codegen_link_patch() and copied whole, and none of their fields depends on
   where they sit.*/
 #    define CODEGEN_LINK_SETS 16384
-
+#    if defined(__amd64__) || defined(_M_X64)
+#        define CODEGEN_LINK_SET_WAYS 7
+typedef struct codegen_link_set_t {
+    uint8_t             order; /*round-robin replacement index (0..6)*/
+    uint8_t             pad[7];
+    uint64_t            key[CODEGEN_LINK_SET_WAYS]; /*packed in cache line 0: exit_pc | (exit_cs << 32)*/
+    codegen_link_slot_t e[CODEGEN_LINK_SET_WAYS];
+    uint8_t             tail_pad[40]; /*pad to 832 bytes (13 * 64) so every set is 64-byte aligned*/
+} codegen_link_set_t;
+#    else
+#        define CODEGEN_LINK_SET_WAYS 3
 typedef struct codegen_link_set_t {
     uint8_t             order;   /*codegen_link_set_mtf state*/
     uint8_t             pad[7];
     codegen_link_slot_t e[3];
 } codegen_link_set_t;
+#    endif
 
 /*Number 0 is never used*/
 extern codegen_link_set_t codegen_link_sets[CODEGEN_LINK_SETS];

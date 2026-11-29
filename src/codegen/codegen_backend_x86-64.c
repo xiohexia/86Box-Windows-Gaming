@@ -103,6 +103,7 @@ static uint64_t              codegen_direct_eligible[(BLOCK_SIZE * CODEGEN_LINK_
 static uint64_t              codegen_direct_patched[(BLOCK_SIZE * CODEGEN_LINK_SLOTS + 63) / 64];
 static uint32_t              codegen_direct_in_head[BLOCK_SIZE];
 static uint32_t              codegen_direct_xpage_head = CODEGEN_DIRECT_NONE;
+static uint32_t              codegen_direct_xpage_vhash[4096];
 static uint8_t              *codegen_direct_entry[BLOCK_SIZE];
 static int                   direct_exit_valid;
 static uint32_t              direct_exit_pc;
@@ -2201,8 +2202,9 @@ _Static_assert(offsetof(cpu_state_t, _smi_line) == offsetof(cpu_state_t, abrt) +
                "abrt and smi_line are loaded as one word");
 _Static_assert(offsetof(codegen_link_slot_t, exit_pc) == 0 && offsetof(codegen_link_slot_t, exit_cs) == 4
                    && sizeof(codegen_link_slot_t) == 104 && !(offsetof(codegen_link_slot_t, page_mask) & 7)
-                   && offsetof(codegen_link_set_t, e) == 8 && sizeof(codegen_link_set_t) == 320,
-               "the set lookup compares a key as one word, copies a slot as 13 words, and finds a set as 320 * its number");
+                   && offsetof(codegen_link_set_t, key) == 8 && offsetof(codegen_link_set_t, e) == 64
+                   && sizeof(codegen_link_set_t) == 832,
+               "the set lookup compares packed keys in cache line 0 and finds a set as 832 * its number");
 _Static_assert((uint32_t) (13u * 0xc4ec4ec5u) == 1 && (uint64_t) sizeof(codegen_link_slots) < 0x100000000ull,
                "the set lookup finds a slot's site from its 32-bit offset with the inverse of 13");
 _Static_assert(CODEGEN_LINK_SET_ONE >= CODEGEN_LINK_SETS, "the set lookup takes CODEGEN_LINK_SET_ONE for no set");
@@ -2622,46 +2624,25 @@ build_link_routine(codeblock_t *block)
     rx_rr(block, 0, 0, 0x0faf, REG_R9, REG_R10); /*IMUL R9D, R10D*/
     rx_mov_ri64(block, REG_RDI, (uint64_t) (uintptr_t) codegen_link_sets);
     rx_rr(block, 0, 1, 0x01, REG_R9, REG_RDI); /*ADD RDI, R9*/
-    /*ECX = the entry with the key, 3 if none*/
-    rx_mov_ri(block, REG_RCX, 3);
-    rx_rr(block, 0, 0, 0x31, REG_R12, REG_R12); /*XOR R12D, R12D*/
-    rx_mov_ri(block, REG_R13, 1);
-    rx_mov_ri(block, REG_R14, 2);
-    rx_rm(block, 0, 1, 0x3b, REG_R8, REG_RDI, LINK_SET_E(0) + LINK_SLOT(exit_pc));
-    rx_rr(block, 0, 0, 0x0f44, REG_RCX, REG_R12); /*CMOVE ECX, R12D*/
-    rx_rm(block, 0, 1, 0x3b, REG_R8, REG_RDI, LINK_SET_E(1) + LINK_SLOT(exit_pc));
-    rx_rr(block, 0, 0, 0x0f44, REG_RCX, REG_R13); /*CMOVE ECX, R13D*/
-    rx_rm(block, 0, 1, 0x3b, REG_R8, REG_RDI, LINK_SET_E(2) + LINK_SLOT(exit_pc));
-    rx_rr(block, 0, 0, 0x0f44, REG_RCX, REG_R14); /*CMOVE ECX, R14D*/
-    rx_alu_ri(block, 0, 7, REG_RCX, 3);
+    /*ECX = the entry with the key, CODEGEN_LINK_SET_WAYS if none. All 7 keys
+      sit in cache line 0 (set->key[0..6]), so this probes all 7 backup targets
+      from a single 64-byte cache line with zero writes.*/
+    rx_mov_ri(block, REG_RCX, CODEGEN_LINK_SET_WAYS);
+    for (int w = CODEGEN_LINK_SET_WAYS - 1; w >= 0; w--) {
+        rx_mov_ri(block, REG_R12, w);
+        rx_rm(block, 0, 1, 0x3b, REG_R8, REG_RDI, (int32_t) offsetof(codegen_link_set_t, key[w]));
+        rx_rr(block, 0, 0, 0x0f44, REG_RCX, REG_R12); /*CMOVE ECX, R12D*/
+    }
+    rx_alu_ri(block, 0, 7, REG_RCX, CODEGEN_LINK_SET_WAYS);
     miss[nr_miss++] = rx_jcc(block, RX_CC_Z);
-    /*order = codegen_link_set_mtf[order][ECX]*/
-    rx_rm(block, 0, 0, 0x0fb6, REG_RDX, REG_RDI, offsetof(codegen_link_set_t, order));
-    rx_shift_ri(block, 4, REG_RDX, 2);
-    rx_rr(block, 0, 0, 0x01, REG_RCX, REG_RDX); /*ADD EDX, ECX*/
-    rx_mov_ri64(block, REG_R13, (uint64_t) (uintptr_t) codegen_link_set_mtf);
-    host_x86_MOVZX_BASE_INDEX_32_8(block, REG_RDX, REG_R13, REG_RDX);
-    rx_rm(block, 0, 0, 0x88, REG_RDX, REG_RDI, offsetof(codegen_link_set_t, order)); /*MOV order, DL*/
-    /*R12 = the entry's record less LINK_SET_E(0)*/
+    /*Zero-swap: point RBX directly at &set->e[ECX] while keeping RAX = original
+      slot for miss_dest. Eliminates the 52-op 208-byte swap and avoids dirtying
+      cache lines on alternating RET / indirect-call targets.*/
     rx_mov_ri(block, REG_R12, sizeof(codegen_link_slot_t));
     rx_rr(block, 0, 0, 0x0faf, REG_R12, REG_RCX); /*IMUL R12D, ECX*/
     rx_rr(block, 0, 1, 0x01, REG_RDI, REG_R12);   /*ADD R12, RDI*/
-    /*The two records trade places, five words at a time*/
-    for (int k = 0; k < (int) sizeof(codegen_link_slot_t); k += 40) {
-        static const int slot_regs[5]  = { REG_RAX, REG_RCX, REG_RDX, REG_RDI, REG_R8 };
-        static const int entry_regs[5] = { REG_R9, REG_R10, REG_R11, REG_R13, REG_R14 };
-        const int        nr            = ((int) sizeof(codegen_link_slot_t) - k) < 40 ? ((int) sizeof(codegen_link_slot_t) - k) / 8 : 5;
-
-        for (int c = 0; c < nr; c++)
-            rx_rm(block, 0, 1, 0x8b, slot_regs[c], REG_RBX, k + c * 8);
-        for (int c = 0; c < nr; c++)
-            rx_rm(block, 0, 1, 0x8b, entry_regs[c], REG_R12, LINK_SET_E(0) + k + c * 8);
-        for (int c = 0; c < nr; c++)
-            rx_rm(block, 0, 1, 0x89, entry_regs[c], REG_RBX, k + c * 8);
-        for (int c = 0; c < nr; c++)
-            rx_rm(block, 0, 1, 0x89, slot_regs[c], REG_R12, LINK_SET_E(0) + k + c * 8);
-    }
-    rx_rr(block, 0, 1, 0x89, REG_RBX, REG_RAX); /*MOV RAX, RBX*/
+    rx_rr(block, 0, 1, 0x89, REG_R12, REG_RBX);   /*MOV RBX, R12*/
+    rx_alu_ri(block, 1, 0, REG_RBX, LINK_SET_E(0));
     rx_patch(rx_jmp(block), key_done);
 
     if (nr_miss > LINK_MAX_MISS)
@@ -3012,6 +2993,7 @@ codegen_direct_init(void)
 {
     memset(codegen_direct_eligible, 0, sizeof(codegen_direct_eligible));
     memset(codegen_direct_patched, 0, sizeof(codegen_direct_patched));
+    memset(codegen_direct_xpage_vhash, 0, sizeof(codegen_direct_xpage_vhash));
     codegen_direct_xpage_head = CODEGEN_DIRECT_NONE;
     for (uint32_t c = 0; c < BLOCK_SIZE; c++) {
         codegen_direct_in_head[c] = CODEGEN_DIRECT_NONE;
@@ -3034,6 +3016,8 @@ codegen_direct_xp_remove(codegen_direct_site_t *s)
 {
     if (!s->is_xpage)
         return;
+    if (s->target_block != CODEGEN_DIRECT_NONE)
+        codegen_direct_xpage_vhash[(codeblock[s->target_block].pc >> 12) & 4095]--;
     if (s->prev_xp != CODEGEN_DIRECT_NONE)
         codegen_direct_sites[s->prev_xp].next_xp = s->next_xp;
     else
@@ -3099,7 +3083,10 @@ codegen_direct_unlink_xpage(void)
 {
     uint32_t site = codegen_direct_xpage_head;
 
+    if (site == CODEGEN_DIRECT_NONE)
+        return;
     codegen_direct_xpage_head = CODEGEN_DIRECT_NONE;
+    memset(codegen_direct_xpage_vhash, 0, sizeof(codegen_direct_xpage_vhash));
     while (site != CODEGEN_DIRECT_NONE) {
         codegen_direct_site_t *s    = &codegen_direct_sites[site];
         const uint32_t         next = s->next_xp;
@@ -3126,6 +3113,26 @@ codegen_direct_unlink_xpage(void)
         s->next_xp  = CODEGEN_DIRECT_NONE;
         s->is_xpage = 0;
         site        = next;
+    }
+}
+
+void
+codegen_direct_unlink_xpage_vpage(uint32_t vpage)
+{
+    uint32_t site;
+
+    if (!codegen_direct_xpage_vhash[vpage & 4095])
+        return;
+    site = codegen_direct_xpage_head;
+    while (site != CODEGEN_DIRECT_NONE) {
+        const uint32_t next = codegen_direct_sites[site].next_xp;
+        const uint32_t dst  = codegen_direct_sites[site].target_block;
+
+        if ((dst != CODEGEN_DIRECT_NONE) && ((codeblock[dst].pc >> 12) == vpage)) {
+            CPUPROF_COUNT(direct_unlinks_xpage, 1);
+            codegen_direct_unlink_site(site);
+        }
+        site = next;
     }
 }
 
@@ -3213,6 +3220,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         if (s->next_xp != CODEGEN_DIRECT_NONE)
             codegen_direct_sites[s->next_xp].prev_xp = site;
         codegen_direct_xpage_head = site;
+        codegen_direct_xpage_vhash[(block->pc >> 12) & 4095]++;
     }
 }
 
