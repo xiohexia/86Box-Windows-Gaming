@@ -728,16 +728,20 @@ mem_ap_walked(const mem_ap_entry_t *e, uint32_t addr)
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
 extern void codegen_direct_unlink_xpage(void);
 extern void codegen_direct_unlink_xpage_vpage(uint32_t vpage);
+extern void codegen_direct_revalidate_xpage(int (*valid_fn)(uint32_t vpage, uint32_t phys_page));
 #endif
 
 static void
-flush_read_lookup(void)
+flush_read_lookup_body(int unlink_xpage)
 {
     /* The page tables may have changed (CR3 load, INVLPG), so the last walk
        no longer describes them. */
     mem_mmio_r_invalidate();
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
-    codegen_direct_unlink_xpage();
+    if (unlink_xpage)
+        codegen_direct_unlink_xpage();
+#else
+    (void) unlink_xpage;
 #endif
     mmu_walk_page        = 0xffffffff;
     mmu_walk_prev_page   = 0xffffffff;
@@ -761,6 +765,12 @@ flush_read_lookup(void)
         readlnext[set]  = 0;
     }
     mem_held_lock_drop();
+}
+
+static void
+flush_read_lookup(void)
+{
+    flush_read_lookup_body(1);
 }
 
 static void
@@ -1014,6 +1024,53 @@ static uint8_t mem_unbacked_pt_page[MEM_GRANULARITY_SIZE];
 #define rammap_backing(x)        (_mem_exec[(x) >> MEM_GRANULARITY_BITS] ? _mem_exec[(x) >> MEM_GRANULARITY_BITS] : mem_unbacked_pt_page)
 #define rammap(x)                ((uint32_t *) rammap_backing(x))[((x) >> 2) & MEM_GRANULARITY_QMASK]
 #define rammap64(x)              ((uint64_t *) rammap_backing(x))[((x) >> 3) & MEM_GRANULARITY_PMASK]
+
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
+static int
+mem_xpage_valid_4k(uint32_t vpage, uint32_t phys_page)
+{
+    const uint32_t pde_addr = (cr3 & ~0xfffu) + ((vpage >> 8) & 0xffcu);
+    uint32_t       pde;
+    uint32_t       pte_addr;
+    uint32_t       pte;
+
+    if (!_mem_exec[pde_addr >> MEM_GRANULARITY_BITS])
+        return 0;
+    pde = rammap(pde_addr);
+    /* Require Present (0x01), User (0x04), and Accessed (0x20) already set so
+       a direct cross-page chain skips neither a #PF nor an Accessed-bit write. */
+    if ((pde & 0x25u) != 0x25u)
+        return 0;
+    pte_addr = (pde & ~0xfffu) + ((vpage & 0x3ffu) << 2);
+    if (!_mem_exec[pte_addr >> MEM_GRANULARITY_BITS])
+        return 0;
+    pte = rammap(pte_addr);
+    if ((pte & 0x25u) != 0x25u)
+        return 0;
+    return ((pte & ~0xfffu) == phys_page);
+}
+#endif
+
+void
+flushmmucache_cr3(void)
+{
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
+    const int can_reval = ((cr0 >> 31) && !(cr4 & (CR4_PSE | CR4_PAE)) && !mem_held_num);
+
+    flush_read_lookup_body(!can_reval);
+    flush_write_lookup();
+    mmuflush++;
+
+    pccache  = (uint32_t) 0xffffffff;
+    pccache2 = (uint8_t *) 0xffffffff;
+
+    codegen_flush();
+    if (can_reval)
+        codegen_direct_revalidate_xpage(mem_xpage_valid_4k);
+#else
+    flushmmucache();
+#endif
+}
 
 /* The PAE page-directory-pointer table entries, loaded with CR3 and kept
    until CR3 is loaded again (Pentium Pro vol. 3, 3.8). */

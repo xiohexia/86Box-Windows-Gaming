@@ -582,6 +582,7 @@ extern void mem_flush_write_page(uint32_t addr, uint32_t virt);
 extern void mem_reset_page_blocks(void);
 
 extern void flushmmucache(void);
+extern void flushmmucache_cr3(void);
 extern uint64_t pae_pdpte[4];
 extern int      pae_check_load(uint32_t cr3_val);
 extern void     pae_load_pdptes(void);

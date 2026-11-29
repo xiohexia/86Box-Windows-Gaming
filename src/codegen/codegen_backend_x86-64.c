@@ -93,18 +93,33 @@ typedef struct codegen_direct_site_t {
     uint32_t target_block; /* currently patched target block_nr, or NONE */
     uint32_t prev_in;      /* doubly-linked list on target_block */
     uint32_t next_in;
-    uint32_t prev_xp;      /* doubly-linked list of active cross-page chains */
+    uint32_t prev_xp;      /* doubly-linked list on codegen_xpage_pages[xpage_idx] */
     uint32_t next_xp;
-    uint8_t  is_xpage;     /* 1 if currently in the cross-page active list */
+    uint16_t xpage_idx;    /* index into codegen_xpage_pages[], or CODEGEN_XPAGE_PAGE_NONE */
 } codegen_direct_site_t;
 
 static codegen_direct_site_t codegen_direct_sites[BLOCK_SIZE * CODEGEN_LINK_SLOTS];
 static uint64_t              codegen_direct_eligible[(BLOCK_SIZE * CODEGEN_LINK_SLOTS + 63) / 64];
 static uint64_t              codegen_direct_patched[(BLOCK_SIZE * CODEGEN_LINK_SLOTS + 63) / 64];
 static uint32_t              codegen_direct_in_head[BLOCK_SIZE];
-static uint32_t              codegen_direct_xpage_head = CODEGEN_DIRECT_NONE;
-static uint32_t              codegen_direct_xpage_vhash[4096];
+#            define CODEGEN_XPAGE_MAX_PAGES 2048
+#            define CODEGEN_XPAGE_PAGE_NONE 0xffffu
+#            define CODEGEN_XPAGE_VHASH_SZ  1024
+typedef struct codegen_xpage_page_t {
+    uint32_t vpage;
+    uint32_t phys_page;
+    uint32_t site_head;
+    uint16_t prev_active;
+    uint16_t next_active;
+    uint16_t prev_vhash;
+    uint16_t next_vhash;
+} codegen_xpage_page_t;
+static codegen_xpage_page_t  codegen_xpage_pages[CODEGEN_XPAGE_MAX_PAGES];
+static uint16_t              codegen_xpage_vhash[CODEGEN_XPAGE_VHASH_SZ];
+static uint16_t              codegen_xpage_active_head = CODEGEN_XPAGE_PAGE_NONE;
+static uint16_t              codegen_xpage_free_head   = CODEGEN_XPAGE_PAGE_NONE;
 static uint8_t              *codegen_direct_entry[BLOCK_SIZE];
+static void                 *codegen_disarm_if_events_rout;
 static int                   direct_exit_valid;
 static uint32_t              direct_exit_pc;
 #        endif
@@ -319,11 +334,11 @@ build_load_routine(codeblock_t *block, int size, int is_float, int ea_rule)
 #    else
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x8);
 #    endif
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    host_x86_CALL(block, codegen_disarm_if_events_rout);
+#    endif
     host_x86_POP(block, REG_RDX);
     host_x86_POP(block, REG_RAX);
-#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
-#    endif
     host_x86_MOVZX_REG_ABS_32_8(block, REG_ESI, &cpu_state.abrt);
     host_x86_RET(block);
 
@@ -771,7 +786,7 @@ build_store_routine(codeblock_t *block, int size, int is_float)
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x8);
 #    endif
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    emit_disarm_if_events(block);
+    host_x86_CALL(block, codegen_disarm_if_events_rout);
 #    endif
     host_x86_POP(block, REG_RDX);
     host_x86_POP(block, REG_RAX);
@@ -2684,6 +2699,11 @@ codegen_backend_init(void)
     codeblock[block_current].head_mem_block = codegen_allocator_allocate(NULL, block_current);
     codeblock[block_current].data           = codeblock_allocator_get_ptr(codeblock[block_current].head_mem_block);
     block_write_data                        = codeblock[block_current].data;
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    codegen_disarm_if_events_rout = routine_start(block, 0x80);
+    emit_disarm_if_events(block);
+    host_x86_RET(block);
+#    endif
     build_loadstore_routines(&codeblock[block_current]);
 
     codegen_gpf_rout = routine_start(block, 0x80);
@@ -2825,6 +2845,9 @@ codegen_stub_name_at(const void *p)
         { &codegen_rep_rout[1][2][1],    "rep_stosl_a32" },
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
         {         &codegen_link_rout,        "link_rout" },
+#    endif
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        { &codegen_disarm_if_events_rout, "disarm_if_events" },
 #    endif
     };
     const char    *best      = "block 0 (unknown)";
@@ -2970,8 +2993,19 @@ codegen_direct_init(void)
 {
     memset(codegen_direct_eligible, 0, sizeof(codegen_direct_eligible));
     memset(codegen_direct_patched, 0, sizeof(codegen_direct_patched));
-    memset(codegen_direct_xpage_vhash, 0, sizeof(codegen_direct_xpage_vhash));
-    codegen_direct_xpage_head = CODEGEN_DIRECT_NONE;
+    codegen_xpage_active_head = CODEGEN_XPAGE_PAGE_NONE;
+    codegen_xpage_free_head   = 0;
+    for (uint32_t i = 0; i < CODEGEN_XPAGE_VHASH_SZ; i++)
+        codegen_xpage_vhash[i] = CODEGEN_XPAGE_PAGE_NONE;
+    for (uint32_t i = 0; i < CODEGEN_XPAGE_MAX_PAGES; i++) {
+        codegen_xpage_pages[i].vpage       = 0;
+        codegen_xpage_pages[i].phys_page   = 0;
+        codegen_xpage_pages[i].site_head   = CODEGEN_DIRECT_NONE;
+        codegen_xpage_pages[i].prev_active = CODEGEN_XPAGE_PAGE_NONE;
+        codegen_xpage_pages[i].next_active = (i + 1 < CODEGEN_XPAGE_MAX_PAGES) ? (uint16_t) (i + 1) : CODEGEN_XPAGE_PAGE_NONE;
+        codegen_xpage_pages[i].prev_vhash  = CODEGEN_XPAGE_PAGE_NONE;
+        codegen_xpage_pages[i].next_vhash  = CODEGEN_XPAGE_PAGE_NONE;
+    }
     for (uint32_t c = 0; c < BLOCK_SIZE; c++) {
         codegen_direct_in_head[c] = CODEGEN_DIRECT_NONE;
         codegen_direct_entry[c]   = NULL;
@@ -2984,26 +3018,129 @@ codegen_direct_init(void)
         codegen_direct_sites[c].next_in      = CODEGEN_DIRECT_NONE;
         codegen_direct_sites[c].prev_xp      = CODEGEN_DIRECT_NONE;
         codegen_direct_sites[c].next_xp      = CODEGEN_DIRECT_NONE;
-        codegen_direct_sites[c].is_xpage     = 0;
+        codegen_direct_sites[c].xpage_idx    = CODEGEN_XPAGE_PAGE_NONE;
     }
+}
+
+static inline uint16_t
+codegen_xpage_page_get_or_alloc(uint32_t vpage, uint32_t phys_page)
+{
+    const uint32_t b = vpage & (CODEGEN_XPAGE_VHASH_SZ - 1);
+    uint16_t       idx;
+
+    for (idx = codegen_xpage_vhash[b]; idx != CODEGEN_XPAGE_PAGE_NONE; idx = codegen_xpage_pages[idx].next_vhash) {
+        if ((codegen_xpage_pages[idx].vpage == vpage) && (codegen_xpage_pages[idx].phys_page == phys_page))
+            return idx;
+    }
+    idx = codegen_xpage_free_head;
+    if (idx == CODEGEN_XPAGE_PAGE_NONE)
+        return CODEGEN_XPAGE_PAGE_NONE;
+    codegen_xpage_free_head = codegen_xpage_pages[idx].next_active;
+
+    codegen_xpage_page_t *p = &codegen_xpage_pages[idx];
+    p->vpage                = vpage;
+    p->phys_page            = phys_page;
+    p->site_head            = CODEGEN_DIRECT_NONE;
+
+    p->prev_active = CODEGEN_XPAGE_PAGE_NONE;
+    p->next_active = codegen_xpage_active_head;
+    if (p->next_active != CODEGEN_XPAGE_PAGE_NONE)
+        codegen_xpage_pages[p->next_active].prev_active = idx;
+    codegen_xpage_active_head = idx;
+
+    p->prev_vhash = CODEGEN_XPAGE_PAGE_NONE;
+    p->next_vhash = codegen_xpage_vhash[b];
+    if (p->next_vhash != CODEGEN_XPAGE_PAGE_NONE)
+        codegen_xpage_pages[p->next_vhash].prev_vhash = idx;
+    codegen_xpage_vhash[b] = idx;
+
+    return idx;
+}
+
+static inline void
+codegen_xpage_page_free(uint16_t idx)
+{
+    codegen_xpage_page_t *p = &codegen_xpage_pages[idx];
+    const uint32_t        b = p->vpage & (CODEGEN_XPAGE_VHASH_SZ - 1);
+
+    if (p->prev_active != CODEGEN_XPAGE_PAGE_NONE)
+        codegen_xpage_pages[p->prev_active].next_active = p->next_active;
+    else
+        codegen_xpage_active_head = p->next_active;
+    if (p->next_active != CODEGEN_XPAGE_PAGE_NONE)
+        codegen_xpage_pages[p->next_active].prev_active = p->prev_active;
+
+    if (p->prev_vhash != CODEGEN_XPAGE_PAGE_NONE)
+        codegen_xpage_pages[p->prev_vhash].next_vhash = p->next_vhash;
+    else
+        codegen_xpage_vhash[b] = p->next_vhash;
+    if (p->next_vhash != CODEGEN_XPAGE_PAGE_NONE)
+        codegen_xpage_pages[p->next_vhash].prev_vhash = p->prev_vhash;
+
+    p->prev_active          = CODEGEN_XPAGE_PAGE_NONE;
+    p->prev_vhash           = CODEGEN_XPAGE_PAGE_NONE;
+    p->next_vhash           = CODEGEN_XPAGE_PAGE_NONE;
+    p->next_active          = codegen_xpage_free_head;
+    codegen_xpage_free_head = idx;
 }
 
 static inline void
 codegen_direct_xp_remove(codegen_direct_site_t *s)
 {
-    if (!s->is_xpage)
+    const uint16_t idx = s->xpage_idx;
+
+    if (idx == CODEGEN_XPAGE_PAGE_NONE)
         return;
-    if (s->target_block != CODEGEN_DIRECT_NONE)
-        codegen_direct_xpage_vhash[(codeblock[s->target_block].pc >> 12) & 4095]--;
+    codegen_xpage_page_t *p = &codegen_xpage_pages[idx];
+
     if (s->prev_xp != CODEGEN_DIRECT_NONE)
         codegen_direct_sites[s->prev_xp].next_xp = s->next_xp;
     else
-        codegen_direct_xpage_head = s->next_xp;
+        p->site_head = s->next_xp;
     if (s->next_xp != CODEGEN_DIRECT_NONE)
         codegen_direct_sites[s->next_xp].prev_xp = s->prev_xp;
-    s->prev_xp  = CODEGEN_DIRECT_NONE;
-    s->next_xp  = CODEGEN_DIRECT_NONE;
-    s->is_xpage = 0;
+    s->prev_xp   = CODEGEN_DIRECT_NONE;
+    s->next_xp   = CODEGEN_DIRECT_NONE;
+    s->xpage_idx = CODEGEN_XPAGE_PAGE_NONE;
+    if (p->site_head == CODEGEN_DIRECT_NONE)
+        codegen_xpage_page_free(idx);
+}
+
+static void
+codegen_xpage_unlink_page_idx(uint16_t idx)
+{
+    codegen_xpage_page_t *p    = &codegen_xpage_pages[idx];
+    uint32_t              site = p->site_head;
+
+    p->site_head = CODEGEN_DIRECT_NONE;
+    codegen_xpage_page_free(idx);
+    while (site != CODEGEN_DIRECT_NONE) {
+        codegen_direct_site_t *s    = &codegen_direct_sites[site];
+        const uint32_t         next = s->next_xp;
+        const uint32_t         dst  = s->target_block;
+
+        CPUPROF_COUNT(direct_unlinks_xpage, 1);
+        if (dst != CODEGEN_DIRECT_NONE) {
+            if (s->patch_addr != NULL) {
+                const int32_t zero = 0;
+                memcpy(s->patch_addr + 1, &zero, sizeof(zero));
+            }
+            if (s->prev_in != CODEGEN_DIRECT_NONE)
+                codegen_direct_sites[s->prev_in].next_in = s->next_in;
+            else
+                codegen_direct_in_head[dst] = s->next_in;
+            if (s->next_in != CODEGEN_DIRECT_NONE)
+                codegen_direct_sites[s->next_in].prev_in = s->prev_in;
+            s->target_block = CODEGEN_DIRECT_NONE;
+            s->prev_in      = CODEGEN_DIRECT_NONE;
+            s->next_in      = CODEGEN_DIRECT_NONE;
+            codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
+        }
+        s->prev_xp   = CODEGEN_DIRECT_NONE;
+        s->next_xp   = CODEGEN_DIRECT_NONE;
+        s->xpage_idx = CODEGEN_XPAGE_PAGE_NONE;
+        site         = next;
+    }
 }
 
 static void
@@ -3058,58 +3195,41 @@ codegen_direct_unlink_target(uint32_t dst_nr)
 void
 codegen_direct_unlink_xpage(void)
 {
-    uint32_t site = codegen_direct_xpage_head;
+    uint16_t idx = codegen_xpage_active_head;
 
-    if (site == CODEGEN_DIRECT_NONE)
-        return;
-    codegen_direct_xpage_head = CODEGEN_DIRECT_NONE;
-    memset(codegen_direct_xpage_vhash, 0, sizeof(codegen_direct_xpage_vhash));
-    while (site != CODEGEN_DIRECT_NONE) {
-        codegen_direct_site_t *s    = &codegen_direct_sites[site];
-        const uint32_t         next = s->next_xp;
-        const uint32_t         dst  = s->target_block;
+    while (idx != CODEGEN_XPAGE_PAGE_NONE) {
+        const uint16_t next = codegen_xpage_pages[idx].next_active;
 
-        CPUPROF_COUNT(direct_unlinks_xpage, 1);
-        if (dst != CODEGEN_DIRECT_NONE) {
-            if (s->patch_addr != NULL) {
-                const int32_t zero = 0;
-                memcpy(s->patch_addr + 1, &zero, sizeof(zero));
-            }
-            if (s->prev_in != CODEGEN_DIRECT_NONE)
-                codegen_direct_sites[s->prev_in].next_in = s->next_in;
-            else
-                codegen_direct_in_head[dst] = s->next_in;
-            if (s->next_in != CODEGEN_DIRECT_NONE)
-                codegen_direct_sites[s->next_in].prev_in = s->prev_in;
-            s->target_block = CODEGEN_DIRECT_NONE;
-            s->prev_in      = CODEGEN_DIRECT_NONE;
-            s->next_in      = CODEGEN_DIRECT_NONE;
-            codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
-        }
-        s->prev_xp  = CODEGEN_DIRECT_NONE;
-        s->next_xp  = CODEGEN_DIRECT_NONE;
-        s->is_xpage = 0;
-        site        = next;
+        codegen_xpage_unlink_page_idx(idx);
+        idx = next;
     }
 }
 
 void
 codegen_direct_unlink_xpage_vpage(uint32_t vpage)
 {
-    uint32_t site;
+    uint16_t idx = codegen_xpage_vhash[vpage & (CODEGEN_XPAGE_VHASH_SZ - 1)];
 
-    if (!codegen_direct_xpage_vhash[vpage & 4095])
-        return;
-    site = codegen_direct_xpage_head;
-    while (site != CODEGEN_DIRECT_NONE) {
-        const uint32_t next = codegen_direct_sites[site].next_xp;
-        const uint32_t dst  = codegen_direct_sites[site].target_block;
+    while (idx != CODEGEN_XPAGE_PAGE_NONE) {
+        const uint16_t next = codegen_xpage_pages[idx].next_vhash;
 
-        if ((dst != CODEGEN_DIRECT_NONE) && ((codeblock[dst].pc >> 12) == vpage)) {
-            CPUPROF_COUNT(direct_unlinks_xpage, 1);
-            codegen_direct_unlink_site(site);
-        }
-        site = next;
+        if (codegen_xpage_pages[idx].vpage == vpage)
+            codegen_xpage_unlink_page_idx(idx);
+        idx = next;
+    }
+}
+
+void
+codegen_direct_revalidate_xpage(int (*valid_fn)(uint32_t vpage, uint32_t phys_page))
+{
+    uint16_t idx = codegen_xpage_active_head;
+
+    while (idx != CODEGEN_XPAGE_PAGE_NONE) {
+        const uint16_t next = codegen_xpage_pages[idx].next_active;
+
+        if (!valid_fn(codegen_xpage_pages[idx].vpage, codegen_xpage_pages[idx].phys_page))
+            codegen_xpage_unlink_page_idx(idx);
+        idx = next;
     }
 }
 
@@ -3179,6 +3299,13 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     if (s->target_block != CODEGEN_DIRECT_NONE)
         codegen_direct_unlink_site(site);
 
+    uint16_t xp_idx = CODEGEN_XPAGE_PAGE_NONE;
+    if (xpage) {
+        xp_idx = codegen_xpage_page_get_or_alloc(block->pc >> 12, block->phys & ~0xfffu);
+        if (xp_idx == CODEGEN_XPAGE_PAGE_NONE)
+            return;
+    }
+
     rel = (int32_t) ((intptr_t) entry - (intptr_t) (s->patch_addr + 5));
     memcpy(s->patch_addr + 1, &rel, sizeof(rel));
     CPUPROF_COUNT(direct_patches, 1);
@@ -3191,13 +3318,14 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         codegen_direct_sites[s->next_in].prev_in = site;
     codegen_direct_in_head[dst_nr] = site;
     if (xpage) {
-        s->is_xpage = 1;
-        s->prev_xp  = CODEGEN_DIRECT_NONE;
-        s->next_xp  = codegen_direct_xpage_head;
+        codegen_xpage_page_t *p = &codegen_xpage_pages[xp_idx];
+
+        s->xpage_idx = xp_idx;
+        s->prev_xp   = CODEGEN_DIRECT_NONE;
+        s->next_xp   = p->site_head;
         if (s->next_xp != CODEGEN_DIRECT_NONE)
             codegen_direct_sites[s->next_xp].prev_xp = site;
-        codegen_direct_xpage_head = site;
-        codegen_direct_xpage_vhash[(block->pc >> 12) & 4095]++;
+        p->site_head = site;
     }
 }
 
@@ -3257,7 +3385,7 @@ codegen_link_exit(codeblock_t *block)
         s->next_in      = CODEGEN_DIRECT_NONE;
         s->prev_xp      = CODEGEN_DIRECT_NONE;
         s->next_xp      = CODEGEN_DIRECT_NONE;
-        s->is_xpage     = 0;
+        s->xpage_idx    = CODEGEN_XPAGE_PAGE_NONE;
         codegen_direct_eligible[site >> 6] |= (1ull << (site & 63));
         codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
         rx_jmp(block); /* 0xE9 0x00000000: falls through to slow_exit until patched */

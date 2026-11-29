@@ -380,7 +380,7 @@ dynarec_mov_cr3(uint32_t rm)
     if ((cr4 & CR4_PAE) && (cr0 & 0x80000000) && pae_check_load(val))
         return 1;
     cr3 = val;
-    flushmmucache();
+    flushmmucache_cr3();
 
     return 0;
 }

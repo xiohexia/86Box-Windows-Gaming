@@ -241,7 +241,7 @@ opMOV_CRx_r_a16(uint32_t fetchdat)
                 return 1;
             }
             cr3 = cpu_state.regs[cpu_rm].l;
-            flushmmucache();
+            flushmmucache_cr3();
             break;
         case 4:
             if (cpu_has_feature(CPU_FEATURE_CR4)) {
@@ -339,7 +339,7 @@ opMOV_CRx_r_a32(uint32_t fetchdat)
                 return 1;
             }
             cr3 = cpu_state.regs[cpu_rm].l;
-            flushmmucache();
+            flushmmucache_cr3();
             break;
         case 4:
             if (cpu_has_feature(CPU_FEATURE_CR4)) {

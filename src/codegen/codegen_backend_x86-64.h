@@ -95,6 +95,7 @@ void codegen_direct_reset_all(void);
 void codegen_direct_unlink_all(void);
 void codegen_direct_unlink_xpage(void);
 void codegen_direct_unlink_xpage_vpage(uint32_t vpage);
+void codegen_direct_revalidate_xpage(int (*valid_fn)(uint32_t vpage, uint32_t phys_page));
 void codegen_direct_unlink_target(uint32_t dst_nr);
 void codegen_direct_clear_block(uint32_t src_nr);
 /* 0: blocks end with the plain return and the loop never links them. */
