@@ -555,21 +555,57 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
 
     /*The exit's own slot, whatever it held*/
     slot = from;
+#    if defined(__amd64__) || defined(_M_X64)
+    if (!_mem_exec[phys >> MEM_GRANULARITY_BITS])
+        return;
+    if (slot->entry && (slot->block == block) && (slot->gen == block->link_gen)
+        && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
+        && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
+        && (slot->cr0_bits == (cr0 & 0xc0000000)) && (slot->rammask == rammask)
+        && (slot->xlat == xlat) && (slot->xlat_val == xlat_val)
+        && (slot->mem_exec_gen == mem_exec_gen)) {
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        codegen_direct_patch(from, block, nr);
+#        endif
+        return;
+    }
+#        ifdef CODEGEN_BACKEND_HAS_LINK_SETS
+    if (slot->entry && ((slot->exit_pc != cpu_state.pc) || (slot->exit_cs != cs)))
+        link_set_keep(slot);
+#        endif
+
+    slot->entry        = NULL;
+    slot->exit_pc      = cpu_state.pc;
+    slot->exit_cs      = cs;
+    slot->block        = block;
+    slot->gen          = block->link_gen;
+    slot->status       = cpu_cur_status;
+    slot->npxc         = cpu_state.npxc & 0x0f00;
+    slot->cr0_bits     = cr0 & 0xc0000000;
+    slot->mem_exec_gen = mem_exec_gen;
+    slot->xlat         = xlat;
+    slot->xlat_val     = xlat_val;
+    slot->rammask      = rammask;
+    slot->top_mask     = (block->flags & CODEBLOCK_STATIC_TOP) ? 7 : 0;
+    slot->top          = (block->flags & CODEBLOCK_STATIC_TOP) ? block->TOP : 0;
+    slot->two_page     = !!block->page_mask2;
+    slot->entry        = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
+#    else
     if (slot->entry && (slot->block == block) && (slot->gen == block->link_gen)
         && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
         && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
         && (slot->cr0_bits == (cr0 & 0xc0000000)) && (slot->rammask == rammask)
         && (slot->xlat == xlat) && (slot->xlat_val == xlat_val)
         && (slot->hash == hslot) && (slot->phys_page == (phys & ~0xfff))) {
-#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
         codegen_direct_patch(from, block, nr);
-#    endif
+#        endif
         return;
     }
-#    ifdef CODEGEN_BACKEND_HAS_LINK_SETS
+#        ifdef CODEGEN_BACKEND_HAS_LINK_SETS
     if (slot->entry && ((slot->exit_pc != cpu_state.pc) || (slot->exit_cs != cs)))
         link_set_keep(slot);
-#    endif
+#        endif
 
     slot->entry      = NULL;
     slot->exit_pc    = cpu_state.pc;
@@ -593,6 +629,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
     slot->page_mask  = block->page_mask;
     slot->dirty_mask = block->dirty_mask;
     slot->entry      = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
+#    endif
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     codegen_direct_patch(from, block, nr);
 #    endif

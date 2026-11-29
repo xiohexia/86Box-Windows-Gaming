@@ -20,6 +20,31 @@
   exit shares the first.*/
 #define CODEGEN_LINK_SLOTS 4
 
+#if defined(__amd64__) || defined(_M_X64)
+/* 64-byte single-cache-line slot on x86-64:
+   - block->link_gen++ on hash eviction replaces *slot->hash dereference
+   - mem_exec_gen replaces *slot->mem_exec dereference
+   - dirty_mask and page_mask are read directly from target block (already in L1)
+   - power-of-2 size (64 B) turns key_miss site/entry indexing into single shifts */
+typedef struct codegen_link_slot_t {
+    uint32_t     exit_pc;      /*cpu_state.pc at the exit*/
+    uint32_t     exit_cs;      /*CS base at the exit*/
+    uint8_t     *entry;        /*Link entry of the target; NULL = empty slot*/
+    codeblock_t *block;        /*Target block*/
+    uint32_t     gen;          /*block->link_gen when the slot was filled*/
+    uint16_t     status;       /*cpu_cur_status after the FPU refresh*/
+    uint16_t     npxc;         /*cpu_state.npxc & 0x0f00*/
+    uint32_t     cr0_bits;     /*cr0 & 0xc0000000 (CD can only be clear here)*/
+    uint32_t     mem_exec_gen; /*mem_exec_gen when the slot was filled*/
+    uintptr_t   *xlat;         /*&readlookup2[virt >> 12], compared when paging is on*/
+    uintptr_t    xlat_val;     /*readlookup2[virt >> 12], never (int)-1*/
+    uint32_t     rammask;      /*rammask, compared when paging is off*/
+    uint8_t      top_mask;     /*7 if the block has a static TOP, otherwise 0*/
+    uint8_t      top;          /*block->TOP if top_mask is 7, otherwise 0*/
+    uint8_t      two_page;     /*1 if block->page_mask2 is set*/
+    uint8_t      pad;          /*pad to 64 bytes*/
+} codegen_link_slot_t;
+#else
 typedef struct codegen_link_slot_t {
     uint32_t     exit_pc;     /*cpu_state.pc at the exit*/
     uint32_t     exit_cs;     /*CS base at the exit*/
@@ -36,27 +61,28 @@ typedef struct codegen_link_slot_t {
     uintptr_t    xlat_val;    /*readlookup2[virt >> 12], never (int)-1*/
     uint8_t    **mem_exec;    /*&_mem_exec[phys >> MEM_GRANULARITY_BITS]*/
     uint32_t    *hash;        /*&codeblock_hash[HASH(phys)]*/
-#if defined(__aarch64__) || defined(_M_ARM64)
+#    if defined(__aarch64__) || defined(_M_ARM64)
     /*Fits 16 bits there (BLOCK_SIZE 0x10000); the arm64 routine loads it with
       the three fields after it as one word*/
     uint16_t     block_nr;    /*get_block_nr(block)*/
-#else
+#    else
     uint32_t     block_nr;    /*get_block_nr(block)*/
-#endif
+#    endif
     uint8_t      top_mask;    /*7 if the block has a static TOP, otherwise 0*/
     uint8_t      top;         /*block->TOP if top_mask is 7, otherwise 0*/
     uint8_t      two_page;    /*1 if block->page_mask2 is set*/
-#if defined(CODEGEN_BACKEND_HAS_LINK_SETS) && (defined(__aarch64__) || defined(_M_ARM64))
+#    if defined(CODEGEN_BACKEND_HAS_LINK_SETS) && (defined(__aarch64__) || defined(_M_ARM64))
     /*In the padding of the word block_nr starts, which the routine's hit
       path tests only below bit 33. Every slot record of a set holds the
       set's number, so a record keeps it right wherever it is copied. There
       is no room for it on x86-64, whose routine reads
       codegen_link_site_set.*/
     uint16_t     set;         /*the exit's set in codegen_link_sets, 0 = none*/
-#endif
+#    endif
     uint64_t     page_mask;   /*block->page_mask*/
     uint64_t    *dirty_mask;  /*block->dirty_mask*/
 } codegen_link_slot_t;
+#endif
 
 /*Loop-top state of exec386_dynarec(), stored by the link routine.*/
 extern int32_t  cycles_old;
@@ -81,8 +107,7 @@ typedef struct codegen_link_set_t {
     uint8_t             order; /*round-robin replacement index (0..6)*/
     uint8_t             pad[7];
     uint64_t            key[CODEGEN_LINK_SET_WAYS]; /*packed in cache line 0: exit_pc | (exit_cs << 32)*/
-    codegen_link_slot_t e[CODEGEN_LINK_SET_WAYS];
-    uint8_t             tail_pad[40]; /*pad to 832 bytes (13 * 64) so every set is 64-byte aligned*/
+    codegen_link_slot_t e[CODEGEN_LINK_SET_WAYS];   /*7 * 64 = 448 bytes -> total 512 bytes exact*/
 } codegen_link_set_t;
 #    else
 #        define CODEGEN_LINK_SET_WAYS 3

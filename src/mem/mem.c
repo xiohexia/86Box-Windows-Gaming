@@ -139,6 +139,7 @@ mem_mapping_t        *read_mapping[MEM_MAPPINGS_NO];
 mem_mapping_t        *write_mapping[MEM_MAPPINGS_NO];
 
 uint8_t              *_mem_exec[MEM_MAPPINGS_NO];
+uint32_t              mem_exec_gen = 1;
 
 /* Moves on whenever the map is rebuilt: a pointer mem_phys_ptr gave holds
    while it is unchanged. */
@@ -4443,6 +4444,8 @@ mem_mapping_recalc(uint64_t base, uint64_t size, uint32_t base_ignore)
     atomic_fetch_add_explicit(&mem_mapping_gen, 1, memory_order_relaxed);
 
     map = base_mapping;
+    if (!++mem_exec_gen)
+        mem_exec_gen = 1;
 
     /* Clear out old mappings. */
     uint64_t o_a   = ((~base_ignore) & 0xffffffffULL) + 0x00000001ULL;

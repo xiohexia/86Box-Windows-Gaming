@@ -765,6 +765,39 @@ cpusamp_dump_dir(const char *dir)
         fclose(f);
     }
 
+#    if defined(USE_DYNAREC) && (defined(__x86_64__) || defined(_M_X64))
+    /* 6. Per-offset link_rout breakdown + raw binary for disassembly. */
+    {
+        const void *lbase = NULL;
+        size_t      lsize = 0;
+
+        codegen_link_rout_info(&lbase, &lsize);
+        if (lbase && lsize) {
+            uint64_t lb = (uint64_t) (uintptr_t) lbase;
+
+            snprintf(path, sizeof(path), "%s/prof_link_rout.bin", dir);
+            f = fopen(path, "wb");
+            if (f) {
+                fwrite(lbase, 1, lsize, f);
+                fclose(f);
+            }
+            snprintf(path, sizeof(path), "%s/prof_link_rout.txt", dir);
+            f = fopen(path, "w");
+            if (f) {
+                fprintf(f, "# link_rout offset samples (size=%llu)\n", (unsigned long long) lsize);
+                for (int i = 0; i < CPUSAMP_TAB_SIZE; i++) {
+                    uint64_t k = samp_stub_cum[i].key;
+                    if (samp_stub_cum[i].count && (k >= lb) && (k < (lb + lsize)))
+                        fprintf(f, "%llx %llu\n",
+                                (unsigned long long) (k - lb),
+                                (unsigned long long) samp_stub_cum[i].count);
+                }
+                fclose(f);
+            }
+        }
+    }
+#    endif
+
     return 1;
 }
 

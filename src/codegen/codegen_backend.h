@@ -53,6 +53,9 @@ extern host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS];
 extern host_reg_def_t codegen_host_fp_reg_list[CODEGEN_HOST_FP_REGS];
 
 #ifdef CODEGEN_HASH_2WAY
+#    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
+extern void codegen_link_block_changed(codeblock_t *block);
+#    endif
 static inline void
 codegen_hash_insert(uint32_t phys, uint16_t status, uint32_t nr)
 {
@@ -65,8 +68,15 @@ codegen_hash_insert(uint32_t phys, uint16_t status, uint32_t nr)
         codeblock_hash[base] = nr;
     else if (codeblock_hash[base + 1] == BLOCK_INVALID)
         codeblock_hash[base + 1] = nr;
-    else
-        codeblock_hash[base + (evict_rr++ & 1u)] = nr;
+    else {
+        uint32_t *slot   = &codeblock_hash[base + (evict_rr++ & 1u)];
+        uint32_t  old_nr = *slot;
+        *slot            = nr;
+#    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
+        if ((old_nr != BLOCK_INVALID) && (old_nr != nr))
+            codegen_link_block_changed(&codeblock[old_nr]);
+#    endif
+    }
 }
 
 static inline void

@@ -966,8 +966,9 @@ typedef struct rage128_t {
     uint32_t   conv_buf_sz;
     uint32_t   conv_base;   /* masked VRAM byte addr of row 0 */
     uint32_t   conv_stride; /* source bytes per row */
-    uint32_t   conv_count;  /* pixels per row */
+    uint32_t   conv_count;    /* pixels per row */
     uint32_t   conv_lines;
+    uint64_t   conv_snap_seq; /* snapshot sequence currently converted in conv_buf */
     atomic_int conv_done; /* rows the worker has finished */
     atomic_int conv_stale;
     atomic_int conv_busy;

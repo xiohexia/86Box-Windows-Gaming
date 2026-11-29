@@ -2158,10 +2158,13 @@ rage128_vsync_callback(svga_t *svga)
             if (stride && span <= (uint64_t) svga->vram_display_mask + 1) {
                 if (need > dev->conv_buf_sz) {
                     free(dev->conv_buf);
-                    dev->conv_buf    = malloc(need);
-                    dev->conv_buf_sz = dev->conv_buf ? (uint32_t) need : 0;
+                    dev->conv_buf      = malloc(need);
+                    dev->conv_buf_sz   = dev->conv_buf ? (uint32_t) need : 0;
+                    dev->conv_snap_seq = 0;
                 }
                 if (dev->conv_buf) {
+                    int lut_was_dirty = dev->lut_dirty;
+
                     if (!dev->conv_thread) {
                         dev->conv_wake   = thread_create_event();
                         dev->conv_run    = 1;
@@ -2169,16 +2172,30 @@ rage128_vsync_callback(svga_t *svga)
                                                                dev, "rage128_conv");
                     }
                     rage128_lut_update(dev);
-                    dev->conv_bpp    = cbpp;
-                    dev->conv_base   = cbase;
-                    dev->conv_stride = stride;
-                    dev->conv_count  = ccount;
-                    dev->conv_lines  = lines;
-                    atomic_store_explicit(&dev->conv_done, 0, memory_order_relaxed);
-                    atomic_store_explicit(&dev->conv_stale, 0, memory_order_relaxed);
-                    atomic_store_explicit(&dev->conv_busy, 1, memory_order_release);
-                    dev->conv_active = 1;
-                    thread_set_event(dev->conv_wake);
+                    /* Reuse conv_buf directly when rescanning the exact same
+                       unchanged snapshot (e.g. mon_changeframecount > 1): all
+                       rows are already converted, eliminating redundant worker
+                       passes and CPU fallback conversions. */
+                    if (!lut_was_dirty && dev->conv_snap_seq && (dev->conv_snap_seq == sseq)
+                        && !atomic_load_explicit(&dev->conv_stale, memory_order_relaxed)
+                        && (dev->conv_bpp == cbpp) && (dev->conv_base == cbase)
+                        && (dev->conv_stride == stride) && (dev->conv_count == ccount)
+                        && (dev->conv_lines == lines)
+                        && (atomic_load_explicit(&dev->conv_done, memory_order_acquire) == (int) lines)) {
+                        dev->conv_active = 1;
+                    } else {
+                        dev->conv_snap_seq = sseq;
+                        dev->conv_bpp      = cbpp;
+                        dev->conv_base     = cbase;
+                        dev->conv_stride   = stride;
+                        dev->conv_count    = ccount;
+                        dev->conv_lines    = lines;
+                        atomic_store_explicit(&dev->conv_done, 0, memory_order_relaxed);
+                        atomic_store_explicit(&dev->conv_stale, 0, memory_order_relaxed);
+                        atomic_store_explicit(&dev->conv_busy, 1, memory_order_release);
+                        dev->conv_active = 1;
+                        thread_set_event(dev->conv_wake);
+                    }
                 }
             }
         }
