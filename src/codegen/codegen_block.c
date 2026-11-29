@@ -1649,6 +1649,9 @@ codegen_block_start_recompile(codeblock_t *block)
         mem_flush_write_page(block->phys, cs + cpu_state.pc);
 
     block_current = get_block_nr(block); // block->pnt;
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    codegen_ras_compile_reset();
+#endif
 
 #ifndef RELEASE_BUILD
     if (block->pc != cs + cpu_state.pc || (block->flags & CODEBLOCK_WAS_RECOMPILED))
@@ -2403,6 +2406,9 @@ codegen_flush(void)
       Accessed bits the fetch would. A real entry is page aligned, so this
       tag never hits, there or in the link routines' compare.*/
     get_phys_phys = 0xffffffff;
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    codegen_ras_flush();
+#endif
 }
 
 int      codegen_page2_walked;

@@ -837,6 +837,8 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 #endif
 #ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     int      env_dirty        = (block->flags & CODEBLOCK_NO_IMMEDIATES) ? 1 : 0;
+    int      ras_flags_dirty  = 0;
+    int      indirect_dirty   = 0;
     int      pc_known         = 0;
     uint32_t pc_val           = 0;
     int      cycles_decreased = 0;
@@ -896,21 +898,31 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
     codegen_reg_process_dead_list(ir);
     codegen_flags_dead_pass(ir, codegen_unroll_count ? codegen_unroll_start : 0, unroll_end);
 #ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    if (!env_dirty) {
+    if (!env_dirty || !ras_flags_dirty || !indirect_dirty) {
         for (c = 0; c < ir->wr_pos; c++) {
             const uop_t   *u = &ir->uops[c];
             const uint32_t t = u->type & UOP_MASK;
 
             if (t == UOP_INVALID)
                 continue;
+            if ((t == (UOP_CALL_FUNC & UOP_MASK)) || (t == (UOP_CALL_FUNC_ORDERED & UOP_MASK))
+                || (t == (UOP_CALL_FUNC_RESULT & UOP_MASK)) || (t == (UOP_CALL_FUNC_RESULT_ORDERED & UOP_MASK))) {
+                indirect_dirty = 1;
+                continue;
+            }
             if ((t == (UOP_FP_CONTROL_SET & UOP_MASK)) || (t == (UOP_LOAD_SEG & UOP_MASK))) {
                 env_dirty = 1;
-                break;
+                continue;
             }
             if (!ir_reg_is_invalid(u->dest_reg_a)) {
+                if (ir_reg_is(u->dest_reg_a, IREG_CS_base) || ir_reg_is(u->dest_reg_a, IREG_CS_seg)) {
+                    env_dirty      = 1;
+                    indirect_dirty = 1;
+                    continue;
+                }
                 if (ir_reg_is(u->dest_reg_a, IREG_NPXC)) {
                     env_dirty = 1;
-                    break;
+                    continue;
                 }
                 if (ir_reg_is(u->dest_reg_a, IREG_flags)) {
                     /* Only flag writes that can modify T_FLAG or I_FLAG matter for
@@ -920,12 +932,14 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
                         ((t == (UOP_OR_IMM & UOP_MASK)) && (u->imm_data & (T_FLAG | I_FLAG))) ||
                         ((t == (UOP_AND_IMM & UOP_MASK)) && ((~u->imm_data) & (T_FLAG | I_FLAG))) ||
                         ((t == (UOP_XOR_IMM & UOP_MASK)) && (u->imm_data & (T_FLAG | I_FLAG)))) {
-                        env_dirty = 1;
+                        env_dirty       = 1;
+                        ras_flags_dirty = 1;
                         break;
                     }
                 } else if (ir_reg_is(u->dest_reg_a, IREG_eflags)) {
                     if (!((t == (UOP_AND_IMM & UOP_MASK)) && ((u->imm_data & 0xffffu) == ((uint16_t) ~RF_FLAG)))) {
-                        env_dirty = 1;
+                        env_dirty       = 1;
+                        ras_flags_dirty = 1;
                         break;
                     }
                 }
@@ -1182,8 +1196,12 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 
 #ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     {
-        const int ok = !env_dirty && pc_known && (jump_target_at_end == -1) && cycles_decreased;
-        codegen_direct_exit_set(ok, pc_val);
+        const int ras_call_ok = (jump_target_at_end == -1);
+        const int ras_ret_ok  = !ras_flags_dirty && (jump_target_at_end == -1) && cycles_decreased;
+        const int direct_ok   = !env_dirty && (jump_target_at_end == -1) && cycles_decreased;
+        const int mode        = direct_ok ? (pc_known ? 1 : (indirect_dirty ? 0 : 2)) : 0;
+        codegen_direct_exit_set(mode, pc_val);
+        codegen_ras_exit_ok(ras_call_ok, ras_ret_ok);
     }
 #endif
     codegen_backend_epilogue(block);

@@ -98,6 +98,12 @@ void codegen_direct_unlink_xpage_vpage(uint32_t vpage);
 void codegen_direct_revalidate_xpage(int (*valid_fn)(uint32_t vpage, uint32_t phys_page));
 void codegen_direct_unlink_target(uint32_t dst_nr);
 void codegen_direct_clear_block(uint32_t src_nr);
+void codegen_ras_compile_reset(void);
+void codegen_ras_call_set(uint32_t ret_pc);
+void codegen_ras_ret_set(void);
+void codegen_ras_exit_ok(int call_ok, int ret_ok);
+void codegen_ras_flush(void);
+void codegen_ras_try_bind(codeblock_t *block, uint32_t nr);
 /* 0: blocks end with the plain return and the loop never links them. */
 extern int codegen_block_link;
 #endif

@@ -43,6 +43,9 @@
 
 extern void codegen_init(void);
 extern void codegen_flush(void);
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
+extern void codegen_ras_flush(void);
+#endif
 struct page_t;
 extern void codegen_invalidate_page_masks(struct page_t *page);
 

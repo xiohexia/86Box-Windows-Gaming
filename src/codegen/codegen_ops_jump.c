@@ -360,6 +360,11 @@ ropCALL_r32(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED(ui
     uop_MEM_STORE_IMM_32(ir, IREG_SS_base, sp_reg, ret_addr);
     SUB_SP(ir, 4);
     uop_MOV_IMM(ir, IREG_pc, dest_addr);
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    if (!(block->flags & CODEBLOCK_NO_IMMEDIATES)
+        && ((block->status & (CPU_STATUS_PMODE | CPU_STATUS_V86 | CPU_STATUS_USE32)) == (CPU_STATUS_PMODE | CPU_STATUS_USE32)))
+        codegen_ras_call_set(ret_addr);
+#endif
 
     return -1;
 }
@@ -396,6 +401,9 @@ ropRET_32(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), UNU
         uop_MEM_LOAD_REG(ir, IREG_pc, IREG_SS_base, IREG_eaaddr);
     }
     ADD_SP(ir, 4);
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    codegen_ras_ret_set();
+#endif
 
     return -1;
 }
@@ -439,6 +447,9 @@ ropRET_imm_32(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED(
     ADD_SP(ir, 4 + offset);
 
     codegen_mark_code_present(block, cs + op_pc, 2);
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    codegen_ras_ret_set();
+#endif
     return -1;
 }
 

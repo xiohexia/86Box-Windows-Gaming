@@ -609,6 +609,11 @@ ropFF_32(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
             uop_MEM_STORE_IMM_32(ir, IREG_SS_base, sp_reg, op_pc + 1);
             SUB_SP(ir, 4);
             uop_MOV(ir, IREG_pc, src_reg);
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+            if (!(block->flags & CODEBLOCK_NO_IMMEDIATES)
+                && ((block->status & (CPU_STATUS_PMODE | CPU_STATUS_V86 | CPU_STATUS_USE32)) == (CPU_STATUS_PMODE | CPU_STATUS_USE32)))
+                codegen_ras_call_set(op_pc + 1);
+#endif
             return -1;
 
         case 0x18: /*CALL far*/

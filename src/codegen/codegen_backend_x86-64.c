@@ -82,14 +82,42 @@ codegen_link_slot_t codegen_link_slots[BLOCK_SIZE][CODEGEN_LINK_SLOTS] __attribu
 
 static void *codegen_link_rout;
 static void *codegen_link_rout_end;
+static void *codegen_link_miss_dest;
 /*Exits emitted so far for the block being compiled; each gets its own slot*/
 static int link_site;
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
 #            define CODEGEN_DIRECT_NONE 0xffffffffu
+#            define CODEGEN_RAS_SIZE    16
+#            define CODEGEN_RAS_MASK    (CODEGEN_RAS_SIZE - 1)
+#            define CODEGEN_RAS_SKIP    ((uint8_t *) (uintptr_t) 1)
+
+typedef struct codegen_ras_entry_t {
+    uint64_t key;     /* 0..7:   (cs_base << 32) | ret_pc */
+    uint8_t *entry;   /* 8..15:  codegen_direct_entry[ret_nr], NULL, or CODEGEN_RAS_SKIP */
+    uint32_t status;  /* 16..19: expected cpu_cur_status | (npxc << 16) | (cpl << 21) */
+    uint32_t call_nr; /* 20..23: caller block_nr */
+    uint64_t pad;     /* 24..31: pad to 32 bytes (2 entries per cache line, shift << 5) */
+} codegen_ras_entry_t;
+
+typedef struct codegen_ras_call_link_t {
+    uint8_t *entry_imm;  /* 8-byte imm64 inside CALL block's MOV RAX, imm64 */
+    uint8_t *status_imm; /* low 4 bytes inside CALL block's MOV RDX, imm64 */
+    uint32_t target_nr;
+    uint32_t prev_in;
+    uint32_t next_in;
+} codegen_ras_call_link_t;
+
+_Static_assert(sizeof(codegen_ras_entry_t) == 32
+                   && offsetof(codegen_ras_entry_t, key) == 0
+                   && offsetof(codegen_ras_entry_t, entry) == 8
+                   && offsetof(codegen_ras_entry_t, status) == 16
+                   && offsetof(codegen_ras_entry_t, call_nr) == 20,
+               "codegen_ras_entry_t layout mismatch for JIT RAS stubs");
 
 typedef struct codegen_direct_site_t {
     uint8_t *patch_addr;   /* 0xE9 JMP rel32 in source block, or NULL */
-    uint32_t target_pc;    /* compile-time constant exit_pc */
+    uint8_t *cmp_imm_addr; /* 4-byte imm32 in CMP EAX, imm32 for indirect sites, or NULL */
+    uint32_t target_pc;    /* compile-time constant exit_pc (or cached indirect target_pc) */
     uint32_t target_block; /* currently patched target block_nr, or NONE */
     uint32_t prev_in;      /* doubly-linked list on target_block */
     uint32_t next_in;
@@ -118,10 +146,21 @@ static codegen_xpage_page_t  codegen_xpage_pages[CODEGEN_XPAGE_MAX_PAGES];
 static uint16_t              codegen_xpage_vhash[CODEGEN_XPAGE_VHASH_SZ];
 static uint16_t              codegen_xpage_active_head = CODEGEN_XPAGE_PAGE_NONE;
 static uint16_t              codegen_xpage_free_head   = CODEGEN_XPAGE_PAGE_NONE;
-static uint8_t              *codegen_direct_entry[BLOCK_SIZE];
-static void                 *codegen_disarm_if_events_rout;
-static int                   direct_exit_valid;
-static uint32_t              direct_exit_pc;
+static uint8_t                *codegen_direct_entry[BLOCK_SIZE];
+static void                   *codegen_disarm_if_events_rout;
+static codegen_ras_entry_t     codegen_ras[CODEGEN_RAS_SIZE] __attribute__((aligned(64)));
+static uint32_t                codegen_ras_tos;
+static codegen_ras_call_link_t codegen_ras_call_links[BLOCK_SIZE];
+static uint32_t                codegen_ras_in_head[BLOCK_SIZE];
+static void                   *codegen_ras_push_rout;
+static void                   *codegen_ras_ret_rout;
+static int                     direct_exit_valid;
+static uint32_t                direct_exit_pc;
+static int                     ras_call_valid;
+static uint32_t                ras_call_ret_pc;
+static int                     ras_ret_valid;
+static int                     ras_epilogue_call_ok;
+static int                     ras_epilogue_ret_ok;
 #        endif
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
 static void emit_disarm_if_events(codeblock_t *block);
@@ -2425,7 +2464,8 @@ build_link_routine(codeblock_t *block)
     rx_bytes(block, jmp_r15, 3);
 
     /*Miss: the block's own epilogue, RAX still the original slot.*/
-    miss_dest = rx_here();
+    miss_dest              = rx_here();
+    codegen_link_miss_dest = miss_dest;
 #        ifdef _WIN64
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM6, REG_RSP, CODEGEN_XMM6_SAVE);
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM7, REG_RSP, CODEGEN_XMM7_SAVE);
@@ -2535,6 +2575,11 @@ build_link_routine(codeblock_t *block)
     rx_mov_ri(block, REG_RCX, 1);
     rx_rm(block, 0, 0, 0x88, REG_RCX, REG_R11, (int32_t) offsetof(codegen_block_hot_t, used));
     rx_rm(block, 0, 0, 0xd0, 5, REG_R11, (int32_t) offsetof(codegen_block_hot_t, runs_left));
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    /* When runs_left just reached 0 (ZF=1), miss once to C so codegen_direct_patch()
+       can immediately patch this exit instead of stranding it in link_rout fast_hit. */
+    miss[nr_miss++] = rx_jcc(block, RX_CC_Z);
+#        endif
     rx_bytes(block, jmp_r15, 3);
 
     /*Paging off: compare rammask against low 32 bits of slot->xlat_val.*/
@@ -2643,6 +2688,83 @@ build_link_routine(codeblock_t *block)
         rx_patch(miss[c], miss_dest);
     codegen_link_rout_end = rx_here();
 }
+
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+/*L1-resident 16-entry circular Return-Address Stack (RAS) helpers for paired
+  32-bit protected-mode CALL/RET pairs:
+  - codegen_ras_push_rout: called at the end of an eligible same-page CALL
+    block with RCX = (cs_base << 32) | ret_pc and RDX = &codegen_ras_call_hot[nr].
+    Clobbers RAX and R11; preserves all other registers.
+  - codegen_ras_ret_rout: jumped to from an eligible 32-bit RET block with
+    RAX = primary link slot (preserved on miss -> codegen_link_rout / miss_dest).
+    When _cycles > chain_stop, key matches, entry > CODEGEN_RAS_SKIP, and
+    cpu_cur_status + npxc + CPL match, pops tos and jumps straight to
+    codegen_direct_entry[ret_nr], bypassing link_rout and link_sets completely.*/
+static void
+build_ras_routines(codeblock_t *block)
+{
+    static const uint8_t jmp_r15[3] = { 0x41, 0xff, 0xe7 }; /*JMP R15*/
+
+    codegen_ras_push_rout = routine_start(block, 0x100);
+    lx_abs(block, 0, 0, 0x8b, REG_R8, &codegen_ras_tos);
+    rx_alu_ri(block, 0, 0, REG_R8, 1);
+    rx_alu_ri(block, 0, 4, REG_R8, CODEGEN_RAS_MASK);
+    lx_abs(block, 0, 0, 0x89, REG_R8, &codegen_ras_tos);
+    rx_shift_ri(block, 4, REG_R8, 5);
+    rx_mov_ri64(block, REG_R11, (uint64_t) (uintptr_t) codegen_ras);
+    rx_rr(block, 0, 1, 0x01, REG_R8, REG_R11); /*ADD R11, R8*/
+    rx_rm(block, 0, 1, 0x89, REG_RCX, REG_R11, (int32_t) offsetof(codegen_ras_entry_t, key));
+    rx_rm(block, 0, 1, 0x89, REG_RAX, REG_R11, (int32_t) offsetof(codegen_ras_entry_t, entry));
+    rx_rm(block, 0, 1, 0x89, REG_RDX, REG_R11, (int32_t) offsetof(codegen_ras_entry_t, status));
+    host_x86_RET(block);
+
+    codegen_ras_ret_rout = routine_start(block, 0x180);
+    /*Event/IRQ/timer/SMC gate: _cycles > chain_stop*/
+    rx_rm(block, 0, 0, 0x8b, REG_R9, REG_RBP, rx_state(&cpu_state._cycles));
+    rx_rm(block, 0, 0, 0x3b, REG_R9, REG_RBP, rx_state(&cpu_state.chain_stop));
+    rx_patch(rx_jcc(block, LX_CC_LE), codegen_link_rout);
+
+    /*R8D = codegen_ras_tos; RDI = &codegen_ras[R8D]*/
+    lx_abs(block, 0, 0, 0x8b, REG_R8, &codegen_ras_tos);
+    rx_rr(block, 0, 0, 0x89, REG_R8, REG_RCX); /*MOV ECX, R8D*/
+    rx_shift_ri(block, 4, REG_RCX, 5);
+    rx_mov_ri64(block, REG_RDI, (uint64_t) (uintptr_t) codegen_ras);
+    rx_rr(block, 0, 1, 0x01, REG_RCX, REG_RDI); /*ADD RDI, RCX*/
+
+    /*Compare 64-bit return key = (seg_cs.base << 32) | pc*/
+    rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.pc));
+    rx_rm(block, 0, 0, 0x8b, REG_RSI, REG_RBP, rx_state(&cpu_state.seg_cs.base));
+    host_x86_SHL64_IMM(block, REG_RSI, 32);
+    rx_rr(block, 0, 1, 0x09, REG_RCX, REG_RSI); /*OR RSI, RCX*/
+    rx_rm(block, 0, 1, 0x3b, REG_RSI, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, key));
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
+
+    /*Entry state: 0 = unbound (bind once in C), 1 = SKIP (link_rout), >1 = direct_entry*/
+    rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, entry));
+    rx_alu_ri(block, 1, 7, REG_R15, 1); /*CMP R15, 1*/
+    rx_patch(rx_jcc(block, RX_CC_B), codegen_link_miss_dest);
+    rx_patch(rx_jcc(block, RX_CC_Z), codegen_link_rout);
+
+    /*Verify cpu_cur_status | ((npxc & 0x0f00) << 16) | ((seg_cs.access & 0x60) << 16)*/
+    lx_abs(block, 0, 0, 0x0fb7, REG_R9, &cpu_cur_status);
+    rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBP, rx_state(&cpu_state.npxc));
+    rx_alu_ri(block, 0, 4, REG_RCX, 0x0f00);
+    rx_rm(block, 0, 0, 0x0fb6, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_cs.access));
+    rx_alu_ri(block, 0, 4, REG_RDX, 0x60);
+    rx_rr(block, 0, 0, 0x09, REG_RDX, REG_RCX); /*OR ECX, EDX*/
+    rx_shift_ri(block, 4, REG_RCX, 16);
+    rx_rr(block, 0, 0, 0x09, REG_RCX, REG_R9); /*OR R9D, ECX*/
+    rx_rm(block, 0, 0, 0x33, REG_R9, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, status));
+    rx_test_ri(block, REG_R9, ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ));
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
+
+    /*HIT: pop tos = (tos - 1) & 15 and jump straight into target direct_entry*/
+    rx_alu_ri(block, 0, 5, REG_R8, 1);
+    rx_alu_ri(block, 0, 4, REG_R8, CODEGEN_RAS_MASK);
+    lx_abs(block, 0, 0, 0x89, REG_R8, &codegen_ras_tos);
+    rx_bytes(block, jmp_r15, 3);
+}
+#        endif
 #    endif
 
 static void
@@ -2787,6 +2909,7 @@ codegen_backend_init(void)
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
     build_link_routine(block);
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    build_ras_routines(block);
     codegen_direct_init();
 #        endif
 #    endif
@@ -2848,6 +2971,8 @@ codegen_stub_name_at(const void *p)
 #    endif
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
         { &codegen_disarm_if_events_rout, "disarm_if_events" },
+        {         &codegen_ras_push_rout,         "ras_push" },
+        {          &codegen_ras_ret_rout,          "ras_ret" },
 #    endif
     };
     const char    *best      = "block 0 (unknown)";
@@ -2952,7 +3077,9 @@ codegen_backend_prologue(codeblock_t *block)
         fatal("codegen_backend_prologue - link entry at %i\n", block_pos);
     link_site = 0;
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    direct_exit_valid = 0;
+    direct_exit_valid    = 0;
+    ras_epilogue_call_ok = 0;
+    ras_epilogue_ret_ok  = 0;
 #        endif
 #    endif
     host_x86_MOV64_REG_IMM(block, REG_RBP, ((uintptr_t) &cpu_state) + 128);
@@ -2989,10 +3116,162 @@ codegen_direct_exit_set(int valid, uint32_t target_pc)
 }
 
 void
+codegen_ras_compile_reset(void)
+{
+    ras_call_valid       = 0;
+    ras_ret_valid        = 0;
+    ras_epilogue_call_ok = 0;
+    ras_epilogue_ret_ok  = 0;
+}
+
+void
+codegen_ras_call_set(uint32_t ret_pc)
+{
+    ras_call_valid  = 1;
+    ras_call_ret_pc = ret_pc;
+}
+
+void
+codegen_ras_ret_set(void)
+{
+    ras_ret_valid = 1;
+}
+
+void
+codegen_ras_exit_ok(int call_ok, int ret_ok)
+{
+    ras_epilogue_call_ok = call_ok;
+    ras_epilogue_ret_ok  = ret_ok;
+}
+
+void
+codegen_ras_flush(void)
+{
+    for (uint32_t i = 0; i < CODEGEN_RAS_SIZE; i++)
+        codegen_ras[i].entry = CODEGEN_RAS_SKIP;
+}
+
+static inline void
+codegen_ras_unlink_caller(uint32_t call_nr)
+{
+    codegen_ras_call_link_t *cl  = &codegen_ras_call_links[call_nr];
+    const uint32_t           dst = cl->target_nr;
+
+    if (cl->entry_imm != NULL) {
+        const uint64_t zero = 0;
+        memcpy(cl->entry_imm, &zero, sizeof(zero));
+    }
+    if (dst == CODEGEN_DIRECT_NONE)
+        return;
+    if (cl->prev_in != CODEGEN_DIRECT_NONE)
+        codegen_ras_call_links[cl->prev_in].next_in = cl->next_in;
+    else
+        codegen_ras_in_head[dst] = cl->next_in;
+    if (cl->next_in != CODEGEN_DIRECT_NONE)
+        codegen_ras_call_links[cl->next_in].prev_in = cl->prev_in;
+    cl->target_nr = CODEGEN_DIRECT_NONE;
+    cl->prev_in   = CODEGEN_DIRECT_NONE;
+    cl->next_in   = CODEGEN_DIRECT_NONE;
+}
+
+static void
+codegen_ras_unlink_target(uint32_t dst_nr)
+{
+    uint32_t c = codegen_ras_in_head[dst_nr];
+
+    codegen_ras_in_head[dst_nr] = CODEGEN_DIRECT_NONE;
+    while (c != CODEGEN_DIRECT_NONE) {
+        codegen_ras_call_link_t *cl   = &codegen_ras_call_links[c];
+        const uint32_t           next = cl->next_in;
+
+        if (cl->entry_imm != NULL) {
+            const uint64_t zero = 0;
+            memcpy(cl->entry_imm, &zero, sizeof(zero));
+        }
+        cl->target_nr = CODEGEN_DIRECT_NONE;
+        cl->prev_in   = CODEGEN_DIRECT_NONE;
+        cl->next_in   = CODEGEN_DIRECT_NONE;
+        c             = next;
+    }
+    codegen_ras_flush();
+}
+
+void
+codegen_ras_try_bind(codeblock_t *block, uint32_t nr)
+{
+    const uint32_t tos = codegen_ras_tos;
+
+    if (LIKELY(codegen_ras[tos].entry != NULL))
+        return;
+
+    const uint64_t key = ((uint64_t) cs << 32) | (uint64_t) cpu_state.pc;
+    if (codegen_ras[tos].key != key)
+        return;
+
+    const uint32_t call_nr = codegen_ras[tos].call_nr;
+
+    /* Pop tos so the RAS stays aligned with the guest call stack even during
+       warm-up runs (runs_left > 0) or for permanently ineligible return targets. */
+    codegen_ras[tos].entry = CODEGEN_RAS_SKIP;
+    codegen_ras_tos        = (tos - 1u) & CODEGEN_RAS_MASK;
+
+    if (call_nr >= BLOCK_SIZE)
+        return;
+    if (codegen_block_get_runs_left(block) != 0)
+        return;
+
+    codegen_ras_call_link_t *cl     = &codegen_ras_call_links[call_nr];
+    const codeblock_t       *caller = &codeblock[call_nr];
+    uint8_t                 *entry  = codegen_direct_entry[nr];
+
+    if ((cl->entry_imm == NULL) || (cl->status_imm == NULL))
+        return;
+    if (!caller->valid || (caller->flags & CODEBLOCK_NO_IMMEDIATES)
+        || block->page_mask2
+        || (block->flags & (CODEBLOCK_NO_IMMEDIATES | CODEBLOCK_CHECKED))
+        || (entry == NULL)
+        || (block->_cs != caller->_cs)
+        || (block->pc != (cs + cpu_state.pc))
+        || (((block->phys ^ caller->phys) & ~0xfffu) != 0)
+        || (((block->pc ^ caller->pc) & ~0xfffu) != 0)) {
+        const uint64_t skip = (uint64_t) (uintptr_t) CODEGEN_RAS_SKIP;
+
+        codegen_ras_unlink_caller(call_nr);
+        memcpy(cl->entry_imm, &skip, sizeof(skip));
+        return;
+    }
+
+    const uint32_t st = (uint32_t) cpu_cur_status
+                        | ((uint32_t) (cpu_state.npxc & 0x0f00u) << 16)
+                        | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
+    const uint64_t ep = (uint64_t) (uintptr_t) entry;
+
+    if (cl->target_nr != nr) {
+        codegen_ras_unlink_caller(call_nr);
+        cl->target_nr = nr;
+        cl->prev_in   = CODEGEN_DIRECT_NONE;
+        cl->next_in   = codegen_ras_in_head[nr];
+        if (codegen_ras_in_head[nr] != CODEGEN_DIRECT_NONE)
+            codegen_ras_call_links[codegen_ras_in_head[nr]].prev_in = call_nr;
+        codegen_ras_in_head[nr] = call_nr;
+    }
+    memcpy(cl->status_imm, &st, sizeof(st));
+    memcpy(cl->entry_imm, &ep, sizeof(ep));
+}
+
+void
 codegen_direct_init(void)
 {
     memset(codegen_direct_eligible, 0, sizeof(codegen_direct_eligible));
     memset(codegen_direct_patched, 0, sizeof(codegen_direct_patched));
+    codegen_ras_tos = 0;
+    for (uint32_t i = 0; i < CODEGEN_RAS_SIZE; i++) {
+        codegen_ras[i].key     = 0;
+        codegen_ras[i].entry   = CODEGEN_RAS_SKIP;
+        codegen_ras[i].status  = 0;
+        codegen_ras[i].call_nr = CODEGEN_DIRECT_NONE;
+        codegen_ras[i].pad     = 0;
+    }
     codegen_xpage_active_head = CODEGEN_XPAGE_PAGE_NONE;
     codegen_xpage_free_head   = 0;
     for (uint32_t i = 0; i < CODEGEN_XPAGE_VHASH_SZ; i++)
@@ -3007,11 +3286,18 @@ codegen_direct_init(void)
         codegen_xpage_pages[i].next_vhash  = CODEGEN_XPAGE_PAGE_NONE;
     }
     for (uint32_t c = 0; c < BLOCK_SIZE; c++) {
-        codegen_direct_in_head[c] = CODEGEN_DIRECT_NONE;
-        codegen_direct_entry[c]   = NULL;
+        codegen_direct_in_head[c]            = CODEGEN_DIRECT_NONE;
+        codegen_direct_entry[c]              = NULL;
+        codegen_ras_in_head[c]               = CODEGEN_DIRECT_NONE;
+        codegen_ras_call_links[c].entry_imm  = NULL;
+        codegen_ras_call_links[c].status_imm = NULL;
+        codegen_ras_call_links[c].target_nr  = CODEGEN_DIRECT_NONE;
+        codegen_ras_call_links[c].prev_in    = CODEGEN_DIRECT_NONE;
+        codegen_ras_call_links[c].next_in    = CODEGEN_DIRECT_NONE;
     }
     for (uint32_t c = 0; c < (BLOCK_SIZE * CODEGEN_LINK_SLOTS); c++) {
         codegen_direct_sites[c].patch_addr   = NULL;
+        codegen_direct_sites[c].cmp_imm_addr = NULL;
         codegen_direct_sites[c].target_pc    = 0;
         codegen_direct_sites[c].target_block = CODEGEN_DIRECT_NONE;
         codegen_direct_sites[c].prev_in      = CODEGEN_DIRECT_NONE;
@@ -3135,6 +3421,10 @@ codegen_xpage_unlink_page_idx(uint16_t idx)
             s->prev_in      = CODEGEN_DIRECT_NONE;
             s->next_in      = CODEGEN_DIRECT_NONE;
             codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
+            /* Clear primary slot so the first execution after CR3/INVLPG misses
+               once to C and immediately re-patches the direct chain even if
+               another block already refilled readlookup2 for the target page. */
+            (&codegen_link_slots[0][0])[site].entry = NULL;
         }
         s->prev_xp   = CODEGEN_DIRECT_NONE;
         s->next_xp   = CODEGEN_DIRECT_NONE;
@@ -3190,6 +3480,7 @@ codegen_direct_unlink_target(uint32_t dst_nr)
         codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
         site            = next;
     }
+    codegen_ras_unlink_target(dst_nr);
 }
 
 void
@@ -3237,14 +3528,18 @@ void
 codegen_direct_clear_block(uint32_t src_nr)
 {
     codegen_direct_unlink_target(src_nr);
-    codegen_direct_entry[src_nr] = NULL;
+    codegen_ras_unlink_caller(src_nr);
+    codegen_ras_call_links[src_nr].entry_imm  = NULL;
+    codegen_ras_call_links[src_nr].status_imm = NULL;
+    codegen_direct_entry[src_nr]              = NULL;
     for (uint32_t c = 0; c < CODEGEN_LINK_SLOTS; c++) {
         const uint32_t site = src_nr * CODEGEN_LINK_SLOTS + c;
 
         if (codegen_direct_eligible[site >> 6] & (1ull << (site & 63))) {
             codegen_direct_unlink_site(site);
-            codegen_direct_sites[site].patch_addr = NULL;
-            codegen_direct_sites[site].target_pc  = 0;
+            codegen_direct_sites[site].patch_addr   = NULL;
+            codegen_direct_sites[site].cmp_imm_addr = NULL;
+            codegen_direct_sites[site].target_pc    = 0;
             codegen_direct_eligible[site >> 6] &= ~(1ull << (site & 63));
         }
     }
@@ -3254,9 +3549,10 @@ void
 codegen_direct_unlink_all(void)
 {
     for (uint32_t c = 0; c < BLOCK_SIZE; c++) {
-        if (codegen_direct_in_head[c] != CODEGEN_DIRECT_NONE)
+        if ((codegen_direct_in_head[c] != CODEGEN_DIRECT_NONE) || (codegen_ras_in_head[c] != CODEGEN_DIRECT_NONE))
             codegen_direct_unlink_target(c);
     }
+    codegen_ras_flush();
 }
 
 void
@@ -3291,7 +3587,9 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     if ((s->patch_addr == NULL) || (entry == NULL))
         return;
     src = &codeblock[src_nr];
-    if ((s->target_pc != cpu_state.pc) || (block->_cs != src->_cs) || (block->status != src->status))
+    if ((s->cmp_imm_addr == NULL) && (s->target_pc != cpu_state.pc))
+        return;
+    if ((block->_cs != src->_cs) || (block->status != src->status))
         return;
     xpage = (((block->phys ^ src->phys) & ~0xfffu) || ((block->pc ^ src->pc) & ~0xfffu)) ? 1 : 0;
     if (xpage && (cr0 >> 31) && (CPL != 3))
@@ -3306,6 +3604,10 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
             return;
     }
 
+    if (s->cmp_imm_addr != NULL) {
+        s->target_pc = cpu_state.pc;
+        memcpy(s->cmp_imm_addr, &s->target_pc, sizeof(s->target_pc));
+    }
     rel = (int32_t) ((intptr_t) entry - (intptr_t) (s->patch_addr + 5));
     memcpy(s->patch_addr + 1, &rel, sizeof(rel));
     CPUPROF_COUNT(direct_patches, 1);
@@ -3370,25 +3672,56 @@ codegen_link_exit(codeblock_t *block)
 
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     if (direct_exit_valid && (idx < CODEGEN_LINK_SLOTS)) {
-        static const uint8_t   jle_5[2] = { 0x7e, 0x05 }; /* JLE +5 over 5-byte JMP rel32 */
-        const uint32_t         site     = get_block_nr(block) * CODEGEN_LINK_SLOTS + (uint32_t) idx;
-        codegen_direct_site_t *s        = &codegen_direct_sites[site];
+        const uint32_t         site = get_block_nr(block) * CODEGEN_LINK_SLOTS + (uint32_t) idx;
+        codegen_direct_site_t *s    = &codegen_direct_sites[site];
 
         codegen_alloc(block, 64);
         host_x86_MOV32_REG_ABS(block, REG_EAX, &cpu_state._cycles);
         rx_rm(block, 0, 0, 0x3b, REG_RAX, REG_RBP, rx_state(&cpu_state.chain_stop));
-        rx_bytes(block, jle_5, 2);
-        s->patch_addr   = &block_write_data[block_pos];
-        s->target_pc    = direct_exit_pc;
-        s->target_block = CODEGEN_DIRECT_NONE;
-        s->prev_in      = CODEGEN_DIRECT_NONE;
-        s->next_in      = CODEGEN_DIRECT_NONE;
-        s->prev_xp      = CODEGEN_DIRECT_NONE;
-        s->next_xp      = CODEGEN_DIRECT_NONE;
-        s->xpage_idx    = CODEGEN_XPAGE_PAGE_NONE;
-        codegen_direct_eligible[site >> 6] |= (1ull << (site & 63));
-        codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
-        rx_jmp(block); /* 0xE9 0x00000000: falls through to slow_exit until patched */
+        if (direct_exit_valid == 2) {
+            /* Monomorphic inline indirect-branch cache (JMP/CALL r/m32):
+               compares runtime pc against an in-stream patched imm32 before
+               taking a direct rel32 jump to the cached target. */
+            static const uint8_t jle_op[2]  = { 0x7e, 0x00 };
+            static const uint8_t cmp_eax[5] = { 0x3d, 0xff, 0xff, 0xff, 0xff };
+            static const uint8_t jne_5[2]   = { 0x75, 0x05 };
+            uint8_t             *jle_disp;
+
+            rx_bytes(block, jle_op, 2);
+            jle_disp = &block_write_data[block_pos - 1];
+            rx_rm(block, 0, 0, 0x8b, REG_RAX, REG_RBP, rx_state(&cpu_state.pc));
+            rx_bytes(block, cmp_eax, 5);
+            s->cmp_imm_addr = &block_write_data[block_pos - 4];
+            rx_bytes(block, jne_5, 2);
+            s->patch_addr   = &block_write_data[block_pos];
+            s->target_pc    = 0xffffffffu;
+            s->target_block = CODEGEN_DIRECT_NONE;
+            s->prev_in      = CODEGEN_DIRECT_NONE;
+            s->next_in      = CODEGEN_DIRECT_NONE;
+            s->prev_xp      = CODEGEN_DIRECT_NONE;
+            s->next_xp      = CODEGEN_DIRECT_NONE;
+            s->xpage_idx    = CODEGEN_XPAGE_PAGE_NONE;
+            codegen_direct_eligible[site >> 6] |= (1ull << (site & 63));
+            codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
+            rx_jmp(block); /* 0xE9 0x00000000: falls through to slow_exit until patched */
+            *jle_disp = (uint8_t) (&block_write_data[block_pos] - (jle_disp + 1));
+        } else {
+            static const uint8_t jle_5[2] = { 0x7e, 0x05 }; /* JLE +5 over 5-byte JMP rel32 */
+
+            rx_bytes(block, jle_5, 2);
+            s->cmp_imm_addr = NULL;
+            s->patch_addr   = &block_write_data[block_pos];
+            s->target_pc    = direct_exit_pc;
+            s->target_block = CODEGEN_DIRECT_NONE;
+            s->prev_in      = CODEGEN_DIRECT_NONE;
+            s->next_in      = CODEGEN_DIRECT_NONE;
+            s->prev_xp      = CODEGEN_DIRECT_NONE;
+            s->next_xp      = CODEGEN_DIRECT_NONE;
+            s->xpage_idx    = CODEGEN_XPAGE_PAGE_NONE;
+            codegen_direct_eligible[site >> 6] |= (1ull << (site & 63));
+            codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
+            rx_jmp(block); /* 0xE9 0x00000000: falls through to slow_exit until patched */
+        }
     }
     direct_exit_valid = 0;
 #        endif
@@ -3402,6 +3735,39 @@ codegen_backend_epilogue(codeblock_t *block)
 {
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
     if (codegen_block_link) {
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        if (ras_call_valid && ras_epilogue_call_ok && !block->page_mask2
+            && !(block->flags & CODEBLOCK_NO_IMMEDIATES)
+            && (((block->_cs + ras_call_ret_pc) >> 12) == (block->pc >> 12))) {
+            const uint32_t           nr  = get_block_nr(block);
+            const uint64_t           key = ((uint64_t) block->_cs << 32) | (uint64_t) ras_call_ret_pc;
+            codegen_ras_call_link_t *cl  = &codegen_ras_call_links[nr];
+
+            codegen_alloc(block, 48);
+            rx_mov_ri64(block, REG_RCX, key);
+            rx_mov_ri64(block, REG_RAX, 0);
+            cl->entry_imm = &block_write_data[block_pos - 8];
+            rx_mov_ri64(block, REG_RDX, ((uint64_t) nr << 32));
+            cl->status_imm = &block_write_data[block_pos - 8];
+            host_x86_CALL(block, codegen_ras_push_rout);
+        }
+        if (ras_ret_valid && ras_epilogue_ret_ok) {
+            const int            idx  = link_site++;
+            codegen_link_slot_t *slot = &codegen_link_slots[get_block_nr(block)][idx % CODEGEN_LINK_SLOTS];
+
+            direct_exit_valid = 0;
+            ras_call_valid    = 0;
+            ras_ret_valid     = 0;
+            host_x86_MOV64_REG_ADDR(block, REG_RAX, slot);
+            host_x86_JMP(block, codegen_ras_ret_rout);
+            codegen_mem_slow_emit(block);
+            codegen_lazy_stubs_emit(block);
+            codegen_direct_emit_entry(block);
+            return;
+        }
+        ras_call_valid = 0;
+        ras_ret_valid  = 0;
+#        endif
         codegen_link_exit(block);
         codegen_mem_slow_emit(block);
         codegen_lazy_stubs_emit(block);

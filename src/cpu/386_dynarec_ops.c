@@ -351,8 +351,12 @@ dynarec_mov_cr0(uint32_t rm)
         cpu_cache_int_enabled = 0;
     if (hascache && ((cr0 ^ old_cr0) & (1 << 30)))
         cpu_update_waitstates();
-    if ((cr0 ^ old_cr0) & (1 << 30))
+    if ((cr0 ^ old_cr0) & (1 << 30)) {
         cpu_car_update();
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
+        codegen_ras_flush();
+#endif
+    }
     if (cr0 & 1)
         cpu_cur_status |= CPU_STATUS_PMODE;
     else

@@ -729,6 +729,7 @@ mem_ap_walked(const mem_ap_entry_t *e, uint32_t addr)
 extern void codegen_direct_unlink_xpage(void);
 extern void codegen_direct_unlink_xpage_vpage(uint32_t vpage);
 extern void codegen_direct_revalidate_xpage(int (*valid_fn)(uint32_t vpage, uint32_t phys_page));
+extern void codegen_ras_flush(void);
 #endif
 
 static void
@@ -738,6 +739,7 @@ flush_read_lookup_body(int unlink_xpage)
        no longer describes them. */
     mem_mmio_r_invalidate();
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
+    codegen_ras_flush();
     if (unlink_xpage)
         codegen_direct_unlink_xpage();
 #else
@@ -861,6 +863,7 @@ flushmmucache_page(uint32_t addr)
         get_phys_phys = 0xffffffff;
 #    if (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
     codegen_direct_unlink_xpage_vpage(vpage);
+    codegen_ras_flush();
 #    endif
 #endif
     mem_ap_clear();
@@ -4549,6 +4552,9 @@ mem_mapping_recalc(uint64_t base, uint64_t size, uint32_t base_ignore)
     map = base_mapping;
     if (!++mem_exec_gen)
         mem_exec_gen = 1;
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
+    codegen_ras_flush();
+#endif
 
     /* Clear out old mappings. */
     uint64_t o_a   = ((~base_ignore) & 0xffffffffULL) + 0x00000001ULL;
