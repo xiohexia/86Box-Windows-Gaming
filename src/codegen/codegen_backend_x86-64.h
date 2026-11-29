@@ -9,21 +9,21 @@
 #define BLOCK_START 0
 
 #define CODEGEN_HASH_2WAY
-#define HASH_SIZE     0x10000
-#define HASH_MASK     0xffff
-#define HASH_SET_MASK 0x7fff
+#define HASH_SIZE     0x20000
+#define HASH_MASK     0x1ffff
+#define HASH_SET_MASK 0xffff
 
-/* Tagged two-way set-associative block hash (32K sets x 2 ways x 8 B = 512 KB,
+/* Tagged two-way set-associative block hash (64K sets x 2 ways x 8 B = 1 MB,
    L2-resident): storing a phys+status tag beside nr picks way 0 vs way 1 from
    the same 16-byte cache line without dereferencing 25 MB codeblock[]. */
 #define HASH_BASE(phys, status)                                                                 \
-    (((((uint32_t) (phys)) ^ (((uint32_t) (phys)) >> 15)                                        \
+    (((((uint32_t) (phys)) ^ (((uint32_t) (phys)) >> 16)                                        \
        ^ (((uint32_t) ((status) & CPU_STATUS_FLAGS)) << 8))                                     \
       & HASH_SET_MASK)                                                                          \
      << 1)
 #define HASH_TAG(phys, status)                                                                  \
     (((uint32_t) (phys)) ^ (((uint32_t) ((status) & CPU_STATUS_FLAGS)) << 16))
-#define HASH(l) (((l) ^ ((l) >> 15)) & 0x7fff)
+#define HASH(l) (((l) ^ ((l) >> 16)) & 0xffff)
 
 #define BLOCK_MAX   0x3c0
 

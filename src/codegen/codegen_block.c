@@ -565,45 +565,23 @@ link_slots_clear(codeblock_t *block)
 void
 codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
 {
-    const uint32_t       virt     = cs + cpu_state.pc;
-    uintptr_t           *xlat     = NULL;
-    uintptr_t            xlat_val = 0;
-    codegen_link_slot_t *slot;
+    const uint32_t       virt = cs + cpu_state.pc;
+    codegen_link_slot_t *slot = from;
 
-    /*Only a compiled block the hash already points to.*/
+    /*Only a compiled block off the dirty list.*/
     if ((block->flags & (CODEBLOCK_WAS_RECOMPILED | CODEBLOCK_IN_DIRTY_LIST)) != CODEBLOCK_WAS_RECOMPILED)
         return;
-    const uint32_t nr    = get_block_nr(block);
-    uint32_t      *hslot = codegen_hash_find_slot(phys, block->status, nr);
-    if (hslot == NULL)
-        return;
-    if (cr0 >> 31) {
-        /*The routine can only redo the translation from readlookup2.*/
-        xlat = &readlookup2[virt >> 12];
-        if ((int) *xlat == -1)
-            return;
-        xlat_val = *xlat;
-    }
-    /*phys may have come from get_phys()'s one-entry cache, which can be
-      stale. Only fill if a fresh translation gives the same page.*/
-    if (cr0 >> 31) {
-        if ((((uint32_t) ((xlat_val + (virt & ~0xfff)) - (uintptr_t) ram)) & ~0xfff) != (phys & ~0xfff))
-            return;
-    } else if (((virt & rammask) & ~0xfff) != (phys & ~0xfff))
-        return;
-
-    /*The exit's own slot, whatever it held*/
-    slot = from;
+    const uint32_t nr = get_block_nr(block);
 #    if defined(__amd64__) || defined(_M_X64)
-    if (!_mem_exec[phys >> MEM_GRANULARITY_BITS])
-        return;
     {
         const uint32_t  gen      = codegen_block_hot[nr].gen;
-        const uintptr_t xval     = (cr0 >> 31) ? xlat_val : (uintptr_t) rammask;
         const uint8_t   cr0_top2 = (uint8_t) (cr0 >> 30);
+        const uintptr_t xval     = (cr0 >> 31) ? readlookup2[virt >> 12] : (uintptr_t) rammask;
         const uint8_t   sflags   = (uint8_t) ((block->page_mask2 ? LINK_SLOT_FLAG_TWO_PAGE : 0u)
                                               | (block->chk_dirty ? LINK_SLOT_FLAG_CHK_DIRTY : 0u));
 
+        /*Fast return before any cold checks: slot->xlat_val is never (int)-1
+          and slot->mem_exec_gen == mem_exec_gen already guarantees _mem_exec != NULL.*/
         if (slot->entry && (slot->block_nr == nr) && (slot->gen == gen)
             && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
             && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
@@ -614,6 +592,15 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
 #        endif
             return;
         }
+        if (cr0 >> 31) {
+            if ((int) xval == -1)
+                return;
+            if ((((uint32_t) ((xval + (virt & ~0xfff)) - (uintptr_t) ram)) & ~0xfff) != (phys & ~0xfff))
+                return;
+        } else if (((virt & rammask) & ~0xfff) != (phys & ~0xfff))
+            return;
+        if (!_mem_exec[phys >> MEM_GRANULARITY_BITS])
+            return;
 #        ifdef CODEGEN_BACKEND_HAS_LINK_SETS
         if (slot->entry && ((slot->exit_pc != cpu_state.pc) || (slot->exit_cs != cs)))
             link_set_keep(slot);
@@ -637,6 +624,25 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
         slot->entry        = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
     }
 #    else
+    uintptr_t *xlat     = NULL;
+    uintptr_t  xlat_val = 0;
+    uint32_t  *hslot    = codegen_hash_find_slot(phys, block->status, nr);
+    if (hslot == NULL)
+        return;
+    if (cr0 >> 31) {
+        /*The routine can only redo the translation from readlookup2.*/
+        xlat = &readlookup2[virt >> 12];
+        if ((int) *xlat == -1)
+            return;
+        xlat_val = *xlat;
+    }
+    /*phys may have come from get_phys()'s one-entry cache, which can be
+      stale. Only fill if a fresh translation gives the same page.*/
+    if (cr0 >> 31) {
+        if ((((uint32_t) ((xlat_val + (virt & ~0xfff)) - (uintptr_t) ram)) & ~0xfff) != (phys & ~0xfff))
+            return;
+    } else if (((virt & rammask) & ~0xfff) != (phys & ~0xfff))
+        return;
     if (slot->entry && (slot->block == block) && (slot->gen == block->link_gen)
         && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
         && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))

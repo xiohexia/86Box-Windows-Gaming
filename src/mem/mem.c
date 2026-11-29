@@ -2566,6 +2566,13 @@ readmemll(uint32_t addr)
     map = read_mapping[addr >> MEM_GRANULARITY_BITS];
 
     if (map && map->read_l) {
+#ifndef ENABLE_MEM_LOG
+        if (LIKELY(map->read_l == mem_read_raml)) {
+            if (cpu_use_exec)
+                addreadlookup(va, addr);
+            return *(uint32_t *) &ram[addr];
+        }
+#endif
 #ifndef USE_GDBSTUB
         uint32_t r_ok = ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31) && !cpu_dr_armed && !cpl_override && !mem_a20_reset_line_fetch && (mmu_walk_page == (va >> 12))) ? (((mmu_walk_flags & 4) == 4) ? 2 : 1) : 0;
 #endif
@@ -2683,9 +2690,19 @@ writememll(uint32_t addr, uint32_t val)
         }
     }
 
-    if (mem_page_lookup(addr >> 12) && mem_page_lookup(addr >> 12)->write_l) {
-        mem_page_lookup(addr >> 12)->write_l(addr, val, mem_page_lookup(addr >> 12));
-        return;
+    {
+        page_t *pl = mem_page_lookup(addr >> 12);
+
+        if (pl && pl->write_l) {
+#ifdef USE_DYNAREC
+            if (LIKELY(pl->write_l == mem_write_raml_page)) {
+                mem_write_raml_page(addr, val, pl);
+                return;
+            }
+#endif
+            pl->write_l(addr, val, pl);
+            return;
+        }
     }
 
     if (cr0 >> 31) {
@@ -2711,6 +2728,16 @@ writememll(uint32_t addr, uint32_t val)
     map = write_mapping[addr >> MEM_GRANULARITY_BITS];
 
     if (map && map->write_l) {
+#ifndef ENABLE_MEM_LOG
+        if (LIKELY(map->write_l == mem_write_raml)) {
+            if (cpu_use_exec) {
+                addwritelookup(va, addr);
+                mem_write_raml_page(addr, val, &pages[addr >> 12]);
+            } else
+                *(uint32_t *) &ram[addr] = val;
+            return;
+        }
+#endif
 #ifndef USE_GDBSTUB
         uint32_t w_ok = ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31) && !cpu_dr_armed && !cpl_override && (mmu_walk_page == (va >> 12)) && (mmu_walk_flags & 2) && !mmu_walk_wp_exempted(va)) ? (((mmu_walk_flags & 6) == 6) ? 2 : 1) : 0;
 #endif
@@ -2834,9 +2861,19 @@ writememll_no_mmut_body(uint32_t addr, uint32_t *a64, uint32_t val)
         }
     }
 
-    if (mem_page_lookup(addr >> 12) && mem_page_lookup(addr >> 12)->write_l) {
-        mem_page_lookup(addr >> 12)->write_l(addr, val, mem_page_lookup(addr >> 12));
-        return;
+    {
+        page_t *pl = mem_page_lookup(addr >> 12);
+
+        if (pl && pl->write_l) {
+#ifdef USE_DYNAREC
+            if (LIKELY(pl->write_l == mem_write_raml_page)) {
+                mem_write_raml_page(addr, val, pl);
+                return;
+            }
+#endif
+            pl->write_l(addr, val, pl);
+            return;
+        }
     }
 
     if (cr0 >> 31) {
