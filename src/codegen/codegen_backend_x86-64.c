@@ -1307,6 +1307,9 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
     int32_t *to_smi;
     int32_t *branch;
     int32_t *branch2;
+    int32_t *do_div;
+    int32_t *do_div2;
+    int32_t *have_run;
     void    *loop;
     void    *done_ret;
     void    *set_pc;
@@ -1385,10 +1388,24 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
     slow[nr_slow++] = rx_jcc(block, RX_CC_NZ);
 
     /*EAX = run length, first limited to the cycle budget: the element that
-      takes the count below the end is the last one*/
+      takes the count below the end is the last one. When RX_CNT <= 0xffff and
+      (RX_CNT - 1) * RX_ELEMCYC <= cycles - end, the whole count fits in the
+      budget and we avoid the expensive DIV.*/
     rx_rr(block, 0, 0, 0x89, RX_CYCLES, REG_RAX);
     rx_rr(block, 0, 0, 0x29, RX_END, REG_RAX);
     branch = rx_jcc(block, RX_CC_S);
+    rx_test_ri(block, RX_CNT, 0xffff0000u);
+    do_div = rx_jcc(block, RX_CC_NZ);
+    rx_rr(block, 0, 0, 0x89, RX_CNT, REG_RCX);
+    rx_alu_ri(block, 0, 5, REG_RCX, 1);
+    rx_rr(block, 0, 0, 0x0faf, REG_RCX, RX_ELEMCYC); /*IMUL ECX, ELEMCYC*/
+    rx_rr(block, 0, 0, 0x39, REG_RAX, REG_RCX);      /*CMP ECX, EAX*/
+    do_div2 = rx_jcc(block, RX_CC_A);
+    rx_rr(block, 0, 0, 0x89, RX_CNT, REG_RAX);
+    have_run = rx_jmp(block);
+
+    rx_patch(do_div, rx_here());
+    rx_patch(do_div2, rx_here());
     rx_rr(block, 0, 0, 0x31, REG_RDX, REG_RDX);
     rx_rr(block, 0, 0, 0xf7, 6, RX_ELEMCYC); /*DIV ELEMCYC*/
     rx_alu_ri(block, 0, 0, REG_RAX, 1);
@@ -1398,6 +1415,7 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
     rx_patch(branch2, rx_here());
     rx_rr(block, 0, 0, 0x89, RX_CNT, REG_RCX);
     rx_min(block);
+    rx_patch(have_run, rx_here());
 
     /*Linear addresses, ESI = source, EDI = destination*/
     if (!is_stos) {
@@ -1478,21 +1496,36 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
             rx_rm(block, 0, 0, 0x8b, REG_RAX, REG_RBP, rx_state(&EAX));
     }
     rx_rr(block, 0, 0, 0x85, RX_STEP, RX_STEP);
-    branch = rx_jcc(block, RX_CC_NS);
-    {
-        static const uint8_t std = 0xfd;
+    branch = rx_jcc(block, RX_CC_S);
+    /*Forward (DF == 0): host DF is already 0, so no STD/CLD is needed.
+      For aligned forward MOVSW/MOVSL, byte-granularity REP MOVSB with
+      ECX <<= shift is bit-identical (even on aligned overlaps) and uses
+      hardware FSRM/ERMSB fast paths on modern x86-64 CPUs.*/
+    if (!is_stos && shift) {
+        static const uint8_t movsb[2] = { 0xf3, 0xa4 };
 
-        rx_bytes(block, &std, 1);
+        rx_shift_ri(block, 4, REG_RCX, shift);
+        rx_bytes(block, movsb, 2);
+    } else {
+        static const uint8_t movs[3][3] = { { 0xf3, 0xa4 }, { 0x66, 0xf3, 0xa5 }, { 0xf3, 0xa5 } };
+        static const uint8_t stos[3][3] = { { 0xf3, 0xaa }, { 0x66, 0xf3, 0xab }, { 0xf3, 0xab } };
+
+        rx_bytes(block, is_stos ? stos[shift] : movs[shift], (shift == 1) ? 3 : 2);
     }
+    branch2 = rx_jmp(block);
+
     rx_patch(branch, rx_here());
     {
+        static const uint8_t std        = 0xfd;
         static const uint8_t movs[3][3] = { { 0xf3, 0xa4 }, { 0x66, 0xf3, 0xa5 }, { 0xf3, 0xa5 } };
         static const uint8_t stos[3][3] = { { 0xf3, 0xaa }, { 0x66, 0xf3, 0xab }, { 0xf3, 0xab } };
         static const uint8_t cld        = 0xfc;
 
+        rx_bytes(block, &std, 1);
         rx_bytes(block, is_stos ? stos[shift] : movs[shift], (shift == 1) ? 3 : 2);
         rx_bytes(block, &cld, 1);
     }
+    rx_patch(branch2, rx_here());
     rx_rr(block, 0, 0, 0x39, RX_END, RX_CYCLES); /*CMP CYCLES, END*/
     to_break[0] = rx_jcc(block, RX_CC_L);
     rx_patch(rx_jmp(block), loop);
@@ -2676,12 +2709,12 @@ codegen_backend_init(void)
     uint8_t      large_hash = 0;
 
     codeblock      = plat_mmap(BLOCK_SIZE * sizeof(codeblock_t), 0, &large_block);
-    codeblock_hash = plat_mmap(HASH_SIZE * sizeof(codeblock_t *), 0, &large_hash);
+    codeblock_hash = plat_mmap(HASH_SIZE * sizeof(uint32_t), 0, &large_hash);
 
     if (large_block)
         pclog("Allocated %llu bytes of large pages for codeblock pointers\n", (unsigned long long) (BLOCK_SIZE * sizeof(codeblock_t)));
     if (large_hash)
-        pclog("Allocated %llu bytes of large pages for codeblock hashes\n", (unsigned long long) (HASH_SIZE * sizeof(codeblock_t *)));
+        pclog("Allocated %llu bytes of large pages for codeblock hashes\n", (unsigned long long) (HASH_SIZE * sizeof(uint32_t)));
 
     for (c = 0; c < BLOCK_SIZE; c++)
         codeblock[c].valid = 0;
@@ -3060,9 +3093,34 @@ codegen_direct_unlink_target(uint32_t dst_nr)
 void
 codegen_direct_unlink_xpage(void)
 {
-    while (codegen_direct_xpage_head != CODEGEN_DIRECT_NONE) {
+    uint32_t site = codegen_direct_xpage_head;
+
+    codegen_direct_xpage_head = CODEGEN_DIRECT_NONE;
+    while (site != CODEGEN_DIRECT_NONE) {
+        codegen_direct_site_t *s    = &codegen_direct_sites[site];
+        const uint32_t         next = s->next_xp;
+        const uint32_t         dst  = s->target_block;
+
         CPUPROF_COUNT(direct_unlinks_xpage, 1);
-        codegen_direct_unlink_site(codegen_direct_xpage_head);
+        if (dst != CODEGEN_DIRECT_NONE) {
+            if (s->patch_addr != NULL) {
+                const int32_t zero = 0;
+                memcpy(s->patch_addr + 1, &zero, sizeof(zero));
+            }
+            if (s->prev_in != CODEGEN_DIRECT_NONE)
+                codegen_direct_sites[s->prev_in].next_in = s->next_in;
+            else
+                codegen_direct_in_head[dst] = s->next_in;
+            if (s->next_in != CODEGEN_DIRECT_NONE)
+                codegen_direct_sites[s->next_in].prev_in = s->prev_in;
+            s->target_block = CODEGEN_DIRECT_NONE;
+            s->prev_in      = CODEGEN_DIRECT_NONE;
+            s->next_in      = CODEGEN_DIRECT_NONE;
+        }
+        s->prev_xp  = CODEGEN_DIRECT_NONE;
+        s->next_xp  = CODEGEN_DIRECT_NONE;
+        s->is_xpage = 0;
+        site        = next;
     }
 }
 
