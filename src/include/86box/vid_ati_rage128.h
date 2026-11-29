@@ -933,6 +933,7 @@ typedef struct rage128_t {
        all), and the identity check runs again only then. */
     int lut_dirty;
     int lut_identity;
+    int lut16_identity;
     /* Per-channel tables, each value already shifted into its place in
        a 32 bpp pixel, so a non-identity palette costs three loads and
        two ORs per pixel instead of the svga core's per-pixel call. */
@@ -951,6 +952,7 @@ typedef struct rage128_t {
     event_t  *conv_wake;
     int       conv_run;
     int       conv_active; /* CPU thread: this frame has a job */
+    int       conv_bpp;    /* 16 or 32 */
     int       conv_verify; /* R128_CONV_VERIFY: compare worker rows
                               and the fast 16 bpp line with the svga
                               core's own conversion */

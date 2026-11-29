@@ -919,7 +919,8 @@ rage128_flush_unlock(rage128_t *dev)
 static inline uint32_t
 rage128_cce_fifo_space(rage128_t *dev, uint32_t wr)
 {
-    return RAGE128_CCE_FIFO_DWORDS - (wr - atomic_load(&dev->cce_fifo_rd));
+    return RAGE128_CCE_FIFO_DWORDS
+        - (wr - atomic_load_explicit(&dev->cce_fifo_rd, memory_order_acquire));
 }
 
 /* Wait for the executor to free `need` FIFO dwords, so a body is never
@@ -1753,7 +1754,7 @@ rage128_cce_get(rage128_t *dev, uint32_t *val)
             rage128_cap_tick(dev);
         }
     }
-    atomic_store(&dev->cce_fifo_rd, rd + 1);
+    atomic_store_explicit(&dev->cce_fifo_rd, rd + 1, memory_order_release);
     return 1;
 }
 
@@ -1766,13 +1767,13 @@ rage128_cce_get(rage128_t *dev, uint32_t *val)
 static int
 rage128_cce_get_ib(rage128_t *dev, uint32_t *val, uint32_t addr)
 {
-    uint32_t rd = atomic_load(&dev->cce_fifo_rd);
+    uint32_t rd = atomic_load_explicit(&dev->cce_fifo_rd, memory_order_relaxed);
 
-    if (rd == atomic_load(&dev->cce_fifo_wr)
+    if (rd == atomic_load_explicit(&dev->cce_fifo_wr, memory_order_acquire)
         || dev->cce_fifo_tag[rd & RAGE128_CCE_FIFO_MASK] != RAGE128_CCE_TAG_IB)
         return 0;
     *val = dev->cce_fifo[rd & RAGE128_CCE_FIFO_MASK];
-    atomic_store(&dev->cce_fifo_rd, rd + 1);
+    atomic_store_explicit(&dev->cce_fifo_rd, rd + 1, memory_order_release);
     if (dev->cap_file)
         rage128_cap_run_add(dev, rage128_pm4_vm_addr(dev, addr), *val);
     return 1;

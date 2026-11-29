@@ -1009,6 +1009,7 @@ rage128_lut_update(rage128_t *dev)
 {
     const svga_t *svga = &dev->svga;
     int           id   = 1;
+    int           id16 = 1;
 
     if (!dev->lut_dirty)
         return;
@@ -1021,9 +1022,15 @@ rage128_lut_update(rage128_t *dev)
         if ((e & 0xffffff)
             != ((uint32_t) i | ((uint32_t) i << 8) | ((uint32_t) i << 16)))
             id = 0;
+        if (((i & 7) == 0)
+            && ((dev->lut_b[i] != (uint32_t) i) || (dev->lut_r[i] != ((uint32_t) i << 16))))
+            id16 = 0;
+        if (((i & 3) == 0) && (dev->lut_g[i] != ((uint32_t) i << 8)))
+            id16 = 0;
     }
-    dev->lut_identity = id;
-    dev->lut_dirty    = 0;
+    dev->lut_identity   = id;
+    dev->lut16_identity = id16;
+    dev->lut_dirty      = 0;
 }
 
 /* Convert one line of 32 bpp pixels. The emulation-thread renderer and
@@ -1061,6 +1068,10 @@ rage128_conv_line(const rage128_t *dev, const uint8_t *src, uint32_t *dst,
    conv_stale is set and converts the remaining rows itself with the
    new ramp. */
 static void
+rage128_conv_line16(const rage128_t *dev, const uint8_t *src, uint32_t *dst,
+                    uint32_t count);
+
+static void
 rage128_conv_thread(void *priv)
 {
     rage128_t *dev       = (rage128_t *) priv;
@@ -1074,13 +1085,18 @@ rage128_conv_thread(void *priv)
         if (!atomic_load(&dev->conv_busy))
             continue;
         for (uint32_t r = 0; r < dev->conv_lines; r++) {
+            const uint8_t *src;
+            uint32_t      *dst;
+
             if (atomic_load(&dev->conv_stale) || !dev->conv_run)
                 break;
-            rage128_conv_line(dev,
-                              &dev->svga.vram[(dev->conv_base + r * dev->conv_stride)
-                                              & dev->svga.vram_display_mask],
-                              (uint32_t *) &dev->conv_buf[(size_t) r * dev->conv_count * 4],
-                              dev->conv_count);
+            src = &dev->svga.vram[(dev->conv_base + r * dev->conv_stride)
+                                  & dev->svga.vram_display_mask];
+            dst = (uint32_t *) &dev->conv_buf[(size_t) r * dev->conv_count * 4];
+            if (dev->conv_bpp == 16)
+                rage128_conv_line16(dev, src, dst, dev->conv_count);
+            else
+                rage128_conv_line(dev, src, dst, dev->conv_count);
             atomic_store(&dev->conv_done, (int) r + 1);
         }
         atomic_store(&dev->conv_busy, 0);
@@ -1154,7 +1170,7 @@ rage128_render_32bpp_fast(svga_t *svga)
            a palette write (conv_stale) no row is taken from the worker.
            R128_CONV_VERIFY (conv_verify) converts the line here as well
            and logs any difference. */
-        if (dev->conv_active && !atomic_load(&dev->conv_stale)
+        if (dev->conv_active && dev->conv_bpp == 32 && !atomic_load(&dev->conv_stale)
             && row < dev->conv_lines && count == dev->conv_count
             && base == ((dev->conv_base + row * dev->conv_stride) & svga->vram_display_mask)
             && (int) row < atomic_load(&dev->conv_done)) {
@@ -1189,7 +1205,7 @@ static void
 rage128_conv_line16(const rage128_t *dev, const uint8_t *src, uint32_t *dst,
                     uint32_t count)
 {
-    if (dev->lut_identity) {
+    if (dev->lut16_identity) {
         uint32_t x = 0;
 #ifdef __SSE2__
         const __m128i m_b  = _mm_set1_epi16(0x001f);
@@ -1311,7 +1327,21 @@ rage128_render_16bpp_fast(svga_t *svga)
                 dev->conv_rows_win++;
             return;
         }
-        rage128_conv_line16(dev, &svga->vram[base], p, count);
+        {
+            uint32_t row    = (uint32_t) svga->displine;
+            int      served = 0;
+
+            if (dev->conv_active && dev->conv_bpp == 16 && !atomic_load(&dev->conv_stale)
+                && row < dev->conv_lines && count == dev->conv_count
+                && base == ((dev->conv_base + row * dev->conv_stride) & svga->vram_display_mask)
+                && (int) row < atomic_load(&dev->conv_done)) {
+                memcpy(p, &dev->conv_buf[(size_t) row * count * 4], (size_t) count * 4);
+                dev->conv_rows_win++;
+                served = 1;
+            }
+            if (!served)
+                rage128_conv_line16(dev, &svga->vram[base], p, count);
+        }
     }
     svga->memaddr = (svga->memaddr + count * 2) & svga->vram_display_mask;
 }
@@ -2079,17 +2109,21 @@ rage128_vsync_callback(svga_t *svga)
         dev->conv_active = 0;
         if (dev->gpu && snap && svga->fullchange && !svga->interlace
             && svga->lut_map && !svga->force_old_addr
-            && dev->svga_render_orig == svga_render_32bpp_highres
+            && (dev->svga_render_orig == svga_render_32bpp_highres
+                || dev->svga_render_orig == svga_render_16bpp_highres)
             && svga->hdisp > 0 && (svga->hdisp + svga->scrollcache) >= 0
             && svga->dispend > 0 && !atomic_load(&dev->conv_busy)) {
-            uint32_t ccount = (uint32_t) (svga->hdisp + svga->scrollcache) + 1;
+            int      cbpp   = (dev->svga_render_orig == svga_render_16bpp_highres) ? 16 : 32;
+            uint32_t ccount = (cbpp == 16)
+                ? (((uint32_t) (svga->hdisp + svga->scrollcache) + 8) & ~7u)
+                : ((uint32_t) (svga->hdisp + svga->scrollcache) + 1);
             uint32_t stride = (svga->adv_flags & FLAG_NO_SHIFT3)
                 ? (uint32_t) svga->rowoffset
                 : ((uint32_t) svga->rowoffset << 3);
             uint32_t lines  = (uint32_t) svga->dispend;
             uint32_t cbase  = svga->memaddr & svga->vram_display_mask;
             uint64_t span   = (uint64_t) cbase
-                + (uint64_t) (lines - 1) * stride + (uint64_t) ccount * 4;
+                + (uint64_t) (lines - 1) * stride + (uint64_t) ccount * (cbpp == 16 ? 2u : 4u);
             size_t need = (size_t) lines * ccount * 4;
 
             if (stride && span <= (uint64_t) svga->vram_display_mask + 1) {
@@ -2106,6 +2140,7 @@ rage128_vsync_callback(svga_t *svga)
                                                                dev, "rage128_conv");
                     }
                     rage128_lut_update(dev);
+                    dev->conv_bpp    = cbpp;
                     dev->conv_base   = cbase;
                     dev->conv_stride = stride;
                     dev->conv_count  = ccount;
