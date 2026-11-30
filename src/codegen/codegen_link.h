@@ -156,8 +156,9 @@ extern uint16_t codegen_link_site_set[BLOCK_SIZE * CODEGEN_LINK_SLOTS];
 #if defined(__aarch64__) || defined(_M_ARM64)
 #    define CODEGEN_LINK_ENTRY_OFFSET 24
 #elif defined(_WIN64)
-/*Eight pushes, the frame, the XMM6/XMM7 saves, and MOV RBP, &cpu_state + 128*/
-#    define CODEGEN_LINK_ENTRY_OFFSET 38
+/*Eight pushes (12), SUB RSP, 0xb8 (7), XMM6..XMM11 saves (6+6+7+10+10+10),
+  and MOV RBP, &cpu_state + 128 (10) = 78 bytes*/
+#    define CODEGEN_LINK_ENTRY_OFFSET 78
 #else
 /*Six pushes, the frame, and MOV RBP, &cpu_state + 128*/
 #    define CODEGEN_LINK_ENTRY_OFFSET 24

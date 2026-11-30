@@ -173,8 +173,10 @@ host_x86_ADD64_REG_IMM(codeblock_t *block, int dst_reg, uint64_t imm_data)
 {
     if (is_imm8(imm_data))
         emit_ext(block, 0, 1, 0, 1, 0x83, RM_OP_ADD, dst_reg, 1, imm_data & 0xff); /*ADD dst_reg, imm_data*/
+    else if ((int64_t) imm_data >= INT32_MIN && (int64_t) imm_data <= INT32_MAX)
+        emit_ext(block, 0, 1, 0, 1, 0x81, RM_OP_ADD, dst_reg, 4, (uint32_t) imm_data); /*ADD dst_reg, imm32*/
     else
-        fatal("ADD64_REG_IMM !is_imm8 %016" PRIx64 "\n", imm_data);
+        fatal("ADD64_REG_IMM !is_imm32 %016" PRIx64 "\n", imm_data);
 }
 void
 host_x86_ADD8_REG_REG(codeblock_t *block, int dst_reg, int src_reg)
@@ -1291,8 +1293,10 @@ host_x86_SUB64_REG_IMM(codeblock_t *block, int dst_reg, uint64_t imm_data)
 {
     if (is_imm8(imm_data))
         emit_ext(block, 0, 1, 0, 1, 0x83, RM_OP_SUB, dst_reg, 1, imm_data & 0xff); /*SUB dst_reg, imm_data*/
+    else if ((int64_t) imm_data >= INT32_MIN && (int64_t) imm_data <= INT32_MAX)
+        emit_ext(block, 0, 1, 0, 1, 0x81, RM_OP_SUB, dst_reg, 4, (uint32_t) imm_data); /*SUB dst_reg, imm32*/
     else
-        fatal("SUB64_REG_IMM !is_imm8 %016" PRIx64 "\n", imm_data);
+        fatal("SUB64_REG_IMM !is_imm32 %016" PRIx64 "\n", imm_data);
 }
 void
 host_x86_SUB32_ABS_REG(codeblock_t *block, void *p, int src_reg)

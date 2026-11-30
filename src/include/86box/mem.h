@@ -564,7 +564,33 @@ extern void     mem_write_ram(uint32_t addr, uint8_t val, void *priv);
 extern void     mem_write_ramw(uint32_t addr, uint16_t val, void *priv);
 extern void     mem_write_raml(uint32_t addr, uint32_t val, void *priv);
 
-extern int mem_addr_is_ram(uint32_t addr);
+extern int      mem_addr_is_ram(uint32_t addr);
+extern uint64_t mem_is_ram_bitmap[];
+extern uint64_t mem_exec_ram_bitmap[];
+
+#if defined(__GNUC__) || defined(__clang__)
+#    define MEM_ALWAYS_INLINE static __inline __attribute__((always_inline))
+#else
+#    define MEM_ALWAYS_INLINE static __inline
+#endif
+
+MEM_ALWAYS_INLINE int
+mem_addr_is_ram_fast(uint32_t addr)
+{
+    const uint32_t g = addr >> MEM_GRANULARITY_BITS;
+
+    return (int) ((mem_is_ram_bitmap[g >> 6] >> (g & 63)) & 1u);
+}
+
+MEM_ALWAYS_INLINE uint8_t *
+mem_exec_ptr_fast(uint32_t phys)
+{
+    const uint32_t g = phys >> MEM_GRANULARITY_BITS;
+
+    if ((mem_exec_ram_bitmap[g >> 6] >> (g & 63)) & 1u)
+        return &ram[phys & ~MEM_GRANULARITY_MASK];
+    return _mem_exec[g];
+}
 
 extern uint64_t mmutranslate_noabrt(uint32_t addr, int rw);
 
@@ -646,7 +672,7 @@ get_phys(uint32_t addr)
         else
             get_phys_phys = (uint32_t) pa64;
         get_phys_phys = (get_phys_phys & rammask) & ~0xfff;
-        if (!cpu_state.abrt && mem_addr_is_ram(get_phys_phys))
+        if (!cpu_state.abrt && mem_addr_is_ram_fast(get_phys_phys))
             addreadlookup(get_phys_virt, get_phys_phys);
     }
 
@@ -670,7 +696,7 @@ get_phys_noabrt(uint32_t addr)
 
     phys_addr   = mmutranslate_noabrt(addr, 0);
     phys_addr32 = (uint32_t) phys_addr;
-    if ((phys_addr != 0xffffffffffffffffULL) && (phys_addr <= 0xffffffffULL) && mem_addr_is_ram(phys_addr32 & rammask))
+    if ((phys_addr != 0xffffffffffffffffULL) && (phys_addr <= 0xffffffffULL) && mem_addr_is_ram_fast(phys_addr32 & rammask))
         addreadlookup_quiet(addr, phys_addr32 & rammask);
 
     if (phys_addr > 0xffffffffULL)

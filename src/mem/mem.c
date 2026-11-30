@@ -231,10 +231,7 @@ mem_log(const char *fmt, ...)
 int
 mem_addr_is_ram(uint32_t addr)
 {
-    const mem_mapping_t *mapping = read_mapping[addr >> MEM_GRANULARITY_BITS];
-
-    return (mapping == &ram_low_mapping) || (mapping == &ram_high_mapping) || (mapping == &ram_mid_mapping) ||
-           (mapping == &ram_mid_mapping2) || (mapping == &ram_remapped_mapping);
+    return mem_addr_is_ram_fast(addr);
 }
 
 /* Linear pages whose writes go through an AGP aperture to RAM, so that a
@@ -313,6 +310,8 @@ static _Atomic uint64_t   mem_mmio_r_epoch = 1;
 #define MEM_RAM_BITMAP_WORDS (MEM_MAPPINGS_NO / 64u)
 static uint64_t mem_ram_read_bitmap[MEM_RAM_BITMAP_WORDS];
 static uint64_t mem_ram_write_bitmap[MEM_RAM_BITMAP_WORDS];
+uint64_t        mem_is_ram_bitmap[MEM_RAM_BITMAP_WORDS];
+uint64_t        mem_exec_ram_bitmap[MEM_RAM_BITMAP_WORDS];
 
 static __inline void
 mem_mmio_w_invalidate(void)
@@ -1077,7 +1076,15 @@ mem_flush_write_page(uint32_t addr, UNUSED(uint32_t virt))
    handing back a bogus present entry later. */
 static uint8_t mem_unbacked_pt_page[MEM_GRANULARITY_SIZE];
 
-#define rammap_backing(x)        (_mem_exec[(x) >> MEM_GRANULARITY_BITS] ? _mem_exec[(x) >> MEM_GRANULARITY_BITS] : mem_unbacked_pt_page)
+static __inline uint8_t *
+rammap_backing_fast(uint32_t phys)
+{
+    uint8_t *p = mem_exec_ptr_fast(phys);
+
+    return p ? p : mem_unbacked_pt_page;
+}
+
+#define rammap_backing(x)        rammap_backing_fast(x)
 #define rammap(x)                ((uint32_t *) rammap_backing(x))[((x) >> 2) & MEM_GRANULARITY_QMASK]
 #define rammap64(x)              ((uint64_t *) rammap_backing(x))[((x) >> 3) & MEM_GRANULARITY_PMASK]
 
@@ -4642,6 +4649,21 @@ mem_ram_read_bitmap_set(uint32_t g, const mem_mapping_t *map)
         mem_ram_read_bitmap[g >> 6] |= (1ull << (g & 63));
     else
         mem_ram_read_bitmap[g >> 6] &= ~(1ull << (g & 63));
+
+    if ((map == &ram_low_mapping) || (map == &ram_high_mapping) || (map == &ram_mid_mapping) ||
+        (map == &ram_mid_mapping2) || (map == &ram_remapped_mapping))
+        mem_is_ram_bitmap[g >> 6] |= (1ull << (g & 63));
+    else
+        mem_is_ram_bitmap[g >> 6] &= ~(1ull << (g & 63));
+}
+
+static __inline void
+mem_exec_ram_bitmap_set(uint32_t g, const uint8_t *exec_ptr)
+{
+    if ((exec_ptr != NULL) && (ram != NULL) && (exec_ptr == &ram[(uint64_t) g << MEM_GRANULARITY_BITS]))
+        mem_exec_ram_bitmap[g >> 6] |= (1ull << (g & 63));
+    else
+        mem_exec_ram_bitmap[g >> 6] &= ~(1ull << (g & 63));
 }
 
 static __inline void
@@ -4660,8 +4682,11 @@ mem_mapping_apply_granule(mem_mapping_t *map, uint64_t c, int n)
     const uint32_t g  = (uint32_t) (c >> MEM_GRANULARITY_BITS);
     uint8_t        wp = _mem_wp[g];
 
-    if (map->exec && mem_mapping_access_allowed(map->flags, _mem_state[g].states[n].x))
-        _mem_exec[g] = mem_mapping_exec_granule(map, c);
+    if (map->exec && mem_mapping_access_allowed(map->flags, _mem_state[g].states[n].x)) {
+        uint8_t *ep  = mem_mapping_exec_granule(map, c);
+        _mem_exec[g] = ep;
+        mem_exec_ram_bitmap_set(g, ep);
+    }
     if (!wp && (map->write_b || map->write_w || map->write_l) && mem_mapping_access_allowed(map->flags, _mem_state[g].states[n].w)) {
         write_mapping[g] = map;
         mem_ram_write_bitmap_set(g, map);
@@ -4759,6 +4784,8 @@ mem_mapping_recalc(uint64_t base, uint64_t size, uint32_t base_ignore)
             read_mapping_bus[g]  = NULL;
             mem_ram_write_bitmap[g >> 6] &= ~(1ull << (g & 63));
             mem_ram_read_bitmap[g >> 6] &= ~(1ull << (g & 63));
+            mem_is_ram_bitmap[g >> 6] &= ~(1ull << (g & 63));
+            mem_exec_ram_bitmap[g >> 6] &= ~(1ull << (g & 63));
         }
     } else  for (o_c = o_s; o_c <= o_e; o_c += o_a) {
         for (c = (base + o_c); c < (base + size + o_c); c += MEM_GRANULARITY_SIZE) {
@@ -4770,6 +4797,8 @@ mem_mapping_recalc(uint64_t base, uint64_t size, uint32_t base_ignore)
             read_mapping_bus[g]  = NULL;
             mem_ram_write_bitmap[g >> 6] &= ~(1ull << (g & 63));
             mem_ram_read_bitmap[g >> 6] &= ~(1ull << (g & 63));
+            mem_is_ram_bitmap[g >> 6] &= ~(1ull << (g & 63));
+            mem_exec_ram_bitmap[g >> 6] &= ~(1ull << (g & 63));
         }
     }
 
@@ -4796,8 +4825,12 @@ mem_mapping_recalc(uint64_t base, uint64_t size, uint32_t base_ignore)
                     wp = _mem_wp[c >> MEM_GRANULARITY_BITS];
 
                     if (map->exec && mem_mapping_access_allowed(map->flags,
-                                     _mem_state[c >> MEM_GRANULARITY_BITS].states[n].x))
-                        _mem_exec[c >> MEM_GRANULARITY_BITS] = mem_mapping_exec_granule(map, c);
+                                     _mem_state[c >> MEM_GRANULARITY_BITS].states[n].x)) {
+                        const uint32_t g  = (uint32_t) (c >> MEM_GRANULARITY_BITS);
+                        uint8_t       *ep = mem_mapping_exec_granule(map, c);
+                        _mem_exec[g]      = ep;
+                        mem_exec_ram_bitmap_set(g, ep);
+                    }
                     if (!wp && (map->write_b || map->write_w || map->write_l) &&
                         mem_mapping_access_allowed(map->flags,
                                                    _mem_state[c >> MEM_GRANULARITY_BITS].states[n].w)) {
@@ -4831,8 +4864,12 @@ mem_mapping_recalc(uint64_t base, uint64_t size, uint32_t base_ignore)
                     wp = _mem_wp[c >> MEM_GRANULARITY_BITS];
 
                     if (map->exec && mem_mapping_access_allowed(map->flags,
-                                                                _mem_state[c >> MEM_GRANULARITY_BITS].states[n].x))
-                        _mem_exec[c >> MEM_GRANULARITY_BITS] = mem_mapping_exec_granule(map, c);
+                                                                _mem_state[c >> MEM_GRANULARITY_BITS].states[n].x)) {
+                        const uint32_t g  = (uint32_t) (c >> MEM_GRANULARITY_BITS);
+                        uint8_t       *ep = mem_mapping_exec_granule(map, c);
+                        _mem_exec[g]      = ep;
+                        mem_exec_ram_bitmap_set(g, ep);
+                    }
                     if (!wp && (map->write_b || map->write_w || map->write_l) &&
                         mem_mapping_access_allowed(map->flags,
                                                    _mem_state[c >> MEM_GRANULARITY_BITS].states[n].w)) {
@@ -5485,6 +5522,8 @@ mem_reset(void)
     memset(read_mapping, 0x00, sizeof(read_mapping));
     memset(mem_ram_write_bitmap, 0x00, sizeof(mem_ram_write_bitmap));
     memset(mem_ram_read_bitmap, 0x00, sizeof(mem_ram_read_bitmap));
+    memset(mem_is_ram_bitmap, 0x00, sizeof(mem_is_ram_bitmap));
+    memset(mem_exec_ram_bitmap, 0x00, sizeof(mem_exec_ram_bitmap));
     memset(write_mapping_bus, 0x00, sizeof(write_mapping_bus));
     memset(read_mapping_bus, 0x00, sizeof(read_mapping_bus));
 

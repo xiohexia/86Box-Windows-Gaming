@@ -219,27 +219,39 @@ host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS] = {
 
 /* The Windows x64 frame: the 32 bytes of home space a called function may
    store its arguments in, the block temporaries above them (codegen_reg.c,
-   ending at 0x50), then XMM6 and XMM7 as the caller left them. 0x78 keeps
+   ending at 0x50), then XMM6..XMM11 as the caller left them. 0xb8 keeps
    RSP 16-byte aligned after the eight pushes and the return address. */
-#define CODEGEN_WIN64_FRAME 0x78
+#define CODEGEN_WIN64_FRAME 0xb8
 #define CODEGEN_XMM6_SAVE   0x50
 #define CODEGEN_XMM7_SAVE   0x60
+#define CODEGEN_XMM8_SAVE   0x70
+#define CODEGEN_XMM9_SAVE   0x80
+#define CODEGEN_XMM10_SAVE  0x90
+#define CODEGEN_XMM11_SAVE  0xa0
 
 host_reg_def_t codegen_host_fp_reg_list[CODEGEN_HOST_FP_REGS] = {
 #    if _WIN64
-  /*Windows x86-64 calling convention preserves XMM6-XMM15*/
-    {REG_XMM6,  0                     },
-    { REG_XMM7, 0                     },
+    /*Windows x86-64 calling convention preserves XMM6-XMM15*/
+    { REG_XMM6,  0                      },
+    { REG_XMM7,  0                      },
+    { REG_XMM8,  0                      },
+    { REG_XMM9,  0                      },
+    { REG_XMM10, 0                      },
+    { REG_XMM11, 0                      },
 #    else
     /*System V AMD64 calling convention does not preserve any XMM registers*/
-    { REG_XMM6, HOST_REG_FLAG_VOLATILE },
-    { REG_XMM7, HOST_REG_FLAG_VOLATILE },
+    { REG_XMM6,  HOST_REG_FLAG_VOLATILE },
+    { REG_XMM7,  HOST_REG_FLAG_VOLATILE },
+    { REG_XMM8,  HOST_REG_FLAG_VOLATILE },
+    { REG_XMM9,  HOST_REG_FLAG_VOLATILE },
+    { REG_XMM10, HOST_REG_FLAG_VOLATILE },
+    { REG_XMM11, HOST_REG_FLAG_VOLATILE },
 #    endif
-    { REG_XMM1, HOST_REG_FLAG_VOLATILE},
-    { REG_XMM2, HOST_REG_FLAG_VOLATILE},
-    { REG_XMM3, HOST_REG_FLAG_VOLATILE},
-    { REG_XMM4, HOST_REG_FLAG_VOLATILE},
-    { REG_XMM5, HOST_REG_FLAG_VOLATILE}
+    { REG_XMM1,  HOST_REG_FLAG_VOLATILE },
+    { REG_XMM2,  HOST_REG_FLAG_VOLATILE },
+    { REG_XMM3,  HOST_REG_FLAG_VOLATILE },
+    { REG_XMM4,  HOST_REG_FLAG_VOLATILE },
+    { REG_XMM5,  HOST_REG_FLAG_VOLATILE }
 };
 
 /*A misaligned load that stays inside its page and has a read lookup: what
@@ -2798,6 +2810,10 @@ build_link_routine(codeblock_t *block)
 #        ifdef _WIN64
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM6, REG_RSP, CODEGEN_XMM6_SAVE);
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM7, REG_RSP, CODEGEN_XMM7_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM8, REG_RSP, CODEGEN_XMM8_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM9, REG_RSP, CODEGEN_XMM9_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM10, REG_RSP, CODEGEN_XMM10_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM11, REG_RSP, CODEGEN_XMM11_SAVE);
     host_x86_ADD64_REG_IMM(block, REG_RSP, CODEGEN_WIN64_FRAME);
 #        else
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x48);
@@ -3172,7 +3188,7 @@ codegen_backend_init(void)
 #    endif
     build_loadstore_routines(&codeblock[block_current]);
 
-    codegen_gpf_rout = routine_start(block, 0x80);
+    codegen_gpf_rout = routine_start(block, 0xa0);
 #    if _WIN64
     host_x86_XOR32_REG_REG(block, REG_ECX, REG_ECX);
     host_x86_XOR32_REG_REG(block, REG_EDX, REG_EDX);
@@ -3191,6 +3207,10 @@ codegen_backend_init(void)
        x64 ABI makes them the caller's: put back what the caller had. */
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM6, REG_RSP, CODEGEN_XMM6_SAVE);
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM7, REG_RSP, CODEGEN_XMM7_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM8, REG_RSP, CODEGEN_XMM8_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM9, REG_RSP, CODEGEN_XMM9_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM10, REG_RSP, CODEGEN_XMM10_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM11, REG_RSP, CODEGEN_XMM11_SAVE);
     host_x86_ADD64_REG_IMM(block, REG_RSP, CODEGEN_WIN64_FRAME);
 #else
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x48);
@@ -3413,6 +3433,10 @@ codegen_backend_prologue(codeblock_t *block)
     host_x86_SUB64_REG_IMM(block, REG_RSP, CODEGEN_WIN64_FRAME);
     host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM6_SAVE, REG_XMM6);
     host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM7_SAVE, REG_XMM7);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM8_SAVE, REG_XMM8);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM9_SAVE, REG_XMM9);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM10_SAVE, REG_XMM10);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM11_SAVE, REG_XMM11);
 #else
     host_x86_SUB64_REG_IMM(block, REG_RSP, 0x48);
 #endif
@@ -3904,7 +3928,7 @@ codegen_direct_revalidate_xpage(void)
         return;
 
     const uint32_t pd_phys = cr3 & ~0xfffu;
-    uint8_t       *pd_base = _mem_exec[pd_phys >> MEM_GRANULARITY_BITS];
+    uint8_t       *pd_base = mem_exec_ptr_fast(pd_phys);
 
     if (UNLIKELY(pd_base == NULL)) {
         codegen_direct_unlink_xpage();
@@ -3938,7 +3962,7 @@ codegen_direct_revalidate_xpage(void)
                         const uint32_t *_pt  = NULL;                                                     \
                         if (_pde & 0x01u) {                                                              \
                             const uint32_t _ptp = _pde & ~0xfffu;                                        \
-                            uint8_t       *_b   = _mem_exec[_ptp >> MEM_GRANULARITY_BITS];               \
+                            uint8_t       *_b   = mem_exec_ptr_fast(_ptp);                               \
                             if (_b != NULL) {                                                            \
                                 _pt = (const uint32_t *) (_b + (_ptp & (MEM_GRANULARITY_SIZE - 1)));     \
                                 _fl = ((_pde & 0x25u) == 0x25u) ? 3u : 1u;                               \
@@ -4163,24 +4187,32 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     if (block->page_mask2 || (block->flags & (CODEBLOCK_NO_IMMEDIATES | CODEBLOCK_CHECKED))) {
         if (s->cmp_imm_addr == NULL)
             codegen_direct_eligible[site >> 6] &= ~mask;
+        else if (patch_site != site)
+            codegen_direct_full[site >> 6] |= mask;
         return;
     }
     entry = codegen_direct_entry[dst_nr];
     if (entry == NULL) {
         if (s->cmp_imm_addr == NULL)
             codegen_direct_eligible[site >> 6] &= ~mask;
+        else if (patch_site != site)
+            codegen_direct_full[site >> 6] |= mask;
         return;
     }
     src = &codeblock[src_nr];
     if ((block->_cs != src->_cs) || (block->status != src->status)) {
         if (s->cmp_imm_addr == NULL)
             codegen_direct_eligible[site >> 6] &= ~mask;
+        else if (patch_site != site)
+            codegen_direct_full[site >> 6] |= mask;
         return;
     }
     xpage = (((block->phys ^ src->phys) & ~0xfffu) || ((block->pc ^ src->pc) & ~0xfffu)) ? 1 : 0;
     if (xpage && (cr0 >> 31) && (CPL != 3)) {
         if (s->cmp_imm_addr == NULL)
             codegen_direct_eligible[site >> 6] &= ~mask;
+        else if (patch_site != site)
+            codegen_direct_full[site >> 6] |= mask;
         return;
     }
     if (ts->target_block != CODEGEN_DIRECT_NONE)
@@ -4456,6 +4488,10 @@ codegen_backend_epilogue(codeblock_t *block)
        x64 ABI makes them the caller's: put back what the caller had. */
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM6, REG_RSP, CODEGEN_XMM6_SAVE);
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM7, REG_RSP, CODEGEN_XMM7_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM8, REG_RSP, CODEGEN_XMM8_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM9, REG_RSP, CODEGEN_XMM9_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM10, REG_RSP, CODEGEN_XMM10_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM11, REG_RSP, CODEGEN_XMM11_SAVE);
     host_x86_ADD64_REG_IMM(block, REG_RSP, CODEGEN_WIN64_FRAME);
 #else
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x48);
