@@ -587,7 +587,11 @@ mem_exec_ptr_fast(uint32_t phys)
 {
     const uint32_t g = phys >> MEM_GRANULARITY_BITS;
 
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_expect(((mem_exec_ram_bitmap[g >> 6] >> (g & 63)) & 1u) != 0, 1))
+#else
     if ((mem_exec_ram_bitmap[g >> 6] >> (g & 63)) & 1u)
+#endif
         return &ram[phys & ~MEM_GRANULARITY_MASK];
     return _mem_exec[g];
 }

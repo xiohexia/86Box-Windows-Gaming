@@ -1,6 +1,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include <86box/86box.h>
@@ -11,9 +12,21 @@
 uint64_t TIMER_USEC;
 uint64_t timer_target;
 
-/*Enabled timers are stored in a linked list, with the first timer to expire at
-  the head.*/
-pc_timer_t *timer_head = NULL;
+/* Enabled timers live in a compact L1d-resident array sorted descending by
+   ts_integer so the soonest-to-expire timer sits at timer_arr[timer_cnt - 1]:
+   - timer_process() pops in O(1) with zero pointer chasing or memmove
+   - frequent short-period timers insert near the end in 1-2 cache lines
+   - tie-breaking matches the original linked list (new <= existing fires first). */
+typedef struct timer_entry_t {
+    uint64_t    ts_integer;
+    pc_timer_t *timer;
+} timer_entry_t;
+
+#define TIMER_INLINE_CAP 128u
+static timer_entry_t  timer_inline_buf[TIMER_INLINE_CAP];
+static timer_entry_t *timer_arr = timer_inline_buf;
+static uint32_t       timer_cnt = 0;
+static uint32_t       timer_cap = TIMER_INLINE_CAP;
 
 /* Are we initialized? */
 int timer_inited = 0;
@@ -30,59 +43,58 @@ int timer_inited = 0;
 
 static void timer_advance_ex(pc_timer_t *timer, int start);
 
+static void
+timer_grow(void)
+{
+    const uint32_t new_cap = timer_cap * 2u;
+    timer_entry_t *new_arr;
+
+    if (timer_arr == timer_inline_buf) {
+        new_arr = (timer_entry_t *) malloc((size_t) new_cap * sizeof(timer_entry_t));
+        if (new_arr == NULL)
+            fatal("timer_grow - out of memory\n");
+        memcpy(new_arr, timer_inline_buf, (size_t) timer_cnt * sizeof(timer_entry_t));
+    } else {
+        new_arr = (timer_entry_t *) realloc(timer_arr, (size_t) new_cap * sizeof(timer_entry_t));
+        if (new_arr == NULL)
+            fatal("timer_grow - out of memory\n");
+    }
+    timer_arr = new_arr;
+    timer_cap = new_cap;
+}
+
 void
 timer_enable(pc_timer_t *timer)
 {
-    pc_timer_t *timer_node = timer_head;
-
     if (timer->flags & TIMER_ENABLED)
         timer_disable(timer);
 
     if (timer->next || timer->prev)
         fatal("timer_enable - timer->next\n");
 
+    if (timer_cnt == timer_cap)
+        timer_grow();
+
     timer->flags |= TIMER_ENABLED;
 
-    /*List currently empty - add to head*/
-    if (!timer_head) {
-        timer_head = timer;
-        timer->next = timer->prev = NULL;
-        timer_target_set(timer_head->ts_integer);
+    const uint64_t ts  = timer->ts_integer;
+    uint32_t       pos = timer_cnt;
+
+    while ((pos > 0) && ((int64_t) (ts - timer_arr[pos - 1].ts_integer) > 0))
+        pos--;
+
+    if (pos == timer_cnt) {
+        timer_arr[pos].ts_integer = ts;
+        timer_arr[pos].timer      = timer;
+        timer_cnt++;
+        timer_target_set(ts);
         return;
     }
 
-    timer_node = timer_head;
-
-    while (1) {
-        /*
-           Timer expires before timer_node.
-           Add to list in front of timer_node
-         */
-        if (TIMER_LESS_THAN(timer, timer_node)) {
-            timer->next = timer_node;
-            timer->prev = timer_node->prev;
-            timer_node->prev = timer;
-            if (timer->prev)
-                timer->prev->next = timer;
-            else {
-                timer_head = timer;
-                timer_target_set(timer_head->ts_integer);
-            }
-            return;
-        }
-
-        /*
-           timer_node is last in the list.
-           Add timer to end of list
-         */
-        if (!timer_node->next) {
-            timer_node->next = timer;
-            timer->prev = timer_node;
-            return;
-        }
-
-        timer_node = timer_node->next;
-    }
+    memmove(&timer_arr[pos + 1], &timer_arr[pos], (size_t) (timer_cnt - pos) * sizeof(timer_entry_t));
+    timer_arr[pos].ts_integer = ts;
+    timer_arr[pos].timer      = timer;
+    timer_cnt++;
 }
 
 void
@@ -91,54 +103,47 @@ timer_disable(pc_timer_t *timer)
     if (!timer_inited || (timer == NULL) || !(timer->flags & TIMER_ENABLED))
         return;
 
-    if (!timer->next && !timer->prev && timer != timer_head) {
-        uint32_t *p = NULL;
-        *p = 5;    /* Crash deliberately. */
-        fatal("timer_disable(): Attempting to disable an isolated "
-              "non-head timer incorrectly marked as enabled\n");
+    uint32_t i = timer_cnt;
+
+    while (i > 0) {
+        i--;
+        if (timer_arr[i].timer == timer) {
+            timer->flags &= ~TIMER_ENABLED;
+            timer->in_callback = 0;
+            timer_cnt--;
+            if (i < timer_cnt)
+                memmove(&timer_arr[i], &timer_arr[i + 1], (size_t) (timer_cnt - i) * sizeof(timer_entry_t));
+            return;
+        }
     }
 
-    timer->flags &= ~TIMER_ENABLED;
-    timer->in_callback = 0;
-
-    if (timer->prev)
-        timer->prev->next = timer->next;
-    else
-        timer_head = timer->next;
-    if (timer->next)
-        timer->next->prev = timer->prev;
-    timer->prev = timer->next = NULL;
-}
-
-static void
-timer_remove_head(void)
-{
-    if (timer_head) {
-        pc_timer_t *timer = timer_head;
-        timer_head = timer->next;
-        timer_head->prev = NULL;
-        timer->next = timer->prev = NULL;
-        timer->flags &= ~TIMER_ENABLED;
+    {
+        uint32_t *p = NULL;
+        *p          = 5; /* Crash deliberately. */
+        fatal("timer_disable(): Attempting to disable an isolated "
+              "non-head timer incorrectly marked as enabled\n");
     }
 }
 
 void
 timer_process(void)
 {
-    if (!timer_head)
+    if (!timer_cnt)
         return;
 
-    while (1) {
-        pc_timer_t *timer = timer_head;
+    while (timer_cnt > 0) {
+        const timer_entry_t top = timer_arr[timer_cnt - 1];
 
-        if (!TIMER_LESS_THAN_VAL(timer, (uint64_t) tsc))
+        if (!TIMER_VAL_LESS_THAN_VAL(top.ts_integer, (uint64_t) tsc))
             break;
 
-        timer_remove_head();
+        timer_cnt--;
+        pc_timer_t *timer = top.timer;
+        timer->flags &= ~TIMER_ENABLED;
 
         if (timer->flags & TIMER_SPLIT)
-            timer_advance_ex(timer, 0);   /* We're splitting a > 1 s period into
-                                             multiple <= 1 s periods. */
+            timer_advance_ex(timer, 0); /* We're splitting a > 1 s period into
+                                           multiple <= 1 s periods. */
         else if (timer->callback != NULL) {
             /*
                Make sure it's not NULL, so that we can
@@ -151,28 +156,29 @@ timer_process(void)
         }
     }
 
-    timer_target_set(timer_head->ts_integer);
+    if (timer_cnt)
+        timer_target_set(timer_arr[timer_cnt - 1].ts_integer);
 }
 
 void
 timer_close(void)
 {
-    pc_timer_t *t = timer_head;
-
-    /* Set all timers' prev and next to NULL so it is assured that
-       timers that are not in calloc'd structs don't keep pointing
-       to timers that may be in calloc'd structs. */
-    while (t != NULL) {
-        pc_timer_t *next = t->next;
+    /* Clear all active timers so timers not in calloc'd structs start clean. */
+    for (uint32_t i = 0; i < timer_cnt; i++) {
+        pc_timer_t *t = timer_arr[i].timer;
 
         t->prev = t->next = NULL;
         t->flags &= ~(TIMER_ENABLED | TIMER_SPLIT);
         t->in_callback = 0;
         t->period      = 0.0;
-        t              = next;
     }
 
-    timer_head   = NULL;
+    timer_cnt = 0;
+    if (timer_arr != timer_inline_buf) {
+        free(timer_arr);
+        timer_arr = timer_inline_buf;
+        timer_cap = TIMER_INLINE_CAP;
+    }
     timer_target_set(0);
     timer_inited = 0;
 }
@@ -276,7 +282,6 @@ timer_on_auto(pc_timer_t *timer, double period)
 void
 timer_set_new_tsc(uint64_t new_tsc)
 {
-    pc_timer_t *timer = NULL;
     /* Run timers already expired. */
 #ifdef USE_DYNAREC
     if (cpu_use_dynarec) {
@@ -285,19 +290,20 @@ timer_set_new_tsc(uint64_t new_tsc)
     }
 #endif
 
-    if (!timer_head) {
+    if (!timer_cnt) {
         tsc = new_tsc;
         return;
     }
 
-    timer = timer_head;
-    timer_target_set(new_tsc + (int64_t)(timer_get_ts_int(timer_head) - (uint64_t)tsc));
+    timer_target_set(new_tsc + (int64_t) (timer_arr[timer_cnt - 1].ts_integer - (uint64_t) tsc));
 
-    while (timer) {
-        int64_t offset_from_current_tsc = (int64_t)(timer_get_ts_int(timer) - (uint64_t)tsc);
-        timer->ts_integer = new_tsc + offset_from_current_tsc;
+    for (uint32_t i = 0; i < timer_cnt; i++) {
+        pc_timer_t *timer                   = timer_arr[i].timer;
+        int64_t     offset_from_current_tsc = (int64_t) (timer_get_ts_int(timer) - (uint64_t) tsc);
+        uint64_t    updated                 = new_tsc + offset_from_current_tsc;
 
-        timer = timer->next;
+        timer->ts_integer       = updated;
+        timer_arr[i].ts_integer = updated;
     }
 
     tsc = new_tsc;

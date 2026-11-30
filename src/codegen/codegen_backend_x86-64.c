@@ -155,12 +155,18 @@ typedef struct codegen_xpage_src_node_t {
     uint16_t next;
     uint16_t pad;
 } codegen_xpage_src_node_t;
+typedef struct codegen_xpage_hot_t {
+    uint32_t vpage;
+    uint32_t phys_page;
+    uint16_t page_idx;
+    uint16_t pad;
+} codegen_xpage_hot_t;
 typedef struct codegen_xpage_page_t {
     uint32_t vpage;
     uint32_t phys_page;
     uint32_t site_head;
-    uint16_t prev_active;
-    uint16_t next_active;
+    uint16_t hot_pos;
+    uint16_t next_free;
     uint16_t prev_vhash;
     uint16_t next_vhash;
     uint16_t src_pde[4];
@@ -172,11 +178,12 @@ typedef struct codegen_xpage_page_t {
     uint32_t src_vp[4];
     uint32_t src_pp[4];
 } codegen_xpage_page_t;
+static codegen_xpage_hot_t      codegen_xpage_hot[CODEGEN_XPAGE_MAX_PAGES] __attribute__((aligned(64)));
+static uint16_t                 codegen_xpage_active_cnt = 0;
 static codegen_xpage_page_t     codegen_xpage_pages[CODEGEN_XPAGE_MAX_PAGES];
 static codegen_xpage_src_node_t codegen_xpage_src_pool[CODEGEN_XPAGE_SRC_POOL];
 static uint16_t                 codegen_xpage_src_free_head = CODEGEN_XPAGE_SRC_NONE;
 static uint16_t                 codegen_xpage_vhash[CODEGEN_XPAGE_VHASH_SZ];
-static uint16_t                 codegen_xpage_active_head = CODEGEN_XPAGE_PAGE_NONE;
 static uint16_t                 codegen_xpage_free_head   = CODEGEN_XPAGE_PAGE_NONE;
 static uint8_t                *codegen_direct_entry[BLOCK_SIZE];
 static void                   *codegen_disarm_if_events_rout;
@@ -3632,6 +3639,15 @@ codegen_ras_try_bind(codeblock_t *block, uint32_t nr)
     memcpy(cl->entry_imm, &ep, sizeof(ep));
 }
 
+static inline void
+codegen_direct_sync_need(uint32_t psite)
+{
+    const uint64_t mask = 1ull << (psite & 63);
+
+    (&codegen_link_slots[0][0])[psite].direct_need =
+        ((codegen_direct_eligible[psite >> 6] & ~codegen_direct_patched[psite >> 6]) & mask) ? 1u : 0u;
+}
+
 void
 codegen_direct_init(void)
 {
@@ -3646,7 +3662,7 @@ codegen_direct_init(void)
         codegen_ras[i].call_nr = CODEGEN_DIRECT_NONE;
         codegen_ras[i].pad     = 0;
     }
-    codegen_xpage_active_head   = CODEGEN_XPAGE_PAGE_NONE;
+    codegen_xpage_active_cnt    = 0;
     codegen_xpage_free_head     = 0;
     codegen_xpage_src_free_head = 0;
     for (uint32_t i = 0; i < CODEGEN_XPAGE_SRC_POOL; i++) {
@@ -3661,8 +3677,8 @@ codegen_direct_init(void)
         codegen_xpage_pages[i].vpage          = 0;
         codegen_xpage_pages[i].phys_page      = 0;
         codegen_xpage_pages[i].site_head      = CODEGEN_DIRECT_NONE;
-        codegen_xpage_pages[i].prev_active    = CODEGEN_XPAGE_PAGE_NONE;
-        codegen_xpage_pages[i].next_active    = (i + 1 < CODEGEN_XPAGE_MAX_PAGES) ? (uint16_t) (i + 1) : CODEGEN_XPAGE_PAGE_NONE;
+        codegen_xpage_pages[i].hot_pos        = CODEGEN_XPAGE_PAGE_NONE;
+        codegen_xpage_pages[i].next_free      = (i + 1 < CODEGEN_XPAGE_MAX_PAGES) ? (uint16_t) (i + 1) : CODEGEN_XPAGE_PAGE_NONE;
         codegen_xpage_pages[i].prev_vhash     = CODEGEN_XPAGE_PAGE_NONE;
         codegen_xpage_pages[i].next_vhash     = CODEGEN_XPAGE_PAGE_NONE;
         codegen_xpage_pages[i].src_extra_head = CODEGEN_XPAGE_SRC_NONE;
@@ -3691,6 +3707,8 @@ codegen_direct_init(void)
         codegen_direct_sites[c].next_xp      = CODEGEN_DIRECT_NONE;
         codegen_direct_sites[c].primary_site = (c < CODEGEN_DIRECT_PRIMARY_SITES) ? c : CODEGEN_DIRECT_NONE;
         codegen_direct_sites[c].xpage_idx    = CODEGEN_XPAGE_PAGE_NONE;
+        if (c < CODEGEN_DIRECT_PRIMARY_SITES)
+            (&codegen_link_slots[0][0])[c].direct_need = 0;
     }
 }
 
@@ -3707,22 +3725,24 @@ codegen_xpage_page_get_or_alloc(uint32_t vpage, uint32_t phys_page)
     idx = codegen_xpage_free_head;
     if (idx == CODEGEN_XPAGE_PAGE_NONE)
         return CODEGEN_XPAGE_PAGE_NONE;
-    codegen_xpage_free_head = codegen_xpage_pages[idx].next_active;
+    codegen_xpage_free_head = codegen_xpage_pages[idx].next_free;
 
     codegen_xpage_page_t *p = &codegen_xpage_pages[idx];
-    p->vpage                = vpage;
-    p->phys_page            = phys_page;
-    p->site_head            = CODEGEN_DIRECT_NONE;
-    p->src_extra_head       = CODEGEN_XPAGE_SRC_NONE;
-    p->nr_pde               = 0;
-    p->nr_src               = 0;
-    p->src_overflow         = 0;
+    const uint16_t        pos = codegen_xpage_active_cnt++;
+    p->vpage                  = vpage;
+    p->phys_page              = phys_page;
+    p->site_head              = CODEGEN_DIRECT_NONE;
+    p->src_extra_head         = CODEGEN_XPAGE_SRC_NONE;
+    p->nr_pde                 = 0;
+    p->nr_src                 = 0;
+    p->src_overflow           = 0;
+    p->hot_pos                = pos;
+    p->next_free              = CODEGEN_XPAGE_PAGE_NONE;
 
-    p->prev_active = CODEGEN_XPAGE_PAGE_NONE;
-    p->next_active = codegen_xpage_active_head;
-    if (p->next_active != CODEGEN_XPAGE_PAGE_NONE)
-        codegen_xpage_pages[p->next_active].prev_active = idx;
-    codegen_xpage_active_head = idx;
+    codegen_xpage_hot[pos].vpage     = vpage;
+    codegen_xpage_hot[pos].phys_page = phys_page;
+    codegen_xpage_hot[pos].page_idx  = idx;
+    codegen_xpage_hot[pos].pad       = 0;
 
     p->prev_vhash = CODEGEN_XPAGE_PAGE_NONE;
     p->next_vhash = codegen_xpage_vhash[b];
@@ -3736,15 +3756,15 @@ codegen_xpage_page_get_or_alloc(uint32_t vpage, uint32_t phys_page)
 static inline void
 codegen_xpage_page_free(uint16_t idx)
 {
-    codegen_xpage_page_t *p = &codegen_xpage_pages[idx];
-    const uint32_t        b = p->vpage & (CODEGEN_XPAGE_VHASH_SZ - 1);
+    codegen_xpage_page_t *p    = &codegen_xpage_pages[idx];
+    const uint32_t        b    = p->vpage & (CODEGEN_XPAGE_VHASH_SZ - 1);
+    const uint16_t        pos  = p->hot_pos;
+    const uint16_t        last = --codegen_xpage_active_cnt;
 
-    if (p->prev_active != CODEGEN_XPAGE_PAGE_NONE)
-        codegen_xpage_pages[p->prev_active].next_active = p->next_active;
-    else
-        codegen_xpage_active_head = p->next_active;
-    if (p->next_active != CODEGEN_XPAGE_PAGE_NONE)
-        codegen_xpage_pages[p->next_active].prev_active = p->prev_active;
+    if (pos != last) {
+        codegen_xpage_hot[pos]                            = codegen_xpage_hot[last];
+        codegen_xpage_pages[codegen_xpage_hot[pos].page_idx].hot_pos = pos;
+    }
 
     if (p->prev_vhash != CODEGEN_XPAGE_PAGE_NONE)
         codegen_xpage_pages[p->prev_vhash].next_vhash = p->next_vhash;
@@ -3755,7 +3775,7 @@ codegen_xpage_page_free(uint16_t idx)
 
     uint16_t sn = p->src_extra_head;
     while (sn != CODEGEN_XPAGE_SRC_NONE) {
-        const uint16_t snext           = codegen_xpage_src_pool[sn].next;
+        const uint16_t snext            = codegen_xpage_src_pool[sn].next;
         codegen_xpage_src_pool[sn].next = codegen_xpage_src_free_head;
         codegen_xpage_src_free_head     = sn;
         sn                              = snext;
@@ -3764,10 +3784,10 @@ codegen_xpage_page_free(uint16_t idx)
     p->src_overflow         = 0;
     p->nr_pde               = 0;
     p->nr_src               = 0;
-    p->prev_active          = CODEGEN_XPAGE_PAGE_NONE;
+    p->hot_pos              = CODEGEN_XPAGE_PAGE_NONE;
     p->prev_vhash           = CODEGEN_XPAGE_PAGE_NONE;
     p->next_vhash           = CODEGEN_XPAGE_PAGE_NONE;
-    p->next_active          = codegen_xpage_free_head;
+    p->next_free            = codegen_xpage_free_head;
     codegen_xpage_free_head = idx;
 }
 
@@ -3824,8 +3844,10 @@ codegen_xpage_unlink_page_idx(uint16_t idx)
             s->prev_in      = CODEGEN_DIRECT_NONE;
             s->next_in      = CODEGEN_DIRECT_NONE;
             codegen_direct_full[psite >> 6] &= ~(1ull << (psite & 63));
-            if (site == psite)
+            if (site == psite) {
                 codegen_direct_patched[psite >> 6] &= ~(1ull << (psite & 63));
+                codegen_direct_sync_need(psite);
+            }
             /* Clear primary slot so the first execution after CR3/INVLPG misses
                once to C and immediately re-patches the direct chain even if
                another block already refilled readlookup2 for the target page. */
@@ -3862,8 +3884,10 @@ codegen_direct_unlink_site(uint32_t site)
     s->prev_in      = CODEGEN_DIRECT_NONE;
     s->next_in      = CODEGEN_DIRECT_NONE;
     codegen_direct_full[psite >> 6] &= ~(1ull << (psite & 63));
-    if (site == psite)
+    if (site == psite) {
         codegen_direct_patched[psite >> 6] &= ~(1ull << (psite & 63));
+        codegen_direct_sync_need(psite);
+    }
 }
 
 void
@@ -3887,8 +3911,10 @@ codegen_direct_unlink_target(uint32_t dst_nr)
         s->prev_in      = CODEGEN_DIRECT_NONE;
         s->next_in      = CODEGEN_DIRECT_NONE;
         codegen_direct_full[psite >> 6] &= ~(1ull << (psite & 63));
-        if (site == psite)
+        if (site == psite) {
             codegen_direct_patched[psite >> 6] &= ~(1ull << (psite & 63));
+            codegen_direct_sync_need(psite);
+        }
         site = next;
     }
     codegen_ras_unlink_target(dst_nr);
@@ -3897,14 +3923,8 @@ codegen_direct_unlink_target(uint32_t dst_nr)
 void
 codegen_direct_unlink_xpage(void)
 {
-    uint16_t idx = codegen_xpage_active_head;
-
-    while (idx != CODEGEN_XPAGE_PAGE_NONE) {
-        const uint16_t next = codegen_xpage_pages[idx].next_active;
-
-        codegen_xpage_unlink_page_idx(idx);
-        idx = next;
-    }
+    while (codegen_xpage_active_cnt > 0)
+        codegen_xpage_unlink_page_idx(codegen_xpage_hot[codegen_xpage_active_cnt - 1].page_idx);
 }
 
 void
@@ -3924,7 +3944,7 @@ codegen_direct_unlink_xpage_vpage(uint32_t vpage)
 void
 codegen_direct_revalidate_xpage(void)
 {
-    if (codegen_xpage_active_head == CODEGEN_XPAGE_PAGE_NONE)
+    if (codegen_xpage_active_cnt == 0)
         return;
 
     const uint32_t pd_phys = cr3 & ~0xfffu;
@@ -3937,16 +3957,18 @@ codegen_direct_revalidate_xpage(void)
 
     const uint32_t *pd = (const uint32_t *) (pd_base + (pd_phys & (MEM_GRANULARITY_SIZE - 1)));
     /* Per-call 64-entry direct-mapped PDE->PT pointer cache (zero memset via
-       64-bit validity mask): eliminates indirect callbacks, redundant PDE
-       re-reads, and _mem_exec[] probes across all active xpage buckets. */
+       64-bit validity mask) fronted by a 1-entry register cache for consecutive
+       pages in the same 4 MB PDE. */
     struct {
         uint16_t        pde_idx;
         uint8_t         flags; /* bit 0: present & backed, bit 1: (pde & 0x25) == 0x25 & backed */
         uint8_t         pad[5];
         const uint32_t *pt;
     } pde_cache[64];
-    uint64_t pde_cached = 0;
-    uint16_t idx        = codegen_xpage_active_head;
+    uint64_t        pde_cached = 0;
+    uint32_t        last_pde   = UINT32_MAX;
+    uint8_t         last_fl    = 0;
+    const uint32_t *last_pt    = NULL;
 
 #            define XP_GET_PDE(pidx, out_fl, out_pt)                                                     \
                 do {                                                                                     \
@@ -3977,21 +3999,32 @@ codegen_direct_revalidate_xpage(void)
                     }                                                                                    \
                 } while (0)
 
-    while (idx != CODEGEN_XPAGE_PAGE_NONE) {
-        codegen_xpage_page_t *p    = &codegen_xpage_pages[idx];
-        const uint16_t        next = p->next_active;
-        uint8_t               dfl;
-        const uint32_t       *dpt;
+    /* Scan the compact 12-byte dense hot array backwards so O(1) swap-delete
+       in codegen_xpage_page_free() only moves already-processed tail entries. */
+    for (int k = (int) codegen_xpage_active_cnt - 1; k >= 0; k--) {
+        const uint32_t  vp   = codegen_xpage_hot[k].vpage;
+        const uint32_t  pp   = codegen_xpage_hot[k].phys_page;
+        const uint32_t  pidx = vp >> 10;
+        uint8_t         dfl;
+        const uint32_t *dpt;
 
-        XP_GET_PDE(p->vpage >> 10, dfl, dpt);
-        if (dfl & 2u) {
-            const uint32_t dpte = dpt[p->vpage & 0x3ffu];
-
-            if (((dpte & 0x25u) == 0x25u) && ((dpte & ~0xfffu) == p->phys_page)) {
-                idx = next;
-                continue;
-            }
+        if (LIKELY(pidx == last_pde)) {
+            dfl = last_fl;
+            dpt = last_pt;
+        } else {
+            XP_GET_PDE(pidx, dfl, dpt);
+            last_pde = pidx;
+            last_fl  = dfl;
+            last_pt  = dpt;
         }
+        if (LIKELY(dfl & 2u)) {
+            const uint32_t dpte = dpt[vp & 0x3ffu];
+
+            if (LIKELY(((dpte & 0x25u) == 0x25u) && ((dpte & ~0xfffu) == pp)))
+                continue;
+        }
+
+        codegen_xpage_page_t *p = &codegen_xpage_pages[codegen_xpage_hot[k].page_idx];
 
         /* Fast-path A: if every source PDE targeting p is non-present in this
            CR3, no source block targeting p can be reached at all. */
@@ -4009,10 +4042,8 @@ codegen_direct_revalidate_xpage(void)
                     break;
                 }
             }
-            if (!any_pde) {
-                idx = next;
+            if (!any_pde)
                 continue;
-            }
         }
 
         /* Fast-path B: scan compact unique source-page list (inline + L2 pool)
@@ -4052,10 +4083,8 @@ codegen_direct_revalidate_xpage(void)
                     }
                 }
             }
-            if (!any_src) {
-                idx = next;
+            if (!any_src)
                 continue;
-            }
         }
 
         uint32_t site = p->site_head;
@@ -4081,7 +4110,6 @@ codegen_direct_revalidate_xpage(void)
             }
             site = next_site;
         }
-        idx = next;
     }
 #            undef XP_GET_PDE
 }
@@ -4105,6 +4133,7 @@ codegen_direct_clear_block(uint32_t src_nr)
             codegen_direct_sites[site].cmp_imm_addr = NULL;
             codegen_direct_sites[site].target_pc    = 0;
             codegen_direct_eligible[site >> 6] &= ~(1ull << (site & 63));
+            (&codegen_link_slots[0][0])[site].direct_need = 0;
         }
     }
     if (codegen_direct_sites[sec_site].patch_addr != NULL) {
@@ -4182,36 +4211,41 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     }
     if (ts->patch_addr == NULL) {
         codegen_direct_eligible[site >> 6] &= ~mask;
+        from->direct_need = 0;
         return;
     }
     if (block->page_mask2 || (block->flags & (CODEBLOCK_NO_IMMEDIATES | CODEBLOCK_CHECKED))) {
-        if (s->cmp_imm_addr == NULL)
+        if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
-        else if (patch_site != site)
+            from->direct_need = 0;
+        } else if (patch_site != site)
             codegen_direct_full[site >> 6] |= mask;
         return;
     }
     entry = codegen_direct_entry[dst_nr];
     if (entry == NULL) {
-        if (s->cmp_imm_addr == NULL)
+        if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
-        else if (patch_site != site)
+            from->direct_need = 0;
+        } else if (patch_site != site)
             codegen_direct_full[site >> 6] |= mask;
         return;
     }
     src = &codeblock[src_nr];
     if ((block->_cs != src->_cs) || (block->status != src->status)) {
-        if (s->cmp_imm_addr == NULL)
+        if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
-        else if (patch_site != site)
+            from->direct_need = 0;
+        } else if (patch_site != site)
             codegen_direct_full[site >> 6] |= mask;
         return;
     }
     xpage = (((block->phys ^ src->phys) & ~0xfffu) || ((block->pc ^ src->pc) & ~0xfffu)) ? 1 : 0;
     if (xpage && (cr0 >> 31) && (CPL != 3)) {
-        if (s->cmp_imm_addr == NULL)
+        if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
-        else if (patch_site != site)
+            from->direct_need = 0;
+        } else if (patch_site != site)
             codegen_direct_full[site >> 6] |= mask;
         return;
     }
@@ -4237,8 +4271,10 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     /* Mark way-0 patched immediately so 386_dynarec.c stays on its L1-hot fast
        path for monomorphic indirect sites; mark full only when all ways are
        populated so a second distinct indirect target can still fill way 1. */
-    if (patch_site == site)
+    if (patch_site == site) {
         codegen_direct_patched[site >> 6] |= mask;
+        from->direct_need = 0;
+    }
     if ((s->cmp_imm_addr == NULL)
         || ((s->target_block != CODEGEN_DIRECT_NONE)
             && ((s2 == NULL) || (s2->target_block != CODEGEN_DIRECT_NONE))))
@@ -4408,6 +4444,7 @@ codegen_link_exit(codeblock_t *block)
             codegen_direct_eligible[site >> 6] |= (1ull << (site & 63));
             codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
             codegen_direct_full[site >> 6] &= ~(1ull << (site & 63));
+            slot->direct_need = 1;
             *jle_disp = (uint8_t) (&block_write_data[block_pos] - (jle_disp + 1));
         } else {
             static const uint8_t jle_5[2] = { 0x7e, 0x05 }; /* JLE +5 over 5-byte JMP rel32 */
@@ -4426,6 +4463,7 @@ codegen_link_exit(codeblock_t *block)
             codegen_direct_eligible[site >> 6] |= (1ull << (site & 63));
             codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
             codegen_direct_full[site >> 6] &= ~(1ull << (site & 63));
+            slot->direct_need = 1;
             rx_jmp(block); /* 0xE9 0x00000000: falls through to slow_exit until patched */
         }
     }

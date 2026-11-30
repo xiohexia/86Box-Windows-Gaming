@@ -1546,6 +1546,47 @@ addreadlookup(uint32_t virt, uint32_t phys)
     cycles -= 9;
 }
 
+/* Inlined fast path for addreadlookup() so readmem*l can overlap the guest
+   RAM load (often an L3/DRAM miss on first touch) with TLB insertion. */
+static __inline void
+addreadlookup_fast(uint32_t virt, uint32_t phys)
+{
+    if (LIKELY(!is_compare && !cpu_dr_armed && !mem_held_num && !cpl_override && (virt != 0xffffffffu))) {
+#ifdef USE_GDBSTUB
+        if (UNLIKELY(GDBSTUB_WATCHED(virt)))
+            return;
+#endif
+        const uint32_t index = virt >> 12;
+        if (UNLIKELY(readlookup2[index] != (uintptr_t) LOOKUP_INV))
+            return;
+        const int cur_rln = readlnext[0];
+        const int old_pg  = readlookup[cur_rln];
+        if (LIKELY(old_pg != (int) 0xffffffff)) {
+            if (is_cpu_thread && ((uint32_t) old_pg == mmut_hit_r_page))
+                mmut_hit_r = (uintptr_t) LOOKUP_INV;
+            readlookup2[old_pg]      = LOOKUP_INV;
+            readlookup_fetch[old_pg] = 0;
+        }
+        const uintptr_t ptr = (uintptr_t) &ram[(uintptr_t) (phys & ~0xFFF) - (uintptr_t) (virt & ~0xfff)];
+        readlookup_fetch[index]   = (cr0 >> 31) && (mmu_walk_frame_of(virt) == (uint64_t) (phys & ~0xfffu));
+        readlookup2[index]        = ptr;
+        readlookup[cur_rln]       = (int) index;
+        const int r3              = mmu_ring3_may_use(virt, 4);
+        readlookup_ring3[cur_rln] = r3;
+        if (UNLIKELY(!r3) && (readlookup_ring0_num <= 512)) {
+            if (readlookup_ring0_num < 512)
+                readlookup_ring0[readlookup_ring0_num] = cur_rln;
+            readlookup_ring0_num++;
+        }
+        readlnext[0] = (cur_rln + 1) & (cachesize - 1);
+        if (UNLIKELY(readl_used[0] < cachesize))
+            readl_used[0]++;
+        cycles -= 9;
+        return;
+    }
+    addreadlookup(virt, phys);
+}
+
 void
 addwritelookup(uint32_t virt, uint32_t phys)
 {
@@ -1977,9 +2018,10 @@ readmembl(uint32_t addr)
     {
         const uint32_t g = addr >> MEM_GRANULARITY_BITS;
         if (LIKELY(!is_pcjr && ((mem_ram_read_bitmap[g >> 6] >> (g & 63)) & 1u))) {
-            if (cpu_use_exec)
-                addreadlookup(va, addr);
-            return ram[addr];
+            const uint8_t val = ram[addr];
+            if (LIKELY(cpu_use_exec))
+                addreadlookup_fast(va, addr);
+            return val;
         }
     }
 #endif
@@ -2330,9 +2372,10 @@ readmemwl(uint32_t addr)
     {
         const uint32_t g = addr >> MEM_GRANULARITY_BITS;
         if (LIKELY((mem_ram_read_bitmap[g >> 6] >> (g & 63)) & 1u)) {
-            if (cpu_use_exec)
-                addreadlookup(va, addr);
-            return *(uint16_t *) &ram[addr];
+            const uint16_t val = *(uint16_t *) &ram[addr];
+            if (LIKELY(cpu_use_exec))
+                addreadlookup_fast(va, addr);
+            return val;
         }
     }
 #endif
@@ -2741,9 +2784,10 @@ readmemll(uint32_t addr)
     {
         const uint32_t g = addr >> MEM_GRANULARITY_BITS;
         if (LIKELY((mem_ram_read_bitmap[g >> 6] >> (g & 63)) & 1u)) {
-            if (cpu_use_exec)
-                addreadlookup(va, addr);
-            return *(uint32_t *) &ram[addr];
+            const uint32_t val = *(uint32_t *) &ram[addr];
+            if (LIKELY(cpu_use_exec))
+                addreadlookup_fast(va, addr);
+            return val;
         }
     }
 #endif

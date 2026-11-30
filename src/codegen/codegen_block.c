@@ -590,12 +590,8 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
             && (slot->mem_exec_gen == mem_exec_gen) && (slot->flags == sflags)
             && (slot->checked == schecked)) {
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-            {
-                const uint32_t site = (uint32_t) (from - &codegen_link_slots[0][0]);
-
-                if ((codegen_direct_eligible[site >> 6] & ~codegen_direct_patched[site >> 6]) & (1ull << (site & 63)))
-                    codegen_direct_patch(from, block, nr);
-            }
+            if (from->direct_need)
+                codegen_direct_patch(from, block, nr);
 #        endif
             return;
         }
@@ -606,7 +602,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
                 return;
         } else if (((virt & rammask) & ~0xfff) != (phys & ~0xfff))
             return;
-        if (!_mem_exec[phys >> MEM_GRANULARITY_BITS])
+        if (!mem_exec_ptr_fast(phys))
             return;
 #        ifdef CODEGEN_BACKEND_HAS_LINK_SETS
         if (slot->entry && ((slot->exit_pc != cpu_state.pc) || (slot->exit_cs != cs)))

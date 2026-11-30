@@ -802,9 +802,7 @@ exec386_dynarec_dyn(const int dbg)
             codegen_block_hot_t *hot = &codegen_block_hot[from->block_nr];
 
             if ((hot->gen == from->gen) && !((*from->dirty_mask) & from->page_mask)) {
-                const uint32_t site        = (uint32_t) (from - &codegen_link_slots[0][0]);
-                const int      need_direct = (hot->runs_left <= 1)
-                    && (((codegen_direct_eligible[site >> 6] & ~codegen_direct_patched[site >> 6]) & (1ull << (site & 63))) != 0);
+                const int need_direct = (hot->runs_left <= 1) && from->direct_need;
 
                 if (LIKELY(!need_direct && (codegen_ras[codegen_ras_tos].entry != NULL))) {
                     codegen_link_slot_t *(*code)(void) = (void *) (from->entry - CODEGEN_LINK_ENTRY_OFFSET);
@@ -879,7 +877,7 @@ exec386_dynarec_dyn(const int dbg)
             /* Code in device memory (a BIOS copying a routine into video memory) is
                fetched through the device's read handlers, and nothing tracks writes
                there, so it is interpreted every time rather than kept in a block. */
-            if (_mem_exec[phys_addr >> MEM_GRANULARITY_BITS] == NULL) {
+            if (UNLIKELY(mem_exec_ptr_fast(phys_addr) == NULL)) {
                 exec386_dynarec_int();
                 return;
             }
