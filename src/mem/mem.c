@@ -302,18 +302,29 @@ typedef struct mem_mmio_r_entry_t {
 
 static mem_mmio_w_entry_t mem_mmio_w[MEM_MMIO_ENTRIES];
 static mem_mmio_r_entry_t mem_mmio_r[MEM_MMIO_ENTRIES];
+static uint64_t           mem_mmio_w_present[MEM_MMIO_ENTRIES / 64];
+static uint64_t           mem_mmio_r_present[MEM_MMIO_ENTRIES / 64];
 static _Atomic uint64_t   mem_mmio_w_epoch = 1;
 static _Atomic uint64_t   mem_mmio_r_epoch = 1;
+
+/* Compact 1-bit-per-granule bitmaps (128 KB total, 4-16 KB active in L1d)
+   identifying plain-RAM read/write granules so TLB miss paths bypass the
+   8 MB read_mapping[] / write_mapping[] pointer tables. */
+#define MEM_RAM_BITMAP_WORDS (MEM_MAPPINGS_NO / 64u)
+static uint64_t mem_ram_read_bitmap[MEM_RAM_BITMAP_WORDS];
+static uint64_t mem_ram_write_bitmap[MEM_RAM_BITMAP_WORDS];
 
 static __inline void
 mem_mmio_w_invalidate(void)
 {
+    memset(mem_mmio_w_present, 0, sizeof(mem_mmio_w_present));
     atomic_fetch_add_explicit(&mem_mmio_w_epoch, 1, memory_order_relaxed);
 }
 
 static __inline void
 mem_mmio_r_invalidate(void)
 {
+    memset(mem_mmio_r_present, 0, sizeof(mem_mmio_r_present));
     atomic_fetch_add_explicit(&mem_mmio_r_epoch, 1, memory_order_relaxed);
 }
 
@@ -1921,14 +1932,17 @@ readmembl(uint32_t addr)
 
 #ifndef USE_GDBSTUB
     if (LIKELY(!cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
-        const mem_mmio_r_entry_t *mr = &mem_mmio_r[(addr >> 12) & (MEM_MMIO_ENTRIES - 1)];
-        if ((mr->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
-            (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed)) &&
-            (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
-            ((CPL != 3) || mr->ring3_ok) &&
-            mr->read_b) {
-            high_page = 0;
-            return mr->read_b(mr->phys_base | (addr & 0xfff), mr->priv);
+        const uint32_t mslot = (addr >> 12) & (MEM_MMIO_ENTRIES - 1);
+        if (UNLIKELY((mem_mmio_r_present[mslot >> 6] >> (mslot & 63)) & 1u)) {
+            const mem_mmio_r_entry_t *mr = &mem_mmio_r[mslot];
+            if ((mr->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+                (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed)) &&
+                (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+                ((CPL != 3) || mr->ring3_ok) &&
+                mr->read_b) {
+                high_page = 0;
+                return mr->read_b(mr->phys_base | (addr & 0xfff), mr->priv);
+            }
         }
     }
 #endif
@@ -1952,6 +1966,16 @@ readmembl(uint32_t addr)
     }
     addr = (uint32_t) (addr64 & mem_read_rammask(addr));
 
+#ifndef ENABLE_MEM_LOG
+    {
+        const uint32_t g = addr >> MEM_GRANULARITY_BITS;
+        if (LIKELY(!is_pcjr && ((mem_ram_read_bitmap[g >> 6] >> (g & 63)) & 1u))) {
+            if (cpu_use_exec)
+                addreadlookup(va, addr);
+            return ram[addr];
+        }
+    }
+#endif
     map = read_mapping[addr >> MEM_GRANULARITY_BITS];
     if (map && map->read_b) {
 #ifndef USE_GDBSTUB
@@ -1983,15 +2007,18 @@ writemembl(uint32_t addr, uint8_t val)
 
 #ifndef USE_GDBSTUB
     if (LIKELY(!cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
-        const mem_mmio_w_entry_t *mw = &mem_mmio_w[(addr >> 12) & (MEM_MMIO_ENTRIES - 1)];
-        if ((mw->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
-            (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed)) &&
-            (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
-            ((CPL != 3) || mw->ring3_ok) &&
-            mw->write_b) {
-            high_page = 0;
-            mw->write_b(mw->phys_base | (addr & 0xfff), val, mw->priv);
-            return;
+        const uint32_t mslot = (addr >> 12) & (MEM_MMIO_ENTRIES - 1);
+        if (UNLIKELY((mem_mmio_w_present[mslot >> 6] >> (mslot & 63)) & 1u)) {
+            const mem_mmio_w_entry_t *mw = &mem_mmio_w[mslot];
+            if ((mw->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+                (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed)) &&
+                (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+                ((CPL != 3) || mw->ring3_ok) &&
+                mw->write_b) {
+                high_page = 0;
+                mw->write_b(mw->phys_base | (addr & 0xfff), val, mw->priv);
+                return;
+            }
         }
     }
 #endif
@@ -2020,6 +2047,24 @@ writemembl(uint32_t addr, uint8_t val)
     }
     addr = (uint32_t) (addr64 & rammask);
 
+#ifndef ENABLE_MEM_LOG
+    {
+        const uint32_t g = addr >> MEM_GRANULARITY_BITS;
+        if (LIKELY(!is_pcjr && ((mem_ram_write_bitmap[g >> 6] >> (g & 63)) & 1u))) {
+            if (cpu_use_exec) {
+                addwritelookup(va, addr);
+#ifdef USE_DYNAREC
+                if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile))
+                    ram[addr] = val;
+                else
+#endif
+                    mem_write_ramb_page(addr, val, &pages[addr >> 12]);
+            } else
+                ram[addr] = val;
+            return;
+        }
+    }
+#endif
     map = write_mapping[addr >> MEM_GRANULARITY_BITS];
     if (map && map->write_b) {
 #ifndef USE_GDBSTUB
@@ -2211,14 +2256,17 @@ readmemwl(uint32_t addr)
 
 #ifndef USE_GDBSTUB
     if (LIKELY(!(addr & 1) && !cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
-        const mem_mmio_r_entry_t *mr = &mem_mmio_r[(addr >> 12) & (MEM_MMIO_ENTRIES - 1)];
-        if ((mr->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
-            (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed)) &&
-            (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
-            ((CPL != 3) || mr->ring3_ok) &&
-            mr->read_w) {
-            high_page = 0;
-            return mr->read_w(mr->phys_base | (addr & 0xfff), mr->priv);
+        const uint32_t mslot = (addr >> 12) & (MEM_MMIO_ENTRIES - 1);
+        if (UNLIKELY((mem_mmio_r_present[mslot >> 6] >> (mslot & 63)) & 1u)) {
+            const mem_mmio_r_entry_t *mr = &mem_mmio_r[mslot];
+            if ((mr->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+                (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed)) &&
+                (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+                ((CPL != 3) || mr->ring3_ok) &&
+                mr->read_w) {
+                high_page = 0;
+                return mr->read_w(mr->phys_base | (addr & 0xfff), mr->priv);
+            }
         }
     }
 #endif
@@ -2271,6 +2319,16 @@ readmemwl(uint32_t addr)
 
     addr = addr64a[0] & mem_read_rammask(addr);
 
+#ifndef ENABLE_MEM_LOG
+    {
+        const uint32_t g = addr >> MEM_GRANULARITY_BITS;
+        if (LIKELY((mem_ram_read_bitmap[g >> 6] >> (g & 63)) & 1u)) {
+            if (cpu_use_exec)
+                addreadlookup(va, addr);
+            return *(uint16_t *) &ram[addr];
+        }
+    }
+#endif
     map = read_mapping[addr >> MEM_GRANULARITY_BITS];
 
     if (map && map->read_w) {
@@ -2307,15 +2365,18 @@ writememwl(uint32_t addr, uint16_t val)
 
 #ifndef USE_GDBSTUB
     if (LIKELY(!(addr & 1) && !cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
-        const mem_mmio_w_entry_t *mw = &mem_mmio_w[(addr >> 12) & (MEM_MMIO_ENTRIES - 1)];
-        if ((mw->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
-            (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed)) &&
-            (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
-            ((CPL != 3) || mw->ring3_ok) &&
-            mw->write_w) {
-            high_page = 0;
-            mw->write_w(mw->phys_base | (addr & 0xfff), val, mw->priv);
-            return;
+        const uint32_t mslot = (addr >> 12) & (MEM_MMIO_ENTRIES - 1);
+        if (UNLIKELY((mem_mmio_w_present[mslot >> 6] >> (mslot & 63)) & 1u)) {
+            const mem_mmio_w_entry_t *mw = &mem_mmio_w[mslot];
+            if ((mw->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+                (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed)) &&
+                (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+                ((CPL != 3) || mw->ring3_ok) &&
+                mw->write_w) {
+                high_page = 0;
+                mw->write_w(mw->phys_base | (addr & 0xfff), val, mw->priv);
+                return;
+            }
         }
     }
 #endif
@@ -2393,6 +2454,24 @@ writememwl(uint32_t addr, uint16_t val)
     va   = addr;
     addr = addr64a[0] & rammask;
 
+#ifndef ENABLE_MEM_LOG
+    {
+        const uint32_t g = addr >> MEM_GRANULARITY_BITS;
+        if (LIKELY((mem_ram_write_bitmap[g >> 6] >> (g & 63)) & 1u)) {
+            if (cpu_use_exec) {
+                addwritelookup(va, addr);
+#ifdef USE_DYNAREC
+                if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile))
+                    *(uint16_t *) &ram[addr] = val;
+                else
+#endif
+                    mem_write_ramw_page(addr, val, &pages[addr >> 12]);
+            } else
+                *(uint16_t *) &ram[addr] = val;
+            return;
+        }
+    }
+#endif
     map = write_mapping[addr >> MEM_GRANULARITY_BITS];
 
     if (map && map->write_w) {
@@ -2567,14 +2646,17 @@ readmemll(uint32_t addr)
 
 #ifndef USE_GDBSTUB
     if (LIKELY(!(addr & 3) && !cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
-        const mem_mmio_r_entry_t *mr = &mem_mmio_r[(addr >> 12) & (MEM_MMIO_ENTRIES - 1)];
-        if ((mr->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
-            (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed)) &&
-            (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
-            ((CPL != 3) || mr->ring3_ok) &&
-            mr->read_l) {
-            high_page = 0;
-            return mr->read_l(mr->phys_base | (addr & 0xfff), mr->priv);
+        const uint32_t mslot = (addr >> 12) & (MEM_MMIO_ENTRIES - 1);
+        if (UNLIKELY((mem_mmio_r_present[mslot >> 6] >> (mslot & 63)) & 1u)) {
+            const mem_mmio_r_entry_t *mr = &mem_mmio_r[mslot];
+            if ((mr->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+                (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed)) &&
+                (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+                ((CPL != 3) || mr->ring3_ok) &&
+                mr->read_l) {
+                high_page = 0;
+                return mr->read_l(mr->phys_base | (addr & 0xfff), mr->priv);
+            }
         }
     }
 #endif
@@ -2648,6 +2730,16 @@ readmemll(uint32_t addr)
 
     addr = addr64a[0] & mem_read_rammask(addr);
 
+#ifndef ENABLE_MEM_LOG
+    {
+        const uint32_t g = addr >> MEM_GRANULARITY_BITS;
+        if (LIKELY((mem_ram_read_bitmap[g >> 6] >> (g & 63)) & 1u)) {
+            if (cpu_use_exec)
+                addreadlookup(va, addr);
+            return *(uint32_t *) &ram[addr];
+        }
+    }
+#endif
     map = read_mapping[addr >> MEM_GRANULARITY_BITS];
 
     if (map && map->read_l) {
@@ -2694,15 +2786,18 @@ writememll(uint32_t addr, uint32_t val)
 
 #ifndef USE_GDBSTUB
     if (LIKELY(!(addr & 3) && !cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
-        const mem_mmio_w_entry_t *mw = &mem_mmio_w[(addr >> 12) & (MEM_MMIO_ENTRIES - 1)];
-        if ((mw->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
-            (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed)) &&
-            (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
-            ((CPL != 3) || mw->ring3_ok) &&
-            mw->write_l) {
-            high_page = 0;
-            mw->write_l(mw->phys_base | (addr & 0xfff), val, mw->priv);
-            return;
+        const uint32_t mslot = (addr >> 12) & (MEM_MMIO_ENTRIES - 1);
+        if (UNLIKELY((mem_mmio_w_present[mslot >> 6] >> (mslot & 63)) & 1u)) {
+            const mem_mmio_w_entry_t *mw = &mem_mmio_w[mslot];
+            if ((mw->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+                (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed)) &&
+                (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+                ((CPL != 3) || mw->ring3_ok) &&
+                mw->write_l) {
+                high_page = 0;
+                mw->write_l(mw->phys_base | (addr & 0xfff), val, mw->priv);
+                return;
+            }
         }
     }
 #endif
@@ -2810,6 +2905,24 @@ writememll(uint32_t addr, uint32_t val)
     va   = addr;
     addr = addr64a[0] & rammask;
 
+#ifndef ENABLE_MEM_LOG
+    {
+        const uint32_t g = addr >> MEM_GRANULARITY_BITS;
+        if (LIKELY((mem_ram_write_bitmap[g >> 6] >> (g & 63)) & 1u)) {
+            if (cpu_use_exec) {
+                addwritelookup(va, addr);
+#ifdef USE_DYNAREC
+                if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile))
+                    *(uint32_t *) &ram[addr] = val;
+                else
+#endif
+                    mem_write_raml_page(addr, val, &pages[addr >> 12]);
+            } else
+                *(uint32_t *) &ram[addr] = val;
+            return;
+        }
+    }
+#endif
     map = write_mapping[addr >> MEM_GRANULARITY_BITS];
 
     if (map && map->write_l) {
@@ -3452,7 +3565,8 @@ mem_mmio_w_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t rin
 
     mem_mapping_lock();
     if (write_mapping[pa >> MEM_GRANULARITY_BITS] == map) {
-        mem_mmio_w_entry_t *e = &mem_mmio_w[(va >> 12) & (MEM_MMIO_ENTRIES - 1)];
+        const uint32_t      slot = (va >> 12) & (MEM_MMIO_ENTRIES - 1);
+        mem_mmio_w_entry_t *e    = &mem_mmio_w[slot];
         e->tag       = (va >> 12) | MEM_MMIO_VALID;
         e->epoch     = atomic_load_explicit(&mem_mmio_w_epoch, memory_order_acquire);
         e->gen       = atomic_load_explicit(&mem_mapping_gen, memory_order_acquire);
@@ -3462,6 +3576,7 @@ mem_mmio_w_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t rin
         e->write_w   = map->write_w;
         e->write_b   = map->write_b;
         e->priv      = map->priv;
+        mem_mmio_w_present[slot >> 6] |= (1ull << (slot & 63));
     }
     mem_mapping_unlock();
 }
@@ -3474,7 +3589,8 @@ mem_mmio_r_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t rin
 
     mem_mapping_lock();
     if (read_mapping[pa >> MEM_GRANULARITY_BITS] == map) {
-        mem_mmio_r_entry_t *e = &mem_mmio_r[(va >> 12) & (MEM_MMIO_ENTRIES - 1)];
+        const uint32_t      slot = (va >> 12) & (MEM_MMIO_ENTRIES - 1);
+        mem_mmio_r_entry_t *e    = &mem_mmio_r[slot];
         e->tag       = (va >> 12) | MEM_MMIO_VALID;
         e->epoch     = atomic_load_explicit(&mem_mmio_r_epoch, memory_order_acquire);
         e->gen       = atomic_load_explicit(&mem_mapping_gen, memory_order_acquire);
@@ -3484,6 +3600,7 @@ mem_mmio_r_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t rin
         e->read_w    = map->read_w;
         e->read_b    = map->read_b;
         e->priv      = map->priv;
+        mem_mmio_r_present[slot >> 6] |= (1ull << (slot & 63));
     }
     mem_mapping_unlock();
 }
@@ -4518,26 +4635,49 @@ mem_mapping_exec_granule(const mem_mapping_t *map, uint64_t c)
     return map->exec + ((uint32_t) (c - map->base) & map->mask);
 }
 
+static __inline void
+mem_ram_read_bitmap_set(uint32_t g, const mem_mapping_t *map)
+{
+    if ((map != NULL) && (map->read_b == mem_read_ram) && (map->read_w == mem_read_ramw) && (map->read_l == mem_read_raml))
+        mem_ram_read_bitmap[g >> 6] |= (1ull << (g & 63));
+    else
+        mem_ram_read_bitmap[g >> 6] &= ~(1ull << (g & 63));
+}
+
+static __inline void
+mem_ram_write_bitmap_set(uint32_t g, const mem_mapping_t *map)
+{
+    if ((map != NULL) && (map->write_b == mem_write_ram) && (map->write_w == mem_write_ramw) && (map->write_l == mem_write_raml))
+        mem_ram_write_bitmap[g >> 6] |= (1ull << (g & 63));
+    else
+        mem_ram_write_bitmap[g >> 6] &= ~(1ull << (g & 63));
+}
+
 /* One granule of one mapping, put where an access of each kind will find it. */
 static void
 mem_mapping_apply_granule(mem_mapping_t *map, uint64_t c, int n)
 {
-    uint8_t wp = _mem_wp[c >> MEM_GRANULARITY_BITS];
+    const uint32_t g  = (uint32_t) (c >> MEM_GRANULARITY_BITS);
+    uint8_t        wp = _mem_wp[g];
 
-    if (map->exec && mem_mapping_access_allowed(map->flags, _mem_state[c >> MEM_GRANULARITY_BITS].states[n].x))
-        _mem_exec[c >> MEM_GRANULARITY_BITS] = mem_mapping_exec_granule(map, c);
-    if (!wp && (map->write_b || map->write_w || map->write_l) && mem_mapping_access_allowed(map->flags, _mem_state[c >> MEM_GRANULARITY_BITS].states[n].w))
-        write_mapping[c >> MEM_GRANULARITY_BITS] = map;
-    if ((map->read_b || map->read_w || map->read_l) && mem_mapping_access_allowed(map->flags, _mem_state[c >> MEM_GRANULARITY_BITS].states[n].r))
-        read_mapping[c >> MEM_GRANULARITY_BITS] = map;
+    if (map->exec && mem_mapping_access_allowed(map->flags, _mem_state[g].states[n].x))
+        _mem_exec[g] = mem_mapping_exec_granule(map, c);
+    if (!wp && (map->write_b || map->write_w || map->write_l) && mem_mapping_access_allowed(map->flags, _mem_state[g].states[n].w)) {
+        write_mapping[g] = map;
+        mem_ram_write_bitmap_set(g, map);
+    }
+    if ((map->read_b || map->read_w || map->read_l) && mem_mapping_access_allowed(map->flags, _mem_state[g].states[n].r)) {
+        read_mapping[g] = map;
+        mem_ram_read_bitmap_set(g, map);
+    }
 
     n |= STATE_BUS;
-    wp = _mem_wp_bus[c >> MEM_GRANULARITY_BITS];
+    wp = _mem_wp_bus[g];
 
-    if (!wp && (map->write_b || map->write_w || map->write_l) && mem_mapping_bus_access_allowed(map->flags, _mem_state[c >> MEM_GRANULARITY_BITS].states[n].w))
-        write_mapping_bus[c >> MEM_GRANULARITY_BITS] = map;
-    if ((map->read_b || map->read_w || map->read_l) && mem_mapping_bus_access_allowed(map->flags, _mem_state[c >> MEM_GRANULARITY_BITS].states[n].r))
-        read_mapping_bus[c >> MEM_GRANULARITY_BITS] = map;
+    if (!wp && (map->write_b || map->write_w || map->write_l) && mem_mapping_bus_access_allowed(map->flags, _mem_state[g].states[n].w))
+        write_mapping_bus[g] = map;
+    if ((map->read_b || map->read_w || map->read_l) && mem_mapping_bus_access_allowed(map->flags, _mem_state[g].states[n].r))
+        read_mapping_bus[g] = map;
 }
 
 /* The tables cover the 32-bit address space and end at 4 GB. */
@@ -4611,19 +4751,25 @@ mem_mapping_recalc(uint64_t base, uint64_t size, uint32_t base_ignore)
 
     if (o_e == 0x00000000ULL) {
         for (c = base; c < base + size; c += MEM_GRANULARITY_SIZE) {
-            _mem_exec[c >> MEM_GRANULARITY_BITS]         = NULL;
-            write_mapping[c >> MEM_GRANULARITY_BITS]     = NULL;
-            read_mapping[c >> MEM_GRANULARITY_BITS]      = NULL;
-            write_mapping_bus[c >> MEM_GRANULARITY_BITS] = NULL;
-            read_mapping_bus[c >> MEM_GRANULARITY_BITS]  = NULL;
+            const uint32_t g = (uint32_t) (c >> MEM_GRANULARITY_BITS);
+            _mem_exec[g]         = NULL;
+            write_mapping[g]     = NULL;
+            read_mapping[g]      = NULL;
+            write_mapping_bus[g] = NULL;
+            read_mapping_bus[g]  = NULL;
+            mem_ram_write_bitmap[g >> 6] &= ~(1ull << (g & 63));
+            mem_ram_read_bitmap[g >> 6] &= ~(1ull << (g & 63));
         }
     } else  for (o_c = o_s; o_c <= o_e; o_c += o_a) {
         for (c = (base + o_c); c < (base + size + o_c); c += MEM_GRANULARITY_SIZE) {
-            _mem_exec[c >> MEM_GRANULARITY_BITS]         = NULL;
-            write_mapping[c >> MEM_GRANULARITY_BITS]     = NULL;
-            read_mapping[c >> MEM_GRANULARITY_BITS]      = NULL;
-            write_mapping_bus[c >> MEM_GRANULARITY_BITS] = NULL;
-            read_mapping_bus[c >> MEM_GRANULARITY_BITS]  = NULL;
+            const uint32_t g = (uint32_t) (c >> MEM_GRANULARITY_BITS);
+            _mem_exec[g]         = NULL;
+            write_mapping[g]     = NULL;
+            read_mapping[g]      = NULL;
+            write_mapping_bus[g] = NULL;
+            read_mapping_bus[g]  = NULL;
+            mem_ram_write_bitmap[g >> 6] &= ~(1ull << (g & 63));
+            mem_ram_read_bitmap[g >> 6] &= ~(1ull << (g & 63));
         }
     }
 
@@ -4654,12 +4800,16 @@ mem_mapping_recalc(uint64_t base, uint64_t size, uint32_t base_ignore)
                         _mem_exec[c >> MEM_GRANULARITY_BITS] = mem_mapping_exec_granule(map, c);
                     if (!wp && (map->write_b || map->write_w || map->write_l) &&
                         mem_mapping_access_allowed(map->flags,
-                                                   _mem_state[c >> MEM_GRANULARITY_BITS].states[n].w))
+                                                   _mem_state[c >> MEM_GRANULARITY_BITS].states[n].w)) {
                         write_mapping[c >> MEM_GRANULARITY_BITS] = map;
+                        mem_ram_write_bitmap_set((uint32_t) (c >> MEM_GRANULARITY_BITS), map);
+                    }
                     if ((map->read_b || map->read_w || map->read_l) &&
                         mem_mapping_access_allowed(map->flags,
-                                                   _mem_state[c >> MEM_GRANULARITY_BITS].states[n].r))
+                                                   _mem_state[c >> MEM_GRANULARITY_BITS].states[n].r)) {
                         read_mapping[c >> MEM_GRANULARITY_BITS] = map;
+                        mem_ram_read_bitmap_set((uint32_t) (c >> MEM_GRANULARITY_BITS), map);
+                    }
 
                     /* Bus */
                     n |= STATE_BUS;
@@ -4685,12 +4835,16 @@ mem_mapping_recalc(uint64_t base, uint64_t size, uint32_t base_ignore)
                         _mem_exec[c >> MEM_GRANULARITY_BITS] = mem_mapping_exec_granule(map, c);
                     if (!wp && (map->write_b || map->write_w || map->write_l) &&
                         mem_mapping_access_allowed(map->flags,
-                                                   _mem_state[c >> MEM_GRANULARITY_BITS].states[n].w))
+                                                   _mem_state[c >> MEM_GRANULARITY_BITS].states[n].w)) {
                         write_mapping[c >> MEM_GRANULARITY_BITS] = map;
+                        mem_ram_write_bitmap_set((uint32_t) (c >> MEM_GRANULARITY_BITS), map);
+                    }
                     if ((map->read_b || map->read_w || map->read_l) &&
                         mem_mapping_access_allowed(map->flags,
-                                                   _mem_state[c >> MEM_GRANULARITY_BITS].states[n].r))
+                                                   _mem_state[c >> MEM_GRANULARITY_BITS].states[n].r)) {
                         read_mapping[c >> MEM_GRANULARITY_BITS] = map;
+                        mem_ram_read_bitmap_set((uint32_t) (c >> MEM_GRANULARITY_BITS), map);
+                    }
 
                     /* Bus */
                     n |= STATE_BUS;
@@ -5329,6 +5483,8 @@ mem_reset(void)
     memset(_mem_wp_bus, 0x00, sizeof(_mem_wp_bus));
     memset(write_mapping, 0x00, sizeof(write_mapping));
     memset(read_mapping, 0x00, sizeof(read_mapping));
+    memset(mem_ram_write_bitmap, 0x00, sizeof(mem_ram_write_bitmap));
+    memset(mem_ram_read_bitmap, 0x00, sizeof(mem_ram_read_bitmap));
     memset(write_mapping_bus, 0x00, sizeof(write_mapping_bus));
     memset(read_mapping_bus, 0x00, sizeof(read_mapping_bus));
 

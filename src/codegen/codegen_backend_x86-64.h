@@ -103,7 +103,7 @@ void codegen_ras_call_set(uint32_t ret_pc);
 void codegen_ras_ret_set(void);
 void codegen_ras_exit_ok(int call_ok, int ret_ok);
 void codegen_ras_flush(void);
-#    define CODEGEN_RAS_SIZE 16
+#    define CODEGEN_RAS_SIZE 64
 #    define CODEGEN_RAS_MASK (CODEGEN_RAS_SIZE - 1)
 typedef struct codegen_ras_entry_t {
     uint64_t key;     /* 0..7:   (cs_base << 32) | ret_pc */

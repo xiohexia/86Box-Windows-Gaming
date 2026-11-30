@@ -17,7 +17,8 @@
   any field below changed.*/
 
 /*Four per block, covering its end and three mid-block exits; a fifth
-  exit shares the first.*/
+  exit shares the first. Keeping 4 keeps codegen_link_slots[] and
+  codegen_direct_sites[] compact inside L3 cache.*/
 #define CODEGEN_LINK_SLOTS 4
 
 #if defined(__amd64__) || defined(_M_X64)

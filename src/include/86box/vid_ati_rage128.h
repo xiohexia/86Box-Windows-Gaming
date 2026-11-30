@@ -816,6 +816,7 @@ typedef struct rage128_t {
                                      dwords: lets the drain wait tell a packet
                                      that can never complete from one still running
                                      (also used by the replay harness) */
+    atomic_int cce_sleeping;      /* CCE thread is about to wait on cce_wake_event */
     atomic_int cce_hung;          /* an indirect-buffer chain was found to never
                                      end: the engine reads busy and the executor
                                      stays parked until the next engine reset */
@@ -968,7 +969,21 @@ typedef struct rage128_t {
     uint32_t   conv_stride; /* source bytes per row */
     uint32_t   conv_count;    /* pixels per row */
     uint32_t   conv_lines;
+    uint32_t   conv_start_row; /* first row for worker to convert (0 or 1) */
     uint64_t   conv_snap_seq; /* snapshot sequence currently converted in conv_buf */
+    /* Zero-copy direct-to-target_buffer job staged at vsync and launched on row 0
+       after video_wait_for_buffer_monitor() releases target_buffer. */
+    int        conv_direct_pending;
+    int        conv_pend_bpp;
+    int        conv_pend_lut_dirty;
+    uint32_t   conv_pend_base;
+    uint32_t   conv_pend_stride;
+    uint32_t   conv_pend_count;
+    uint32_t   conv_pend_lines;
+    uint64_t   conv_pend_seq;
+    bitmap_t  *conv_direct_buf;
+    int        conv_direct_y;
+    int        conv_direct_x;
     atomic_int conv_done; /* rows the worker has finished */
     atomic_int conv_stale;
     atomic_int conv_busy;

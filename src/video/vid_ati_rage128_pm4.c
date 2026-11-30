@@ -1235,7 +1235,7 @@ rage128_pm4_pump(rage128_t *dev)
     rage128_ring_fetch = prev_fetch;
     atomic_store(&dev->cce_fifo_wr, wr);
 
-    if (copied)
+    if (copied && atomic_load_explicit(&dev->cce_sleeping, memory_order_seq_cst))
         thread_set_event(dev->cce_wake_event);
 
     /* Write the read pointer to the host's copy at PM4_BUFFER_DL_RPTR_ADDR.
@@ -1704,6 +1704,30 @@ static void rage128_cce_retire_release(rage128_t *dev);
    has parked. The next dword after an abort is parsed as a new header,
    so the dropped packet is not resumed; after the pulse the drivers
    reset the ring and start again with whole packets. */
+/* Park the CCE thread on cce_wake_event only when the FIFO is still empty,
+   using a brief spin followed by a Dekker seq_cst handshake with
+   rage128_pm4_pump() so the emulation thread elides kernel SetEvent()
+   syscalls during active frame submission while staying 0% CPU when idle. */
+static void
+rage128_cce_wait_wake(rage128_t *dev, int timeout_ms, uint32_t expected_rd)
+{
+    for (int s = 0; s < 512; s++) {
+        if ((atomic_load_explicit(&dev->cce_fifo_wr, memory_order_acquire) != expected_rd)
+            || !dev->cce_thread_run || atomic_load_explicit(&dev->cce_abort, memory_order_relaxed))
+            return;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+    atomic_store_explicit(&dev->cce_sleeping, 1, memory_order_seq_cst);
+    if ((atomic_load_explicit(&dev->cce_fifo_wr, memory_order_seq_cst) == expected_rd)
+        && dev->cce_thread_run && !atomic_load_explicit(&dev->cce_abort, memory_order_seq_cst)) {
+        thread_wait_event(dev->cce_wake_event, timeout_ms);
+        thread_reset_event(dev->cce_wake_event);
+    }
+    atomic_store_explicit(&dev->cce_sleeping, 0, memory_order_relaxed);
+}
+
 static int
 rage128_cce_get(rage128_t *dev, uint32_t *val)
 {
@@ -1729,8 +1753,7 @@ rage128_cce_get(rage128_t *dev, uint32_t *val)
            rather than after the packet (see rage128_gpu_scan_serve). */
         if (dev->gpu)
             rage128_gpu_scan_serve(dev);
-        thread_wait_event(dev->cce_wake_event, 1);
-        thread_reset_event(dev->cce_wake_event);
+        rage128_cce_wait_wake(dev, 1, rd);
     }
     if (atomic_load(&dev->cce_abort))
         return 0;
@@ -2108,8 +2131,7 @@ rage128_cce_thread(void *priv)
                before the sleep, so new ring work still finds the wake
                event set. */
             rage128_scanout_fence_idle(dev);
-            thread_wait_event(dev->cce_wake_event, -1);
-            thread_reset_event(dev->cce_wake_event);
+            rage128_cce_wait_wake(dev, -1, atomic_load_explicit(&dev->cce_fifo_rd, memory_order_relaxed));
             if (dev->ftl_en && dev->ftl_idle_t0) {
                 uint64_t t = rage128_now_ns();
 
@@ -2472,22 +2494,81 @@ chain:;
 
                     count = RAGE128_PM4_COUNT(hdr);
                     m     = count > RAGE128_PM4_MAX_PAYLOAD ? RAGE128_PM4_MAX_PAYLOAD : count;
-                    for (uint32_t i = 0; i < count && pos < n; i++, pos++) {
-                        uint32_t v = 0;
+                    if (spliced && !dev->cap_file) {
+                        uint32_t i = 0;
 
-                        if (spliced) {
-                            if (!rage128_cce_get_ib(dev, &v, off + pos * 4))
-                                break;
-                        } else
-                            rage128_pm4_bus_read(dev, rage128_pm4_vm_addr(dev, off + pos * 4), &v);
-                        if (i < m)
-                            pl[i] = v;
-                        filled = i + 1;
-                        /* The same length rule as the ring executor. */
-                        if (i == 1 && RAGE128_PM4_T3_OPCODE(hdr) == RAGE128_PM4_OP_3D_RNDR_GEN_PRIM) {
-                            count = rage128_3d_gen_prim_dwords(pl[0], pl[1], count);
-                            if (m > count)
-                                m = count;
+                        if (RAGE128_PM4_T3_OPCODE(hdr) == RAGE128_PM4_OP_3D_RNDR_GEN_PRIM) {
+                            for (; i < 2 && i < count && pos < n; i++, pos++) {
+                                uint32_t v = 0;
+
+                                if (!rage128_cce_get_ib(dev, &v, off + pos * 4))
+                                    break;
+                                if (i < m)
+                                    pl[i] = v;
+                                filled = i + 1;
+                            }
+                            if (filled >= 2) {
+                                count = rage128_3d_gen_prim_dwords(pl[0], pl[1], count);
+                                if (m > count)
+                                    m = count;
+                            }
+                        }
+                        if (i < count && pos < n && filled == i) {
+                            uint32_t rd   = atomic_load_explicit(&dev->cce_fifo_rd, memory_order_relaxed);
+                            uint32_t wr   = atomic_load_explicit(&dev->cce_fifo_wr, memory_order_acquire);
+                            uint32_t rem  = count - i;
+                            uint32_t nrem = n - pos;
+                            uint32_t avail;
+
+                            if (rem > nrem)
+                                rem = nrem;
+                            avail = wr - rd;
+                            if (rem > avail)
+                                rem = avail;
+                            while (rem > 0) {
+                                uint32_t idx    = rd & RAGE128_CCE_FIFO_MASK;
+                                uint32_t to_end = RAGE128_CCE_FIFO_DWORDS - idx;
+                                uint32_t chunk  = rem < to_end ? rem : to_end;
+                                uint32_t take   = 0;
+
+                                while (take < chunk && dev->cce_fifo_tag[idx + take] == RAGE128_CCE_TAG_IB)
+                                    take++;
+                                if (!take)
+                                    break;
+                                if (i < m) {
+                                    uint32_t copy = m - i;
+                                    if (copy > take)
+                                        copy = take;
+                                    memcpy(&pl[i], &dev->cce_fifo[idx], (size_t) copy * 4);
+                                }
+                                rd += take;
+                                i += take;
+                                pos += take;
+                                filled = i;
+                                rem -= take;
+                                if (take < chunk)
+                                    break;
+                            }
+                            atomic_store_explicit(&dev->cce_fifo_rd, rd, memory_order_release);
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < count && pos < n; i++, pos++) {
+                            uint32_t v = 0;
+
+                            if (spliced) {
+                                if (!rage128_cce_get_ib(dev, &v, off + pos * 4))
+                                    break;
+                            } else
+                                rage128_pm4_bus_read(dev, rage128_pm4_vm_addr(dev, off + pos * 4), &v);
+                            if (i < m)
+                                pl[i] = v;
+                            filled = i + 1;
+                            /* The same length rule as the ring executor. */
+                            if (i == 1 && RAGE128_PM4_T3_OPCODE(hdr) == RAGE128_PM4_OP_3D_RNDR_GEN_PRIM) {
+                                count = rage128_3d_gen_prim_dwords(pl[0], pl[1], count);
+                                if (m > count)
+                                    m = count;
+                            }
                         }
                     }
                     /* A packet stops at the end of the buffer: the SDK and

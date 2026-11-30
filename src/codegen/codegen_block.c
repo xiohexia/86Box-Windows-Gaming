@@ -590,7 +590,12 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
             && (slot->mem_exec_gen == mem_exec_gen) && (slot->flags == sflags)
             && (slot->checked == schecked)) {
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-            codegen_direct_patch(from, block, nr);
+            {
+                const uint32_t site = (uint32_t) (from - &codegen_link_slots[0][0]);
+
+                if ((codegen_direct_eligible[site >> 6] & ~codegen_direct_patched[site >> 6]) & (1ull << (site & 63)))
+                    codegen_direct_patch(from, block, nr);
+            }
 #        endif
             return;
         }

@@ -361,7 +361,7 @@ ropCALL_r32(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED(ui
     SUB_SP(ir, 4);
     uop_MOV_IMM(ir, IREG_pc, dest_addr);
 #ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    if (!(block->flags & CODEBLOCK_NO_IMMEDIATES)
+    if ((dest_addr != ret_addr) && !(block->flags & CODEBLOCK_NO_IMMEDIATES)
         && ((block->status & (CPU_STATUS_PMODE | CPU_STATUS_V86 | CPU_STATUS_USE32)) == (CPU_STATUS_PMODE | CPU_STATUS_USE32)))
         codegen_ras_call_set(ret_addr);
 #endif
