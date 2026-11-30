@@ -770,7 +770,7 @@ exec386_try_fast_link(codegen_link_slot_t *from, uintptr_t xval)
         codegen_block_hot_t *hot = &codegen_block_hot[from->block_nr];
 
         if ((hot->gen == from->gen) && !((*from->dirty_mask) & from->page_mask)) {
-            const int need_direct = (hot->runs_left <= 1) && from->direct_need;
+            const int need_direct = (hot->runs_left <= 1) && (from->direct_need == 1);
 
             if (LIKELY(!need_direct && (codegen_ras[codegen_ras_tos].entry != NULL))) {
                 codegen_link_slot_t *(*code)(void) = (void *) (from->entry - CODEGEN_LINK_ENTRY_OFFSET);

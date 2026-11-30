@@ -590,7 +590,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
             && (slot->mem_exec_gen == mem_exec_gen) && (slot->flags == sflags)
             && (slot->checked == schecked)) {
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-            if (from->direct_need)
+            if (from->direct_need == 1)
                 codegen_direct_patch(from, block, nr);
 #        endif
             return;
@@ -687,7 +687,12 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
     slot->entry      = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
 #    endif
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+#        if defined(__amd64__) || defined(_M_X64)
+    if (from->direct_need)
+        codegen_direct_patch(from, block, nr);
+#        else
     codegen_direct_patch(from, block, nr);
+#        endif
 #    endif
 }
 #else

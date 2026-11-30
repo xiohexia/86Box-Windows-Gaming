@@ -817,7 +817,7 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
 {
 #if defined __aarch64__ || defined _M_ARM64 || defined __amd64__ || defined _M_X64
     int      start = ir->wr_pos;
-    int      op    = codegen_flags_changed ? cpu_state.flags_op : FLAGS_UNKNOWN;
+    int      op;
     int      is_add;
     int      is_sub;
     int      is_incdec;
@@ -828,6 +828,14 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
     int      cf_bit = -1;
     uint32_t count  = 0;
     uint32_t msb;
+
+    if (!codegen_flags_changed)
+        return 0;
+    op = cpu_state.flags_op;
+    if (op == FLAGS_UNKNOWN) {
+        codegen_flags_known_use(ir, carry_only);
+        return 1;
+    }
 
     switch (op) {
         case FLAGS_ZN8:
@@ -879,12 +887,23 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
         return 1;
     }
 
-    /*Room for this sequence's register versions (at most 20 of temp1, 4 of
-      temp3, 8 of flags) without passing REG_VERSION_MAX, which only ends the
-      block after the current instruction*/
-    if ((reg_last_version[IREG_GET_REG(IREG_temp1)] + 20 > REG_VERSION_MAX) || (reg_last_version[IREG_GET_REG(IREG_temp3)] + 4 > REG_VERSION_MAX) ||
-        (reg_last_version[IREG_GET_REG(IREG_flags)] + 8 > REG_VERSION_MAX) || (reg_last_version[IREG_GET_REG(IREG_flags_op)] + 1 > REG_VERSION_MAX))
-        return 0;
+    /*Room for this sequence's register versions without passing
+      REG_VERSION_MAX, which only ends the block after the current instruction*/
+    {
+#if defined __amd64__ || defined _M_X64
+        const int need_t1 = carry_only ? 3 : 17;
+        const int need_t3 = carry_only ? 0 : 2;
+#else
+        const int need_t1 = carry_only ? 3 : 20;
+        const int need_t3 = carry_only ? 0 : 4;
+#endif
+        const int need_fl = carry_only ? 2 : 8;
+        const int need_op = carry_only ? 0 : 1;
+
+        if ((reg_last_version[IREG_GET_REG(IREG_temp1)] + need_t1 > REG_VERSION_MAX) || (reg_last_version[IREG_GET_REG(IREG_temp3)] + need_t3 > REG_VERSION_MAX) ||
+            (reg_last_version[IREG_GET_REG(IREG_flags)] + need_fl > REG_VERSION_MAX) || (reg_last_version[IREG_GET_REG(IREG_flags_op)] + need_op > REG_VERSION_MAX))
+            return 0;
+    }
 
     if (is_shl || is_shr || is_sar) {
         count = flags_known_count(ir, op);
@@ -962,6 +981,11 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
     }
 
     /*PF: even parity of the low byte of flags_res, as znptable8[]*/
+#if defined __amd64__ || defined _M_X64
+    uop_TEST_SET(ir, IREG_temp1, IREG_flags_res, UOP_CC_P);
+    uop_SHL_IMM(ir, IREG_temp1, IREG_temp1, 2);
+    uop_OR(ir, IREG_flags, IREG_flags, IREG_temp1_W);
+#else
     uop_SHR_IMM(ir, IREG_temp1, IREG_flags_res, 4);
     uop_XOR(ir, IREG_temp1, IREG_temp1, IREG_flags_res);
     uop_SHR_IMM(ir, IREG_temp3, IREG_temp1, 2);
@@ -972,6 +996,7 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
     uop_XOR_IMM(ir, IREG_temp1, IREG_temp1, 1);
     uop_SHL_IMM(ir, IREG_temp1, IREG_temp1, 2);
     uop_OR(ir, IREG_flags, IREG_flags, IREG_temp1_W);
+#endif
 
     /*AF: ((op1 & 0xf) +/- (op2 & 0xf)) & 0x10*/
     if (is_add || is_sub) {
@@ -1017,6 +1042,132 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
     return 1;
 #else
     /*Other backends lack UOP_CMP_SET and UOP_TEST_SET*/
+    return 0;
+#endif
+}
+
+/*OF-only rebuild for SAHF when the flags op is known in this block. SAHF
+  immediately overwrites bits 0-7 of flags, so only V_FLAG needs to be
+  materialized before flags_op is set to FLAGS_UNKNOWN. Records the V_FLAG
+  uops (excluding the flags_op = FLAGS_UNKNOWN write) so dead-flags removal
+  can drop OF calculation when OF is overwritten before any read.*/
+int
+codegen_flags_rebuild_v_known(ir_data_t *ir)
+{
+#if defined __aarch64__ || defined _M_ARM64 || defined __amd64__ || defined _M_X64
+    int      start = ir->wr_pos;
+    int      op;
+    int      is_add;
+    int      is_sub;
+    int      is_shl;
+    int      is_shr;
+    int      is_zero;
+    int      width;
+    uint32_t count = 0;
+    uint32_t msb;
+
+    if (!codegen_flags_changed)
+        return 0;
+    op = cpu_state.flags_op;
+    if (op == FLAGS_UNKNOWN) {
+        codegen_flags_known_use(ir, 0);
+        return 1;
+    }
+
+    switch (op) {
+        case FLAGS_ZN8:
+        case FLAGS_ADD8:
+        case FLAGS_SUB8:
+        case FLAGS_INC8:
+        case FLAGS_DEC8:
+        case FLAGS_SHL8:
+        case FLAGS_SHR8:
+        case FLAGS_SAR8:
+            msb   = 0x80;
+            width = 8;
+            break;
+        case FLAGS_ZN16:
+        case FLAGS_ADD16:
+        case FLAGS_SUB16:
+        case FLAGS_INC16:
+        case FLAGS_DEC16:
+        case FLAGS_SHL16:
+        case FLAGS_SHR16:
+        case FLAGS_SAR16:
+            msb   = 0x8000;
+            width = 16;
+            break;
+        case FLAGS_ZN32:
+        case FLAGS_ADD32:
+        case FLAGS_SUB32:
+        case FLAGS_INC32:
+        case FLAGS_DEC32:
+        case FLAGS_SHL32:
+        case FLAGS_SHR32:
+        case FLAGS_SAR32:
+            msb   = 0x80000000;
+            width = 32;
+            break;
+        default:
+            return 0;
+    }
+    is_add  = (op == FLAGS_ADD8) || (op == FLAGS_ADD16) || (op == FLAGS_ADD32) || (op == FLAGS_INC8) || (op == FLAGS_INC16) || (op == FLAGS_INC32);
+    is_sub  = (op == FLAGS_SUB8) || (op == FLAGS_SUB16) || (op == FLAGS_SUB32) || (op == FLAGS_DEC8) || (op == FLAGS_DEC16) || (op == FLAGS_DEC32);
+    is_shl  = (op == FLAGS_SHL8) || (op == FLAGS_SHL16) || (op == FLAGS_SHL32);
+    is_shr  = (op == FLAGS_SHR8) || (op == FLAGS_SHR16) || (op == FLAGS_SHR32);
+    is_zero = (op == FLAGS_ZN8) || (op == FLAGS_ZN16) || (op == FLAGS_ZN32) || (op == FLAGS_SAR8) || (op == FLAGS_SAR16) || (op == FLAGS_SAR32);
+
+    if ((reg_last_version[IREG_GET_REG(IREG_temp1)] + 6 > REG_VERSION_MAX) || (reg_last_version[IREG_GET_REG(IREG_temp3)] + 2 > REG_VERSION_MAX) ||
+        (reg_last_version[IREG_GET_REG(IREG_flags)] + 2 > REG_VERSION_MAX) || (reg_last_version[IREG_GET_REG(IREG_flags_op)] + 1 > REG_VERSION_MAX))
+        return 0;
+
+    if (is_shl || is_shr) {
+        count = flags_known_count(ir, op);
+        if (!count)
+            return 0;
+    }
+
+    if (!flags_known_record(ir, 0))
+        return 0;
+
+    uop_AND_IMM(ir, IREG_flags, IREG_flags, (uint16_t) ~V_FLAG);
+    if (!is_zero) {
+        if (is_add || is_sub) {
+            uop_XOR(ir, IREG_temp1, IREG_flags_op1, IREG_flags_op2);
+            if (is_add)
+                uop_XOR_IMM(ir, IREG_temp1, IREG_temp1, msb);
+            uop_XOR(ir, IREG_temp3, IREG_flags_op1, IREG_flags_res);
+            uop_AND(ir, IREG_temp1, IREG_temp1, IREG_temp3);
+            uop_AND_IMM(ir, IREG_temp1, IREG_temp1, msb);
+            if (msb == 0x80)
+                uop_SHL_IMM(ir, IREG_temp1, IREG_temp1, 4);
+            else
+                uop_SHR_IMM(ir, IREG_temp1, IREG_temp1, (msb == 0x8000) ? 4 : 20);
+            uop_OR(ir, IREG_flags, IREG_flags, IREG_temp1_W);
+        } else if ((is_shl && (count <= (uint32_t) width)) || (is_shr && (count == 1))) {
+            if (is_shl) {
+                int src = IREG_flags_op1;
+
+                if (count > 1) {
+                    uop_SHL_IMM(ir, IREG_temp3, IREG_flags_op1, count - 1);
+                    src = IREG_temp3;
+                }
+                uop_SHL_IMM(ir, IREG_temp1, src, 1);
+                uop_XOR(ir, IREG_temp1, IREG_temp1, src);
+                uop_AND_IMM(ir, IREG_temp1, IREG_temp1, msb);
+            } else
+                uop_AND_IMM(ir, IREG_temp1, IREG_flags_op1, msb);
+            if (msb == 0x80)
+                uop_SHL_IMM(ir, IREG_temp1, IREG_temp1, 4);
+            else
+                uop_SHR_IMM(ir, IREG_temp1, IREG_temp1, (msb == 0x8000) ? 4 : 20);
+            uop_OR(ir, IREG_flags, IREG_flags, IREG_temp1_W);
+        }
+    }
+    flags_inline_record(start, ir->wr_pos, V_FLAG);
+    uop_MOV_IMM(ir, IREG_flags_op, FLAGS_UNKNOWN);
+    return 1;
+#else
     return 0;
 #endif
 }

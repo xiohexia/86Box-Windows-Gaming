@@ -2308,8 +2308,7 @@ imul_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32
     /*As on the interpreter path, the cycles so far are charged before IMUL
       can fault*/
     codegen_accumulate_flush(ir);
-    if (!codegen_flags_rebuild_known(ir, 0))
-        uop_CALL_FUNC(ir, jit_flags_rebuild);
+    call_flags_rebuild(ir, jit_flags_rebuild);
 
     if ((fetchdat & 0xc0) == 0xc0)
         src = size32 ? IREG_32(fetchdat & 7) : IREG_16(fetchdat & 7);
@@ -2373,6 +2372,8 @@ imul_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32
     uop_OR(ir, IREG_temp3, IREG_temp3, IREG_temp2);
     uop_AND_IMM(ir, IREG_flags, IREG_flags, (uint16_t) ~(C_FLAG | V_FLAG));
     uop_OR(ir, IREG_flags, IREG_flags, IREG_temp3_W);
+    codegen_flags_unknown_from(ir);
+    codegen_flags_changed = 1;
 
     if (imm_len && !skip_immediate)
         codegen_mark_code_present(block, cs + op_pc + 1, imm_len);

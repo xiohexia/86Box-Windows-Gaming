@@ -598,11 +598,40 @@ x87_divide_fast(double num, double den, double *res, unsigned *flags)
     double         r;
     int            up;
 
+    /* Exact +/-0.0 divided by any normal finite non-zero double is exact +/-0.0
+       with zero exceptions at every precision and rounding mode. */
+    if (((a.u & UINT64_C(0x7fffffffffffffff)) == 0) && (eb >= 1) && (eb <= 2046)) {
+        q.u    = (a.u ^ b.u) & UINT64_C(0x8000000000000000);
+        *res   = q.d;
+        *flags = 0;
+        return 1;
+    }
+
     if ((ea < 553) || (ea > 1493) || (eb < 553) || (eb > 1493))
         return 0;
     q.d = num / den;
-    if (!(q.u & UINT64_C(0x000fffffffffffff)))
+    if (!(q.u & UINT64_C(0x000fffffffffffff))) {
+        /* Multiplying a normal double by a power of two inside this exponent
+           window has zero rounding error, so q * den == num iff the quotient is
+           an exact power of two (zero exceptions in any rounding mode). */
+        if ((q.d * den) == num) {
+            const unsigned pc = cpu_state.npxc & 0x300;
+            if ((pc == 0x200) || (pc == 0x300)) {
+                *res   = q.d;
+                *flags = 0;
+                return 1;
+            }
+            if (pc == 0x000) {
+                const unsigned q_exp = (unsigned) ((q.u >> 52) & 0x7ff);
+                if ((q_exp >= 897) && (q_exp <= 1149)) {
+                    *res   = q.d;
+                    *flags = 0;
+                    return 1;
+                }
+            }
+        }
         return 0;
+    }
 
     if (rc != 0) {
         const int neg          = (int) (q.u >> 63);

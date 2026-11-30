@@ -51,12 +51,7 @@ emit_flags_rebuild_zpna(ir_data_t *ir)
 static inline void
 emit_flags_rebuild_mem(ir_data_t *ir)
 {
-    if (codegen_flags_changed && (cpu_state.flags_op == FLAGS_UNKNOWN)) {
-        codegen_flags_known_use(ir, 0);
-        return;
-    }
-    if (!codegen_flags_rebuild_known(ir, 0))
-        uop_CALL_FUNC(ir, jit_flags_rebuild);
+    call_flags_rebuild(ir, jit_flags_rebuild);
 }
 
 static uint32_t
@@ -489,8 +484,7 @@ rcx1_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32
     int     reg_sz     = (size == 8) ? IREG_8(dest) : ((size == 16) ? IREG_16(dest) : IREG_32(dest));
 
     codegen_mark_code_present(block, cs + op_pc, 1);
-    if (!codegen_flags_rebuild_known(ir, 0))
-        uop_CALL_FUNC(ir, jit_flags_rebuild);
+    call_flags_rebuild(ir, jit_flags_rebuild);
     if ((fetchdat & 0xc0) == 0xc0) {
         if (size == 32)
             uop_MOV(ir, IREG_temp0, reg_sz);
@@ -538,6 +532,8 @@ rcx1_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32
     uop_OR(ir, IREG_temp2, IREG_temp2, IREG_temp3);
     uop_AND_IMM(ir, IREG_flags, IREG_flags, ~(C_FLAG | V_FLAG));
     uop_OR(ir, IREG_flags, IREG_flags, IREG_temp2_W);
+    codegen_flags_unknown_from(ir);
+    codegen_flags_changed = 1;
 
     return op_pc + 1;
 }

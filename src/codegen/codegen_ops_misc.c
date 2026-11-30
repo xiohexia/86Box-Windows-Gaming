@@ -58,8 +58,7 @@ ropLEA_32(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fe
 static void
 mul_one_operand(ir_data_t *ir, int size, int is_signed, int src)
 {
-    if (!codegen_flags_rebuild_known(ir, 0))
-        uop_CALL_FUNC(ir, jit_flags_rebuild);
+    call_flags_rebuild(ir, jit_flags_rebuild);
 
     if (size == 32) {
         if (is_signed)
@@ -108,6 +107,8 @@ mul_one_operand(ir_data_t *ir, int size, int is_signed, int src)
     uop_OR(ir, IREG_temp3, IREG_temp3, IREG_temp2);
     uop_AND_IMM(ir, IREG_flags, IREG_flags, (uint16_t) ~(C_FLAG | V_FLAG));
     uop_OR(ir, IREG_flags, IREG_flags, IREG_temp3_W);
+    codegen_flags_unknown_from(ir);
+    codegen_flags_changed = 1;
 }
 
 uint32_t
@@ -755,6 +756,8 @@ ropCLC(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED
 {
     call_flags_rebuild(ir, jit_flags_rebuild);
     uop_AND_IMM(ir, IREG_flags, IREG_flags, ~C_FLAG);
+    codegen_flags_unknown_from(ir);
+    codegen_flags_changed = 1;
     return op_pc;
 }
 uint32_t
@@ -762,6 +765,8 @@ ropCMC(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED
 {
     call_flags_rebuild(ir, jit_flags_rebuild);
     uop_XOR_IMM(ir, IREG_flags, IREG_flags, C_FLAG);
+    codegen_flags_unknown_from(ir);
+    codegen_flags_changed = 1;
     return op_pc;
 }
 uint32_t
@@ -769,6 +774,8 @@ ropSTC(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED
 {
     call_flags_rebuild(ir, jit_flags_rebuild);
     uop_OR_IMM(ir, IREG_flags, IREG_flags, C_FLAG);
+    codegen_flags_unknown_from(ir);
+    codegen_flags_changed = 1;
     return op_pc;
 }
 
@@ -884,23 +891,25 @@ ropBSWAP(UNUSED(codeblock_t *block), ir_data_t *ir, uint8_t opcode, UNUSED(uint3
 uint32_t
 ropLAHF(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED(uint32_t fetchdat), UNUSED(uint32_t op_32), uint32_t op_pc)
 {
-    if (!codegen_flags_rebuild_known(ir, 0))
-        uop_CALL_FUNC(ir, jit_flags_rebuild);
+    call_flags_rebuild(ir, jit_flags_rebuild);
     uop_MOVZX(ir, IREG_temp0, IREG_flags);
     uop_MOV(ir, IREG_AH, IREG_temp0_B);
+    codegen_flags_unknown_from(ir);
+    codegen_flags_changed = 1;
     return op_pc;
 }
 uint32_t
 ropSAHF(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED(uint32_t fetchdat), UNUSED(uint32_t op_32), uint32_t op_pc)
 {
-    if (!codegen_flags_rebuild_known(ir, 0))
-        uop_CALL_FUNC(ir, jit_flags_rebuild_v);
+    if (!codegen_flags_rebuild_v_known(ir))
+        call_flags_rebuild(ir, jit_flags_rebuild_v);
     uop_MOVZX(ir, IREG_temp0, IREG_AH);
     uop_AND_IMM(ir, IREG_temp0, IREG_temp0, 0xd5);
     uop_OR_IMM(ir, IREG_temp0, IREG_temp0, 0x02);
     uop_AND_IMM(ir, IREG_flags, IREG_flags, 0xff00);
     uop_OR(ir, IREG_flags, IREG_flags, IREG_temp0_W);
     codegen_flags_unknown_from(ir);
+    codegen_flags_changed = 1;
     return op_pc;
 }
 
@@ -917,8 +926,7 @@ bs_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, 
     return 0;
 #endif
     codegen_mark_code_present(block, cs + op_pc, 1);
-    if (!codegen_flags_rebuild_known(ir, 0))
-        uop_CALL_FUNC(ir, jit_flags_rebuild);
+    call_flags_rebuild(ir, jit_flags_rebuild);
 
     if ((fetchdat & 0xc0) == 0xc0) {
         if (size32)
@@ -961,6 +969,8 @@ bs_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, 
     uop_SHL_IMM(ir, IREG_temp3, IREG_temp3, 6);
     uop_AND_IMM(ir, IREG_flags, IREG_flags, (uint16_t) ~Z_FLAG);
     uop_OR(ir, IREG_flags, IREG_flags, IREG_temp3_W);
+    codegen_flags_unknown_from(ir);
+    codegen_flags_changed = 1;
 
     return op_pc + 1;
 }
@@ -1007,8 +1017,7 @@ bit_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32,
     uint8_t imm        = 0;
 
     codegen_mark_code_present(block, cs + op_pc, 1);
-    if (!codegen_flags_rebuild_known(ir, 0))
-        uop_CALL_FUNC(ir, jit_flags_rebuild);
+    call_flags_rebuild(ir, jit_flags_rebuild);
     if (!is_reg) {
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
         target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
@@ -1098,6 +1107,8 @@ bit_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32,
         }
     }
 
+    codegen_flags_unknown_from(ir);
+    codegen_flags_changed = 1;
     return op_pc + (imm_form ? 2 : 1);
 }
 

@@ -552,36 +552,138 @@
         return cpu_state.abrt || smi_line;                                                                        \
     }
 
-#define REP_OPS_CMPS_SCAS(size, CNT_REG, SRC_REG, DEST_REG, FV)                                                   \
+/* Elements from offset off of readable segment s (stepping up) that pass
+   segment checks, stay inside limit_low..limit_high and one 4KB page, and
+   do not wrap off past mask; 0 if the first element cannot take the fast path. */
+static __inline uint32_t
+rep_read_room_up_dyn(const x86seg *s, uint32_t off, uint32_t mask, int shift)
+{
+#ifdef USE_GDBSTUB
+    (void) s;
+    (void) off;
+    (void) mask;
+    (void) shift;
+    return 0;
+#else
+    const int      np   = (msw & 1) && !(cpu_state.eflags & VM_FLAG);
+    const uint32_t size = 1u << shift;
+    const uint64_t last = (uint64_t) off + size - 1;
+    const uint32_t pos  = (s->base + off) & 0xfffu;
+    uint64_t       lim;
+    uint64_t       page;
+
+    if ((s->base == 0xffffffffu) || (np && (!(s->access & 0x80) || ((s->access & 10) == 8))))
+        return 0;
+    if ((last > mask) || (off < s->limit_low) || (last > s->limit_high) || ((pos + size - 1) > 0xfffu))
+        return 0;
+    lim  = (((s->limit_high < mask) ? (uint64_t) s->limit_high : (uint64_t) mask) - last) >> shift;
+    page = (0xfffu - (pos + size - 1)) >> shift;
+    return (uint32_t) (((lim < page) ? lim : page) + 1);
+#endif
+}
+
+#define REP_OPS_CMPS_SCAS(size, CNT_REG, SRC_REG, DEST_REG, FV, OFF_MASK)                                         \
     static int opREP_CMPSB_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
-        int tempz;                                                                                                \
+        int       tempz;                                                                                          \
+        const int elem_cycles = is486 ? 7 : 9;                                                                    \
+        int       cycles_end  = cycles - 1000;                                                                    \
         addr64 = addr64_2 = 0x00000000;                                                                           \
+        if (trap)                                                                                                 \
+            cycles_end = cycles + 1; /*Force the instruction to end after only one iteration when trap flag set*/ \
                                                                                                                   \
         tempz = FV;                                                                                               \
-        if ((CNT_REG > 0) && (FV == tempz)) {                                                                     \
+        while ((CNT_REG > 0) && (FV == tempz)) {                                                                  \
             uint8_t temp, temp2;                                                                                  \
                                                                                                                   \
-            SEG_CHECK_READ(&cpu_state.seg_es);                                                                    \
-            CHECK_READ(&cpu_state.seg_es, DEST_REG, DEST_REG);                                                    \
+            /* Direct single-page RAM fast path (DF=0, no traps/DR/held/SMI) */                                   \
+            if (!trap && !cpu_dr_armed && !mem_held_num && !smi_line && !cpu_state.abrt &&                        \
+                !(cpu_state.flags & D_FLAG) && (cycles >= cycles_end)) {                                          \
+                const uint32_t dst_room = rep_read_room_up_dyn(&cpu_state.seg_es, DEST_REG, OFF_MASK, 0);         \
+                const uint32_t src_room = dst_room ? rep_read_room_up_dyn(cpu_state.ea_seg, SRC_REG, OFF_MASK, 0) : 0; \
+                if (src_room) {                                                                                   \
+                    const uint32_t  dst_lin = es + DEST_REG;                                                      \
+                    const uint32_t  src_lin = cpu_state.ea_seg->base + SRC_REG;                                   \
+                    const uintptr_t dst_e   = readlookup2[dst_lin >> 12];                                         \
+                    uintptr_t       src_e   = readlookup2[(src_lin >> 12) | 1048576];                             \
+                    if (src_e == (uintptr_t) LOOKUP_INV)                                                          \
+                        src_e = readlookup2[src_lin >> 12];                                                       \
+                    if ((dst_e != (uintptr_t) LOOKUP_INV) && (src_e != (uintptr_t) LOOKUP_INV)) {                 \
+                        const uint32_t max_cyc = (uint32_t) (cycles - cycles_end) / (uint32_t) elem_cycles + 1u;  \
+                        uint32_t       n       = CNT_REG;                                                         \
+                        if (dst_room < n)                                                                         \
+                            n = dst_room;                                                                         \
+                        if (src_room < n)                                                                         \
+                            n = src_room;                                                                         \
+                        if (max_cyc < n)                                                                          \
+                            n = max_cyc;                                                                          \
+                        const uint8_t *dp = (const uint8_t *) (dst_e + (uintptr_t) dst_lin);                      \
+                        const uint8_t *sp = (const uint8_t *) (src_e + (uintptr_t) src_lin);                      \
+                        uint32_t       k  = 0;                                                                    \
+                        if (FV) {                                                                                 \
+                            if (memcmp(sp, dp, n) == 0) {                                                         \
+                                k = n;                                                                            \
+                                setsub8(sp[n - 1], dp[n - 1]);                                                    \
+                            } else {                                                                              \
+                                while (sp[k] == dp[k])                                                            \
+                                    k++;                                                                          \
+                                setsub8(sp[k], dp[k]);                                                            \
+                                k++;                                                                              \
+                                tempz = 0;                                                                        \
+                            }                                                                                     \
+                        } else {                                                                                  \
+                            while (k < n) {                                                                       \
+                                const uint8_t d = dp[k];                                                          \
+                                const uint8_t s = sp[k];                                                          \
+                                k++;                                                                              \
+                                if (s == d) {                                                                     \
+                                    setsub8(s, d);                                                                \
+                                    tempz = 1;                                                                    \
+                                    break;                                                                        \
+                                }                                                                                 \
+                            }                                                                                     \
+                            if (tempz == 0)                                                                       \
+                                setsub8(sp[k - 1], dp[k - 1]);                                                    \
+                        }                                                                                         \
+                        DEST_REG += k;                                                                            \
+                        SRC_REG  += k;                                                                            \
+                        CNT_REG  -= k;                                                                            \
+                        cycles   -= (int) k * elem_cycles;                                                        \
+                        if ((cycles < cycles_end) || smi_line)                                                    \
+                            break;                                                                                \
+                        continue;                                                                                 \
+                    }                                                                                             \
+                }                                                                                                 \
+            }                                                                                                     \
+                                                                                                                  \
+            SEG_CHECK_READ_REP(&cpu_state.seg_es);                                                                \
+            if ((msw & 1) && !(cpu_state.eflags & VM_FLAG) && ((cpu_state.seg_es.access & 10) == 8)) {            \
+                x86gpf("Execute-only (READ)", 0);                                                                 \
+                break;                                                                                            \
+            }                                                                                                     \
+            CHECK_READ_REP(&cpu_state.seg_es, DEST_REG, DEST_REG);                                                \
             high_page = 0;                                                                                        \
             do_mmut_rb(es, DEST_REG, &addr64);                                                                    \
             if (cpu_state.abrt)                                                                                   \
-                return 1;                                                                                         \
+                break;                                                                                            \
                                                                                                                   \
-            SEG_CHECK_READ(cpu_state.ea_seg);                                                                     \
-            CHECK_READ(cpu_state.ea_seg, SRC_REG, SRC_REG);                                                       \
+            SEG_CHECK_READ_REP(cpu_state.ea_seg);                                                                 \
+            if ((msw & 1) && !(cpu_state.eflags & VM_FLAG) && ((cpu_state.ea_seg->access & 10) == 8)) {           \
+                x86gpf("Execute-only (READ)", 0);                                                                 \
+                break;                                                                                            \
+            }                                                                                                     \
+            CHECK_READ_REP(cpu_state.ea_seg, SRC_REG, SRC_REG);                                                   \
             high_page = 0;                                                                                        \
             do_mmut_rb2(cpu_state.ea_seg->base, SRC_REG, &addr64_2);                                              \
             if (cpu_state.abrt)                                                                                   \
-                return 1;                                                                                         \
+                break;                                                                                            \
                                                                                                                   \
             temp = readmemb_n(es, DEST_REG, addr64);                                                              \
             is_compare = 1;                                                                                       \
             temp2 = readmemb_n2(cpu_state.ea_seg->base, SRC_REG, addr64_2);                                       \
             is_compare = 0;                                                                                       \
             if (cpu_state.abrt)                                                                                   \
-                return 1;                                                                                         \
+                break;                                                                                            \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG--;                                                                                       \
@@ -591,9 +693,11 @@
                 SRC_REG++;                                                                                        \
             }                                                                                                     \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 7 : 9;                                                                              \
+            cycles -= elem_cycles;                                                                                \
             setsub8(temp2, temp);                                                                                 \
             tempz = (ZF_SET()) ? 1 : 0;                                                                           \
+            if ((cycles < cycles_end) || smi_line)                                                                \
+                break;                                                                                            \
         }                                                                                                         \
         if ((CNT_REG > 0) && (FV == tempz)) {                                                                     \
             CPU_BLOCK_END();                                                                                      \
@@ -604,34 +708,46 @@
     }                                                                                                             \
     static int opREP_CMPSW_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
-        int tempz;                                                                                                \
+        int       tempz;                                                                                          \
+        const int elem_cycles = is486 ? 7 : 9;                                                                    \
+        int       cycles_end  = cycles - 1000;                                                                    \
         addr64a[0] = addr64a[1] = 0x00000000;                                                                     \
         addr64a_2[0] = addr64a_2[1] = 0x00000000;                                                                 \
+        if (trap)                                                                                                 \
+            cycles_end = cycles + 1; /*Force the instruction to end after only one iteration when trap flag set*/ \
                                                                                                                   \
         tempz = FV;                                                                                               \
-        if ((CNT_REG > 0) && (FV == tempz)) {                                                                     \
+        while ((CNT_REG > 0) && (FV == tempz)) {                                                                  \
             uint16_t temp, temp2;                                                                                 \
                                                                                                                   \
-            SEG_CHECK_READ(&cpu_state.seg_es);                                                                    \
-            CHECK_READ(&cpu_state.seg_es, DEST_REG, DEST_REG + 1UL);                                              \
+            SEG_CHECK_READ_REP(&cpu_state.seg_es);                                                                \
+            if ((msw & 1) && !(cpu_state.eflags & VM_FLAG) && ((cpu_state.seg_es.access & 10) == 8)) {            \
+                x86gpf("Execute-only (READ)", 0);                                                                 \
+                break;                                                                                            \
+            }                                                                                                     \
+            CHECK_READ_REP(&cpu_state.seg_es, DEST_REG, DEST_REG + 1UL);                                          \
             high_page = 0;                                                                                        \
             do_mmut_rw(es, DEST_REG, addr64a);                                                                    \
             if (cpu_state.abrt)                                                                                   \
-                return 1;                                                                                         \
+                break;                                                                                            \
                                                                                                                   \
-            SEG_CHECK_READ(cpu_state.ea_seg);                                                                     \
-            CHECK_READ(cpu_state.ea_seg, SRC_REG, SRC_REG + 1UL);                                                 \
+            SEG_CHECK_READ_REP(cpu_state.ea_seg);                                                                 \
+            if ((msw & 1) && !(cpu_state.eflags & VM_FLAG) && ((cpu_state.ea_seg->access & 10) == 8)) {           \
+                x86gpf("Execute-only (READ)", 0);                                                                 \
+                break;                                                                                            \
+            }                                                                                                     \
+            CHECK_READ_REP(cpu_state.ea_seg, SRC_REG, SRC_REG + 1UL);                                             \
             high_page = 0;                                                                                        \
             do_mmut_rw2(cpu_state.ea_seg->base, SRC_REG, addr64a_2);                                              \
             if (cpu_state.abrt)                                                                                   \
-                return 1;                                                                                         \
+                break;                                                                                            \
                                                                                                                   \
             temp = readmemw_n(es, DEST_REG, addr64a);                                                             \
             is_compare = 1;                                                                                       \
             temp2 = readmemw_n2(cpu_state.ea_seg->base, SRC_REG, addr64a_2);                                      \
             is_compare = 0;                                                                                       \
             if (cpu_state.abrt)                                                                                   \
-                return 1;                                                                                         \
+                break;                                                                                            \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG -= 2;                                                                                    \
@@ -641,9 +757,11 @@
                 SRC_REG += 2;                                                                                     \
             }                                                                                                     \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 7 : 9;                                                                              \
+            cycles -= elem_cycles;                                                                                \
             setsub16(temp2, temp);                                                                                \
             tempz = (ZF_SET()) ? 1 : 0;                                                                           \
+            if ((cycles < cycles_end) || smi_line)                                                                \
+                break;                                                                                            \
         }                                                                                                         \
         if ((CNT_REG > 0) && (FV == tempz)) {                                                                     \
             CPU_BLOCK_END();                                                                                      \
@@ -654,34 +772,110 @@
     }                                                                                                             \
     static int opREP_CMPSL_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
-        int tempz;                                                                                                \
+        int       tempz;                                                                                          \
+        const int base_cycles = is486 ? 7 : 9;                                                                    \
+        int       cycles_end  = cycles - 1000;                                                                    \
         addr64a[0] = addr64a[1] = addr64a[2] = addr64a[3] = 0x00000000;                                           \
         addr64a_2[0] = addr64a_2[1] = addr64a_2[2] = addr64a_2[3] = 0x00000000;                                   \
+        if (trap)                                                                                                 \
+            cycles_end = cycles + 1; /*Force the instruction to end after only one iteration when trap flag set*/ \
                                                                                                                   \
         tempz = FV;                                                                                               \
-        if ((CNT_REG > 0) && (FV == tempz)) {                                                                     \
+        while ((CNT_REG > 0) && (FV == tempz)) {                                                                  \
             uint32_t temp, temp2;                                                                                 \
                                                                                                                   \
-            SEG_CHECK_READ(&cpu_state.seg_es);                                                                    \
-            CHECK_READ(&cpu_state.seg_es, DEST_REG, DEST_REG + 3UL);                                              \
+            /* Direct single-page RAM fast path (DF=0, no traps/DR/held/SMI; aligned or !cyrix_alignment) */      \
+            if (!trap && !cpu_dr_armed && !mem_held_num && !smi_line && !cpu_state.abrt &&                        \
+                !(cpu_state.flags & D_FLAG) && (cycles >= cycles_end)) {                                          \
+                const uint32_t dst_lin = es + DEST_REG;                                                           \
+                const uint32_t src_lin = cpu_state.ea_seg->base + SRC_REG;                                        \
+                if (!((dst_lin | src_lin) & 3u) || !cpu_cyrix_alignment) {                                        \
+                    const uint32_t dst_room = rep_read_room_up_dyn(&cpu_state.seg_es, DEST_REG, OFF_MASK, 2);     \
+                    const uint32_t src_room = dst_room ? rep_read_room_up_dyn(cpu_state.ea_seg, SRC_REG, OFF_MASK, 2) : 0; \
+                    if (src_room) {                                                                               \
+                        const uintptr_t dst_e = readlookup2[dst_lin >> 12];                                       \
+                        uintptr_t       src_e = readlookup2[(src_lin >> 12) | 1048576];                           \
+                        if (src_e == (uintptr_t) LOOKUP_INV)                                                      \
+                            src_e = readlookup2[src_lin >> 12];                                                   \
+                        if ((dst_e != (uintptr_t) LOOKUP_INV) && (src_e != (uintptr_t) LOOKUP_INV)) {             \
+                            const int      elem_cycles = base_cycles + ((dst_lin & 3u) ? timing_misaligned : 0) + \
+                                                         ((src_lin & 3u) ? timing_misaligned : 0);                \
+                            const uint32_t max_cyc = (uint32_t) (cycles - cycles_end) / (uint32_t) elem_cycles + 1u; \
+                            uint32_t       n       = CNT_REG;                                                     \
+                            if (dst_room < n)                                                                     \
+                                n = dst_room;                                                                     \
+                            if (src_room < n)                                                                     \
+                                n = src_room;                                                                     \
+                            if (max_cyc < n)                                                                      \
+                                n = max_cyc;                                                                      \
+                            const uint8_t *dp = (const uint8_t *) (dst_e + (uintptr_t) dst_lin);                  \
+                            const uint8_t *sp = (const uint8_t *) (src_e + (uintptr_t) src_lin);                  \
+                            uint32_t       k  = 0;                                                                \
+                            if (FV && (memcmp(sp, dp, (size_t) n * 4) == 0)) {                                    \
+                                uint32_t d, s;                                                                    \
+                                k = n;                                                                            \
+                                memcpy(&d, dp + ((size_t) n - 1) * 4, 4);                                         \
+                                memcpy(&s, sp + ((size_t) n - 1) * 4, 4);                                         \
+                                setsub32(s, d);                                                                   \
+                            } else {                                                                              \
+                                while (k < n) {                                                                   \
+                                    uint32_t d, s;                                                                \
+                                    memcpy(&d, dp + (size_t) k * 4, 4);                                           \
+                                    memcpy(&s, sp + (size_t) k * 4, 4);                                           \
+                                    k++;                                                                          \
+                                    if ((s == d) != FV) {                                                         \
+                                        setsub32(s, d);                                                           \
+                                        tempz = !FV;                                                              \
+                                        break;                                                                    \
+                                    }                                                                             \
+                                }                                                                                 \
+                                if (tempz == FV) {                                                                \
+                                    uint32_t d, s;                                                                \
+                                    memcpy(&d, dp + ((size_t) k - 1) * 4, 4);                                     \
+                                    memcpy(&s, sp + ((size_t) k - 1) * 4, 4);                                     \
+                                    setsub32(s, d);                                                               \
+                                }                                                                                 \
+                            }                                                                                     \
+                            DEST_REG += k * 4;                                                                    \
+                            SRC_REG  += k * 4;                                                                    \
+                            CNT_REG  -= k;                                                                        \
+                            cycles   -= (int) k * elem_cycles;                                                    \
+                            if ((cycles < cycles_end) || smi_line)                                                \
+                                break;                                                                            \
+                            continue;                                                                             \
+                        }                                                                                         \
+                    }                                                                                             \
+                }                                                                                                 \
+            }                                                                                                     \
+                                                                                                                  \
+            SEG_CHECK_READ_REP(&cpu_state.seg_es);                                                                \
+            if ((msw & 1) && !(cpu_state.eflags & VM_FLAG) && ((cpu_state.seg_es.access & 10) == 8)) {            \
+                x86gpf("Execute-only (READ)", 0);                                                                 \
+                break;                                                                                            \
+            }                                                                                                     \
+            CHECK_READ_REP(&cpu_state.seg_es, DEST_REG, DEST_REG + 3UL);                                          \
             high_page = 0;                                                                                        \
             do_mmut_rl(es, DEST_REG, addr64a);                                                                    \
             if (cpu_state.abrt)                                                                                   \
-                return 1;                                                                                         \
+                break;                                                                                            \
                                                                                                                   \
-            SEG_CHECK_READ(cpu_state.ea_seg);                                                                     \
-            CHECK_READ(cpu_state.ea_seg, SRC_REG, SRC_REG + 3UL);                                                 \
+            SEG_CHECK_READ_REP(cpu_state.ea_seg);                                                                 \
+            if ((msw & 1) && !(cpu_state.eflags & VM_FLAG) && ((cpu_state.ea_seg->access & 10) == 8)) {           \
+                x86gpf("Execute-only (READ)", 0);                                                                 \
+                break;                                                                                            \
+            }                                                                                                     \
+            CHECK_READ_REP(cpu_state.ea_seg, SRC_REG, SRC_REG + 3UL);                                             \
             high_page = 0;                                                                                        \
             do_mmut_rl2(cpu_state.ea_seg->base, SRC_REG, addr64a_2);                                              \
             if (cpu_state.abrt)                                                                                   \
-                return 1;                                                                                         \
+                break;                                                                                            \
                                                                                                                   \
             temp = readmeml_n(es, DEST_REG, addr64a);                                                             \
             is_compare = 1;                                                                                       \
             temp2 = readmeml_n2(cpu_state.ea_seg->base, SRC_REG, addr64a_2);                                      \
             is_compare = 0;                                                                                       \
             if (cpu_state.abrt)                                                                                   \
-                return 1;                                                                                         \
+                break;                                                                                            \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG -= 4;                                                                                    \
@@ -691,9 +885,11 @@
                 SRC_REG += 4;                                                                                     \
             }                                                                                                     \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 7 : 9;                                                                              \
+            cycles -= base_cycles;                                                                                \
             setsub32(temp2, temp);                                                                                \
             tempz = (ZF_SET()) ? 1 : 0;                                                                           \
+            if ((cycles < cycles_end) || smi_line)                                                                \
+                break;                                                                                            \
         }                                                                                                         \
         if ((CNT_REG > 0) && (FV == tempz)) {                                                                     \
             CPU_BLOCK_END();                                                                                      \
@@ -705,12 +901,63 @@
                                                                                                                   \
     static int opREP_SCASB_##size(UNUSED(uint32_t fetchdat))                                                      \
     {                                                                                                             \
-        int tempz;                                                                                                \
-        int cycles_end = cycles - 1000;                                                                           \
+        int       tempz;                                                                                          \
+        const int elem_cycles = is486 ? 5 : 8;                                                                    \
+        int       cycles_end  = cycles - 1000;                                                                    \
         if (trap)                                                                                                 \
             cycles_end = cycles + 1; /*Force the instruction to end after only one iteration when trap flag set*/ \
         tempz = FV;                                                                                               \
         while ((CNT_REG > 0) && (FV == tempz)) {                                                                  \
+            /* Direct single-page RAM fast path using memchr (DF=0, no traps/DR/held/SMI) */                      \
+            if (!trap && !cpu_dr_armed && !mem_held_num && !smi_line && !cpu_state.abrt &&                        \
+                !(cpu_state.flags & D_FLAG) && (cycles >= cycles_end)) {                                          \
+                const uint32_t dst_room = rep_read_room_up_dyn(&cpu_state.seg_es, DEST_REG, OFF_MASK, 0);         \
+                if (dst_room) {                                                                                   \
+                    const uint32_t  dst_lin = es + DEST_REG;                                                      \
+                    const uintptr_t dst_e   = readlookup2[dst_lin >> 12];                                         \
+                    if (dst_e != (uintptr_t) LOOKUP_INV) {                                                        \
+                        const uint32_t max_cyc = (uint32_t) (cycles - cycles_end) / (uint32_t) elem_cycles + 1u;  \
+                        uint32_t       n       = CNT_REG;                                                         \
+                        if (dst_room < n)                                                                         \
+                            n = dst_room;                                                                         \
+                        if (max_cyc < n)                                                                          \
+                            n = max_cyc;                                                                          \
+                        const uint8_t *dp = (const uint8_t *) (dst_e + (uintptr_t) dst_lin);                      \
+                        uint32_t       k;                                                                         \
+                        if (!FV) {                                                                                \
+                            const uint8_t *hit = (const uint8_t *) memchr(dp, AL, n);                             \
+                            if (hit != NULL) {                                                                    \
+                                k     = (uint32_t) (hit - dp) + 1u;                                               \
+                                tempz = 1;                                                                        \
+                                setsub8(AL, *hit);                                                                \
+                            } else {                                                                              \
+                                k = n;                                                                            \
+                                setsub8(AL, dp[n - 1]);                                                           \
+                            }                                                                                     \
+                        } else {                                                                                  \
+                            k = 0;                                                                                \
+                            while (k < n) {                                                                       \
+                                const uint8_t d = dp[k];                                                          \
+                                k++;                                                                              \
+                                if (d != AL) {                                                                    \
+                                    setsub8(AL, d);                                                               \
+                                    tempz = 0;                                                                    \
+                                    break;                                                                        \
+                                }                                                                                 \
+                            }                                                                                     \
+                            if (tempz == 1)                                                                       \
+                                setsub8(AL, dp[k - 1]);                                                           \
+                        }                                                                                         \
+                        DEST_REG += k;                                                                            \
+                        CNT_REG  -= k;                                                                            \
+                        cycles   -= (int) k * elem_cycles;                                                        \
+                        if ((cycles < cycles_end) || smi_line)                                                    \
+                            break;                                                                                \
+                        continue;                                                                                 \
+                    }                                                                                             \
+                }                                                                                                 \
+            }                                                                                                     \
+                                                                                                                  \
             SEG_CHECK_READ_REP(&cpu_state.seg_es);                                                                \
             CHECK_READ_REP(&cpu_state.seg_es, DEST_REG, DEST_REG);                                                \
             uint8_t temp = readmemb(es, DEST_REG);                                                                \
@@ -724,7 +971,7 @@
             else                                                                                                  \
                 DEST_REG++;                                                                                       \
             CNT_REG--;                                                                                            \
-            cycles -= is486 ? 5 : 8;                                                                              \
+            cycles -= elem_cycles;                                                                                \
             if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
@@ -802,10 +1049,10 @@
 
 REP_OPS(a16, CX, SI, DI)
 REP_OPS(a32, ECX, ESI, EDI)
-REP_OPS_CMPS_SCAS(a16_NE, CX, SI, DI, 0)
-REP_OPS_CMPS_SCAS(a16_E, CX, SI, DI, 1)
-REP_OPS_CMPS_SCAS(a32_NE, ECX, ESI, EDI, 0)
-REP_OPS_CMPS_SCAS(a32_E, ECX, ESI, EDI, 1)
+REP_OPS_CMPS_SCAS(a16_NE, CX, SI, DI, 0, 0xffffu)
+REP_OPS_CMPS_SCAS(a16_E, CX, SI, DI, 1, 0xffffu)
+REP_OPS_CMPS_SCAS(a32_NE, ECX, ESI, EDI, 0, 0xffffffffu)
+REP_OPS_CMPS_SCAS(a32_E, ECX, ESI, EDI, 1, 0xffffffffu)
 
 static int
 opREPNE(uint32_t fetchdat)

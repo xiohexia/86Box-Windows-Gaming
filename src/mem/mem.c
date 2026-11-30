@@ -1587,6 +1587,46 @@ addreadlookup_fast(uint32_t virt, uint32_t phys)
     addreadlookup(virt, phys);
 }
 
+/* Inlined fast path for addwritelookup() on normal untracked RAM pages:
+   skips the out-of-line addwritelookup_remapped() call and duplicate tracked
+   checks, allowing writemem*l to overlap the RAM store with TLB insertion. */
+static __inline void
+addwritelookup_fast_untracked(uint32_t virt, uint32_t phys)
+{
+    if (LIKELY(!cpu_dr_armed && !mem_held_num && !cpl_override && (virt != 0xffffffffu))) {
+#ifdef USE_GDBSTUB
+        if (UNLIKELY(GDBSTUB_WATCHED(virt)))
+            return;
+#endif
+        const uint32_t index = virt >> 12;
+        if (UNLIKELY(page_lookup[index] != NULL))
+            return;
+        const int cur_wln = writelnext;
+        const int old_pg  = writelookup[cur_wln];
+        if (LIKELY(old_pg != -1)) {
+            if (is_cpu_thread && ((uint32_t) old_pg == mmut_hit_w_page))
+                mmut_hit_w = (uintptr_t) LOOKUP_INV;
+            page_lookup[old_pg]  = NULL;
+            writelookup2[old_pg] = LOOKUP_INV;
+        }
+        writelookup2[index]        = (uintptr_t) &ram[(uintptr_t) (phys & ~0xFFF) - (uintptr_t) (virt & ~0xfff)];
+        const int r3               = mmu_ring3_may_use(virt, 6);
+        writelookup_ring3[cur_wln] = r3;
+        if (UNLIKELY(!r3) && (writelookup_ring0_num <= 256)) {
+            if (writelookup_ring0_num < 256)
+                writelookup_ring0[writelookup_ring0_num] = cur_wln;
+            writelookup_ring0_num++;
+        }
+        writelookup[cur_wln] = (int) index;
+        writelnext           = (cur_wln + 1) & (cachesize - 1);
+        if (UNLIKELY(writel_used < cachesize))
+            writel_used++;
+        cycles -= 9;
+        return;
+    }
+    addwritelookup_remapped(virt, phys, phys);
+}
+
 void
 addwritelookup(uint32_t virt, uint32_t phys)
 {
@@ -2100,14 +2140,24 @@ writemembl(uint32_t addr, uint8_t val)
     {
         const uint32_t g = addr >> MEM_GRANULARITY_BITS;
         if (LIKELY(!is_pcjr && ((mem_ram_write_bitmap[g >> 6] >> (g & 63)) & 1u))) {
-            if (cpu_use_exec) {
-                addwritelookup(va, addr);
+            if (LIKELY(cpu_use_exec)) {
 #ifdef USE_DYNAREC
-                if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile))
+                if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile)) {
                     ram[addr] = val;
-                else
-#endif
+                    addwritelookup_fast_untracked(va, addr);
+                } else {
+                    addwritelookup(va, addr);
                     mem_write_ramb_page(addr, val, &pages[addr >> 12]);
+                }
+#else
+                if (LIKELY(!mem_page_is_tracked(addr >> 12))) {
+                    ram[addr] = val;
+                    addwritelookup_fast_untracked(va, addr);
+                } else {
+                    addwritelookup(va, addr);
+                    mem_write_ramb_page(addr, val, &pages[addr >> 12]);
+                }
+#endif
             } else
                 ram[addr] = val;
             return;
@@ -2508,14 +2558,24 @@ writememwl(uint32_t addr, uint16_t val)
     {
         const uint32_t g = addr >> MEM_GRANULARITY_BITS;
         if (LIKELY((mem_ram_write_bitmap[g >> 6] >> (g & 63)) & 1u)) {
-            if (cpu_use_exec) {
-                addwritelookup(va, addr);
+            if (LIKELY(cpu_use_exec)) {
 #ifdef USE_DYNAREC
-                if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile))
+                if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile)) {
                     *(uint16_t *) &ram[addr] = val;
-                else
-#endif
+                    addwritelookup_fast_untracked(va, addr);
+                } else {
+                    addwritelookup(va, addr);
                     mem_write_ramw_page(addr, val, &pages[addr >> 12]);
+                }
+#else
+                if (LIKELY(!mem_page_is_tracked(addr >> 12))) {
+                    *(uint16_t *) &ram[addr] = val;
+                    addwritelookup_fast_untracked(va, addr);
+                } else {
+                    addwritelookup(va, addr);
+                    mem_write_ramw_page(addr, val, &pages[addr >> 12]);
+                }
+#endif
             } else
                 *(uint16_t *) &ram[addr] = val;
             return;
@@ -2960,14 +3020,24 @@ writememll(uint32_t addr, uint32_t val)
     {
         const uint32_t g = addr >> MEM_GRANULARITY_BITS;
         if (LIKELY((mem_ram_write_bitmap[g >> 6] >> (g & 63)) & 1u)) {
-            if (cpu_use_exec) {
-                addwritelookup(va, addr);
+            if (LIKELY(cpu_use_exec)) {
 #ifdef USE_DYNAREC
-                if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile))
+                if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile)) {
                     *(uint32_t *) &ram[addr] = val;
-                else
-#endif
+                    addwritelookup_fast_untracked(va, addr);
+                } else {
+                    addwritelookup(va, addr);
                     mem_write_raml_page(addr, val, &pages[addr >> 12]);
+                }
+#else
+                if (LIKELY(!mem_page_is_tracked(addr >> 12))) {
+                    *(uint32_t *) &ram[addr] = val;
+                    addwritelookup_fast_untracked(va, addr);
+                } else {
+                    addwritelookup(va, addr);
+                    mem_write_raml_page(addr, val, &pages[addr >> 12]);
+                }
+#endif
             } else
                 *(uint32_t *) &ram[addr] = val;
             return;

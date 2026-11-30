@@ -62,7 +62,7 @@ typedef struct codegen_link_slot_t {
     uint8_t    top_mask;     /* 60:     7 if the block has a static TOP, otherwise 0 */
     uint8_t    top;          /* 61:     block->TOP if top_mask is 7, otherwise 0 */
     uint8_t    checked;      /* 62:     1 if target has CODEBLOCK_CHECKED */
-    uint8_t    direct_need;  /* 63:     1 if primary direct site is eligible and way-0 unpatched */
+    uint8_t    direct_need;  /* 63:     0 = done/ineligible, 1 = way-0 open, 2 = way-0 patched & way-1 open */
 } codegen_link_slot_t;
 #else
 typedef struct codegen_link_slot_t {

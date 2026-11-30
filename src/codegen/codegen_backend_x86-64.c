@@ -3643,9 +3643,12 @@ static inline void
 codegen_direct_sync_need(uint32_t psite)
 {
     const uint64_t mask = 1ull << (psite & 63);
+    const uint32_t w    = psite >> 6;
+    uint8_t        need = 0;
 
-    (&codegen_link_slots[0][0])[psite].direct_need =
-        ((codegen_direct_eligible[psite >> 6] & ~codegen_direct_patched[psite >> 6]) & mask) ? 1u : 0u;
+    if ((codegen_direct_eligible[w] & ~codegen_direct_full[w]) & mask)
+        need = (codegen_direct_patched[w] & mask) ? 2u : 1u;
+    (&codegen_link_slots[0][0])[psite].direct_need = need;
 }
 
 void
@@ -4200,6 +4203,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
             ts         = s2;
         } else {
             codegen_direct_full[site >> 6] |= mask;
+            from->direct_need = 0;
             return;
         }
     } else {
@@ -4218,8 +4222,10 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
             from->direct_need = 0;
-        } else if (patch_site != site)
+        } else if (patch_site != site) {
             codegen_direct_full[site >> 6] |= mask;
+            from->direct_need = 0;
+        }
         return;
     }
     entry = codegen_direct_entry[dst_nr];
@@ -4227,8 +4233,10 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
             from->direct_need = 0;
-        } else if (patch_site != site)
+        } else if (patch_site != site) {
             codegen_direct_full[site >> 6] |= mask;
+            from->direct_need = 0;
+        }
         return;
     }
     src = &codeblock[src_nr];
@@ -4236,8 +4244,10 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
             from->direct_need = 0;
-        } else if (patch_site != site)
+        } else if (patch_site != site) {
             codegen_direct_full[site >> 6] |= mask;
+            from->direct_need = 0;
+        }
         return;
     }
     xpage = (((block->phys ^ src->phys) & ~0xfffu) || ((block->pc ^ src->pc) & ~0xfffu)) ? 1 : 0;
@@ -4245,8 +4255,10 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
             from->direct_need = 0;
-        } else if (patch_site != site)
+        } else if (patch_site != site) {
             codegen_direct_full[site >> 6] |= mask;
+            from->direct_need = 0;
+        }
         return;
     }
     if (ts->target_block != CODEGEN_DIRECT_NONE)
@@ -4271,14 +4283,13 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     /* Mark way-0 patched immediately so 386_dynarec.c stays on its L1-hot fast
        path for monomorphic indirect sites; mark full only when all ways are
        populated so a second distinct indirect target can still fill way 1. */
-    if (patch_site == site) {
+    if (patch_site == site)
         codegen_direct_patched[site >> 6] |= mask;
-        from->direct_need = 0;
-    }
     if ((s->cmp_imm_addr == NULL)
         || ((s->target_block != CODEGEN_DIRECT_NONE)
             && ((s2 == NULL) || (s2->target_block != CODEGEN_DIRECT_NONE))))
         codegen_direct_full[site >> 6] |= mask;
+    codegen_direct_sync_need(site);
     ts->prev_in      = CODEGEN_DIRECT_NONE;
     ts->next_in      = codegen_direct_in_head[dst_nr];
     if (ts->next_in != CODEGEN_DIRECT_NONE)
