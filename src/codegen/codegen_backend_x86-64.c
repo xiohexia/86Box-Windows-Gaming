@@ -180,6 +180,7 @@ static uint32_t                ras_call_ret_pc;
 static int                     ras_ret_valid;
 static int                     ras_epilogue_call_ok;
 static int                     ras_epilogue_ret_ok;
+static uint8_t                *block_direct_entry_base;
 #        endif
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
 static void emit_disarm_if_events(codeblock_t *block);
@@ -187,12 +188,14 @@ static void emit_disarm_if_events(codeblock_t *block);
 #    endif
 
 host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS] = {
-  /*R13-R15 are callee-saved and already saved by the block prologue. They
-  come first so that registers never accessed by byte settle there, leaving
-  the three with byte forms to the rest*/
+  /*R12-R15 are callee-saved and already saved by the block prologue (R12 is
+  reserved only on rare CODEBLOCK_NO_IMMEDIATES blocks). They come first so
+  that registers never accessed by byte settle there, leaving the three with
+  byte forms to the rest*/
     {REG_R13,  HOST_REG_FLAG_NO_BYTE},
     { REG_R14, HOST_REG_FLAG_NO_BYTE},
     { REG_R15, HOST_REG_FLAG_NO_BYTE},
+    { REG_R12, HOST_REG_FLAG_NO_BYTE},
   /*Note: while EAX and EDX are normally volatile registers under x86
   calling conventions, the recompiler will explicitly save and restore
   them across funcion calls*/
@@ -3235,6 +3238,9 @@ codegen_backend_prologue(codeblock_t *block)
 #else
     host_x86_SUB64_REG_IMM(block, REG_RSP, 0x48);
 #endif
+    /* RBP stays pinned to &cpu_state + 128 across link_rout, direct chains, and
+       RAS returns, so initialize it once before link_entry (C entry only). */
+    host_x86_MOV64_REG_IMM(block, REG_RBP, ((uintptr_t) &cpu_state) + 128);
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
     if (block_pos != BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET)
         fatal("codegen_backend_prologue - link entry at %i\n", block_pos);
@@ -3245,23 +3251,25 @@ codegen_backend_prologue(codeblock_t *block)
     ras_epilogue_ret_ok  = 0;
 #        endif
 #    endif
-    host_x86_MOV64_REG_IMM(block, REG_RBP, ((uintptr_t) &cpu_state) + 128);
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
     /*The slot of the block's end, which the link routine reads first when
       the block is done: start loading each of its lines now, as the slots
-      are seldom in cache*/
+      are seldom in cache. Direct/RAS entries skip past this prefetch.*/
     if (codegen_block_link) {
         uintptr_t slot = (uintptr_t) &codegen_link_slots[get_block_nr(block)][0];
 
         for (uintptr_t line = slot & ~(uintptr_t) 63; line < slot + sizeof(codegen_link_slot_t); line += 64)
             lx_abs(block, 0, 0, 0x0f18, 1, (void *) line); /*PREFETCHT0*/
     }
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    block_direct_entry_base = &block_write_data[block_pos];
+#        endif
 #    endif
 #    ifdef CODEGEN_BACKEND_HAS_ENTRY_CHECK
     if (codegen_entry_check.nr)
         entry_check_emit(block);
 #    endif
-    if (block->flags & CODEBLOCK_HAS_FPU) {
+    if ((block->flags & CODEBLOCK_HAS_FPU) && !(block->flags & CODEBLOCK_STATIC_TOP)) {
         host_x86_MOV32_REG_ABS(block, REG_EAX, &cpu_state.TOP);
         host_x86_SUB32_REG_IMM(block, REG_EAX, block->TOP);
         host_x86_MOV32_BASE_OFFSET_REG(block, REG_RSP, IREG_TOP_diff_stack_offset, REG_EAX);
@@ -4044,7 +4052,7 @@ static void
 codegen_direct_emit_entry(codeblock_t *block)
 {
     const uint32_t nr         = get_block_nr(block);
-    uint8_t       *link_entry = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
+    uint8_t       *link_entry = block_direct_entry_base ? block_direct_entry_base : &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
 
     if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
         codegen_direct_entry[nr] = NULL;

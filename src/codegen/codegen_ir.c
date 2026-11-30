@@ -949,6 +949,10 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 #endif
     block_write_data = codeblock_allocator_get_ptr(block->head_mem_block);
     block_pos        = 0;
+#if defined(__amd64__) || defined(_M_X64)
+    if (block->flags & CODEBLOCK_NO_IMMEDIATES)
+        codegen_reg_reserve_host_reg(REG_R12);
+#endif
     codegen_backend_prologue(block);
 #if defined(CODEGEN_BACKEND_HAS_COLD_REGION) && !defined(RELEASE_BUILD)
     memset(cold_mark, 0, ir->wr_pos + 1);

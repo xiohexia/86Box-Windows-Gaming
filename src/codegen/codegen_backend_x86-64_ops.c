@@ -458,7 +458,7 @@ void
 host_x86_LEA_REG_IMM(codeblock_t *block, int dst_reg, int src_reg, uint32_t offset)
 {
     /*LEA dst_reg, [offset+src_reg]*/
-    emit_mem(block, 0, 0, 0, 1, 0x8d, dst_reg, src_reg, NO_INDEX, 0, offset, offset ? DISP_32 : DISP_AUTO, 0, 0);
+    emit_mem(block, 0, 0, 0, 1, 0x8d, dst_reg, src_reg, NO_INDEX, 0, offset, DISP_AUTO, 0, 0);
 }
 void
 host_x86_LEA_REG_REG(codeblock_t *block, int dst_reg, int src_reg_a, int src_reg_b)

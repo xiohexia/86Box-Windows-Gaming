@@ -30,6 +30,7 @@ typedef struct host_reg_set_t {
     uint8_t        *dirty;
     host_reg_def_t *reg_list;
     uint16_t        locked;
+    uint16_t        reserved;
     int             nr_regs;
     /*Bit c set while regs[c] holds a version of that IR register, so a
       search for one visits only the host registers that hold it, in the
@@ -388,11 +389,13 @@ codegen_reg_reset(void)
     host_reg_set.dirty       = _host_reg_dirty;
     host_reg_set.reg_list    = codegen_host_reg_list;
     host_reg_set.locked      = 0;
+    host_reg_set.reserved    = 0;
     host_reg_set.nr_regs     = CODEGEN_HOST_REGS;
     host_fp_reg_set.regs     = host_fp_regs;
     host_fp_reg_set.dirty    = host_fp_reg_dirty;
     host_fp_reg_set.reg_list = codegen_host_fp_reg_list;
     host_fp_reg_set.locked   = 0;
+    host_fp_reg_set.reserved = 0;
     host_fp_reg_set.nr_regs  = CODEGEN_HOST_FP_REGS;
 
     dirty_ir_regs[0] = dirty_ir_regs[1] = 0;
@@ -963,12 +966,24 @@ alloc_dest_reg(ir_reg_t ir_reg, int dest_reference)
 }
 
 void
+codegen_reg_reserve_host_reg(int reg)
+{
+    for (int c = 0; c < host_reg_set.nr_regs; c++) {
+        if (host_reg_set.reg_list[c].reg == reg) {
+            host_reg_set.reserved |= (1u << c);
+            host_reg_set.locked |= (1u << c);
+            return;
+        }
+    }
+}
+
+void
 codegen_reg_alloc_register(ir_reg_t dest_reg_a, ir_reg_t src_reg_a, ir_reg_t src_reg_b, ir_reg_t src_reg_c)
 {
     int dest_reference = 0;
 
-    host_reg_set.locked    = 0;
-    host_fp_reg_set.locked = 0;
+    host_reg_set.locked    = host_reg_set.reserved;
+    host_fp_reg_set.locked = host_fp_reg_set.reserved;
 
     if (!ir_reg_is_invalid(dest_reg_a)) {
         if (!ir_reg_is_invalid(src_reg_a) && IREG_GET_REG(src_reg_a.reg) == IREG_GET_REG(dest_reg_a.reg) && src_reg_a.version == dest_reg_a.version - 1)
@@ -1019,7 +1034,7 @@ codegen_reg_alloc_read_reg(codeblock_t *block, ir_reg_t ir_reg, int *host_reg_id
     if (c == reg_set->nr_regs) {
         /*Search for unused registers*/
         for (c = 0; c < reg_set->nr_regs; c++) {
-            if (ir_reg_is_invalid(reg_set->regs[c]) && host_reg_can_hold(reg_set, c, ir_reg))
+            if (!(reg_set->locked & (1 << c)) && ir_reg_is_invalid(reg_set->regs[c]) && host_reg_can_hold(reg_set, c, ir_reg))
                 break;
         }
         if (c == reg_set->nr_regs) {
@@ -1104,7 +1119,7 @@ codegen_reg_alloc_write_reg(codeblock_t *block, ir_reg_t ir_reg)
     if (c == reg_set->nr_regs) {
         /*Search for unused registers*/
         for (c = 0; c < reg_set->nr_regs; c++) {
-            if (ir_reg_is_invalid(reg_set->regs[c]) && host_reg_can_hold(reg_set, c, ir_reg))
+            if (!(reg_set->locked & (1 << c)) && ir_reg_is_invalid(reg_set->regs[c]) && host_reg_can_hold(reg_set, c, ir_reg))
                 break;
         }
 
@@ -1375,8 +1390,8 @@ codegen_reg_cold_restore(void)
     memcpy(host_fp_reg_set.regs, cold_state.fp_regs, sizeof(cold_state.fp_regs));
     memcpy(host_fp_reg_set.dirty, cold_state.fp_dirty, sizeof(cold_state.fp_dirty));
     memcpy(host_fp_reg_set.slots, cold_state.fp_slots, sizeof(cold_state.fp_slots));
-    host_reg_set.locked    = 0;
-    host_fp_reg_set.locked = 0;
+    host_reg_set.locked    = host_reg_set.reserved;
+    host_fp_reg_set.locked = host_fp_reg_set.reserved;
 #    ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
     memcpy(lazy_pending, cold_state.lazy_pending, sizeof(cold_state.lazy_pending));
     nr_lazy_pending      = cold_state.nr_lazy_pending;

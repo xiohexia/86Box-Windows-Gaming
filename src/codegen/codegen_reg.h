@@ -483,6 +483,7 @@ ir_reg_is_invalid(ir_reg_t ir_reg)
 struct ir_data_t;
 
 void codegen_reg_reset(void);
+void codegen_reg_reserve_host_reg(int reg);
 /*Write back all dirty registers*/
 void codegen_reg_flush(struct ir_data_t *ir, codeblock_t *block);
 /*Write back and evict all registers*/
