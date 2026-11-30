@@ -753,7 +753,9 @@ flags_unknown_holds(ir_data_t *ir)
 int
 codegen_flags_jcc_read(ir_data_t *ir, int flag)
 {
-    void *func = (flag == C_FLAG) ? (void *) jit_CF_SET : (void *) jit_ZF_SET;
+    void *func = (flag == C_FLAG) ? (void *) jit_CF_SET
+               : (flag == Z_FLAG) ? (void *) jit_ZF_SET
+                                  : (void *) jit_PF_SET;
 
     if ((flag == C_FLAG) && flags_shift_cf(ir))
         return IREG_temp0;

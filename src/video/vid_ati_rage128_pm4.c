@@ -1227,9 +1227,10 @@ rage128_pm4_pump(rage128_t *dev)
         }
         /* Publish only outside a submit packet, so the executor never
            reaches the PM4_IW_INDSIZE write before the body behind it is
-           in the FIFO. */
+           in the FIFO. Release ordering suffices inside the loop; the
+           post-loop seq_cst store below pairs with cce_sleeping. */
         if (!dev->pump_ib_state)
-            atomic_store(&dev->cce_fifo_wr, wr);
+            atomic_store_explicit(&dev->cce_fifo_wr, wr, memory_order_release);
     }
 
     rage128_ring_fetch = prev_fetch;
@@ -1711,7 +1712,7 @@ static void rage128_cce_retire_release(rage128_t *dev);
 static void
 rage128_cce_wait_wake(rage128_t *dev, int timeout_ms, uint32_t expected_rd)
 {
-    for (int s = 0; s < 512; s++) {
+    for (int s = 0; s < 1024; s++) {
         if ((atomic_load_explicit(&dev->cce_fifo_wr, memory_order_acquire) != expected_rd)
             || !dev->cce_thread_run || atomic_load_explicit(&dev->cce_abort, memory_order_relaxed))
             return;

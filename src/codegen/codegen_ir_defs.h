@@ -227,6 +227,10 @@
 #define UOP_TEST_JNS_DEST (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_PARAMS_POINTER | 0x70 | UOP_TYPE_ORDER_BARRIER | UOP_TYPE_JUMP)
 /*UOP_TEST_JS_DEST - if (src_reg_a positive) then jump to ptr*/
 #define UOP_TEST_JS_DEST (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_PARAMS_POINTER | 0x71 | UOP_TYPE_ORDER_BARRIER | UOP_TYPE_JUMP)
+/*UOP_TEST_JP_DEST - if (low byte of src_reg_a has even parity) then jump to ptr*/
+#define UOP_TEST_JP_DEST (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_PARAMS_POINTER | 0x7c | UOP_TYPE_ORDER_BARRIER | UOP_TYPE_JUMP)
+/*UOP_TEST_JNP_DEST - if (low byte of src_reg_a has odd parity) then jump to ptr*/
+#define UOP_TEST_JNP_DEST (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_PARAMS_POINTER | 0x7d | UOP_TYPE_ORDER_BARRIER | UOP_TYPE_JUMP)
 /*UOP_CMP_SET - dest_reg = (src_reg_a CMP src_reg_b satisfies condition imm) ? 1 : 0.
   imm is a uop_cc_t; sources are both B, both W or both L, dest is L*/
 #define UOP_CMP_SET (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | 0x72)
@@ -462,6 +466,8 @@ typedef enum uop_cc_t {
     UOP_CC_NBE = 0x7,
     UOP_CC_S   = 0x8,
     UOP_CC_NS  = 0x9,
+    UOP_CC_P   = 0xa,
+    UOP_CC_NP  = 0xb,
     UOP_CC_L   = 0xc,
     UOP_CC_NL  = 0xd,
     UOP_CC_LE  = 0xe,
@@ -1361,6 +1367,8 @@ uop_gen_mem_seg_addr_src_imm(uint32_t uop_type, ir_data_t *ir, int seg_reg, int 
 
 #define uop_TEST_JNS_DEST(ir, src_reg)                                   uop_gen_reg_src1(UOP_TEST_JNS_DEST, ir, src_reg)
 #define uop_TEST_JS_DEST(ir, src_reg)                                    uop_gen_reg_src1(UOP_TEST_JS_DEST, ir, src_reg)
+#define uop_TEST_JP_DEST(ir, src_reg)                                    uop_gen_reg_src1(UOP_TEST_JP_DEST, ir, src_reg)
+#define uop_TEST_JNP_DEST(ir, src_reg)                                   uop_gen_reg_src1(UOP_TEST_JNP_DEST, ir, src_reg)
 #define uop_CMP_SET(ir, dst_reg, src_reg_a, src_reg_b, cc)               uop_gen_reg_dst_src2_imm(UOP_CMP_SET, ir, dst_reg, src_reg_a, src_reg_b, cc)
 #define uop_TEST_SET(ir, dst_reg, src_reg, cc)                           uop_gen_reg_dst_src1_imm(UOP_TEST_SET, ir, dst_reg, src_reg, cc)
 #define uop_BSWAP(ir, dst_reg, src_reg)                                  uop_gen_reg_dst_src1(UOP_BSWAP, ir, dst_reg, src_reg)

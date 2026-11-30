@@ -728,26 +728,134 @@ ropJNS_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t ne
 }
 
 static int
-ropJP_common(UNUSED(codeblock_t *block), ir_data_t *ir, uint32_t dest_addr, UNUSED(uint32_t next_pc))
+ropJP_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t next_pc)
 {
     int jump_uop;
+    int pf_reg;
+    int do_unroll = (PF_SET() && codegen_can_unroll(block, ir, next_pc, dest_addr));
 
-    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, jit_PF_SET);
-    jump_uop = uop_CMP_IMM_JZ_DEST(ir, IREG_temp0, 0);
-    jcc_exit(ir, dest_addr);
+    switch (codegen_flags_changed ? cpu_state.flags_op : FLAGS_UNKNOWN) {
+#if defined __amd64__ || defined _M_X64
+        case FLAGS_ZN8:
+        case FLAGS_ZN16:
+        case FLAGS_ZN32:
+        case FLAGS_ADD8:
+        case FLAGS_ADD16:
+        case FLAGS_ADD32:
+        case FLAGS_SUB8:
+        case FLAGS_SUB16:
+        case FLAGS_SUB32:
+        case FLAGS_SHL8:
+        case FLAGS_SHL16:
+        case FLAGS_SHL32:
+        case FLAGS_SHR8:
+        case FLAGS_SHR16:
+        case FLAGS_SHRD16:
+        case FLAGS_SHR32:
+        case FLAGS_SHRD32:
+        case FLAGS_SAR8:
+        case FLAGS_SAR16:
+        case FLAGS_SAR32:
+        case FLAGS_INC8:
+        case FLAGS_INC16:
+        case FLAGS_INC32:
+        case FLAGS_DEC8:
+        case FLAGS_DEC16:
+        case FLAGS_DEC32:
+        case FLAGS_ADC8:
+        case FLAGS_ADC16:
+        case FLAGS_ADC32:
+        case FLAGS_SBC8:
+        case FLAGS_SBC16:
+        case FLAGS_SBC32:
+            codegen_flags_known_use(ir, 0);
+            if (do_unroll)
+                jump_uop = uop_TEST_JP_DEST(ir, IREG_flags_res_B);
+            else
+                jump_uop = uop_TEST_JNP_DEST(ir, IREG_flags_res_B);
+            break;
+#endif
+        case FLAGS_UNKNOWN:
+        default:
+            pf_reg = codegen_flags_jcc_read(ir, P_FLAG);
+            if (do_unroll)
+                jump_uop = uop_CMP_IMM_JNZ_DEST(ir, pf_reg, 0);
+            else
+                jump_uop = uop_CMP_IMM_JZ_DEST(ir, pf_reg, 0);
+            break;
+    }
+    if (do_unroll) {
+        uop_MOV_IMM(ir, IREG_pc, next_pc);
+        uop_JMP(ir, codegen_exit_rout);
+    } else
+        jcc_exit(ir, dest_addr);
     uop_set_jump_dest(ir, jump_uop);
-    return 0;
+    return do_unroll ? 1 : 0;
 }
 static int
-ropJNP_common(UNUSED(codeblock_t *block), ir_data_t *ir, uint32_t dest_addr, UNUSED(uint32_t next_pc))
+ropJNP_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t next_pc)
 {
     int jump_uop;
+    int pf_reg;
+    int do_unroll = (!PF_SET() && codegen_can_unroll(block, ir, next_pc, dest_addr));
 
-    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, jit_PF_SET);
-    jump_uop = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp0, 0);
-    jcc_exit(ir, dest_addr);
+    switch (codegen_flags_changed ? cpu_state.flags_op : FLAGS_UNKNOWN) {
+#if defined __amd64__ || defined _M_X64
+        case FLAGS_ZN8:
+        case FLAGS_ZN16:
+        case FLAGS_ZN32:
+        case FLAGS_ADD8:
+        case FLAGS_ADD16:
+        case FLAGS_ADD32:
+        case FLAGS_SUB8:
+        case FLAGS_SUB16:
+        case FLAGS_SUB32:
+        case FLAGS_SHL8:
+        case FLAGS_SHL16:
+        case FLAGS_SHL32:
+        case FLAGS_SHR8:
+        case FLAGS_SHR16:
+        case FLAGS_SHRD16:
+        case FLAGS_SHR32:
+        case FLAGS_SHRD32:
+        case FLAGS_SAR8:
+        case FLAGS_SAR16:
+        case FLAGS_SAR32:
+        case FLAGS_INC8:
+        case FLAGS_INC16:
+        case FLAGS_INC32:
+        case FLAGS_DEC8:
+        case FLAGS_DEC16:
+        case FLAGS_DEC32:
+        case FLAGS_ADC8:
+        case FLAGS_ADC16:
+        case FLAGS_ADC32:
+        case FLAGS_SBC8:
+        case FLAGS_SBC16:
+        case FLAGS_SBC32:
+            codegen_flags_known_use(ir, 0);
+            if (do_unroll)
+                jump_uop = uop_TEST_JNP_DEST(ir, IREG_flags_res_B);
+            else
+                jump_uop = uop_TEST_JP_DEST(ir, IREG_flags_res_B);
+            break;
+#endif
+        case FLAGS_UNKNOWN:
+        default:
+            pf_reg = codegen_flags_jcc_read(ir, P_FLAG);
+            if (do_unroll)
+                jump_uop = uop_CMP_IMM_JZ_DEST(ir, pf_reg, 0);
+            else
+                jump_uop = uop_CMP_IMM_JNZ_DEST(ir, pf_reg, 0);
+            break;
+    }
+    if (do_unroll) {
+        uop_MOV_IMM(ir, IREG_pc, next_pc);
+        uop_JMP(ir, codegen_exit_rout);
+    } else
+        jcc_exit(ir, dest_addr);
     uop_set_jump_dest(ir, jump_uop);
-    return 0;
+    return do_unroll ? 1 : 0;
 }
 
 static int
@@ -1376,10 +1484,49 @@ setcc_value(ir_data_t *ir, int cc)
                     return;
             }
 
-        case 0xa: /*P*/
-            uop_CALL_FUNC_RESULT(ir, IREG_temp0, jit_PF_SET);
-            uop_TEST_SET(ir, IREG_temp0, IREG_temp0, UOP_CC_NZ ^ neg);
-            return;
+        case UOP_CC_P: /*P*/
+            switch (flags_op) {
+#if defined __amd64__ || defined _M_X64
+                case FLAGS_ZN8:
+                case FLAGS_ZN16:
+                case FLAGS_ZN32:
+                case FLAGS_ADD8:
+                case FLAGS_ADD16:
+                case FLAGS_ADD32:
+                case FLAGS_SUB8:
+                case FLAGS_SUB16:
+                case FLAGS_SUB32:
+                case FLAGS_SHL8:
+                case FLAGS_SHL16:
+                case FLAGS_SHL32:
+                case FLAGS_SHR8:
+                case FLAGS_SHR16:
+                case FLAGS_SHRD16:
+                case FLAGS_SHR32:
+                case FLAGS_SHRD32:
+                case FLAGS_SAR8:
+                case FLAGS_SAR16:
+                case FLAGS_SAR32:
+                case FLAGS_INC8:
+                case FLAGS_INC16:
+                case FLAGS_INC32:
+                case FLAGS_DEC8:
+                case FLAGS_DEC16:
+                case FLAGS_DEC32:
+                case FLAGS_ADC8:
+                case FLAGS_ADC16:
+                case FLAGS_ADC32:
+                case FLAGS_SBC8:
+                case FLAGS_SBC16:
+                case FLAGS_SBC32:
+                    uop_TEST_SET(ir, IREG_temp0, IREG_flags_res_B, UOP_CC_P ^ neg);
+                    return;
+#endif
+                default:
+                    uop_CALL_FUNC_RESULT(ir, IREG_temp0, jit_PF_SET);
+                    uop_TEST_SET(ir, IREG_temp0, IREG_temp0, UOP_CC_NZ ^ neg);
+                    return;
+            }
 
         case UOP_CC_L:
             switch (flags_op) {

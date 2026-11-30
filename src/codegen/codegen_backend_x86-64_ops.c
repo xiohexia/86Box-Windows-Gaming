@@ -441,6 +441,22 @@ host_x86_JS_long(codeblock_t *block)
     return (uint32_t *) &block_write_data[block_pos - 4];
 }
 uint32_t *
+host_x86_JP_long(codeblock_t *block)
+{
+    codegen_alloc_bytes(block, 6);
+    codegen_addbyte2(block, 0x0f, 0x8a); /*JP*/
+    codegen_addlong(block, 0);
+    return (uint32_t *) &block_write_data[block_pos - 4];
+}
+uint32_t *
+host_x86_JNP_long(codeblock_t *block)
+{
+    codegen_alloc_bytes(block, 6);
+    codegen_addbyte2(block, 0x0f, 0x8b); /*JNP*/
+    codegen_addlong(block, 0);
+    return (uint32_t *) &block_write_data[block_pos - 4];
+}
+uint32_t *
 host_x86_JZ_long(codeblock_t *block)
 {
     codegen_alloc_bytes(block, 6);

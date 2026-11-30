@@ -4066,6 +4066,38 @@ codegen_TEST_JS_DEST(codeblock_t *block, uop_t *uop)
 
     return 0;
 }
+static int
+codegen_TEST_JP_DEST(codeblock_t *block, uop_t *uop)
+{
+    int src_reg  = HOST_REG_GET(uop->src_reg_a_real);
+    int src_size = IREG_GET_SIZE(uop->src_reg_a_real);
+
+    if (REG_IS_B(src_size))
+        host_x86_TEST8_REG(block, src_reg, src_reg);
+#    ifdef RECOMPILER_DEBUG
+    else
+        fatal("TEST_JP_DEST %02x\n", uop->src_reg_a_real);
+#    endif
+    uop->p = host_x86_JP_long(block);
+
+    return 0;
+}
+static int
+codegen_TEST_JNP_DEST(codeblock_t *block, uop_t *uop)
+{
+    int src_reg  = HOST_REG_GET(uop->src_reg_a_real);
+    int src_size = IREG_GET_SIZE(uop->src_reg_a_real);
+
+    if (REG_IS_B(src_size))
+        host_x86_TEST8_REG(block, src_reg, src_reg);
+#    ifdef RECOMPILER_DEBUG
+    else
+        fatal("TEST_JNP_DEST %02x\n", uop->src_reg_a_real);
+#    endif
+    uop->p = host_x86_JNP_long(block);
+
+    return 0;
+}
 
 /*The condition goes through CL, which the allocator never hands out, so the
   destination can be any host register*/
@@ -4605,6 +4637,12 @@ const uOpFn uop_handlers[UOP_MAX] = {
     [UOP_TEST_JS_DEST &
         UOP_MASK]
     = codegen_TEST_JS_DEST,
+    [UOP_TEST_JP_DEST &
+        UOP_MASK]
+    = codegen_TEST_JP_DEST,
+    [UOP_TEST_JNP_DEST &
+        UOP_MASK]
+    = codegen_TEST_JNP_DEST,
     [UOP_CMP_SET &
         UOP_MASK]
     = codegen_CMP_SET,

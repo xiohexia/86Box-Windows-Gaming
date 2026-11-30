@@ -91,7 +91,8 @@ timer_enable(pc_timer_t *timer)
         return;
     }
 
-    memmove(&timer_arr[pos + 1], &timer_arr[pos], (size_t) (timer_cnt - pos) * sizeof(timer_entry_t));
+    for (uint32_t j = timer_cnt; j > pos; j--)
+        timer_arr[j] = timer_arr[j - 1];
     timer_arr[pos].ts_integer = ts;
     timer_arr[pos].timer      = timer;
     timer_cnt++;
@@ -111,8 +112,8 @@ timer_disable(pc_timer_t *timer)
             timer->flags &= ~TIMER_ENABLED;
             timer->in_callback = 0;
             timer_cnt--;
-            if (i < timer_cnt)
-                memmove(&timer_arr[i], &timer_arr[i + 1], (size_t) (timer_cnt - i) * sizeof(timer_entry_t));
+            for (uint32_t j = i; j < timer_cnt; j++)
+                timer_arr[j] = timer_arr[j + 1];
             return;
         }
     }

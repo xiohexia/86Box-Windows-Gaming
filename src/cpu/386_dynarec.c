@@ -753,6 +753,66 @@ codeblock_pc_cs(const codeblock_t *block)
     return pc_cs;
 }
 
+#    if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && defined(CODEGEN_BACKEND_HAS_DIRECT_CHAIN) && (defined(__amd64__) || defined(_M_X64))
+/* Zero-codeblock[] L1-hot fast path for returns from link_rout: validates
+   the exact same invariants as link_rout using only L1-hot `from` and L2-hot
+   `codegen_block_hot[bnr]`, bypassing 12.6 MB codeblock[], codegen_link_patch(),
+   and codegen_direct_patch(). Called both before get_phys() (timer slices) and
+   right after get_phys() (post-CR3 TLB flush when the page maps to the same PA). */
+__attribute__((always_inline)) static inline int
+exec386_try_fast_link(codegen_link_slot_t *from, uintptr_t xval)
+{
+    if (from->entry && (from->exit_pc == cpu_state.pc) && (from->exit_cs == cs)
+        && (from->status == cpu_cur_status) && (from->npxc == (cpu_state.npxc & 0x0f00))
+        && (from->cr0_top2 == (uint8_t) (cr0 >> 30)) && (from->mem_exec_gen == mem_exec_gen)
+        && ((from->flags | from->checked) == 0) && (from->xlat_val == xval)
+        && !((cpu_state.TOP ^ from->top) & from->top_mask)) {
+        codegen_block_hot_t *hot = &codegen_block_hot[from->block_nr];
+
+        if ((hot->gen == from->gen) && !((*from->dirty_mask) & from->page_mask)) {
+            const int need_direct = (hot->runs_left <= 1) && from->direct_need;
+
+            if (LIKELY(!need_direct && (codegen_ras[codegen_ras_tos].entry != NULL))) {
+                codegen_link_slot_t *(*code)(void) = (void *) (from->entry - CODEGEN_LINK_ENTRY_OFFSET);
+
+                cpu_fetch_device = 0;
+                if (UNLIKELY(!hot->used))
+                    hot->used = 1;
+                if (UNLIKELY(hot->runs_left))
+                    hot->runs_left >>= 1;
+                CPUPROF_COUNT(blocks_executed, 1);
+                x86_was_reset = 0;
+                {
+                    const int64_t rem = (int64_t) (timer_target - (uint64_t) tsc_old);
+
+                    if (cpu_state.abrt || smi_line || cpu_dr_armed || cpu_flush_pending ||
+                        cpu_init || new_ne || cpu_force_interpreter || cpu_override_dynarec ||
+                        cpu_stpclk || cpu_throttle_run || nmi || (cpu_state.flags & T_FLAG) ||
+                        ((cpu_state.flags & I_FLAG) && cpu_events.irq) || (tsc != tsc_old) || (rem <= 0)) {
+                        cpu_state.chain_stop = INT32_MAX;
+                    } else if (rem < (int64_t) cycles_old) {
+                        const int32_t stop   = cycles_old - (int32_t) rem;
+                        cpu_state.chain_stop = (stop > 0) ? stop : 0;
+                    } else {
+                        cpu_state.chain_stop = 0;
+                    }
+                }
+                inrecomp  = 1;
+                link_from = code();
+                inrecomp  = 0;
+                if (UNLIKELY(x86_was_reset)) {
+                    x86_reset_deferred();
+                    link_from = NULL;
+                    codegen_reset();
+                }
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+#    endif
+
 /* dbg is the dispatch loop's constant: with the option on, the mark and
    compile passes clear RF before each instruction and after it unless the
    op keeps it (rf_flag_no_clear), as the interpreted loop does; compiled
@@ -786,61 +846,14 @@ exec386_dynarec_dyn(const int dbg)
         cpu_cur_status = (cpu_cur_status & ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ)) | fpu_status;
 
 #    if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && defined(CODEGEN_BACKEND_HAS_DIRECT_CHAIN) && (defined(__amd64__) || defined(_M_X64))
-    /* Zero-codeblock[] L1-hot fast path for timer/slice returns from link_rout:
-       validates the exact same invariants as link_rout using only L1-hot `from`
-       and L2-hot `codegen_block_hot[bnr]`, bypassing get_phys(), 12.6 MB
-       codeblock[], codegen_link_patch(), and codegen_direct_patch(). */
+    uintptr_t pre_xval = 0;
+
     if (!dbg && !cpu_state.abrt && from && codegen_block_link) {
-        const uint32_t  virt = cs + cpu_state.pc;
-        const uintptr_t xval = (cr0 >> 31) ? readlookup2[virt >> 12] : (uintptr_t) rammask;
+        const uint32_t virt = cs + cpu_state.pc;
 
-        if (from->entry && (from->exit_pc == cpu_state.pc) && (from->exit_cs == cs)
-            && (from->status == cpu_cur_status) && (from->npxc == (cpu_state.npxc & 0x0f00))
-            && (from->cr0_top2 == (uint8_t) (cr0 >> 30)) && (from->mem_exec_gen == mem_exec_gen)
-            && ((from->flags | from->checked) == 0) && (from->xlat_val == xval)
-            && !((cpu_state.TOP ^ from->top) & from->top_mask)) {
-            codegen_block_hot_t *hot = &codegen_block_hot[from->block_nr];
-
-            if ((hot->gen == from->gen) && !((*from->dirty_mask) & from->page_mask)) {
-                const int need_direct = (hot->runs_left <= 1) && from->direct_need;
-
-                if (LIKELY(!need_direct && (codegen_ras[codegen_ras_tos].entry != NULL))) {
-                    codegen_link_slot_t *(*code)(void) = (void *) (from->entry - CODEGEN_LINK_ENTRY_OFFSET);
-
-                    cpu_fetch_device = 0;
-                    if (UNLIKELY(!hot->used))
-                        hot->used = 1;
-                    if (UNLIKELY(hot->runs_left))
-                        hot->runs_left >>= 1;
-                    CPUPROF_COUNT(blocks_executed, 1);
-                    x86_was_reset = 0;
-                    {
-                        const int64_t rem = (int64_t) (timer_target - (uint64_t) tsc_old);
-
-                        if (cpu_state.abrt || smi_line || cpu_dr_armed || cpu_flush_pending ||
-                            cpu_init || new_ne || cpu_force_interpreter || cpu_override_dynarec ||
-                            cpu_stpclk || cpu_throttle_run || nmi || (cpu_state.flags & T_FLAG) ||
-                            ((cpu_state.flags & I_FLAG) && cpu_events.irq) || (tsc != tsc_old) || (rem <= 0)) {
-                            cpu_state.chain_stop = INT32_MAX;
-                        } else if (rem < (int64_t) cycles_old) {
-                            const int32_t stop   = cycles_old - (int32_t) rem;
-                            cpu_state.chain_stop = (stop > 0) ? stop : 0;
-                        } else {
-                            cpu_state.chain_stop = 0;
-                        }
-                    }
-                    inrecomp  = 1;
-                    link_from = code();
-                    inrecomp  = 0;
-                    if (UNLIKELY(x86_was_reset)) {
-                        x86_reset_deferred();
-                        link_from = NULL;
-                        codegen_reset();
-                    }
-                    return;
-                }
-            }
-        }
+        pre_xval = (cr0 >> 31) ? readlookup2[virt >> 12] : (uintptr_t) rammask;
+        if (exec386_try_fast_link(from, pre_xval))
+            return;
     }
 #    endif
 
@@ -850,6 +863,17 @@ exec386_dynarec_dyn(const int dbg)
         cpu_fetch_device = 0;
     else
     {
+#    if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && defined(CODEGEN_BACKEND_HAS_DIRECT_CHAIN) && (defined(__amd64__) || defined(_M_X64))
+        /* After a MOV CR3 TLB flush, readlookup2[virt >> 12] was LOOKUP_INV
+           before get_phys() and is now populated. Retry the zero-codeblock[]
+           fast path before touching the 12.6 MB codeblock[] table. */
+        if (!dbg && from && codegen_block_link && (cr0 >> 31) && (pre_xval == (uintptr_t) LOOKUP_INV)) {
+            const uintptr_t post_xval = readlookup2[(cs + cpu_state.pc) >> 12];
+
+            if ((post_xval != (uintptr_t) LOOKUP_INV) && exec386_try_fast_link(from, post_xval))
+                return;
+        }
+#    endif
         const uint32_t key_w[2] = { cs + cpu_state.pc, cs };
         uint64_t       key;
 
