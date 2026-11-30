@@ -326,18 +326,12 @@ opFCOMP(uint32_t fetchdat)
 static int
 opFCOMPP(UNUSED(uint32_t fetchdat))
 {
-    uint64_t *p, *q;
     FP_ENTER();
     cpu_state.pc++;
     X87_CHECK_UNDERFLOW_COMPARE(X87_ST_EMPTY2(0, 1), 2, fcom);
     X87_CHECK_DENORMAL(X87_ST_DENORMAL2(0, 1), sf_FCOMPP);
     cpu_state.npxs &= ~(FPU_SW_C0 | FPU_SW_C2 | FPU_SW_C3);
-    p = (uint64_t *) &ST(0);
-    q = (uint64_t *) &ST(1);
-    if ((*p == ((uint64_t) 1 << 63) && *q == 0) && (fpu_type >= FPU_287XL))
-        cpu_state.npxs |= FPU_SW_C0; /*Nasty hack to fix 80387 detection*/
-    else
-        cpu_state.npxs |= x87_compare(ST(0), ST(1));
+    cpu_state.npxs |= x87_compare(ST(0), ST(1));
 
     x87_pop();
     x87_pop();
