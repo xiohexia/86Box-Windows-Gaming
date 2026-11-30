@@ -43,6 +43,17 @@ void *codegen_mem_load_long;
 void *codegen_mem_load_quad;
 void *codegen_mem_load_single;
 void *codegen_mem_load_double;
+void *codegen_mem_load_byte_miss;
+void *codegen_mem_load_word_miss;
+void *codegen_mem_load_long_miss;
+void *codegen_mem_load_quad_miss;
+void *codegen_mem_load_single_miss;
+void *codegen_mem_load_double_miss;
+void *codegen_mem_load_word_misaligned;
+void *codegen_mem_load_long_misaligned;
+void *codegen_mem_load_quad_misaligned;
+void *codegen_mem_load_single_misaligned;
+void *codegen_mem_load_double_misaligned;
 
 void *codegen_mem_store_byte;
 void *codegen_mem_store_word;
@@ -87,17 +98,7 @@ static void *codegen_link_miss_dest;
 static int link_site;
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
 #            define CODEGEN_DIRECT_NONE 0xffffffffu
-#            define CODEGEN_RAS_SIZE    16
-#            define CODEGEN_RAS_MASK    (CODEGEN_RAS_SIZE - 1)
 #            define CODEGEN_RAS_SKIP    ((uint8_t *) (uintptr_t) 1)
-
-typedef struct codegen_ras_entry_t {
-    uint64_t key;     /* 0..7:   (cs_base << 32) | ret_pc */
-    uint8_t *entry;   /* 8..15:  codegen_direct_entry[ret_nr], NULL, or CODEGEN_RAS_SKIP */
-    uint32_t status;  /* 16..19: expected cpu_cur_status | (npxc << 16) | (cpl << 21) */
-    uint32_t call_nr; /* 20..23: caller block_nr */
-    uint64_t pad;     /* 24..31: pad to 32 bytes (2 entries per cache line, shift << 5) */
-} codegen_ras_entry_t;
 
 typedef struct codegen_ras_call_link_t {
     uint8_t *entry_imm;  /* 8-byte imm64 inside CALL block's MOV RAX, imm64 */
@@ -127,12 +128,20 @@ typedef struct codegen_direct_site_t {
 } codegen_direct_site_t;
 
 static codegen_direct_site_t codegen_direct_sites[BLOCK_SIZE * CODEGEN_LINK_SLOTS];
-static uint64_t              codegen_direct_eligible[(BLOCK_SIZE * CODEGEN_LINK_SLOTS + 63) / 64];
-static uint64_t              codegen_direct_patched[(BLOCK_SIZE * CODEGEN_LINK_SLOTS + 63) / 64];
+uint64_t                     codegen_direct_eligible[(BLOCK_SIZE * CODEGEN_LINK_SLOTS + 63) / 64];
+uint64_t                     codegen_direct_patched[(BLOCK_SIZE * CODEGEN_LINK_SLOTS + 63) / 64];
 static uint32_t              codegen_direct_in_head[BLOCK_SIZE];
 #            define CODEGEN_XPAGE_MAX_PAGES 2048
 #            define CODEGEN_XPAGE_PAGE_NONE 0xffffu
 #            define CODEGEN_XPAGE_VHASH_SZ  1024
+#            define CODEGEN_XPAGE_SRC_POOL  8192
+#            define CODEGEN_XPAGE_SRC_NONE  0xffffu
+typedef struct codegen_xpage_src_node_t {
+    uint32_t vpage;
+    uint32_t phys_page;
+    uint16_t next;
+    uint16_t pad;
+} codegen_xpage_src_node_t;
 typedef struct codegen_xpage_page_t {
     uint32_t vpage;
     uint32_t phys_page;
@@ -141,15 +150,25 @@ typedef struct codegen_xpage_page_t {
     uint16_t next_active;
     uint16_t prev_vhash;
     uint16_t next_vhash;
+    uint16_t src_pde[4];
+    uint16_t src_extra_head;
+    uint8_t  nr_pde;
+    uint8_t  nr_src;
+    uint8_t  src_overflow;
+    uint8_t  pad[3];
+    uint32_t src_vp[4];
+    uint32_t src_pp[4];
 } codegen_xpage_page_t;
-static codegen_xpage_page_t  codegen_xpage_pages[CODEGEN_XPAGE_MAX_PAGES];
-static uint16_t              codegen_xpage_vhash[CODEGEN_XPAGE_VHASH_SZ];
-static uint16_t              codegen_xpage_active_head = CODEGEN_XPAGE_PAGE_NONE;
-static uint16_t              codegen_xpage_free_head   = CODEGEN_XPAGE_PAGE_NONE;
+static codegen_xpage_page_t     codegen_xpage_pages[CODEGEN_XPAGE_MAX_PAGES];
+static codegen_xpage_src_node_t codegen_xpage_src_pool[CODEGEN_XPAGE_SRC_POOL];
+static uint16_t                 codegen_xpage_src_free_head = CODEGEN_XPAGE_SRC_NONE;
+static uint16_t                 codegen_xpage_vhash[CODEGEN_XPAGE_VHASH_SZ];
+static uint16_t                 codegen_xpage_active_head = CODEGEN_XPAGE_PAGE_NONE;
+static uint16_t                 codegen_xpage_free_head   = CODEGEN_XPAGE_PAGE_NONE;
 static uint8_t                *codegen_direct_entry[BLOCK_SIZE];
 static void                   *codegen_disarm_if_events_rout;
-static codegen_ras_entry_t     codegen_ras[CODEGEN_RAS_SIZE] __attribute__((aligned(64)));
-static uint32_t                codegen_ras_tos;
+codegen_ras_entry_t            codegen_ras[CODEGEN_RAS_SIZE] __attribute__((aligned(64)));
+uint32_t                       codegen_ras_tos;
 static codegen_ras_call_link_t codegen_ras_call_links[BLOCK_SIZE];
 static uint32_t                codegen_ras_in_head[BLOCK_SIZE];
 static void                   *codegen_ras_push_rout;
@@ -276,7 +295,7 @@ build_load_misaligned(codeblock_t *block, int size, int is_float, uint8_t *c_pat
   to 0xffc, then the memory macro's test); readmemwl and readmemll charge
   timing_misaligned only on the slow path.*/
 static void
-build_load_routine(codeblock_t *block, int size, int is_float, int ea_rule)
+build_load_routine(codeblock_t *block, int size, int is_float, int ea_rule, void **miss_out, void **misaligned_out)
 {
     uint8_t *branch_offset;
     uint8_t *misaligned_offset = NULL;
@@ -340,6 +359,8 @@ build_load_routine(codeblock_t *block, int size, int is_float, int ea_rule)
     if (ea_rule)
         *misaligned_offset = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) misaligned_offset) - 1;
     c_path = &block_write_data[block_pos];
+    if (miss_out != NULL)
+        *miss_out = c_path;
     host_x86_PUSH(block, REG_RAX);
     host_x86_PUSH(block, REG_RDX);
 #    if _WIN64
@@ -383,6 +404,8 @@ build_load_routine(codeblock_t *block, int size, int is_float, int ea_rule)
 
     if (!ea_rule && size != 1) {
         *misaligned_offset = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) misaligned_offset) - 1;
+        if (misaligned_out != NULL)
+            *misaligned_out = &block_write_data[block_pos];
         build_load_misaligned(block, size, is_float, c_path);
     }
 }
@@ -864,21 +887,21 @@ static void
 build_loadstore_routines(codeblock_t *block)
 {
     codegen_mem_load_byte = routine_start(block, 0xa0);
-    build_load_routine(block, 1, 0, 0);
+    build_load_routine(block, 1, 0, 0, &codegen_mem_load_byte_miss, NULL);
     codegen_mem_load_word = routine_start(block, 0xe0);
-    build_load_routine(block, 2, 0, 0);
+    build_load_routine(block, 2, 0, 0, &codegen_mem_load_word_miss, &codegen_mem_load_word_misaligned);
     codegen_mem_load_long = routine_start(block, 0xe0);
-    build_load_routine(block, 4, 0, 0);
+    build_load_routine(block, 4, 0, 0, &codegen_mem_load_long_miss, &codegen_mem_load_long_misaligned);
     codegen_mem_load_quad = routine_start(block, 0xe0);
-    build_load_routine(block, 8, 0, 0);
+    build_load_routine(block, 8, 0, 0, &codegen_mem_load_quad_miss, &codegen_mem_load_quad_misaligned);
     codegen_mem_load_single = routine_start(block, 0xe0);
-    build_load_routine(block, 4, 1, 0);
+    build_load_routine(block, 4, 1, 0, &codegen_mem_load_single_miss, &codegen_mem_load_single_misaligned);
     codegen_mem_load_double = routine_start(block, 0xe0);
-    build_load_routine(block, 8, 1, 0);
+    build_load_routine(block, 8, 1, 0, &codegen_mem_load_double_miss, &codegen_mem_load_double_misaligned);
     codegen_mem_load_word_ea = routine_start(block, 0xa0);
-    build_load_routine(block, 2, 0, 1);
+    build_load_routine(block, 2, 0, 1, NULL, NULL);
     codegen_mem_load_long_ea = routine_start(block, 0xa0);
-    build_load_routine(block, 4, 0, 1);
+    build_load_routine(block, 4, 0, 1, NULL, NULL);
 
     codegen_mem_store_byte = routine_start(block, 0xe0);
     build_store_routine(block, 1, 0);
@@ -1330,6 +1353,129 @@ rx_epilogue(codeblock_t *block)
     rx_bytes(block, &ret, 1);
 }
 
+/*Fast inline copy for small disjoint forward REP MOVS runs (1..64 bytes).
+  Avoids hardware REP MOVSB microcode startup latency (~25-35 cycles) on
+  short struct/vertex copies and memcpy tails.
+  In  - RSI = host src, RDI = host dst, RCX = byte count (>= 1, zero-ext)
+  Out - falls through to REP MOVSB if >64 bytes or overlapping, else jumps
+        to done_patch (patched by caller).
+  Clobbers RAX, RDX, XMM0 (REG_XMM_TEMP).*/
+static void
+rx_emit_small_memcpy(codeblock_t *block, int shift, int32_t **done_out, int *nr_done)
+{
+    static const uint8_t movdqu_ld0[4]    = { 0xf3, 0x0f, 0x6f, 0x06 };             /*MOVDQU XMM0, [RSI]*/
+    static const uint8_t movdqu_st0[4]    = { 0xf3, 0x0f, 0x7f, 0x07 };             /*MOVDQU [RDI], XMM0*/
+    static const uint8_t movdqu_ld16[5]   = { 0xf3, 0x0f, 0x6f, 0x46, 0x10 };       /*MOVDQU XMM0, [RSI+16]*/
+    static const uint8_t movdqu_st16[5]   = { 0xf3, 0x0f, 0x7f, 0x47, 0x10 };       /*MOVDQU [RDI+16], XMM0*/
+    static const uint8_t movdqu_ldm32[6]  = { 0xf3, 0x0f, 0x6f, 0x44, 0x0e, 0xe0 }; /*MOVDQU XMM0, [RSI+RCX-32]*/
+    static const uint8_t movdqu_stm32[6]  = { 0xf3, 0x0f, 0x7f, 0x44, 0x0f, 0xe0 }; /*MOVDQU [RDI+RCX-32], XMM0*/
+    static const uint8_t movdqu_ldm16[6]  = { 0xf3, 0x0f, 0x6f, 0x44, 0x0e, 0xf0 }; /*MOVDQU XMM0, [RSI+RCX-16]*/
+    static const uint8_t movdqu_stm16[6]  = { 0xf3, 0x0f, 0x7f, 0x44, 0x0f, 0xf0 }; /*MOVDQU [RDI+RCX-16], XMM0*/
+    static const uint8_t mov64_ld0[3]     = { 0x48, 0x8b, 0x06 };                   /*MOV RAX, [RSI]*/
+    static const uint8_t mov64_ldm8[5]    = { 0x48, 0x8b, 0x54, 0x0e, 0xf8 };       /*MOV RDX, [RSI+RCX-8]*/
+    static const uint8_t mov64_st0[3]     = { 0x48, 0x89, 0x07 };                   /*MOV [RDI], RAX*/
+    static const uint8_t mov64_stm8[5]    = { 0x48, 0x89, 0x54, 0x0f, 0xf8 };       /*MOV [RDI+RCX-8], RDX*/
+    static const uint8_t mov32_ld0[2]     = { 0x8b, 0x06 };                         /*MOV EAX, [RSI]*/
+    static const uint8_t mov32_ldm4[4]    = { 0x8b, 0x54, 0x0e, 0xfc };             /*MOV EDX, [RSI+RCX-4]*/
+    static const uint8_t mov32_st0[2]     = { 0x89, 0x07 };                         /*MOV [RDI], EAX*/
+    static const uint8_t mov32_stm4[4]    = { 0x89, 0x54, 0x0f, 0xfc };             /*MOV [RDI+RCX-4], EDX*/
+    static const uint8_t mov16_ld0[3]     = { 0x66, 0x8b, 0x06 };                   /*MOV AX, [RSI]*/
+    static const uint8_t mov8_ldm1[4]     = { 0x8a, 0x54, 0x0e, 0xff };             /*MOV DL, [RSI+RCX-1]*/
+    static const uint8_t mov16_st0[3]     = { 0x66, 0x89, 0x07 };                   /*MOV [RDI], AX*/
+    static const uint8_t mov8_stm1[4]     = { 0x88, 0x54, 0x0f, 0xff };             /*MOV [RDI+RCX-1], DL*/
+    static const uint8_t mov8_ld0[2]      = { 0x8a, 0x06 };                         /*MOV AL, [RSI]*/
+    static const uint8_t mov8_st0[2]      = { 0x88, 0x07 };                         /*MOV [RDI], AL*/
+    int32_t *to_rep[3];
+    int32_t *lt16;
+    int32_t *le32;
+    int32_t *lt8;
+    int32_t *lt4 = NULL;
+    int32_t *eq1 = NULL;
+
+    rx_alu_ri(block, 0, 7, REG_RCX, 64);
+    to_rep[0] = rx_jcc(block, RX_CC_A);
+    /*Disjoint check: reject if 0 <= (RDI - RSI) < RCX or 0 <= (RSI - RDI) < RCX*/
+    rx_rr(block, 0, 1, 0x89, REG_RDI, REG_RAX);
+    rx_rr(block, 0, 1, 0x29, REG_RSI, REG_RAX);
+    rx_rr(block, 0, 1, 0x39, REG_RCX, REG_RAX);
+    to_rep[1] = rx_jcc(block, RX_CC_B);
+    rx_rr(block, 0, 1, 0x89, REG_RSI, REG_RAX);
+    rx_rr(block, 0, 1, 0x29, REG_RDI, REG_RAX);
+    rx_rr(block, 0, 1, 0x39, REG_RCX, REG_RAX);
+    to_rep[2] = rx_jcc(block, RX_CC_B);
+
+    /*16..64 bytes*/
+    rx_alu_ri(block, 0, 7, REG_RCX, 16);
+    lt16 = rx_jcc(block, RX_CC_B);
+    rx_alu_ri(block, 0, 7, REG_RCX, 33);
+    le32 = rx_jcc(block, RX_CC_B);
+    /*33..64 bytes*/
+    rx_bytes(block, movdqu_ld0, 4);
+    rx_bytes(block, movdqu_st0, 4);
+    rx_bytes(block, movdqu_ld16, 5);
+    rx_bytes(block, movdqu_st16, 5);
+    rx_bytes(block, movdqu_ldm32, 6);
+    rx_bytes(block, movdqu_stm32, 6);
+    rx_bytes(block, movdqu_ldm16, 6);
+    rx_bytes(block, movdqu_stm16, 6);
+    done_out[(*nr_done)++] = rx_jmp(block);
+
+    /*16..32 bytes*/
+    rx_patch(le32, rx_here());
+    rx_bytes(block, movdqu_ld0, 4);
+    rx_bytes(block, movdqu_st0, 4);
+    rx_bytes(block, movdqu_ldm16, 6);
+    rx_bytes(block, movdqu_stm16, 6);
+    done_out[(*nr_done)++] = rx_jmp(block);
+
+    /*8..15 bytes*/
+    rx_patch(lt16, rx_here());
+    rx_alu_ri(block, 0, 7, REG_RCX, 8);
+    lt8 = rx_jcc(block, RX_CC_B);
+    rx_bytes(block, mov64_ld0, 3);
+    rx_bytes(block, mov64_ldm8, 5);
+    rx_bytes(block, mov64_st0, 3);
+    rx_bytes(block, mov64_stm8, 5);
+    done_out[(*nr_done)++] = rx_jmp(block);
+
+    /*4..7 bytes*/
+    rx_patch(lt8, rx_here());
+    if (shift < 2) {
+        rx_alu_ri(block, 0, 7, REG_RCX, 4);
+        lt4 = rx_jcc(block, RX_CC_B);
+    }
+    rx_bytes(block, mov32_ld0, 2);
+    rx_bytes(block, mov32_ldm4, 4);
+    rx_bytes(block, mov32_st0, 2);
+    rx_bytes(block, mov32_stm4, 4);
+    done_out[(*nr_done)++] = rx_jmp(block);
+
+    if (shift < 2) {
+        /*2..3 bytes*/
+        rx_patch(lt4, rx_here());
+        if (shift == 0) {
+            rx_alu_ri(block, 0, 7, REG_RCX, 2);
+            eq1 = rx_jcc(block, RX_CC_B);
+        }
+        rx_bytes(block, mov16_ld0, 3);
+        rx_bytes(block, mov8_ldm1, 4);
+        rx_bytes(block, mov16_st0, 3);
+        rx_bytes(block, mov8_stm1, 4);
+        done_out[(*nr_done)++] = rx_jmp(block);
+
+        if (shift == 0) {
+            /*1 byte*/
+            rx_patch(eq1, rx_here());
+            rx_bytes(block, mov8_ld0, 2);
+            rx_bytes(block, mov8_st0, 2);
+            done_out[(*nr_done)++] = rx_jmp(block);
+        }
+    }
+
+    for (int c = 0; c < 3; c++)
+        rx_patch(to_rep[c], rx_here());
+}
+
 /*REP MOVS and REP STOS.
   In  - ECX (Windows) or EDI (System V) = source segment offset in cpu_state
         (bits 0-11), cycle limit (bits 12-23), cycles per element (bits 24-31)
@@ -1369,6 +1515,18 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
     void    *loop;
     void    *done_ret;
     void    *set_pc;
+
+    /*Fast exit when ECX/CX == 0 (e.g. 4-byte-aligned memcpy's trailing
+      REP MOVSB): no callee-saved pushes, no segment/flag checks, no writeback.*/
+    rx_rm(block, 0, 0, a32 ? 0x8b : 0x0fb7, REG_RAX, REG_RBP, rx_state(a32 ? (void *) &ECX : (void *) &CX));
+    rx_rr(block, 0, 0, 0x85, REG_RAX, REG_RAX);
+    {
+        static const uint8_t ret     = 0xc3;
+        int32_t             *nonzero = rx_jcc(block, RX_CC_NZ);
+
+        rx_bytes(block, &ret, 1); /*EAX is already 0*/
+        rx_patch(nonzero, rx_here());
+    }
 
     /*RSP is 8 off 16-byte alignment on entry; five pushes and the 32-byte
       home area align it for the call to elem_func*/
@@ -1554,19 +1712,22 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
     rx_rr(block, 0, 0, 0x85, RX_STEP, RX_STEP);
     branch = rx_jcc(block, RX_CC_S);
     /*Forward (DF == 0): host DF is already 0, so no STD/CLD is needed.
-      For aligned forward MOVSW/MOVSL, byte-granularity REP MOVSB with
-      ECX <<= shift is bit-identical (even on aligned overlaps) and uses
-      hardware FSRM/ERMSB fast paths on modern x86-64 CPUs.*/
-    if (!is_stos && shift) {
+      Small disjoint forward MOVS runs (1..64 bytes) use scalar/SSE2 moves to
+      avoid hardware REP MOVSB startup latency; larger or overlapping runs use
+      REP MOVSB (FSRM/ERMSB fast paths on modern x86-64 CPUs).*/
+    int32_t *small_done[6];
+    int      nr_small_done = 0;
+    if (!is_stos) {
         static const uint8_t movsb[2] = { 0xf3, 0xa4 };
 
-        rx_shift_ri(block, 4, REG_RCX, shift);
+        if (shift)
+            rx_shift_ri(block, 4, REG_RCX, shift);
+        rx_emit_small_memcpy(block, shift, small_done, &nr_small_done);
         rx_bytes(block, movsb, 2);
     } else {
-        static const uint8_t movs[3][3] = { { 0xf3, 0xa4 }, { 0x66, 0xf3, 0xa5 }, { 0xf3, 0xa5 } };
         static const uint8_t stos[3][3] = { { 0xf3, 0xaa }, { 0x66, 0xf3, 0xab }, { 0xf3, 0xab } };
 
-        rx_bytes(block, is_stos ? stos[shift] : movs[shift], (shift == 1) ? 3 : 2);
+        rx_bytes(block, stos[shift], (shift == 1) ? 3 : 2);
     }
     branch2 = rx_jmp(block);
 
@@ -1582,6 +1743,8 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
         rx_bytes(block, &cld, 1);
     }
     rx_patch(branch2, rx_here());
+    for (int c = 0; c < nr_small_done; c++)
+        rx_patch(small_done[c], rx_here());
     rx_rr(block, 0, 0, 0x39, RX_END, RX_CYCLES); /*CMP CYCLES, END*/
     to_break[0] = rx_jcc(block, RX_CC_L);
     rx_patch(rx_jmp(block), loop);
@@ -3272,18 +3435,29 @@ codegen_direct_init(void)
         codegen_ras[i].call_nr = CODEGEN_DIRECT_NONE;
         codegen_ras[i].pad     = 0;
     }
-    codegen_xpage_active_head = CODEGEN_XPAGE_PAGE_NONE;
-    codegen_xpage_free_head   = 0;
+    codegen_xpage_active_head   = CODEGEN_XPAGE_PAGE_NONE;
+    codegen_xpage_free_head     = 0;
+    codegen_xpage_src_free_head = 0;
+    for (uint32_t i = 0; i < CODEGEN_XPAGE_SRC_POOL; i++) {
+        codegen_xpage_src_pool[i].vpage     = 0;
+        codegen_xpage_src_pool[i].phys_page = 0;
+        codegen_xpage_src_pool[i].next      = (i + 1 < CODEGEN_XPAGE_SRC_POOL) ? (uint16_t) (i + 1) : CODEGEN_XPAGE_SRC_NONE;
+        codegen_xpage_src_pool[i].pad       = 0;
+    }
     for (uint32_t i = 0; i < CODEGEN_XPAGE_VHASH_SZ; i++)
         codegen_xpage_vhash[i] = CODEGEN_XPAGE_PAGE_NONE;
     for (uint32_t i = 0; i < CODEGEN_XPAGE_MAX_PAGES; i++) {
-        codegen_xpage_pages[i].vpage       = 0;
-        codegen_xpage_pages[i].phys_page   = 0;
-        codegen_xpage_pages[i].site_head   = CODEGEN_DIRECT_NONE;
-        codegen_xpage_pages[i].prev_active = CODEGEN_XPAGE_PAGE_NONE;
-        codegen_xpage_pages[i].next_active = (i + 1 < CODEGEN_XPAGE_MAX_PAGES) ? (uint16_t) (i + 1) : CODEGEN_XPAGE_PAGE_NONE;
-        codegen_xpage_pages[i].prev_vhash  = CODEGEN_XPAGE_PAGE_NONE;
-        codegen_xpage_pages[i].next_vhash  = CODEGEN_XPAGE_PAGE_NONE;
+        codegen_xpage_pages[i].vpage          = 0;
+        codegen_xpage_pages[i].phys_page      = 0;
+        codegen_xpage_pages[i].site_head      = CODEGEN_DIRECT_NONE;
+        codegen_xpage_pages[i].prev_active    = CODEGEN_XPAGE_PAGE_NONE;
+        codegen_xpage_pages[i].next_active    = (i + 1 < CODEGEN_XPAGE_MAX_PAGES) ? (uint16_t) (i + 1) : CODEGEN_XPAGE_PAGE_NONE;
+        codegen_xpage_pages[i].prev_vhash     = CODEGEN_XPAGE_PAGE_NONE;
+        codegen_xpage_pages[i].next_vhash     = CODEGEN_XPAGE_PAGE_NONE;
+        codegen_xpage_pages[i].src_extra_head = CODEGEN_XPAGE_SRC_NONE;
+        codegen_xpage_pages[i].nr_pde         = 0;
+        codegen_xpage_pages[i].nr_src         = 0;
+        codegen_xpage_pages[i].src_overflow   = 0;
     }
     for (uint32_t c = 0; c < BLOCK_SIZE; c++) {
         codegen_direct_in_head[c]            = CODEGEN_DIRECT_NONE;
@@ -3327,6 +3501,10 @@ codegen_xpage_page_get_or_alloc(uint32_t vpage, uint32_t phys_page)
     p->vpage                = vpage;
     p->phys_page            = phys_page;
     p->site_head            = CODEGEN_DIRECT_NONE;
+    p->src_extra_head       = CODEGEN_XPAGE_SRC_NONE;
+    p->nr_pde               = 0;
+    p->nr_src               = 0;
+    p->src_overflow         = 0;
 
     p->prev_active = CODEGEN_XPAGE_PAGE_NONE;
     p->next_active = codegen_xpage_active_head;
@@ -3363,6 +3541,17 @@ codegen_xpage_page_free(uint16_t idx)
     if (p->next_vhash != CODEGEN_XPAGE_PAGE_NONE)
         codegen_xpage_pages[p->next_vhash].prev_vhash = p->prev_vhash;
 
+    uint16_t sn = p->src_extra_head;
+    while (sn != CODEGEN_XPAGE_SRC_NONE) {
+        const uint16_t snext           = codegen_xpage_src_pool[sn].next;
+        codegen_xpage_src_pool[sn].next = codegen_xpage_src_free_head;
+        codegen_xpage_src_free_head     = sn;
+        sn                              = snext;
+    }
+    p->src_extra_head       = CODEGEN_XPAGE_SRC_NONE;
+    p->src_overflow         = 0;
+    p->nr_pde               = 0;
+    p->nr_src               = 0;
     p->prev_active          = CODEGEN_XPAGE_PAGE_NONE;
     p->prev_vhash           = CODEGEN_XPAGE_PAGE_NONE;
     p->next_vhash           = CODEGEN_XPAGE_PAGE_NONE;
@@ -3511,17 +3700,166 @@ codegen_direct_unlink_xpage_vpage(uint32_t vpage)
 }
 
 void
-codegen_direct_revalidate_xpage(int (*valid_fn)(uint32_t vpage, uint32_t phys_page))
+codegen_direct_revalidate_xpage(void)
 {
-    uint16_t idx = codegen_xpage_active_head;
+    if (codegen_xpage_active_head == CODEGEN_XPAGE_PAGE_NONE)
+        return;
+
+    const uint32_t pd_phys = cr3 & ~0xfffu;
+    uint8_t       *pd_base = _mem_exec[pd_phys >> MEM_GRANULARITY_BITS];
+
+    if (UNLIKELY(pd_base == NULL)) {
+        codegen_direct_unlink_xpage();
+        return;
+    }
+
+    const uint32_t *pd = (const uint32_t *) (pd_base + (pd_phys & (MEM_GRANULARITY_SIZE - 1)));
+    /* Per-call 64-entry direct-mapped PDE->PT pointer cache (zero memset via
+       64-bit validity mask): eliminates indirect callbacks, redundant PDE
+       re-reads, and _mem_exec[] probes across all active xpage buckets. */
+    struct {
+        uint16_t        pde_idx;
+        uint8_t         flags; /* bit 0: present & backed, bit 1: (pde & 0x25) == 0x25 & backed */
+        uint8_t         pad[5];
+        const uint32_t *pt;
+    } pde_cache[64];
+    uint64_t pde_cached = 0;
+    uint16_t idx        = codegen_xpage_active_head;
+
+#            define XP_GET_PDE(pidx, out_fl, out_pt)                                                     \
+                do {                                                                                     \
+                    const uint32_t _pi   = (pidx);                                                       \
+                    const uint32_t _slot = _pi & 63u;                                                    \
+                    const uint64_t _bit  = 1ull << _slot;                                                \
+                    if ((pde_cached & _bit) && (pde_cache[_slot].pde_idx == (uint16_t) _pi)) {           \
+                        (out_fl) = pde_cache[_slot].flags;                                               \
+                        (out_pt) = pde_cache[_slot].pt;                                                  \
+                    } else {                                                                             \
+                        const uint32_t  _pde = pd[_pi];                                                  \
+                        uint8_t         _fl  = 0;                                                        \
+                        const uint32_t *_pt  = NULL;                                                     \
+                        if (_pde & 0x01u) {                                                              \
+                            const uint32_t _ptp = _pde & ~0xfffu;                                        \
+                            uint8_t       *_b   = _mem_exec[_ptp >> MEM_GRANULARITY_BITS];               \
+                            if (_b != NULL) {                                                            \
+                                _pt = (const uint32_t *) (_b + (_ptp & (MEM_GRANULARITY_SIZE - 1)));     \
+                                _fl = ((_pde & 0x25u) == 0x25u) ? 3u : 1u;                               \
+                            }                                                                            \
+                        }                                                                                \
+                        pde_cache[_slot].pde_idx = (uint16_t) _pi;                                       \
+                        pde_cache[_slot].flags   = _fl;                                                  \
+                        pde_cache[_slot].pt      = _pt;                                                  \
+                        pde_cached |= _bit;                                                              \
+                        (out_fl) = _fl;                                                                  \
+                        (out_pt) = _pt;                                                                  \
+                    }                                                                                    \
+                } while (0)
 
     while (idx != CODEGEN_XPAGE_PAGE_NONE) {
-        const uint16_t next = codegen_xpage_pages[idx].next_active;
+        codegen_xpage_page_t *p    = &codegen_xpage_pages[idx];
+        const uint16_t        next = p->next_active;
+        uint8_t               dfl;
+        const uint32_t       *dpt;
 
-        if (!valid_fn(codegen_xpage_pages[idx].vpage, codegen_xpage_pages[idx].phys_page))
-            codegen_xpage_unlink_page_idx(idx);
+        XP_GET_PDE(p->vpage >> 10, dfl, dpt);
+        if (dfl & 2u) {
+            const uint32_t dpte = dpt[p->vpage & 0x3ffu];
+
+            if (((dpte & 0x25u) == 0x25u) && ((dpte & ~0xfffu) == p->phys_page)) {
+                idx = next;
+                continue;
+            }
+        }
+
+        /* Fast-path A: if every source PDE targeting p is non-present in this
+           CR3, no source block targeting p can be reached at all. */
+        if (p->nr_pde <= 4) {
+            int any_pde = 0;
+
+            for (uint8_t i = 0; i < p->nr_pde; i++) {
+                uint8_t         sfl;
+                const uint32_t *spt;
+
+                XP_GET_PDE(p->src_pde[i], sfl, spt);
+                (void) spt;
+                if (sfl & 1u) {
+                    any_pde = 1;
+                    break;
+                }
+            }
+            if (!any_pde) {
+                idx = next;
+                continue;
+            }
+        }
+
+        /* Fast-path B: scan compact unique source-page list (inline + L2 pool)
+           without walking site_head or touching cold 12.6 MB codeblock[]. */
+        if (!p->src_overflow) {
+            int any_src = 0;
+
+            for (uint8_t i = 0; i < p->nr_src; i++) {
+                const uint32_t  svp = p->src_vp[i];
+                uint8_t         sfl;
+                const uint32_t *spt;
+
+                XP_GET_PDE(svp >> 10, sfl, spt);
+                if (sfl & 1u) {
+                    const uint32_t spte = spt[svp & 0x3ffu];
+
+                    if ((spte & 0x01u) && ((spte & ~0xfffu) == p->src_pp[i])) {
+                        any_src = 1;
+                        break;
+                    }
+                }
+            }
+            if (!any_src) {
+                for (uint16_t sn = p->src_extra_head; sn != CODEGEN_XPAGE_SRC_NONE; sn = codegen_xpage_src_pool[sn].next) {
+                    const uint32_t  svp = codegen_xpage_src_pool[sn].vpage;
+                    uint8_t         sfl;
+                    const uint32_t *spt;
+
+                    XP_GET_PDE(svp >> 10, sfl, spt);
+                    if (sfl & 1u) {
+                        const uint32_t spte = spt[svp & 0x3ffu];
+
+                        if ((spte & 0x01u) && ((spte & ~0xfffu) == codegen_xpage_src_pool[sn].phys_page)) {
+                            any_src = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!any_src) {
+                idx = next;
+                continue;
+            }
+        }
+
+        uint32_t site = p->site_head;
+        while (site != CODEGEN_DIRECT_NONE) {
+            const uint32_t     next_site = codegen_direct_sites[site].next_xp;
+            const codeblock_t *src_b     = &codeblock[site / CODEGEN_LINK_SLOTS];
+            const uint32_t     src_vp    = src_b->pc >> 12;
+            const uint32_t     src_pp    = src_b->phys & ~0xfffu;
+            uint8_t            sfl;
+            const uint32_t    *spt;
+
+            XP_GET_PDE(src_vp >> 10, sfl, spt);
+            if (sfl & 1u) {
+                const uint32_t spte = spt[src_vp & 0x3ffu];
+
+                if ((spte & 0x01u) && ((spte & ~0xfffu) == src_pp)) {
+                    CPUPROF_COUNT(direct_unlinks_xpage, 1);
+                    codegen_direct_unlink_site(site);
+                    (&codegen_link_slots[0][0])[site].entry = NULL;
+                }
+            }
+            site = next_site;
+        }
         idx = next;
     }
+#            undef XP_GET_PDE
 }
 
 void
@@ -3578,22 +3916,40 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
        patched to their unique constant-PC target before touching cold arrays. */
     if (!((codegen_direct_eligible[site >> 6] & ~codegen_direct_patched[site >> 6]) & mask))
         return;
-    if (block->page_mask2 || (block->flags & (CODEBLOCK_NO_IMMEDIATES | CODEBLOCK_CHECKED)) || (codegen_block_get_runs_left(block) > 1))
+    if (codegen_block_get_runs_left(block) > 1)
         return;
     s = &codegen_direct_sites[site];
     if (s->target_block == dst_nr)
         return;
-    entry = codegen_direct_entry[dst_nr];
-    if ((s->patch_addr == NULL) || (entry == NULL))
-        return;
-    src = &codeblock[src_nr];
     if ((s->cmp_imm_addr == NULL) && (s->target_pc != cpu_state.pc))
         return;
-    if ((block->_cs != src->_cs) || (block->status != src->status))
+    if (s->patch_addr == NULL) {
+        codegen_direct_eligible[site >> 6] &= ~mask;
         return;
+    }
+    if (block->page_mask2 || (block->flags & (CODEBLOCK_NO_IMMEDIATES | CODEBLOCK_CHECKED))) {
+        if (s->cmp_imm_addr == NULL)
+            codegen_direct_eligible[site >> 6] &= ~mask;
+        return;
+    }
+    entry = codegen_direct_entry[dst_nr];
+    if (entry == NULL) {
+        if (s->cmp_imm_addr == NULL)
+            codegen_direct_eligible[site >> 6] &= ~mask;
+        return;
+    }
+    src = &codeblock[src_nr];
+    if ((block->_cs != src->_cs) || (block->status != src->status)) {
+        if (s->cmp_imm_addr == NULL)
+            codegen_direct_eligible[site >> 6] &= ~mask;
+        return;
+    }
     xpage = (((block->phys ^ src->phys) & ~0xfffu) || ((block->pc ^ src->pc) & ~0xfffu)) ? 1 : 0;
-    if (xpage && (cr0 >> 31) && (CPL != 3))
+    if (xpage && (cr0 >> 31) && (CPL != 3)) {
+        if (s->cmp_imm_addr == NULL)
+            codegen_direct_eligible[site >> 6] &= ~mask;
         return;
+    }
     if (s->target_block != CODEGEN_DIRECT_NONE)
         codegen_direct_unlink_site(site);
 
@@ -3620,8 +3976,61 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         codegen_direct_sites[s->next_in].prev_in = site;
     codegen_direct_in_head[dst_nr] = site;
     if (xpage) {
-        codegen_xpage_page_t *p = &codegen_xpage_pages[xp_idx];
+        codegen_xpage_page_t *p      = &codegen_xpage_pages[xp_idx];
+        const uint32_t        src_vp = src->pc >> 12;
+        const uint32_t        src_pp = src->phys & ~0xfffu;
+        const uint16_t        spde   = (uint16_t) (src_vp >> 10);
 
+        if (p->nr_pde <= 4) {
+            int found = 0;
+
+            for (uint8_t i = 0; i < p->nr_pde; i++) {
+                if (p->src_pde[i] == spde) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                if (p->nr_pde < 4)
+                    p->src_pde[p->nr_pde++] = spde;
+                else
+                    p->nr_pde = 5;
+            }
+        }
+        if (!p->src_overflow) {
+            int found = 0;
+
+            for (uint8_t i = 0; i < p->nr_src; i++) {
+                if ((p->src_vp[i] == src_vp) && (p->src_pp[i] == src_pp)) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                for (uint16_t sn = p->src_extra_head; sn != CODEGEN_XPAGE_SRC_NONE; sn = codegen_xpage_src_pool[sn].next) {
+                    if ((codegen_xpage_src_pool[sn].vpage == src_vp) && (codegen_xpage_src_pool[sn].phys_page == src_pp)) {
+                        found = 1;
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                if (p->nr_src < 4) {
+                    p->src_vp[p->nr_src] = src_vp;
+                    p->src_pp[p->nr_src] = src_pp;
+                    p->nr_src++;
+                } else if (codegen_xpage_src_free_head != CODEGEN_XPAGE_SRC_NONE) {
+                    const uint16_t sn                   = codegen_xpage_src_free_head;
+                    codegen_xpage_src_free_head         = codegen_xpage_src_pool[sn].next;
+                    codegen_xpage_src_pool[sn].vpage     = src_vp;
+                    codegen_xpage_src_pool[sn].phys_page = src_pp;
+                    codegen_xpage_src_pool[sn].next      = p->src_extra_head;
+                    p->src_extra_head                    = sn;
+                } else {
+                    p->src_overflow = 1;
+                }
+            }
+        }
         s->xpage_idx = xp_idx;
         s->prev_xp   = CODEGEN_DIRECT_NONE;
         s->next_xp   = p->site_head;

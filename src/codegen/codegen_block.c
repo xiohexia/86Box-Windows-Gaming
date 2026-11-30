@@ -579,6 +579,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
         const uintptr_t xval     = (cr0 >> 31) ? readlookup2[virt >> 12] : (uintptr_t) rammask;
         const uint8_t   sflags   = (uint8_t) ((block->page_mask2 ? LINK_SLOT_FLAG_TWO_PAGE : 0u)
                                               | (block->chk_dirty ? LINK_SLOT_FLAG_CHK_DIRTY : 0u));
+        const uint8_t   schecked = (block->flags & CODEBLOCK_CHECKED) ? 1u : 0u;
 
         /*Fast return before any cold checks: slot->xlat_val is never (int)-1
           and slot->mem_exec_gen == mem_exec_gen already guarantees _mem_exec != NULL.*/
@@ -586,7 +587,8 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
             && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
             && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
             && (slot->cr0_top2 == cr0_top2) && (slot->xlat_val == xval)
-            && (slot->mem_exec_gen == mem_exec_gen) && (slot->flags == sflags)) {
+            && (slot->mem_exec_gen == mem_exec_gen) && (slot->flags == sflags)
+            && (slot->checked == schecked)) {
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
             codegen_direct_patch(from, block, nr);
 #        endif
@@ -621,6 +623,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
         slot->flags        = sflags;
         slot->top_mask     = (block->flags & CODEBLOCK_STATIC_TOP) ? 7 : 0;
         slot->top          = (block->flags & CODEBLOCK_STATIC_TOP) ? block->TOP : 0;
+        slot->checked      = schecked;
         slot->entry        = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
     }
 #    else
@@ -1159,6 +1162,7 @@ add_to_block_list(codeblock_t *block)
     } else {
         block->next                    = BLOCK_INVALID;
         pages[block->phys >> 12].block = block_nr;
+        mem_page_track_set(block->phys >> 12);
     }
     block->flags |= CODEBLOCK_IN_PAGE_LIST;
 
@@ -1181,6 +1185,7 @@ add_to_block_list(codeblock_t *block)
         } else {
             block->next_2                      = BLOCK_INVALID;
             pages[block->phys_2 >> 12].block_2 = block_nr;
+            mem_page_track_set(block->phys_2 >> 12);
         }
     }
     add_to_chunk_lists(block);
@@ -1211,6 +1216,7 @@ remove_from_block_list(codeblock_t *block, UNUSED(uint32_t pc))
         else {
             mem_flush_write_page(block->phys, 0);
             block_chunk_lists_release(block->phys >> 12);
+            mem_page_track_update(block->phys >> 12);
         }
     }
 
@@ -1235,6 +1241,7 @@ remove_from_block_list(codeblock_t *block, UNUSED(uint32_t pc))
         else {
             mem_flush_write_page(block->phys_2, 0);
             block_chunk_lists_release(block->phys_2 >> 12);
+            mem_page_track_update(block->phys_2 >> 12);
         }
     }
 }

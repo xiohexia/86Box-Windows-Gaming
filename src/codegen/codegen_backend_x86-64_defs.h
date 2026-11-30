@@ -57,6 +57,19 @@ extern void *codegen_mem_load_long_ea;
 extern void *codegen_mem_load_quad;
 extern void *codegen_mem_load_single;
 extern void *codegen_mem_load_double;
+/*Direct slow-path entries behind the readlookup2 test in build_load_routine,
+  taking ECX = addr (and RSI = readlookup2[addr >> 12] for misaligned).*/
+extern void *codegen_mem_load_byte_miss;
+extern void *codegen_mem_load_word_miss;
+extern void *codegen_mem_load_long_miss;
+extern void *codegen_mem_load_quad_miss;
+extern void *codegen_mem_load_single_miss;
+extern void *codegen_mem_load_double_miss;
+extern void *codegen_mem_load_word_misaligned;
+extern void *codegen_mem_load_long_misaligned;
+extern void *codegen_mem_load_quad_misaligned;
+extern void *codegen_mem_load_single_misaligned;
+extern void *codegen_mem_load_double_misaligned;
 
 extern void *codegen_mem_store_byte;
 extern void *codegen_mem_store_word;

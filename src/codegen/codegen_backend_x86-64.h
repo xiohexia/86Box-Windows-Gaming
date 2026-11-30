@@ -95,7 +95,7 @@ void codegen_direct_reset_all(void);
 void codegen_direct_unlink_all(void);
 void codegen_direct_unlink_xpage(void);
 void codegen_direct_unlink_xpage_vpage(uint32_t vpage);
-void codegen_direct_revalidate_xpage(int (*valid_fn)(uint32_t vpage, uint32_t phys_page));
+void codegen_direct_revalidate_xpage(void);
 void codegen_direct_unlink_target(uint32_t dst_nr);
 void codegen_direct_clear_block(uint32_t src_nr);
 void codegen_ras_compile_reset(void);
@@ -103,6 +103,19 @@ void codegen_ras_call_set(uint32_t ret_pc);
 void codegen_ras_ret_set(void);
 void codegen_ras_exit_ok(int call_ok, int ret_ok);
 void codegen_ras_flush(void);
+#    define CODEGEN_RAS_SIZE 16
+#    define CODEGEN_RAS_MASK (CODEGEN_RAS_SIZE - 1)
+typedef struct codegen_ras_entry_t {
+    uint64_t key;     /* 0..7:   (cs_base << 32) | ret_pc */
+    uint8_t *entry;   /* 8..15:  codegen_direct_entry[ret_nr], NULL, or CODEGEN_RAS_SKIP */
+    uint32_t status;  /* 16..19: expected cpu_cur_status | (npxc << 16) | (cpl << 21) */
+    uint32_t call_nr; /* 20..23: caller block_nr */
+    uint64_t pad;     /* 24..31: pad to 32 bytes (2 entries per cache line, shift << 5) */
+} codegen_ras_entry_t;
+extern uint64_t            codegen_direct_eligible[];
+extern uint64_t            codegen_direct_patched[];
+extern codegen_ras_entry_t codegen_ras[CODEGEN_RAS_SIZE];
+extern uint32_t            codegen_ras_tos;
 void codegen_ras_try_bind(codeblock_t *block, uint32_t nr);
 /* 0: blocks end with the plain return and the loop never links them. */
 extern int codegen_block_link;

@@ -130,6 +130,48 @@ int is_compare      = 0;
 uint64_t *byte_dirty_mask;
 uint64_t *byte_code_present_mask;
 
+/* L1-resident 1-bit-per-4KB-page bitmap (16 KB for 512 MB RAM): bit pfn is 0
+   iff pfn >= 256 (above 1 MB), has no compiled code (block == 0 && block_2 == 0),
+   owns its byte masks, points to &ram[pfn << 12], and uses standard RAM page
+   write handlers. Lets addwritelookup_remapped() and RAM miss writes bypass
+   the 150 MB pages[] and 64 MB byte_*_mask[] arrays for pure data pages. */
+static uint64_t *mem_page_tracked_bm = NULL;
+static uint32_t  mem_page_tracked_sz = 0;
+
+static inline int
+mem_page_is_tracked(uint32_t pfn)
+{
+    if (UNLIKELY((mem_page_tracked_bm == NULL) || (pfn >= mem_page_tracked_sz)))
+        return 1;
+    return (mem_page_tracked_bm[pfn >> 6] & (1ull << (pfn & 63u))) != 0;
+}
+
+void
+mem_page_track_set(uint32_t pfn)
+{
+    if ((mem_page_tracked_bm != NULL) && (pfn < mem_page_tracked_sz))
+        mem_page_tracked_bm[pfn >> 6] |= (1ull << (pfn & 63u));
+}
+
+void
+mem_page_track_update(uint32_t pfn)
+{
+    if ((mem_page_tracked_bm == NULL) || (pfn >= mem_page_tracked_sz))
+        return;
+
+    const int tracked = (pfn < 256u) || pages[pfn].block || pages[pfn].block_2
+        || !pages[pfn].byte_masks_own
+        || (pages[pfn].mem != &ram[(uintptr_t) pfn << 12])
+        || (pages[pfn].write_b != mem_write_ramb_page)
+        || (pages[pfn].write_w != mem_write_ramw_page)
+        || (pages[pfn].write_l != mem_write_raml_page);
+
+    if (tracked)
+        mem_page_tracked_bm[pfn >> 6] |= (1ull << (pfn & 63u));
+    else
+        mem_page_tracked_bm[pfn >> 6] &= ~(1ull << (pfn & 63u));
+}
+
 uint32_t purgable_page_list_head = 0;
 int      purgeable_page_count    = 0;
 
@@ -728,7 +770,7 @@ mem_ap_walked(const mem_ap_entry_t *e, uint32_t addr)
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
 extern void codegen_direct_unlink_xpage(void);
 extern void codegen_direct_unlink_xpage_vpage(uint32_t vpage);
-extern void codegen_direct_revalidate_xpage(int (*valid_fn)(uint32_t vpage, uint32_t phys_page));
+extern void codegen_direct_revalidate_xpage(void);
 extern void codegen_ras_flush(void);
 #endif
 
@@ -1028,32 +1070,6 @@ static uint8_t mem_unbacked_pt_page[MEM_GRANULARITY_SIZE];
 #define rammap(x)                ((uint32_t *) rammap_backing(x))[((x) >> 2) & MEM_GRANULARITY_QMASK]
 #define rammap64(x)              ((uint64_t *) rammap_backing(x))[((x) >> 3) & MEM_GRANULARITY_PMASK]
 
-#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
-static int
-mem_xpage_valid_4k(uint32_t vpage, uint32_t phys_page)
-{
-    const uint32_t pde_addr = (cr3 & ~0xfffu) + ((vpage >> 8) & 0xffcu);
-    uint32_t       pde;
-    uint32_t       pte_addr;
-    uint32_t       pte;
-
-    if (!_mem_exec[pde_addr >> MEM_GRANULARITY_BITS])
-        return 0;
-    pde = rammap(pde_addr);
-    /* Require Present (0x01), User (0x04), and Accessed (0x20) already set so
-       a direct cross-page chain skips neither a #PF nor an Accessed-bit write. */
-    if ((pde & 0x25u) != 0x25u)
-        return 0;
-    pte_addr = (pde & ~0xfffu) + ((vpage & 0x3ffu) << 2);
-    if (!_mem_exec[pte_addr >> MEM_GRANULARITY_BITS])
-        return 0;
-    pte = rammap(pte_addr);
-    if ((pte & 0x25u) != 0x25u)
-        return 0;
-    return ((pte & ~0xfffu) == phys_page);
-}
-#endif
-
 void
 flushmmucache_cr3(void)
 {
@@ -1069,7 +1085,7 @@ flushmmucache_cr3(void)
 
     codegen_flush();
     if (can_reval)
-        codegen_direct_revalidate_xpage(mem_xpage_valid_4k);
+        codegen_direct_revalidate_xpage();
 #else
     flushmmucache();
 #endif
@@ -1579,14 +1595,23 @@ addwritelookup_remapped(uint32_t virt, uint32_t phys, uint32_t ram_addr)
        when a block crossing a page boundary ends in it (block_2). Writes to
        such a page must take the tracked page_lookup path, or self-modifying
        code in the second page never invalidates the spanning block. */
+    {
+        const uint32_t pfn = phys >> 12;
 #ifdef USE_DYNAREC
-    if (pages[phys >> 12].block || pages[phys >> 12].block_2 || (phys & ~0xfff) == recomp_page) {
+        if (UNLIKELY(mem_page_is_tracked(pfn) || ((phys & ~0xfffu) == recomp_page))) {
+            if (pages[pfn].block || pages[pfn].block_2 || ((phys & ~0xfffu) == recomp_page))
+                pl = &pages[pfn];
+            else
+                ptr = (uintptr_t) &ram[(uintptr_t) (ram_addr & ~0xFFF) - (uintptr_t) (virt & ~0xfff)];
+        } else
+            ptr = (uintptr_t) &ram[(uintptr_t) (ram_addr & ~0xFFF) - (uintptr_t) (virt & ~0xfff)];
 #else
-    if (pages[phys >> 12].block || pages[phys >> 12].block_2) {
+        if (UNLIKELY(mem_page_is_tracked(pfn)) && (pages[pfn].block || pages[pfn].block_2))
+            pl = &pages[pfn];
+        else
+            ptr = (uintptr_t) &ram[(uintptr_t) (ram_addr & ~0xFFF) - (uintptr_t) (virt & ~0xfff)];
 #endif
-        pl = &pages[phys >> 12];
-    } else
-        ptr = (uintptr_t) &ram[(uintptr_t) (ram_addr & ~0xFFF) - (uintptr_t) (virt & ~0xfff)];
+    }
 
     /* Held when the page's own walk says ring 3 may not write it. */
     if (cpl_override && (CPL == 3) && mmu_walk_denies(virt, 6)) {
@@ -2792,7 +2817,12 @@ writememll(uint32_t addr, uint32_t val)
         if (LIKELY(map->write_l == mem_write_raml)) {
             if (cpu_use_exec) {
                 addwritelookup(va, addr);
-                mem_write_raml_page(addr, val, &pages[addr >> 12]);
+#ifdef USE_DYNAREC
+                if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile))
+                    *(uint32_t *) &ram[addr] = val;
+                else
+#endif
+                    mem_write_raml_page(addr, val, &pages[addr >> 12]);
             } else
                 *(uint32_t *) &ram[addr] = val;
             return;
@@ -4169,7 +4199,12 @@ mem_write_ram(uint32_t addr, uint8_t val, UNUSED(void *priv))
 
     if (cpu_use_exec) {
         addwritelookup(mem_logical_addr, addr);
-        mem_write_ramb_page(addr, val, &pages[addr >> 12]);
+#ifdef USE_DYNAREC
+        if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile))
+            ram[addr] = val;
+        else
+#endif
+            mem_write_ramb_page(addr, val, &pages[addr >> 12]);
     } else
         ram[addr] = val;
 }
@@ -4183,7 +4218,12 @@ mem_write_ramw(uint32_t addr, uint16_t val, UNUSED(void *priv))
 #endif
     if (cpu_use_exec) {
         addwritelookup(mem_logical_addr, addr);
-        mem_write_ramw_page(addr, val, &pages[addr >> 12]);
+#ifdef USE_DYNAREC
+        if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile))
+            *(uint16_t *) &ram[addr] = val;
+        else
+#endif
+            mem_write_ramw_page(addr, val, &pages[addr >> 12]);
     } else
         *(uint16_t *) &ram[addr] = val;
 }
@@ -4197,7 +4237,12 @@ mem_write_raml(uint32_t addr, uint32_t val, UNUSED(void *priv))
 #endif
     if (cpu_use_exec) {
         addwritelookup(mem_logical_addr, addr);
-        mem_write_raml_page(addr, val, &pages[addr >> 12]);
+#ifdef USE_DYNAREC
+        if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile))
+            *(uint32_t *) &ram[addr] = val;
+        else
+#endif
+            mem_write_raml_page(addr, val, &pages[addr >> 12]);
     } else
         *(uint32_t *) &ram[addr] = val;
 }
@@ -4340,6 +4385,7 @@ mem_set_page_byte_masks(page_t *page, uint32_t mask_page)
     page->store_fast_mask = 0;
     page->store_full_mask = 0;
     page->byte_masks_own  = (mask_page == (uint32_t) (page - pages));
+    mem_page_track_update((uint32_t) (page - pages));
     if ((page->byte_dirty_mask == dirty) && (page->byte_code_present_mask == present))
         return;
 
@@ -4379,6 +4425,7 @@ mem_set_ram_alias(uint32_t base, uint32_t ram_addr, uint32_t size, int set)
         pages[c].write_b = mem_write_ramb_page;
         pages[c].write_w = mem_write_ramw_page;
         pages[c].write_l = mem_write_raml_page;
+        mem_page_track_update(c);
     }
 
     if (set)
@@ -5187,6 +5234,12 @@ mem_reset(void)
         byte_code_present_mask = NULL;
     }
 
+    if (mem_page_tracked_bm) {
+        free(mem_page_tracked_bm);
+        mem_page_tracked_bm = NULL;
+        mem_page_tracked_sz = 0;
+    }
+
     /* Free the old pages array, if necessary. */
     if (pages) {
         free(pages);
@@ -5247,6 +5300,9 @@ mem_reset(void)
 
     byte_code_present_mask = calloc(1, ((size_t) mem_size * 1024) / 8);
 
+    mem_page_tracked_sz = pages_sz;
+    mem_page_tracked_bm = (uint64_t *) calloc(((size_t) pages_sz + 63u) >> 6, sizeof(uint64_t));
+
     for (uint32_t c = 0; c < pages_sz; c++) {
         if (((uint64_t) c << 12) >= ((uint64_t) mem_size << 10))
             pages[c].mem = page_ff;
@@ -5263,6 +5319,7 @@ mem_reset(void)
         pages[c].byte_dirty_mask        = &byte_dirty_mask[c * 64];
         pages[c].byte_code_present_mask = &byte_code_present_mask[c * 64];
         pages[c].byte_masks_own         = ((uint64_t) c << 12) < ((uint64_t) mem_size << 10);
+        mem_page_track_update(c);
     }
 
     memset(_mem_exec, 0x00, sizeof(_mem_exec));
@@ -5385,6 +5442,7 @@ mem_remap_top_ex_common(int kb, uint32_t start, int mid)
         pages[c].write_b = set ? mem_write_ramb_page : NULL;
         pages[c].write_w = set ? mem_write_ramw_page : NULL;
         pages[c].write_l = set ? mem_write_raml_page : NULL;
+        mem_page_track_update(c);
     }
 
     mem_set_mem_state_both(start * 1024, size * 1024, set ? (MEM_READ_INTERNAL | MEM_WRITE_INTERNAL) : (MEM_READ_EXTERNAL | MEM_WRITE_EXTERNAL));
@@ -5485,6 +5543,7 @@ mem_reset_page_blocks(void)
         pages[c].block   = BLOCK_INVALID;
         pages[c].block_2 = BLOCK_INVALID;
         pages[c].head    = BLOCK_INVALID;
+        mem_page_track_update(c);
     }
 }
 

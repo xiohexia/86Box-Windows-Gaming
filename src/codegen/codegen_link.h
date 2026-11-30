@@ -60,7 +60,8 @@ typedef struct codegen_link_slot_t {
     uint16_t   set;          /* 58..59: set index in codegen_link_sets (0 = none) */
     uint8_t    top_mask;     /* 60:     7 if the block has a static TOP, otherwise 0 */
     uint8_t    top;          /* 61:     block->TOP if top_mask is 7, otherwise 0 */
-    uint16_t   pad;          /* 62..63: pad to 64 bytes */
+    uint8_t    checked;      /* 62:     1 if target has CODEBLOCK_CHECKED */
+    uint8_t    pad;          /* 63:     pad to 64 bytes */
 } codegen_link_slot_t;
 #else
 typedef struct codegen_link_slot_t {

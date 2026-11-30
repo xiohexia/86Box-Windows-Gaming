@@ -580,6 +580,8 @@ extern void mem_write_raml_page(uint32_t addr, uint32_t val, page_t *page);
 extern void mem_flush_write_page(uint32_t addr, uint32_t virt);
 
 extern void mem_reset_page_blocks(void);
+extern void mem_page_track_set(uint32_t pfn);
+extern void mem_page_track_update(uint32_t pfn);
 
 extern void flushmmucache(void);
 extern void flushmmucache_cr3(void);

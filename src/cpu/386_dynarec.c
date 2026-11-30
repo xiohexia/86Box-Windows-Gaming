@@ -766,8 +766,8 @@ __attribute__((always_inline)) static inline void
 exec386_dynarec_dyn(const int dbg)
 {
     uint32_t     start_pc  = 0;
-    uint32_t     phys_addr = get_phys(cs + cpu_state.pc);
-    codeblock_t *block     = NULL;
+    uint32_t     phys_addr;
+    codeblock_t *block       = NULL;
     int          valid_block = 0;
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
     /* Only a path that ends in compiled code sets it again. */
@@ -784,6 +784,69 @@ exec386_dynarec_dyn(const int dbg)
     uint16_t fpu_status = ((cpu_state.npxc & 0x300) ? 0 : CPU_STATUS_FPU_PC24) | ((cpu_state.npxc & 0xc00) ? CPU_STATUS_FPU_RC_NZ : 0);
     if ((cpu_cur_status & (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ)) != fpu_status)
         cpu_cur_status = (cpu_cur_status & ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ)) | fpu_status;
+
+#    if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && defined(CODEGEN_BACKEND_HAS_DIRECT_CHAIN) && (defined(__amd64__) || defined(_M_X64))
+    /* Zero-codeblock[] L1-hot fast path for timer/slice returns from link_rout:
+       validates the exact same invariants as link_rout using only L1-hot `from`
+       and L2-hot `codegen_block_hot[bnr]`, bypassing get_phys(), 12.6 MB
+       codeblock[], codegen_link_patch(), and codegen_direct_patch(). */
+    if (!dbg && !cpu_state.abrt && from && codegen_block_link) {
+        const uint32_t  virt = cs + cpu_state.pc;
+        const uintptr_t xval = (cr0 >> 31) ? readlookup2[virt >> 12] : (uintptr_t) rammask;
+
+        if (from->entry && (from->exit_pc == cpu_state.pc) && (from->exit_cs == cs)
+            && (from->status == cpu_cur_status) && (from->npxc == (cpu_state.npxc & 0x0f00))
+            && (from->cr0_top2 == (uint8_t) (cr0 >> 30)) && (from->mem_exec_gen == mem_exec_gen)
+            && ((from->flags | from->checked) == 0) && (from->xlat_val == xval)
+            && !((cpu_state.TOP ^ from->top) & from->top_mask)) {
+            codegen_block_hot_t *hot = &codegen_block_hot[from->block_nr];
+
+            if ((hot->gen == from->gen) && !((*from->dirty_mask) & from->page_mask)) {
+                const uint32_t site        = (uint32_t) (from - &codegen_link_slots[0][0]);
+                const int      need_direct = (hot->runs_left <= 1)
+                    && (((codegen_direct_eligible[site >> 6] & ~codegen_direct_patched[site >> 6]) & (1ull << (site & 63))) != 0);
+
+                if (LIKELY(!need_direct && (codegen_ras[codegen_ras_tos].entry != NULL))) {
+                    codegen_link_slot_t *(*code)(void) = (void *) (from->entry - CODEGEN_LINK_ENTRY_OFFSET);
+
+                    cpu_fetch_device = 0;
+                    if (UNLIKELY(!hot->used))
+                        hot->used = 1;
+                    if (UNLIKELY(hot->runs_left))
+                        hot->runs_left >>= 1;
+                    CPUPROF_COUNT(blocks_executed, 1);
+                    x86_was_reset = 0;
+                    {
+                        const int64_t rem = (int64_t) (timer_target - (uint64_t) tsc_old);
+
+                        if (cpu_state.abrt || smi_line || cpu_dr_armed || cpu_flush_pending ||
+                            cpu_init || new_ne || cpu_force_interpreter || cpu_override_dynarec ||
+                            cpu_stpclk || cpu_throttle_run || nmi || (cpu_state.flags & T_FLAG) ||
+                            ((cpu_state.flags & I_FLAG) && cpu_events.irq) || (tsc != tsc_old) || (rem <= 0)) {
+                            cpu_state.chain_stop = INT32_MAX;
+                        } else if (rem < (int64_t) cycles_old) {
+                            const int32_t stop   = cycles_old - (int32_t) rem;
+                            cpu_state.chain_stop = (stop > 0) ? stop : 0;
+                        } else {
+                            cpu_state.chain_stop = 0;
+                        }
+                    }
+                    inrecomp  = 1;
+                    link_from = code();
+                    inrecomp  = 0;
+                    if (UNLIKELY(x86_was_reset)) {
+                        x86_reset_deferred();
+                        link_from = NULL;
+                        codegen_reset();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+#    endif
+
+    phys_addr = get_phys(cs + cpu_state.pc);
 
     if (cpu_state.abrt)
         cpu_fetch_device = 0;
@@ -1016,7 +1079,7 @@ exec386_dynarec_dyn(const int dbg)
         codegen_block_set_used(block, 1); /* run: the eviction sweep passes it over once */
         codegen_block_set_runs_left(block, codegen_block_get_runs_left(block) >> 1); /* reached via block->data */
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-        if (link)
+        if (link && UNLIKELY(codegen_ras[codegen_ras_tos].entry == NULL))
             codegen_ras_try_bind(block, get_block_nr(block));
 #    endif
         CPUPROF_COUNT(blocks_executed, 1);

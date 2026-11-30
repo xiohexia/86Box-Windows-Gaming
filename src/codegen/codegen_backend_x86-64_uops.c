@@ -1977,20 +1977,68 @@ static int        nr_mem_slow;
 static void
 codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
 {
-    if (slow->misaligned_p)
-        jump_here(slow->misaligned_p);
-    jump_here(slow->miss_p);
-    /*A byte, word or long store goes straight to its routine's entry behind
-      the writelookup2 test, which the block has just done*/
-    if (slow->store && (slow->rout == codegen_mem_store_byte) && codegen_mem_store_byte_tracked)
-        host_x86_CALL(block, codegen_mem_store_byte_tracked);
-    else if (slow->store && (slow->rout == codegen_mem_store_word) && codegen_mem_store_word_tracked)
-        host_x86_CALL(block, codegen_mem_store_word_tracked);
-    else if (slow->store && (slow->rout == codegen_mem_store_long) && codegen_mem_store_long_tracked)
-        host_x86_CALL(block, codegen_mem_store_long_tracked);
-    else {
-        host_x86_MOV32_REG_REG(block, REG_ESI, slow->store ? REG_EDI : REG_ECX);
-        host_x86_CALL(block, slow->rout);
+    if (!slow->store) {
+        void *miss_rout  = NULL;
+        void *misal_rout = NULL;
+
+        if (slow->rout == codegen_mem_load_byte) {
+            miss_rout = codegen_mem_load_byte_miss;
+        } else if (slow->rout == codegen_mem_load_word) {
+            miss_rout  = codegen_mem_load_word_miss;
+            misal_rout = codegen_mem_load_word_misaligned;
+        } else if (slow->rout == codegen_mem_load_long) {
+            miss_rout  = codegen_mem_load_long_miss;
+            misal_rout = codegen_mem_load_long_misaligned;
+        } else if (slow->rout == codegen_mem_load_quad) {
+            miss_rout  = codegen_mem_load_quad_miss;
+            misal_rout = codegen_mem_load_quad_misaligned;
+        } else if (slow->rout == codegen_mem_load_single) {
+            miss_rout  = codegen_mem_load_single_miss;
+            misal_rout = codegen_mem_load_single_misaligned;
+        } else if (slow->rout == codegen_mem_load_double) {
+            miss_rout  = codegen_mem_load_double_miss;
+            misal_rout = codegen_mem_load_double_misaligned;
+        }
+
+        if (miss_rout != NULL) {
+            if (slow->misaligned_p && (misal_rout != NULL)) {
+                uint32_t *done_call;
+
+                jump_here(slow->misaligned_p);
+                host_x86_CALL(block, misal_rout);
+                done_call = host_x86_JMP_long(block);
+                jump_here(slow->miss_p);
+                host_x86_CALL(block, miss_rout);
+                jump_here(done_call);
+            } else {
+                if (slow->misaligned_p)
+                    jump_here(slow->misaligned_p);
+                jump_here(slow->miss_p);
+                host_x86_CALL(block, miss_rout);
+            }
+        } else {
+            if (slow->misaligned_p)
+                jump_here(slow->misaligned_p);
+            jump_here(slow->miss_p);
+            host_x86_MOV32_REG_REG(block, REG_ESI, REG_ECX);
+            host_x86_CALL(block, slow->rout);
+        }
+    } else {
+        if (slow->misaligned_p)
+            jump_here(slow->misaligned_p);
+        jump_here(slow->miss_p);
+        /*A byte, word or long store goes straight to its routine's entry behind
+          the writelookup2 test, which the block has just done*/
+        if ((slow->rout == codegen_mem_store_byte) && codegen_mem_store_byte_tracked)
+            host_x86_CALL(block, codegen_mem_store_byte_tracked);
+        else if ((slow->rout == codegen_mem_store_word) && codegen_mem_store_word_tracked)
+            host_x86_CALL(block, codegen_mem_store_word_tracked);
+        else if ((slow->rout == codegen_mem_store_long) && codegen_mem_store_long_tracked)
+            host_x86_CALL(block, codegen_mem_store_long_tracked);
+        else {
+            host_x86_MOV32_REG_REG(block, REG_ESI, REG_EDI);
+            host_x86_CALL(block, slow->rout);
+        }
     }
     host_x86_TEST32_REG(block, REG_ESI, REG_ESI);
     codegen_exit_Jcc_add(block, slow->add, codegen_exit_rout, host_x86_JNZ_long, host_x86_JZ_long);
