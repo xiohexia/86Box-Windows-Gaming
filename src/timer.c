@@ -89,6 +89,14 @@ timer_enable(pc_timer_t *timer)
         return;
     }
 
+    if ((pos >= 2) && ((int64_t) (ts - arr[pos - 2].ts_integer) <= 0)) {
+        arr[pos]                = arr[pos - 1];
+        arr[pos - 1].ts_integer = ts;
+        arr[pos - 1].timer      = timer;
+        timer_cnt               = pos + 1;
+        return;
+    }
+
     do {
         arr[pos] = arr[pos - 1];
         pos--;

@@ -835,6 +835,24 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
 }
 
 __attribute__((always_inline)) static inline int
+exec386_try_exec_cache(uint32_t virt, uintptr_t xval)
+{
+    codegen_link_slot_t *set = codegen_exec_cache[codegen_exec_cache_idx(virt)];
+
+    if (LIKELY((set[0].exit_pc == cpu_state.pc) && (set[0].exit_cs == cs)))
+        return exec386_try_fast_link_slot(&set[0], NULL, NULL, 0, xval);
+    if ((set[1].exit_pc == cpu_state.pc) && (set[1].exit_cs == cs)) {
+        /* Promote matching way-1 entry to way-0 (MRU) before running. */
+        codegen_link_slot_t tmp = set[0];
+
+        set[0] = set[1];
+        set[1] = tmp;
+        return exec386_try_fast_link_slot(&set[0], NULL, NULL, 0, xval);
+    }
+    return 0;
+}
+
+__attribute__((always_inline)) static inline int
 exec386_try_fast_link(codegen_link_slot_t *from, uintptr_t xval)
 {
     if (LIKELY((from->exit_pc == cpu_state.pc) && (from->exit_cs == cs)))
@@ -905,12 +923,8 @@ exec386_dynarec_dyn(const int dbg)
         if (from != NULL) {
             if (exec386_try_fast_link(from, pre_xval))
                 return;
-        } else {
-            codegen_link_slot_t *cs_slot = &codegen_exec_cache[codegen_exec_cache_idx(virt)];
-
-            if (exec386_try_fast_link_slot(cs_slot, NULL, NULL, 0, pre_xval))
-                return;
-        }
+        } else if (exec386_try_exec_cache(virt, pre_xval))
+            return;
     }
 #    endif
 
@@ -932,12 +946,8 @@ exec386_dynarec_dyn(const int dbg)
                 if (from != NULL) {
                     if (exec386_try_fast_link(from, post_xval))
                         return;
-                } else {
-                    codegen_link_slot_t *cs_slot = &codegen_exec_cache[codegen_exec_cache_idx(virt)];
-
-                    if (exec386_try_fast_link_slot(cs_slot, NULL, NULL, 0, post_xval))
-                        return;
-                }
+                } else if (exec386_try_exec_cache(virt, post_xval))
+                    return;
             }
         }
 #    endif

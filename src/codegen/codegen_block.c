@@ -379,7 +379,7 @@ static uint32_t link_gen_last = 0;
 
 #    if defined(__amd64__) || defined(_M_X64)
 uint32_t            codegen_block_hot[BLOCK_SIZE] __attribute__((aligned(64)));
-codegen_link_slot_t codegen_exec_cache[CODEGEN_EXEC_CACHE_SIZE] __attribute__((aligned(64)));
+codegen_link_slot_t codegen_exec_cache[CODEGEN_EXEC_CACHE_SETS][CODEGEN_EXEC_CACHE_WAYS] __attribute__((aligned(64)));
 
 static inline uint16_t
 codegen_slot_dirty_bit(const codeblock_t *block)
@@ -530,10 +530,15 @@ codegen_exec_cache_fill(codeblock_t *block, uint32_t phys)
         return;
 
     const uint32_t       nr       = get_block_nr(block);
-    codegen_link_slot_t *slot     = &codegen_exec_cache[codegen_exec_cache_idx(virt)];
+    codegen_link_slot_t *set      = codegen_exec_cache[codegen_exec_cache_idx(virt)];
+    codegen_link_slot_t *slot     = &set[0];
     const uint8_t        top_spec = (block->flags & CODEBLOCK_STATIC_TOP)
                                         ? (uint8_t) (0x70u | (block->TOP & 7u))
                                         : 0u;
+
+    /* Keep MRU in way 0: demote way 0 to way 1 when inserting a different key. */
+    if (set[0].entry && ((set[0].exit_pc != cpu_state.pc) || (set[0].exit_cs != cs)))
+        set[1] = set[0];
 
     slot->entry        = NULL;
     slot->exit_pc      = cpu_state.pc;

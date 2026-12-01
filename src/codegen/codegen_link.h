@@ -114,12 +114,13 @@ extern uint64_t tsc_old;
 extern codegen_link_slot_t codegen_link_slots[BLOCK_SIZE][CODEGEN_LINK_SLOTS];
 
 #    if defined(__amd64__) || defined(_M_X64)
-/* L1/L2-hot 512-entry (32 KB) fast dispatch cache for unlinked returns
-   (from == NULL: post-IRQ, IRET, RETF, MOV CR3, I/O, exit_rout), bypassing
-   get_phys(), codeblock_hash[], and 11.5 MB codeblock[]. */
-#        define CODEGEN_EXEC_CACHE_SIZE 512
-#        define CODEGEN_EXEC_CACHE_MASK (CODEGEN_EXEC_CACHE_SIZE - 1)
-extern codegen_link_slot_t codegen_exec_cache[CODEGEN_EXEC_CACHE_SIZE];
+/* L1/L2-hot 2-way set-associative (256 sets x 2 ways = 32 KB) fast dispatch
+   cache for unlinked returns (from == NULL: post-IRQ, IRET, RETF, MOV CR3,
+   I/O, exit_rout), bypassing get_phys(), codeblock_hash[], and 23 MB codeblock[]. */
+#        define CODEGEN_EXEC_CACHE_SETS 256
+#        define CODEGEN_EXEC_CACHE_MASK (CODEGEN_EXEC_CACHE_SETS - 1)
+#        define CODEGEN_EXEC_CACHE_WAYS 2
+extern codegen_link_slot_t codegen_exec_cache[CODEGEN_EXEC_CACHE_SETS][CODEGEN_EXEC_CACHE_WAYS];
 extern void                codegen_exec_cache_fill(codeblock_t *block, uint32_t phys);
 
 static inline uint32_t

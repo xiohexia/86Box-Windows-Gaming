@@ -1078,7 +1078,10 @@ mem_flush_write_page(uint32_t addr, UNUSED(uint32_t virt))
    and are discarded, which is correct for memory that is not there - and the page stays
    all-ones because the only writes are ORs of a few bits, so it cannot drift into
    handing back a bogus present entry later. */
-static uint8_t mem_unbacked_pt_page[MEM_GRANULARITY_SIZE];
+static uint8_t   mem_unbacked_pt_page[MEM_GRANULARITY_SIZE];
+static uint32_t  mem_cr3_pd_phys = 0xffffffffu;
+static uint32_t  mem_cr3_pd_gen  = 0;
+static uint32_t *mem_cr3_pd_ptr  = NULL;
 
 static __inline uint8_t *
 rammap_backing_fast(uint32_t phys)
@@ -1166,14 +1169,21 @@ mmutranslatereal_normal(uint32_t addr, int rw)
     uint32_t temp;
     uint32_t temp2;
     uint32_t temp3;
-    uint32_t addr2;
 
     if (cpu_state.abrt)
         return 0xffffffffffffffffULL;
 
     CPUPROF_COUNT(mmu_walks, 1);
-    addr2            = ((cr3 & ~0xfff) + ((addr >> 20) & 0xffc));
-    uint32_t *pde_p  = &rammap(addr2);
+    {
+        const uint32_t pd_phys = cr3 & ~0xfffu;
+
+        if (UNLIKELY((pd_phys != mem_cr3_pd_phys) || (mem_exec_gen != mem_cr3_pd_gen))) {
+            mem_cr3_pd_phys = pd_phys;
+            mem_cr3_pd_gen  = mem_exec_gen;
+            mem_cr3_pd_ptr  = (uint32_t *) (rammap_backing(pd_phys) + (pd_phys & MEM_GRANULARITY_MASK));
+        }
+    }
+    uint32_t *pde_p  = &mem_cr3_pd_ptr[addr >> 22];
     temp = temp2     = *pde_p;
     if (!(temp & 1)) {
         cr2 = addr;
@@ -1376,13 +1386,12 @@ mmutranslate_noabrt_normal(uint32_t addr, int rw)
     uint32_t temp;
     uint32_t temp2;
     uint32_t temp3;
-    uint32_t addr2;
 
     if (cpu_state.abrt)
         return 0xffffffffffffffffULL;
 
     CPUPROF_COUNT(mmu_walks, 1);
-    addr2 = ((cr3 & ~0xfff) + ((addr >> 20) & 0xffc));
+    const uint32_t addr2 = ((cr3 & ~0xfff) + ((addr >> 20) & 0xffc));
     temp = temp2 = rammap(addr2);
 
     if (!(temp & 1))
@@ -5632,6 +5641,9 @@ mem_reset(void)
 
     memset(mem_page_dirty_bitmap, 0x00, sizeof(mem_page_dirty_bitmap));
     mem_page_dirty_bitmap[0] = 1ULL;
+    mem_cr3_pd_phys          = 0xffffffffu;
+    mem_cr3_pd_gen           = 0;
+    mem_cr3_pd_ptr           = NULL;
 
     for (uint32_t c = 0; c < pages_sz; c++) {
         if (((uint64_t) c << 12) >= ((uint64_t) mem_size << 10))

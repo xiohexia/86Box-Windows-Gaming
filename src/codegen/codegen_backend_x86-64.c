@@ -165,7 +165,7 @@ typedef struct codegen_xpage_hot_t {
     uint32_t vpage;
     uint32_t phys_page;
     uint16_t page_idx;
-    uint16_t pad;
+    uint16_t sole_src_pde; /* 0..1023 when nr_pde==1, else 0xffffu */
 } codegen_xpage_hot_t;
 typedef struct codegen_xpage_page_t {
     uint32_t vpage;
@@ -3916,10 +3916,10 @@ codegen_xpage_page_get_or_alloc(uint32_t vpage, uint32_t phys_page)
     p->hot_pos                = pos;
     p->next_free              = CODEGEN_XPAGE_PAGE_NONE;
 
-    codegen_xpage_hot[pos].vpage     = vpage;
-    codegen_xpage_hot[pos].phys_page = phys_page;
-    codegen_xpage_hot[pos].page_idx  = idx;
-    codegen_xpage_hot[pos].pad       = 0;
+    codegen_xpage_hot[pos].vpage        = vpage;
+    codegen_xpage_hot[pos].phys_page    = phys_page;
+    codegen_xpage_hot[pos].page_idx     = idx;
+    codegen_xpage_hot[pos].sole_src_pde = 0xffffu;
 
     p->prev_vhash = CODEGEN_XPAGE_PAGE_NONE;
     p->next_vhash = codegen_xpage_vhash[b];
@@ -4115,6 +4115,64 @@ codegen_direct_unlink_xpage_vpage(uint32_t vpage)
     }
 }
 
+static inline void
+codegen_xpage_record_src(codegen_xpage_page_t *p, uint32_t src_vp, uint32_t src_pp)
+{
+    const uint16_t spde = (uint16_t) (src_vp >> 10);
+
+    if (p->nr_pde <= CODEGEN_XPAGE_INLINE_PDE) {
+        int found = 0;
+
+        for (uint8_t i = 0; i < p->nr_pde; i++) {
+            if (p->src_pde[i] == spde) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            if (p->nr_pde < CODEGEN_XPAGE_INLINE_PDE)
+                p->src_pde[p->nr_pde++] = spde;
+            else
+                p->nr_pde = CODEGEN_XPAGE_INLINE_PDE + 1;
+            codegen_xpage_hot[p->hot_pos].sole_src_pde = (p->nr_pde == 1) ? p->src_pde[0] : 0xffffu;
+        }
+    }
+    if (!p->src_overflow) {
+        int found = 0;
+
+        for (uint8_t i = 0; i < p->nr_src; i++) {
+            if ((p->src_vp[i] == src_vp) && (p->src_pp[i] == src_pp)) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            for (uint16_t sn = p->src_extra_head; sn != CODEGEN_XPAGE_SRC_NONE; sn = codegen_xpage_src_pool[sn].next) {
+                if ((codegen_xpage_src_pool[sn].vpage == src_vp) && (codegen_xpage_src_pool[sn].phys_page == src_pp)) {
+                    found = 1;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            if (p->nr_src < CODEGEN_XPAGE_INLINE_SRC) {
+                p->src_vp[p->nr_src] = src_vp;
+                p->src_pp[p->nr_src] = src_pp;
+                p->nr_src++;
+            } else if (codegen_xpage_src_free_head != CODEGEN_XPAGE_SRC_NONE) {
+                const uint16_t sn                   = codegen_xpage_src_free_head;
+                codegen_xpage_src_free_head         = codegen_xpage_src_pool[sn].next;
+                codegen_xpage_src_pool[sn].vpage     = src_vp;
+                codegen_xpage_src_pool[sn].phys_page = src_pp;
+                codegen_xpage_src_pool[sn].next      = p->src_extra_head;
+                p->src_extra_head                    = sn;
+            } else {
+                p->src_overflow = 1;
+            }
+        }
+    }
+}
+
 void
 codegen_direct_revalidate_xpage(void)
 {
@@ -4197,6 +4255,23 @@ codegen_direct_revalidate_xpage(void)
                 continue;
         }
 
+        /* Ultra-fast path: when all callers share a single source PDE (stored
+           inline in the 12-byte hot entry), check that PDE without ever
+           touching 256 KB codegen_xpage_pages[]. */
+        {
+            const uint16_t sole = codegen_xpage_hot[k].sole_src_pde;
+
+            if (LIKELY(sole < 1024u)) {
+                uint8_t         sfl;
+                const uint32_t *spt;
+
+                XP_GET_PDE(sole, sfl, spt);
+                (void) spt;
+                if (!(sfl & 1u))
+                    continue;
+            }
+        }
+
         codegen_xpage_page_t *p = &codegen_xpage_pages[codegen_xpage_hot[k].page_idx];
 
         /* Fast-path A: if every source PDE targeting p is non-present in this
@@ -4260,6 +4335,25 @@ codegen_direct_revalidate_xpage(void)
                 continue;
         }
 
+        /* Prune stale source-page summaries while walking p->site_head: clear
+           and rebuild src_pde[] / src_vp[] from only surviving sites so future
+           CR3 switches skip this page immediately via Fast-path A/B. */
+        {
+            uint16_t sn = p->src_extra_head;
+
+            while (sn != CODEGEN_XPAGE_SRC_NONE) {
+                const uint16_t snext            = codegen_xpage_src_pool[sn].next;
+                codegen_xpage_src_pool[sn].next = codegen_xpage_src_free_head;
+                codegen_xpage_src_free_head     = sn;
+                sn                              = snext;
+            }
+            p->src_extra_head                          = CODEGEN_XPAGE_SRC_NONE;
+            p->nr_pde                                  = 0;
+            p->nr_src                                  = 0;
+            p->src_overflow                            = 0;
+            codegen_xpage_hot[p->hot_pos].sole_src_pde = 0xffffu;
+        }
+
         uint32_t site = p->site_head;
         while (site != CODEGEN_DIRECT_NONE) {
             const uint32_t     next_site = codegen_direct_sites[site].next_xp;
@@ -4268,6 +4362,7 @@ codegen_direct_revalidate_xpage(void)
             const uint32_t     src_pp    = src_b->phys & ~0xfffu;
             uint8_t            sfl;
             const uint32_t    *spt;
+            int                unlinked  = 0;
 
             XP_GET_PDE(src_vp >> 10, sfl, spt);
             if (sfl & 1u) {
@@ -4279,8 +4374,11 @@ codegen_direct_revalidate_xpage(void)
                     CPUPROF_COUNT(direct_unlinks_xpage, 1);
                     codegen_direct_unlink_site(site);
                     (&codegen_link_slots[0][0])[psite].entry = NULL;
+                    unlinked                                 = 1;
                 }
             }
+            if (!unlinked)
+                codegen_xpage_record_src(p, src_vp, src_pp);
             site = next_site;
         }
     }
@@ -4491,58 +4589,8 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         codegen_xpage_page_t *p      = &codegen_xpage_pages[xp_idx];
         const uint32_t        src_vp = src->pc >> 12;
         const uint32_t        src_pp = src->phys & ~0xfffu;
-        const uint16_t        spde   = (uint16_t) (src_vp >> 10);
 
-        if (p->nr_pde <= CODEGEN_XPAGE_INLINE_PDE) {
-            int found = 0;
-
-            for (uint8_t i = 0; i < p->nr_pde; i++) {
-                if (p->src_pde[i] == spde) {
-                    found = 1;
-                    break;
-                }
-            }
-            if (!found) {
-                if (p->nr_pde < CODEGEN_XPAGE_INLINE_PDE)
-                    p->src_pde[p->nr_pde++] = spde;
-                else
-                    p->nr_pde = CODEGEN_XPAGE_INLINE_PDE + 1;
-            }
-        }
-        if (!p->src_overflow) {
-            int found = 0;
-
-            for (uint8_t i = 0; i < p->nr_src; i++) {
-                if ((p->src_vp[i] == src_vp) && (p->src_pp[i] == src_pp)) {
-                    found = 1;
-                    break;
-                }
-            }
-            if (!found) {
-                for (uint16_t sn = p->src_extra_head; sn != CODEGEN_XPAGE_SRC_NONE; sn = codegen_xpage_src_pool[sn].next) {
-                    if ((codegen_xpage_src_pool[sn].vpage == src_vp) && (codegen_xpage_src_pool[sn].phys_page == src_pp)) {
-                        found = 1;
-                        break;
-                    }
-                }
-            }
-            if (!found) {
-                if (p->nr_src < CODEGEN_XPAGE_INLINE_SRC) {
-                    p->src_vp[p->nr_src] = src_vp;
-                    p->src_pp[p->nr_src] = src_pp;
-                    p->nr_src++;
-                } else if (codegen_xpage_src_free_head != CODEGEN_XPAGE_SRC_NONE) {
-                    const uint16_t sn                   = codegen_xpage_src_free_head;
-                    codegen_xpage_src_free_head         = codegen_xpage_src_pool[sn].next;
-                    codegen_xpage_src_pool[sn].vpage     = src_vp;
-                    codegen_xpage_src_pool[sn].phys_page = src_pp;
-                    codegen_xpage_src_pool[sn].next      = p->src_extra_head;
-                    p->src_extra_head                    = sn;
-                } else {
-                    p->src_overflow = 1;
-                }
-            }
-        }
+        codegen_xpage_record_src(p, src_vp, src_pp);
         ts->xpage_idx = xp_idx;
         ts->prev_xp   = CODEGEN_DIRECT_NONE;
         ts->next_xp   = p->site_head;
