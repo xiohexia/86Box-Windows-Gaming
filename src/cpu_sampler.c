@@ -796,6 +796,36 @@ cpusamp_dump_dir(const char *dir)
             }
         }
     }
+    /* 7. Per-offset rep_movsl_a32 breakdown + raw binary for disassembly. */
+    {
+        const void *rbase = NULL;
+        size_t      rsize = 0;
+
+        codegen_rep_movsl_info(&rbase, &rsize);
+        if (rbase && rsize) {
+            uint64_t rb = (uint64_t) (uintptr_t) rbase;
+
+            snprintf(path, sizeof(path), "%s/prof_rep_movsl.bin", dir);
+            f = fopen(path, "wb");
+            if (f) {
+                fwrite(rbase, 1, rsize, f);
+                fclose(f);
+            }
+            snprintf(path, sizeof(path), "%s/prof_rep_movsl.txt", dir);
+            f = fopen(path, "w");
+            if (f) {
+                fprintf(f, "# rep_movsl_a32 offset samples (size=%llu)\n", (unsigned long long) rsize);
+                for (int i = 0; i < CPUSAMP_TAB_SIZE; i++) {
+                    uint64_t k = samp_stub_cum[i].key;
+                    if (samp_stub_cum[i].count && (k >= rb) && (k < (rb + rsize)))
+                        fprintf(f, "%llx %llu\n",
+                                (unsigned long long) (k - rb),
+                                (unsigned long long) samp_stub_cum[i].count);
+                }
+                fclose(f);
+            }
+        }
+    }
 #    endif
 
     return 1;

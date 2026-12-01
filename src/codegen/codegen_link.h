@@ -111,6 +111,22 @@ extern uint64_t tsc_old;
 /*Indexed by the number of the block whose exit uses them.*/
 extern codegen_link_slot_t codegen_link_slots[BLOCK_SIZE][CODEGEN_LINK_SLOTS];
 
+#    if defined(__amd64__) || defined(_M_X64)
+/* L1-resident 256-entry (16 KB) fast dispatch cache for unlinked returns
+   (from == NULL: post-IRQ, IRET, RETF, MOV CR3, I/O, exit_rout), bypassing
+   get_phys(), codeblock_hash[], and 11.5 MB codeblock[]. */
+#        define CODEGEN_EXEC_CACHE_SIZE 256
+#        define CODEGEN_EXEC_CACHE_MASK (CODEGEN_EXEC_CACHE_SIZE - 1)
+extern codegen_link_slot_t codegen_exec_cache[CODEGEN_EXEC_CACHE_SIZE];
+extern void                codegen_exec_cache_fill(codeblock_t *block, uint32_t phys);
+
+static inline uint32_t
+codegen_exec_cache_idx(uint32_t virt)
+{
+    return (virt ^ (virt >> 8)) & CODEGEN_EXEC_CACHE_MASK;
+}
+#    endif
+
 #ifdef CODEGEN_BACKEND_HAS_LINK_SETS
 /*A slot whose target changed more than once gets a set holding the three
   records it held most recently before its current one. After a key

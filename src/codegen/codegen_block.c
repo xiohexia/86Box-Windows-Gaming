@@ -379,6 +379,7 @@ static uint32_t link_gen_last = 0;
 
 #    if defined(__amd64__) || defined(_M_X64)
 codegen_block_hot_t codegen_block_hot[BLOCK_SIZE] __attribute__((aligned(64)));
+codegen_link_slot_t codegen_exec_cache[CODEGEN_EXEC_CACHE_SIZE] __attribute__((aligned(64)));
 #    endif
 
 #    ifdef CODEGEN_BACKEND_HAS_LINK_SETS
@@ -485,6 +486,9 @@ void
 codegen_link_reset(void)
 {
     memset(codegen_link_slots, 0, sizeof(codegen_link_slots));
+#    if defined(__amd64__) || defined(_M_X64)
+    memset(codegen_exec_cache, 0, sizeof(codegen_exec_cache));
+#    endif
 #    ifdef CODEGEN_BACKEND_HAS_LINK_SETS
     link_sets_reset();
 #    endif
@@ -492,6 +496,53 @@ codegen_link_reset(void)
     codegen_direct_unlink_all();
 #    endif
 }
+
+#    if defined(__amd64__) || defined(_M_X64)
+void
+codegen_exec_cache_fill(codeblock_t *block, uint32_t phys)
+{
+    const uint32_t virt = cs + cpu_state.pc;
+
+    if ((block->flags & (CODEBLOCK_WAS_RECOMPILED | CODEBLOCK_IN_DIRTY_LIST | CODEBLOCK_CHECKED)) != CODEBLOCK_WAS_RECOMPILED)
+        return;
+    if (block->page_mask2 || block->chk_dirty)
+        return;
+
+    const uintptr_t xval = (cr0 >> 31) ? readlookup2[virt >> 12] : (uintptr_t) rammask;
+    if (cr0 >> 31) {
+        if ((int) xval == -1)
+            return;
+        if ((((uint32_t) ((xval + (virt & ~0xfff)) - (uintptr_t) ram)) & ~0xfff) != (phys & ~0xfff))
+            return;
+    } else if (((virt & rammask) & ~0xfff) != (phys & ~0xfff))
+        return;
+    if (!mem_exec_ptr_fast(phys))
+        return;
+
+    const uint32_t       nr   = get_block_nr(block);
+    codegen_link_slot_t *slot = &codegen_exec_cache[codegen_exec_cache_idx(virt)];
+
+    slot->entry        = NULL;
+    slot->exit_pc      = cpu_state.pc;
+    slot->exit_cs      = cs;
+    slot->block_nr     = nr;
+    slot->gen          = codegen_block_hot[nr].gen;
+    slot->status       = cpu_cur_status;
+    slot->npxc         = cpu_state.npxc & 0x0f00;
+    slot->mem_exec_gen = mem_exec_gen;
+    slot->xlat_val     = xval;
+    slot->dirty_mask   = block->dirty_mask;
+    slot->page_mask    = block->page_mask;
+    slot->cr0_top2     = (uint8_t) (cr0 >> 30);
+    slot->flags        = 0;
+    slot->set          = 0;
+    slot->top_mask     = (block->flags & CODEBLOCK_STATIC_TOP) ? 7 : 0;
+    slot->top          = (block->flags & CODEBLOCK_STATIC_TOP) ? block->TOP : 0;
+    slot->checked      = 0;
+    slot->direct_need  = 0;
+    slot->entry        = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
+}
+#    endif
 
 #    if defined(__amd64__) || defined(_M_X64)
 /*Bump only a block's link_gen (e.g. on 2-way codeblock_hash eviction), without

@@ -771,7 +771,7 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
         codegen_block_hot_t *hot = &codegen_block_hot[slot->block_nr];
 
         if ((hot->gen == slot->gen) && !((*slot->dirty_mask) & slot->page_mask)) {
-            const int need_direct = (hot->runs_left <= 1) && (primary->direct_need & 1u);
+            const int need_direct = (primary != NULL) && (hot->runs_left <= 1) && (primary->direct_need & 1u);
 
             if (LIKELY(!need_direct && (codegen_ras[codegen_ras_tos].entry != NULL))) {
                 codegen_link_slot_t *(*code)(void) = (void *) (slot->entry - CODEGEN_LINK_ENTRY_OFFSET);
@@ -897,12 +897,19 @@ exec386_dynarec_dyn(const int dbg)
 #    if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && defined(CODEGEN_BACKEND_HAS_DIRECT_CHAIN) && (defined(__amd64__) || defined(_M_X64))
     uintptr_t pre_xval = 0;
 
-    if (!dbg && !cpu_state.abrt && from && codegen_block_link) {
+    if (!dbg && !cpu_state.abrt && codegen_block_link) {
         const uint32_t virt = cs + cpu_state.pc;
 
         pre_xval = (cr0 >> 31) ? readlookup2[virt >> 12] : (uintptr_t) rammask;
-        if (exec386_try_fast_link(from, pre_xval))
-            return;
+        if (from != NULL) {
+            if (exec386_try_fast_link(from, pre_xval))
+                return;
+        } else {
+            codegen_link_slot_t *cs_slot = &codegen_exec_cache[codegen_exec_cache_idx(virt)];
+
+            if (exec386_try_fast_link_slot(cs_slot, NULL, NULL, 0, pre_xval))
+                return;
+        }
     }
 #    endif
 
@@ -916,11 +923,21 @@ exec386_dynarec_dyn(const int dbg)
         /* After a MOV CR3 TLB flush, readlookup2[virt >> 12] was LOOKUP_INV
            before get_phys() and is now populated. Retry the zero-codeblock[]
            fast path before touching the 12.6 MB codeblock[] table. */
-        if (!dbg && from && codegen_block_link && (cr0 >> 31) && (pre_xval == (uintptr_t) LOOKUP_INV)) {
-            const uintptr_t post_xval = readlookup2[(cs + cpu_state.pc) >> 12];
+        if (!dbg && codegen_block_link && (cr0 >> 31) && (pre_xval == (uintptr_t) LOOKUP_INV)) {
+            const uint32_t  virt      = cs + cpu_state.pc;
+            const uintptr_t post_xval = readlookup2[virt >> 12];
 
-            if ((post_xval != (uintptr_t) LOOKUP_INV) && exec386_try_fast_link(from, post_xval))
-                return;
+            if (post_xval != (uintptr_t) LOOKUP_INV) {
+                if (from != NULL) {
+                    if (exec386_try_fast_link(from, post_xval))
+                        return;
+                } else {
+                    codegen_link_slot_t *cs_slot = &codegen_exec_cache[codegen_exec_cache_idx(virt)];
+
+                    if (exec386_try_fast_link_slot(cs_slot, NULL, NULL, 0, post_xval))
+                        return;
+                }
+            }
         }
 #    endif
         const uint32_t key_w[2] = { cs + cpu_state.pc, cs };
@@ -1141,8 +1158,14 @@ exec386_dynarec_dyn(const int dbg)
         const int link = codegen_block_link;
 
         /* from may predate the reset that turned linking off. */
-        if ((from != NULL) && link)
-            codegen_link_patch(from, block, phys_addr);
+        if (link) {
+            if (from != NULL)
+                codegen_link_patch(from, block, phys_addr);
+#    if defined(CODEGEN_BACKEND_HAS_DIRECT_CHAIN) && (defined(__amd64__) || defined(_M_X64))
+            else
+                codegen_exec_cache_fill(block, phys_addr);
+#    endif
+        }
 #    else
         void (*code)(void) = (void *) &block->data[BLOCK_START];
 #    endif

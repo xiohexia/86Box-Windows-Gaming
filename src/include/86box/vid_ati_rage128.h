@@ -950,6 +950,9 @@ typedef struct rage128_t {
     uint32_t lut16_r[32];
     uint32_t lut16_g[64];
     uint32_t lut16_b[32];
+    uint8_t  lut16_r8[32];
+    uint8_t  lut16_g8[64];
+    uint8_t  lut16_b8[32];
     /* Frame conversion on a worker thread for frames scanned from a
        present snapshot. At vsync the snapshot choice wakes a worker that
        converts the snapshot, which does not change while shown, into

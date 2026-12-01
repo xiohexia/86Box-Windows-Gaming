@@ -96,6 +96,7 @@ codegen_link_slot_t codegen_link_slots[BLOCK_SIZE][CODEGEN_LINK_SLOTS] __attribu
 
 static void *codegen_link_rout;
 static void *codegen_link_rout_end;
+static void *codegen_rep_movsl_end;
 static void *codegen_link_miss_dest;
 /*Exits emitted so far for the block being compiled; each gets its own slot*/
 static int link_site;
@@ -1810,8 +1811,30 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
 
     rx_patch(do_div, rx_here());
     rx_patch(do_div2, rx_here());
-    rx_rr(block, 0, 0, 0x31, REG_RDX, REG_RDX);
-    rx_rr(block, 0, 0, 0xf7, 6, RX_ELEMCYC); /*DIV ELEMCYC*/
+    {
+        int32_t *slow_div;
+        int32_t *div_done;
+
+        if (!is_stos) {
+            /* 486+ MOVS has elem_cyc == 3: exact reciprocal multiply avoids 25-cycle DIV
+               for all 0 <= EAX <= 0x7fffffff. */
+            rx_alu_ri(block, 0, 7, RX_ELEMCYC, 3);
+            slow_div = rx_jcc(block, RX_CC_NZ);
+            rx_mov_ri(block, REG_RDX, 0x55555556u);
+            rx_rr(block, 0, 0, 0xf7, 4, REG_RDX);       /* MUL EDX -> EDX = EAX / 3 */
+            rx_rr(block, 0, 0, 0x89, REG_RDX, REG_RAX); /* MOV EAX, EDX */
+        } else {
+            /* 486+ STOS has elem_cyc == 4: shift right by 2 avoids 25-cycle DIV. */
+            rx_alu_ri(block, 0, 7, RX_ELEMCYC, 4);
+            slow_div = rx_jcc(block, RX_CC_NZ);
+            rx_shift_ri(block, 5, REG_RAX, 2); /* SHR EAX, 2 */
+        }
+        div_done = rx_jmp(block);
+        rx_patch(slow_div, rx_here());
+        rx_rr(block, 0, 0, 0x31, REG_RDX, REG_RDX);
+        rx_rr(block, 0, 0, 0xf7, 6, RX_ELEMCYC); /*DIV ELEMCYC*/
+        rx_patch(div_done, rx_here());
+    }
     rx_alu_ri(block, 0, 0, REG_RAX, 1);
     branch2 = rx_jmp(block);
     rx_patch(branch, rx_here());
@@ -3275,6 +3298,8 @@ codegen_backend_init(void)
             for (int a32 = 0; a32 < 2; a32++) {
                 codegen_rep_rout[is_stos][shift][a32] = routine_start(block, 0x80);
                 build_rep_routine(block, is_stos, shift, a32, codegen_rep_run[is_stos][shift][a32]);
+                if (!is_stos && (shift == 2) && a32)
+                    codegen_rep_movsl_end = rx_here();
             }
         }
     }
@@ -3394,6 +3419,19 @@ codegen_link_rout_info(const void **base, size_t *size)
         return;
     }
 #    endif
+    *base = NULL;
+    *size = 0;
+}
+
+void
+codegen_rep_movsl_info(const void **base, size_t *size)
+{
+    if (codegen_rep_rout[0][2][1] && codegen_rep_movsl_end &&
+        ((const uint8_t *) codegen_rep_movsl_end > (const uint8_t *) codegen_rep_rout[0][2][1])) {
+        *base = codegen_rep_rout[0][2][1];
+        *size = (size_t) ((const uint8_t *) codegen_rep_movsl_end - (const uint8_t *) codegen_rep_rout[0][2][1]);
+        return;
+    }
     *base = NULL;
     *size = 0;
 }

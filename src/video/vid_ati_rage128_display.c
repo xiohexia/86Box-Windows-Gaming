@@ -40,6 +40,9 @@
 #ifdef __SSE2__
 #include <emmintrin.h>
 #endif
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <tmmintrin.h>
+#endif
 #include <86box/86box.h>
 #include <86box/device.h>
 #include <86box/io.h>
@@ -1029,11 +1032,15 @@ rage128_lut_update(rage128_t *dev)
             id16 = 0;
     }
     for (int i = 0; i < 32; i++) {
-        dev->lut16_b[i] = dev->lut_b[i << 3];
-        dev->lut16_r[i] = dev->lut_r[i << 3] | 0xff000000u;
+        dev->lut16_b[i]  = dev->lut_b[i << 3];
+        dev->lut16_r[i]  = dev->lut_r[i << 3] | 0xff000000u;
+        dev->lut16_b8[i] = (uint8_t) dev->lut_b[i << 3];
+        dev->lut16_r8[i] = (uint8_t) (dev->lut_r[i << 3] >> 16);
     }
-    for (int i = 0; i < 64; i++)
-        dev->lut16_g[i] = dev->lut_g[i << 2];
+    for (int i = 0; i < 64; i++) {
+        dev->lut16_g[i]  = dev->lut_g[i << 2];
+        dev->lut16_g8[i] = (uint8_t) (dev->lut_g[i << 2] >> 8);
+    }
     dev->lut_identity   = id;
     dev->lut16_identity = id16;
     dev->lut_dirty      = 0;
@@ -1319,6 +1326,67 @@ rage128_render_32bpp_fast(svga_t *svga)
    rage128_conv_16to32 indexes the palette (5-bit fields times 8, green
    times 4), so the output matches the core renderer for identity and
    gamma ramps alike. */
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("ssse3"))) static uint32_t
+rage128_conv_line16_lut_ssse3(const rage128_t *dev, const uint8_t *src, uint32_t *dst,
+                              uint32_t count)
+{
+    const __m128i lb0 = _mm_loadu_si128((const __m128i *) &dev->lut16_b8[0]);
+    const __m128i lb1 = _mm_loadu_si128((const __m128i *) &dev->lut16_b8[16]);
+    const __m128i lg0 = _mm_loadu_si128((const __m128i *) &dev->lut16_g8[0]);
+    const __m128i lg1 = _mm_loadu_si128((const __m128i *) &dev->lut16_g8[16]);
+    const __m128i lg2 = _mm_loadu_si128((const __m128i *) &dev->lut16_g8[32]);
+    const __m128i lg3 = _mm_loadu_si128((const __m128i *) &dev->lut16_g8[48]);
+    const __m128i lr0 = _mm_loadu_si128((const __m128i *) &dev->lut16_r8[0]);
+    const __m128i lr1 = _mm_loadu_si128((const __m128i *) &dev->lut16_r8[16]);
+    const __m128i m5  = _mm_set1_epi16(0x001f);
+    const __m128i m6  = _mm_set1_epi16(0x003f);
+    const __m128i c70 = _mm_set1_epi8(0x70);
+    const __m128i c10 = _mm_set1_epi8(0x10);
+    const __m128i c1f = _mm_set1_epi8(0x1f);
+    const __m128i c31 = _mm_set1_epi8(31);
+    const __m128i aff = _mm_set1_epi8((char) 0xff);
+    uint32_t      x   = 0;
+
+    for (; x + 16 <= count; x += 16) {
+        const __m128i v0 = _mm_loadu_si128((const __m128i *) (src + x * 2));
+        const __m128i v1 = _mm_loadu_si128((const __m128i *) (src + x * 2 + 16));
+
+        const __m128i b  = _mm_packus_epi16(_mm_and_si128(v0, m5), _mm_and_si128(v1, m5));
+        const __m128i g  = _mm_packus_epi16(_mm_and_si128(_mm_srli_epi16(v0, 5), m6),
+                                            _mm_and_si128(_mm_srli_epi16(v1, 5), m6));
+        const __m128i r  = _mm_packus_epi16(_mm_srli_epi16(v0, 11), _mm_srli_epi16(v1, 11));
+
+        const __m128i b_out = _mm_or_si128(_mm_shuffle_epi8(lb0, _mm_add_epi8(b, c70)),
+                                           _mm_shuffle_epi8(lb1, _mm_sub_epi8(b, c10)));
+        const __m128i r_out = _mm_or_si128(_mm_shuffle_epi8(lr0, _mm_add_epi8(r, c70)),
+                                           _mm_shuffle_epi8(lr1, _mm_sub_epi8(r, c10)));
+
+        const __m128i gl    = _mm_and_si128(g, c1f);
+        const __m128i gi0   = _mm_add_epi8(gl, c70);
+        const __m128i gi1   = _mm_sub_epi8(gl, c10);
+        const __m128i g01   = _mm_or_si128(_mm_shuffle_epi8(lg0, gi0),
+                                           _mm_shuffle_epi8(lg1, gi1));
+        const __m128i g23   = _mm_or_si128(_mm_shuffle_epi8(lg2, gi0),
+                                           _mm_shuffle_epi8(lg3, gi1));
+        const __m128i ghi   = _mm_cmpgt_epi8(g, c31);
+        const __m128i g_out = _mm_or_si128(_mm_and_si128(ghi, g23),
+                                           _mm_andnot_si128(ghi, g01));
+
+        const __m128i bg_lo = _mm_unpacklo_epi8(b_out, g_out);
+        const __m128i bg_hi = _mm_unpackhi_epi8(b_out, g_out);
+        const __m128i ra_lo = _mm_unpacklo_epi8(r_out, aff);
+        const __m128i ra_hi = _mm_unpackhi_epi8(r_out, aff);
+
+        _mm_storeu_si128((__m128i *) (dst + x + 0), _mm_unpacklo_epi16(bg_lo, ra_lo));
+        _mm_storeu_si128((__m128i *) (dst + x + 4), _mm_unpackhi_epi16(bg_lo, ra_lo));
+        _mm_storeu_si128((__m128i *) (dst + x + 8), _mm_unpacklo_epi16(bg_hi, ra_hi));
+        _mm_storeu_si128((__m128i *) (dst + x + 12), _mm_unpackhi_epi16(bg_hi, ra_hi));
+    }
+    return x;
+}
+#endif
+
 static void
 rage128_conv_line16(const rage128_t *dev, const uint8_t *src, uint32_t *dst,
                     uint32_t count)
@@ -1359,6 +1427,19 @@ rage128_conv_line16(const rage128_t *dev, const uint8_t *src, uint32_t *dst,
         const uint32_t *lr = dev->lut16_r;
         uint32_t        x  = 0;
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        {
+            static _Atomic int conv16_ssse3 = -1;
+            int                have         = atomic_load_explicit(&conv16_ssse3, memory_order_relaxed);
+
+            if (have < 0) {
+                have = __builtin_cpu_supports("ssse3") ? 1 : 0;
+                atomic_store_explicit(&conv16_ssse3, have, memory_order_relaxed);
+            }
+            if (have)
+                x = rage128_conv_line16_lut_ssse3(dev, src, dst, count);
+        }
+#endif
         for (; x + 4 <= count; x += 4) {
             uint64_t q;
 
