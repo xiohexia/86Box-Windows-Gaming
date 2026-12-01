@@ -760,21 +760,42 @@ codeblock_pc_cs(const codeblock_t *block)
    and codegen_direct_patch(). Called both before get_phys() (timer slices) and
    right after get_phys() (post-CR3 TLB flush when the page maps to the same PA). */
 __attribute__((always_inline)) static inline int
-exec386_try_fast_link(codegen_link_slot_t *from, uintptr_t xval)
+exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *primary,
+                           codegen_link_set_t *promote_set, int promote_k, uintptr_t xval)
 {
-    if (from->entry && (from->exit_pc == cpu_state.pc) && (from->exit_cs == cs)
-        && (from->status == cpu_cur_status) && (from->npxc == (cpu_state.npxc & 0x0f00))
-        && (from->cr0_top2 == (uint8_t) (cr0 >> 30)) && (from->mem_exec_gen == mem_exec_gen)
-        && ((from->flags | from->checked) == 0) && (from->xlat_val == xval)
-        && !((cpu_state.TOP ^ from->top) & from->top_mask)) {
-        codegen_block_hot_t *hot = &codegen_block_hot[from->block_nr];
+    if (slot->entry && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
+        && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
+        && (slot->cr0_top2 == (uint8_t) (cr0 >> 30)) && (slot->mem_exec_gen == mem_exec_gen)
+        && ((slot->flags | slot->checked) == 0) && (slot->xlat_val == xval)
+        && !((cpu_state.TOP ^ slot->top) & slot->top_mask)) {
+        codegen_block_hot_t *hot = &codegen_block_hot[slot->block_nr];
 
-        if ((hot->gen == from->gen) && !((*from->dirty_mask) & from->page_mask)) {
-            const int need_direct = (hot->runs_left <= 1) && (from->direct_need == 1);
+        if ((hot->gen == slot->gen) && !((*slot->dirty_mask) & slot->page_mask)) {
+            const int need_direct = (hot->runs_left <= 1) && (primary->direct_need & 1u);
 
             if (LIKELY(!need_direct && (codegen_ras[codegen_ras_tos].entry != NULL))) {
-                codegen_link_slot_t *(*code)(void) = (void *) (from->entry - CODEGEN_LINK_ENTRY_OFFSET);
+                codegen_link_slot_t *(*code)(void) = (void *) (slot->entry - CODEGEN_LINK_ENTRY_OFFSET);
 
+#    ifdef CODEGEN_BACKEND_HAS_LINK_SETS
+                if (promote_set != NULL) {
+                    /* Promote the hit set entry into the primary slot (MRU) so
+                       link_rout hits on its first compare instead of scanning
+                       the 7-way set on every subsequent transition. */
+                    const uint16_t      saved_set  = primary->set;
+                    const uint8_t       saved_need = primary->direct_need;
+                    codegen_link_slot_t old_prim   = *primary;
+
+                    *primary                    = *slot;
+                    primary->set                = saved_set;
+                    primary->direct_need        = saved_need;
+                    *slot                       = old_prim;
+                    promote_set->key[promote_k] = (uint64_t) old_prim.exit_pc
+                                                  | ((uint64_t) old_prim.exit_cs << 32);
+                }
+#    else
+                (void) promote_set;
+                (void) promote_k;
+#    endif
                 cpu_fetch_device = 0;
                 if (UNLIKELY(!hot->used))
                     hot->used = 1;
@@ -809,6 +830,34 @@ exec386_try_fast_link(codegen_link_slot_t *from, uintptr_t xval)
             }
         }
     }
+    return 0;
+}
+
+__attribute__((always_inline)) static inline int
+exec386_try_fast_link(codegen_link_slot_t *from, uintptr_t xval)
+{
+    if (LIKELY((from->exit_pc == cpu_state.pc) && (from->exit_cs == cs)))
+        return exec386_try_fast_link_slot(from, from, NULL, 0, xval);
+#    ifdef CODEGEN_BACKEND_HAS_LINK_SETS
+    /* Only take the link-set fast path once all direct-chain ways are full
+       or the site is ineligible (direct_need == 0). While a direct way is
+       still open (e.g. way-1 after way-0 was patched or re-patched post-CR3),
+       falling through to codegen_link_patch() patches this target into the
+       open way so future executions direct-chain without hitting link_rout. */
+    if (from->entry && (from->direct_need == 0)) {
+        const uint16_t set_idx = from->set;
+
+        if ((set_idx >= 1u) && (set_idx < CODEGEN_LINK_SETS)) {
+            codegen_link_set_t *set     = &codegen_link_sets[set_idx];
+            const uint64_t      cur_key = (uint64_t) cpu_state.pc | ((uint64_t) cs << 32);
+
+            for (int k = 0; k < CODEGEN_LINK_SET_WAYS; k++) {
+                if (set->key[k] == cur_key)
+                    return exec386_try_fast_link_slot(&set->e[k], from, set, k, xval);
+            }
+        }
+    }
+#    endif
     return 0;
 }
 #    endif

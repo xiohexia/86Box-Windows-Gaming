@@ -1271,36 +1271,59 @@ rage128_reg_read32(rage128_t *dev, uint32_t off)
        which lets the CPU run ahead of a stalled ring. A single-dword read
        that races the CCE thread sees either the old or the new value. */
 
-    /* Display block: PLL / CRTC / DAC / palette. */
+    /* Range-dispatched sub-block reads: each hardware block owns a disjoint
+       register window, avoiding cross-TU probes on hot 3D/PM4/2D polls. */
     {
         uint32_t v;
 
-        if (rage128_display_reg_read(dev, off, &v))
-            return v;
-        /* OV0 hardware video overlay (vid_ati_rage128_ov0.c). */
-        if (rage128_ov0_reg_read(dev, off, &v))
-            return v;
-        /* DVD subpicture block (vid_ati_rage128_ov0.c). */
-        if (rage128_subpic_reg_read(dev, off, &v))
-            return v;
-        /* 2D GUI engine context (vid_ati_rage128_2d.c). */
-        if (rage128_2d_reg_read(dev, off, &v))
-            return v;
-        /* PM4/CCE command processor + PCI GART (vid_ati_rage128_pm4.c). */
-        if (rage128_pm4_reg_read(dev, off, &v))
-            return v;
-        /* 3D engine CCE context (vid_ati_rage128_3d.c). */
-        if (rage128_3d_reg_read(dev, off, &v))
-            return v;
-        /* MPEG-2 macroblock assist (vid_ati_rage128_mpeg.c). */
-        if (rage128_mpeg_reg_read(dev, off, &v))
-            return v;
-        /* Hardware-assisted I2C master (vid_ati_rage128_i2c.c). */
-        if (rage128_i2c_reg_read(dev, off, &v))
-            return v;
-        /* Descriptor-list bus master (vid_ati_rage128_bm.c). */
-        if (rage128_bm_reg_read(dev, off, &v))
-            return v;
+        if (off >= 0x1a00) {
+            if (off < 0x1e00) {
+                /* 3D engine CCE context (0x1a00-0x1d44, vid_ati_rage128_3d.c). */
+                if (rage128_3d_reg_read(dev, off, &v))
+                    return v;
+            } else if (off < 0x2000) {
+                /* MPEG-2 macroblock assist high regs (0x1f88-0x1f8c). */
+                if (rage128_mpeg_reg_read(dev, off, &v))
+                    return v;
+            }
+        } else if (off >= 0x1400) {
+            /* 2D GUI engine context (0x1404-0x19b4, vid_ati_rage128_2d.c). */
+            if (rage128_2d_reg_read(dev, off, &v))
+                return v;
+            /* MPEG-2 macroblock assist texture regs (0x1800-0x19xx). */
+            if ((off >= 0x1800) && rage128_mpeg_reg_read(dev, off, &v))
+                return v;
+        } else if (off >= 0x0700) {
+            if (off < 0x0800) {
+                /* PM4/CCE command processor (0x0700-0x07fc, vid_ati_rage128_pm4.c). */
+                if (rage128_pm4_reg_read(dev, off, &v))
+                    return v;
+            } else if ((off >= 0x0a00) && (off < 0x0b00)) {
+                /* Descriptor-list bus master (0x0a00-0x0a80, vid_ati_rage128_bm.c). */
+                if (rage128_bm_reg_read(dev, off, &v))
+                    return v;
+            }
+        } else if (off >= 0x0400) {
+            if (off < 0x0500) {
+                /* OV0 hardware video overlay (0x0400-0x04ff, vid_ati_rage128_ov0.c). */
+                if (rage128_ov0_reg_read(dev, off, &v))
+                    return v;
+            } else if (off < 0x0600) {
+                /* DVD subpicture block (0x0540-0x0588, vid_ati_rage128_ov0.c). */
+                if (rage128_subpic_reg_read(dev, off, &v))
+                    return v;
+            }
+        } else {
+            /* Display block: PLL / CRTC / DAC / palette (0x0008-0x02ec). */
+            if (rage128_display_reg_read(dev, off, &v))
+                return v;
+            /* PCI GART page register (0x017c, vid_ati_rage128_pm4.c). */
+            if ((off == RAGE128_PCI_GART_PAGE) && rage128_pm4_reg_read(dev, off, &v))
+                return v;
+            /* Hardware-assisted I2C master (0x0090-0x0098, vid_ati_rage128_i2c.c). */
+            if ((off >= 0x0090) && (off <= 0x0098) && rage128_i2c_reg_read(dev, off, &v))
+                return v;
+        }
     }
 
     /* Read-only copy of PCI configuration space (RRG: Description of

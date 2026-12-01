@@ -574,23 +574,26 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
     const uint32_t nr = get_block_nr(block);
 #    if defined(__amd64__) || defined(_M_X64)
     {
-        const uint32_t  gen      = codegen_block_hot[nr].gen;
-        const uint8_t   cr0_top2 = (uint8_t) (cr0 >> 30);
-        const uintptr_t xval     = (cr0 >> 31) ? readlookup2[virt >> 12] : (uintptr_t) rammask;
-        const uint8_t   sflags   = (uint8_t) ((block->page_mask2 ? LINK_SLOT_FLAG_TWO_PAGE : 0u)
-                                              | (block->chk_dirty ? LINK_SLOT_FLAG_CHK_DIRTY : 0u));
-        const uint8_t   schecked = (block->flags & CODEBLOCK_CHECKED) ? 1u : 0u;
+        const uint32_t  gen        = codegen_block_hot[nr].gen;
+        const uint8_t   cr0_top2   = (uint8_t) (cr0 >> 30);
+        const uintptr_t xval       = (cr0 >> 31) ? readlookup2[virt >> 12] : (uintptr_t) rammask;
+        const uint8_t   sflags     = (uint8_t) ((block->page_mask2 ? LINK_SLOT_FLAG_TWO_PAGE : 0u)
+                                                | (block->chk_dirty ? LINK_SLOT_FLAG_CHK_DIRTY : 0u));
+        const uint8_t   schecked   = (block->flags & CODEBLOCK_CHECKED) ? 1u : 0u;
+        const int       prev_valid = (slot->entry != NULL);
+        const uint32_t  prev_nr    = slot->block_nr;
+        const uint32_t  prev_gen   = slot->gen;
 
         /*Fast return before any cold checks: slot->xlat_val is never (int)-1
           and slot->mem_exec_gen == mem_exec_gen already guarantees _mem_exec != NULL.*/
-        if (slot->entry && (slot->block_nr == nr) && (slot->gen == gen)
+        if (prev_valid && (prev_nr == nr) && (prev_gen == gen)
             && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
             && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
             && (slot->cr0_top2 == cr0_top2) && (slot->xlat_val == xval)
             && (slot->mem_exec_gen == mem_exec_gen) && (slot->flags == sflags)
             && (slot->checked == schecked)) {
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-            if (from->direct_need == 1)
+            if ((from->direct_need & 1u) && (codegen_block_hot[nr].runs_left <= 1))
                 codegen_direct_patch(from, block, nr);
 #        endif
             return;
@@ -626,6 +629,21 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
         slot->top          = (block->flags & CODEBLOCK_STATIC_TOP) ? block->TOP : 0;
         slot->checked      = schecked;
         slot->entry        = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        {
+            uint8_t need = from->direct_need;
+
+            if (need) {
+                if ((need == 2u) && (!prev_valid || (prev_nr != nr) || (prev_gen != gen))) {
+                    need              = 3u;
+                    from->direct_need = 3u;
+                }
+                if ((need & 1u) && (codegen_block_hot[nr].runs_left <= 1))
+                    codegen_direct_patch(from, block, nr);
+            }
+        }
+#        endif
+        return;
     }
 #    else
     uintptr_t *xlat     = NULL;
@@ -685,12 +703,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
     slot->page_mask  = block->page_mask;
     slot->dirty_mask = block->dirty_mask;
     slot->entry      = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
-#    endif
-#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-#        if defined(__amd64__) || defined(_M_X64)
-    if (from->direct_need)
-        codegen_direct_patch(from, block, nr);
-#        else
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     codegen_direct_patch(from, block, nr);
 #        endif
 #    endif

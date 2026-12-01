@@ -3869,10 +3869,9 @@ codegen_xpage_unlink_page_idx(uint16_t idx)
             s->prev_in      = CODEGEN_DIRECT_NONE;
             s->next_in      = CODEGEN_DIRECT_NONE;
             codegen_direct_full[psite >> 6] &= ~(1ull << (psite & 63));
-            if (site == psite) {
+            if (site == psite)
                 codegen_direct_patched[psite >> 6] &= ~(1ull << (psite & 63));
-                codegen_direct_sync_need(psite);
-            }
+            codegen_direct_sync_need(psite);
             /* Clear primary slot so the first execution after CR3/INVLPG misses
                once to C and immediately re-patches the direct chain even if
                another block already refilled readlookup2 for the target page. */
@@ -3909,10 +3908,9 @@ codegen_direct_unlink_site(uint32_t site)
     s->prev_in      = CODEGEN_DIRECT_NONE;
     s->next_in      = CODEGEN_DIRECT_NONE;
     codegen_direct_full[psite >> 6] &= ~(1ull << (psite & 63));
-    if (site == psite) {
+    if (site == psite)
         codegen_direct_patched[psite >> 6] &= ~(1ull << (psite & 63));
-        codegen_direct_sync_need(psite);
-    }
+    codegen_direct_sync_need(psite);
 }
 
 void
@@ -3936,10 +3934,9 @@ codegen_direct_unlink_target(uint32_t dst_nr)
         s->prev_in      = CODEGEN_DIRECT_NONE;
         s->next_in      = CODEGEN_DIRECT_NONE;
         codegen_direct_full[psite >> 6] &= ~(1ull << (psite & 63));
-        if (site == psite) {
+        if (site == psite)
             codegen_direct_patched[psite >> 6] &= ~(1ull << (psite & 63));
-            codegen_direct_sync_need(psite);
-        }
+        codegen_direct_sync_need(psite);
         site = next;
     }
     codegen_ras_unlink_target(dst_nr);
@@ -4204,18 +4201,26 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     /* Fast L2-resident bitmap filter: skip ineligible sites and sites already
        full (direct target patched, or both ways of a 2-way indirect cache full)
        before touching cold arrays. */
-    if (!((codegen_direct_eligible[site >> 6] & ~codegen_direct_full[site >> 6]) & mask))
+    if (!((codegen_direct_eligible[site >> 6] & ~codegen_direct_full[site >> 6]) & mask)) {
+        from->direct_need = 0;
         return;
+    }
     if (codegen_block_get_runs_left(block) > 1)
         return;
     s = &codegen_direct_sites[site];
     if (s->cmp_imm_addr != NULL) {
+        if (s->target_block == dst_nr) {
+            from->direct_need = 2;
+            return;
+        }
         const uint32_t sec_site = CODEGEN_DIRECT_PRIMARY_SITES + src_nr;
 
         if (codegen_direct_sites[sec_site].primary_site == site)
             s2 = &codegen_direct_sites[sec_site];
-        if ((s->target_block == dst_nr) || ((s2 != NULL) && (s2->target_block == dst_nr)))
+        if ((s2 != NULL) && (s2->target_block == dst_nr)) {
+            from->direct_need = 2;
             return;
+        }
         if (s->target_block == CODEGEN_DIRECT_NONE) {
             patch_site = site;
             ts         = s;
@@ -4228,10 +4233,14 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
             return;
         }
     } else {
-        if (s->target_block == dst_nr)
+        if (s->target_block == dst_nr) {
+            from->direct_need = 0;
             return;
-        if (s->target_pc != cpu_state.pc)
+        }
+        if (s->target_pc != cpu_state.pc) {
+            from->direct_need = 2;
             return;
+        }
         ts = s;
     }
     if (ts->patch_addr == NULL) {
@@ -4246,6 +4255,8 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         } else if (patch_site != site) {
             codegen_direct_full[site >> 6] |= mask;
             from->direct_need = 0;
+        } else {
+            from->direct_need = 2;
         }
         return;
     }
@@ -4257,6 +4268,8 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         } else if (patch_site != site) {
             codegen_direct_full[site >> 6] |= mask;
             from->direct_need = 0;
+        } else {
+            from->direct_need = 2;
         }
         return;
     }
@@ -4268,6 +4281,8 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         } else if (patch_site != site) {
             codegen_direct_full[site >> 6] |= mask;
             from->direct_need = 0;
+        } else {
+            from->direct_need = 2;
         }
         return;
     }
@@ -4279,6 +4294,8 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         } else if (patch_site != site) {
             codegen_direct_full[site >> 6] |= mask;
             from->direct_need = 0;
+        } else {
+            from->direct_need = 2;
         }
         return;
     }
@@ -4288,8 +4305,10 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     uint16_t xp_idx = CODEGEN_XPAGE_PAGE_NONE;
     if (xpage) {
         xp_idx = codegen_xpage_page_get_or_alloc(block->pc >> 12, block->phys & ~0xfffu);
-        if (xp_idx == CODEGEN_XPAGE_PAGE_NONE)
+        if (xp_idx == CODEGEN_XPAGE_PAGE_NONE) {
+            from->direct_need = 2;
             return;
+        }
     }
 
     if (ts->cmp_imm_addr != NULL) {
