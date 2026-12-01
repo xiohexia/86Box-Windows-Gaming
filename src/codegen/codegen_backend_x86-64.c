@@ -147,11 +147,12 @@ codegen_direct_site_src_nr(uint32_t site)
         ? (site / CODEGEN_LINK_SLOTS)
         : (site - CODEGEN_DIRECT_PRIMARY_SITES);
 }
-#            define CODEGEN_XPAGE_MAX_PAGES 2048
-#            define CODEGEN_XPAGE_PAGE_NONE 0xffffu
-#            define CODEGEN_XPAGE_VHASH_SZ  1024
-#            define CODEGEN_XPAGE_SRC_POOL  8192
-#            define CODEGEN_XPAGE_SRC_NONE  0xffffu
+#            define CODEGEN_XPAGE_MAX_PAGES  2048
+#            define CODEGEN_XPAGE_PAGE_NONE  0xffffu
+#            define CODEGEN_XPAGE_VHASH_SZ   1024
+#            define CODEGEN_XPAGE_SRC_POOL   8192
+#            define CODEGEN_XPAGE_SRC_NONE   0xffffu
+#            define CODEGEN_XPAGE_INLINE_PDE 8
 typedef struct codegen_xpage_src_node_t {
     uint32_t vpage;
     uint32_t phys_page;
@@ -172,7 +173,7 @@ typedef struct codegen_xpage_page_t {
     uint16_t next_free;
     uint16_t prev_vhash;
     uint16_t next_vhash;
-    uint16_t src_pde[4];
+    uint16_t src_pde[CODEGEN_XPAGE_INLINE_PDE];
     uint16_t src_extra_head;
     uint8_t  nr_pde;
     uint8_t  nr_src;
@@ -2706,10 +2707,11 @@ build_link_routine(codeblock_t *block)
     codegen_link_rout = rx_here();
 
     /*RBX = exit slot (or matching set entry), ESI = cs + pc, R8 = pc | cs<<32,
-      R15 = entry. Pre-issue RDX = readlookup2[(cs + pc) >> 12] right after ESI
-      is ready so its L2/L3 load overlaps in parallel with [rbx], link_set,
-      codegen_block_hot[], and *dirty_mask (RDX is untouched by key_miss and
-      slow_check). RAX stays the original primary slot untouched for miss_dest.*/
+      R15 = entry. Pre-issue the [RBX] slot cache-line load immediately at entry
+      so it overlaps in parallel with pc/cs and readlookup2[(cs + pc) >> 12].
+      RAX stays the original primary slot untouched for miss_dest.*/
+    rx_rr(block, 0, 1, 0x89, REG_RAX, REG_RBX);                    /*MOV RBX, RAX*/
+    rx_rm(block, 0, 1, 0x8b, REG_R9, REG_RBX, LINK_SLOT(exit_pc)); /*Pre-issue slot cache line*/
     rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.pc));
     rx_rm(block, 0, 0, 0x8b, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_cs.base));
     rx_rr(block, 0, 0, 0x89, REG_RCX, REG_RSI); /*MOV ESI, ECX*/
@@ -2721,25 +2723,23 @@ build_link_routine(codeblock_t *block)
     rx_shift_ri(block, 5, REG_RDX, 12);
     rx_mov_ri64(block, REG_R11, (uint64_t) (uintptr_t) readlookup2);
     rx_bytes(block, load_xlat, 4);
-    rx_rr(block, 0, 1, 0x89, REG_RAX, REG_RBX); /*MOV RBX, RAX*/
-    rx_rm(block, 0, 1, 0x3b, REG_R8, REG_RBX, LINK_SLOT(exit_pc));
+    rx_rr(block, 0, 1, 0x39, REG_R9, REG_R8); /*CMP R8, R9*/
     key_miss = rx_jcc(block, RX_CC_NZ);
     key_done = rx_here();
     rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RBX, LINK_SLOT(entry));
     rx_rr(block, 0, 1, 0x85, REG_R15, REG_R15);
     miss[nr_miss++] = rx_jcc(block, RX_CC_Z);
 
-    /*Overlap two independent L2 loads in flight simultaneously:
+    /*Overlap two independent L2/L3 loads in flight simultaneously:
       1) RDI = codegen_block_hot[block_nr] (gen + used|runs_left)
       2) R12 = *slot->dirty_mask (pages[p].dirty_mask, always valid RAM pointer)
-      while checking _cycles > chain_stop before consuming either load.*/
+      Defer consuming BOTH RDI (gen) and R12 (page_mask) until after all L1-hot
+      gate, status, CR0, xlat_val, and mem_exec_gen checks.*/
     rx_rm(block, 0, 0, 0x8b, REG_R13, REG_RBX, LINK_SLOT(block_nr));
     rx_mov_ri64(block, REG_R11, (uint64_t) (uintptr_t) codegen_block_hot);
     rx_rm_index(block, 0, 1, 0x8b, REG_RDI, REG_R11, REG_R13, 3);
     rx_rm(block, 0, 1, 0x8b, REG_R12, REG_RBX, LINK_SLOT(dirty_mask));
     rx_rm(block, 0, 1, 0x8b, REG_R12, REG_R12, 0);
-    rx_rm(block, 0, 0, 0x3b, REG_RDI, REG_RBX, LINK_SLOT(gen));
-    miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
 
     /*Fast-path gate: when _cycles > chain_stop, no event/IRQ/NMI/T_FLAG/timer
       or slice-end is pending and tsc/oldcs/oldcpl/halted/fetch_device are still
@@ -2783,7 +2783,9 @@ build_link_routine(codeblock_t *block)
     rx_rm(block, 0, 0, 0x3b, REG_RDX, REG_RBX, LINK_SLOT(mem_exec_gen));
     miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
 
-    /*Consume preloaded *dirty_mask in R12 against slot->page_mask.*/
+    /*Consume preloaded codegen_block_hot[block_nr].gen in EDI and *dirty_mask in R12.*/
+    rx_rm(block, 0, 0, 0x3b, REG_RDI, REG_RBX, LINK_SLOT(gen));
+    miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
     rx_rm(block, 0, 1, 0x85, REG_R12, REG_RBX, LINK_SLOT(page_mask));
     miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
 
@@ -3979,28 +3981,28 @@ codegen_direct_revalidate_xpage(void)
     }
 
     const uint32_t *pd = (const uint32_t *) (pd_base + (pd_phys & (MEM_GRANULARITY_SIZE - 1)));
-    /* Per-call 64-entry direct-mapped PDE->PT pointer cache (zero memset via
-       64-bit validity mask) fronted by a 1-entry register cache for consecutive
-       pages in the same 4 MB PDE. */
-    struct {
-        uint16_t        pde_idx;
-        uint8_t         flags; /* bit 0: present & backed, bit 1: (pde & 0x25) == 0x25 & backed */
-        uint8_t         pad[5];
-        const uint32_t *pt;
-    } pde_cache[64];
-    uint64_t        pde_cached = 0;
-    uint32_t        last_pde   = UINT32_MAX;
-    uint8_t         last_fl    = 0;
-    const uint32_t *last_pt    = NULL;
+    /* Generation-stamped 1024-entry direct-indexed PDE->PT cache: zero stack
+       frame, zero memset on normal calls, and zero hash collisions across
+       all 1024 PDEs of the 32-bit non-PAE page directory. */
+    static uint32_t        xp_pde_gen = 0;
+    static uint32_t        xp_pde_stamp[1024];
+    static uint8_t         xp_pde_fl[1024];
+    static const uint32_t *xp_pde_pt[1024];
+    if (UNLIKELY(++xp_pde_gen == 0)) {
+        memset(xp_pde_stamp, 0, sizeof(xp_pde_stamp));
+        xp_pde_gen = 1;
+    }
+    const uint32_t  cur_gen  = xp_pde_gen;
+    uint32_t        last_pde = UINT32_MAX;
+    uint8_t         last_fl  = 0;
+    const uint32_t *last_pt  = NULL;
 
 #            define XP_GET_PDE(pidx, out_fl, out_pt)                                                     \
                 do {                                                                                     \
-                    const uint32_t _pi   = (pidx);                                                       \
-                    const uint32_t _slot = _pi & 63u;                                                    \
-                    const uint64_t _bit  = 1ull << _slot;                                                \
-                    if ((pde_cached & _bit) && (pde_cache[_slot].pde_idx == (uint16_t) _pi)) {           \
-                        (out_fl) = pde_cache[_slot].flags;                                               \
-                        (out_pt) = pde_cache[_slot].pt;                                                  \
+                    const uint32_t _pi = (pidx);                                                         \
+                    if (LIKELY(xp_pde_stamp[_pi] == cur_gen)) {                                          \
+                        (out_fl) = xp_pde_fl[_pi];                                                       \
+                        (out_pt) = xp_pde_pt[_pi];                                                       \
                     } else {                                                                             \
                         const uint32_t  _pde = pd[_pi];                                                  \
                         uint8_t         _fl  = 0;                                                        \
@@ -4013,12 +4015,11 @@ codegen_direct_revalidate_xpage(void)
                                 _fl = ((_pde & 0x25u) == 0x25u) ? 3u : 1u;                               \
                             }                                                                            \
                         }                                                                                \
-                        pde_cache[_slot].pde_idx = (uint16_t) _pi;                                       \
-                        pde_cache[_slot].flags   = _fl;                                                  \
-                        pde_cache[_slot].pt      = _pt;                                                  \
-                        pde_cached |= _bit;                                                              \
-                        (out_fl) = _fl;                                                                  \
-                        (out_pt) = _pt;                                                                  \
+                        xp_pde_stamp[_pi] = cur_gen;                                                     \
+                        xp_pde_fl[_pi]    = _fl;                                                         \
+                        xp_pde_pt[_pi]    = _pt;                                                         \
+                        (out_fl)          = _fl;                                                         \
+                        (out_pt)          = _pt;                                                         \
                     }                                                                                    \
                 } while (0)
 
@@ -4051,7 +4052,7 @@ codegen_direct_revalidate_xpage(void)
 
         /* Fast-path A: if every source PDE targeting p is non-present in this
            CR3, no source block targeting p can be reached at all. */
-        if (p->nr_pde <= 4) {
+        if (p->nr_pde <= CODEGEN_XPAGE_INLINE_PDE) {
             int any_pde = 0;
 
             for (uint8_t i = 0; i < p->nr_pde; i++) {
@@ -4321,7 +4322,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         const uint32_t        src_pp = src->phys & ~0xfffu;
         const uint16_t        spde   = (uint16_t) (src_vp >> 10);
 
-        if (p->nr_pde <= 4) {
+        if (p->nr_pde <= CODEGEN_XPAGE_INLINE_PDE) {
             int found = 0;
 
             for (uint8_t i = 0; i < p->nr_pde; i++) {
@@ -4331,10 +4332,10 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
                 }
             }
             if (!found) {
-                if (p->nr_pde < 4)
+                if (p->nr_pde < CODEGEN_XPAGE_INLINE_PDE)
                     p->src_pde[p->nr_pde++] = spde;
                 else
-                    p->nr_pde = 5;
+                    p->nr_pde = CODEGEN_XPAGE_INLINE_PDE + 1;
             }
         }
         if (!p->src_overflow) {

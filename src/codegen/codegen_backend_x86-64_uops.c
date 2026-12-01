@@ -431,9 +431,6 @@ codegen_CALL_FUNC_ORDERED(codeblock_t *block, uop_t *uop)
     host_x86_SUB64_REG_IMM(block, REG_RSP, 0x20);
 #    endif
     host_x86_CALL(block, uop->p);
-#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
-#    endif
 #    if _WIN64
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x20);
 #    endif

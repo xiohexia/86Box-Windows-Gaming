@@ -1079,9 +1079,19 @@ static uint8_t mem_unbacked_pt_page[MEM_GRANULARITY_SIZE];
 static __inline uint8_t *
 rammap_backing_fast(uint32_t phys)
 {
-    uint8_t *p = mem_exec_ptr_fast(phys);
+    const uint32_t g = phys >> MEM_GRANULARITY_BITS;
 
-    return p ? p : mem_unbacked_pt_page;
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_expect(((mem_exec_ram_bitmap[g >> 6] >> (g & 63)) & 1u) != 0, 1))
+#else
+    if ((mem_exec_ram_bitmap[g >> 6] >> (g & 63)) & 1u)
+#endif
+        return &ram[phys & ~MEM_GRANULARITY_MASK];
+    {
+        uint8_t *p = _mem_exec[g];
+
+        return p ? p : mem_unbacked_pt_page;
+    }
 }
 
 #define rammap_backing(x)        rammap_backing_fast(x)
@@ -1158,8 +1168,9 @@ mmutranslatereal_normal(uint32_t addr, int rw)
         return 0xffffffffffffffffULL;
 
     CPUPROF_COUNT(mmu_walks, 1);
-    addr2 = ((cr3 & ~0xfff) + ((addr >> 20) & 0xffc));
-    temp = temp2 = rammap(addr2);
+    addr2            = ((cr3 & ~0xfff) + ((addr >> 20) & 0xffc));
+    uint32_t *pde_p  = &rammap(addr2);
+    temp = temp2     = *pde_p;
     if (!(temp & 1)) {
         cr2 = addr;
         temp &= 1;
@@ -1190,7 +1201,7 @@ mmutranslatereal_normal(uint32_t addr, int rw)
         {
             const uint32_t ad = rw ? 0x60u : 0x20u;
             if ((temp & ad) != ad)
-                rammap(addr2) = temp | ad;
+                *pde_p = temp | ad;
         }
         mmu_walk_prev_page  = mmu_walk_page;
         mmu_walk_prev_flags = mmu_walk_flags;
@@ -1205,8 +1216,9 @@ mmutranslatereal_normal(uint32_t addr, int rw)
         return page + (addr & 0x3fffff);
     }
 
-    temp  = rammap((temp & ~0xfff) + ((addr >> 10) & 0xffc));
-    temp3 = temp & temp2;
+    uint32_t *pte_p = &rammap((temp & ~0xfff) + ((addr >> 10) & 0xffc));
+    temp            = *pte_p;
+    temp3           = temp & temp2;
     if (!(temp & 1) || ((CPL == 3) && !(temp3 & 4) && !cpl_override) || (rw && !(cpl_override & cpl_override_wp_exempt) && !(temp3 & 2) && (((CPL == 3) && !cpl_override) || ((is486 || isibm486) && (cr0 & WP_FLAG))))) {
         cr2 = addr;
         temp &= 1;
@@ -1220,11 +1232,11 @@ mmutranslatereal_normal(uint32_t addr, int rw)
     }
 
     if (!(temp2 & 0x20u))
-        rammap(addr2) = temp2 | 0x20u;
+        *pde_p = temp2 | 0x20u;
     {
         const uint32_t ad = rw ? 0x60u : 0x20u;
         if ((temp & ad) != ad)
-            rammap((temp2 & ~0xfff) + ((addr >> 10) & 0xffc)) = temp | ad;
+            *pte_p = temp | ad;
     }
     mmu_walk_prev_page  = mmu_walk_page;
     mmu_walk_prev_flags = mmu_walk_flags;

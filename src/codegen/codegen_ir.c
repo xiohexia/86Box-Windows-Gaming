@@ -911,8 +911,9 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 
             if (t == UOP_INVALID)
                 continue;
-            if ((t == (UOP_CALL_FUNC & UOP_MASK)) || (t == (UOP_CALL_FUNC_ORDERED & UOP_MASK))
-                || (t == (UOP_CALL_FUNC_RESULT & UOP_MASK)) || (t == (UOP_CALL_FUNC_RESULT_ORDERED & UOP_MASK))) {
+            /* Ordered calls only invoke pure flag rebuild/test helpers that
+               never alter CS, status, T/I flags, timers, or chain_stop. */
+            if ((t == (UOP_CALL_FUNC & UOP_MASK)) || (t == (UOP_CALL_FUNC_RESULT & UOP_MASK))) {
                 indirect_dirty = 1;
                 continue;
             }
