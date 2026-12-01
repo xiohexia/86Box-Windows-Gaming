@@ -378,8 +378,18 @@ int codegen_block_link = 1;
 static uint32_t link_gen_last = 0;
 
 #    if defined(__amd64__) || defined(_M_X64)
-codegen_block_hot_t codegen_block_hot[BLOCK_SIZE] __attribute__((aligned(64)));
+uint32_t            codegen_block_hot[BLOCK_SIZE] __attribute__((aligned(64)));
 codegen_link_slot_t codegen_exec_cache[CODEGEN_EXEC_CACHE_SIZE] __attribute__((aligned(64)));
+
+static inline uint16_t
+codegen_slot_dirty_bit(const codeblock_t *block)
+{
+    const uint32_t pfn = block->phys >> 12;
+
+    if ((pfn < pages_sz) && (block->dirty_mask == &pages[pfn].dirty_mask))
+        return (uint16_t) pages[pfn].dirty_bit;
+    return 0u;
+}
 #    endif
 
 #    ifdef CODEGEN_BACKEND_HAS_LINK_SETS
@@ -519,26 +529,28 @@ codegen_exec_cache_fill(codeblock_t *block, uint32_t phys)
     if (!mem_exec_ptr_fast(phys))
         return;
 
-    const uint32_t       nr   = get_block_nr(block);
-    codegen_link_slot_t *slot = &codegen_exec_cache[codegen_exec_cache_idx(virt)];
+    const uint32_t       nr       = get_block_nr(block);
+    codegen_link_slot_t *slot     = &codegen_exec_cache[codegen_exec_cache_idx(virt)];
+    const uint8_t        top_spec = (block->flags & CODEBLOCK_STATIC_TOP)
+                                        ? (uint8_t) (0x70u | (block->TOP & 7u))
+                                        : 0u;
 
     slot->entry        = NULL;
     slot->exit_pc      = cpu_state.pc;
     slot->exit_cs      = cs;
     slot->block_nr     = nr;
-    slot->gen          = codegen_block_hot[nr].gen;
+    slot->set          = 0;
+    slot->gen          = codegen_block_hot[nr] & CODEGEN_HOT_GEN_MASK;
     slot->status       = cpu_cur_status;
     slot->npxc         = cpu_state.npxc & 0x0f00;
     slot->mem_exec_gen = mem_exec_gen;
     slot->xlat_val     = xval;
     slot->dirty_mask   = block->dirty_mask;
     slot->page_mask    = block->page_mask;
+    slot->dirty_bit    = codegen_slot_dirty_bit(block);
     slot->cr0_top2     = (uint8_t) (cr0 >> 30);
     slot->flags        = 0;
-    slot->set          = 0;
-    slot->top_mask     = (block->flags & CODEBLOCK_STATIC_TOP) ? 7 : 0;
-    slot->top          = (block->flags & CODEBLOCK_STATIC_TOP) ? block->TOP : 0;
-    slot->checked      = 0;
+    slot->top_spec     = top_spec;
     slot->direct_need  = 0;
     slot->entry        = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
 }
@@ -553,18 +565,18 @@ codegen_link_gen_bump(uint32_t nr)
     if (!codegen_block_link)
         return;
 
-    link_gen_last++;
+    link_gen_last = (link_gen_last + 1u) & CODEGEN_HOT_GEN_MASK;
     if (!link_gen_last) {
         codegen_link_reset();
         for (int c = 0; c < BLOCK_SIZE; c++) {
             link_gen_last++;
-            codeblock[c].link_gen    = link_gen_last;
-            codegen_block_hot[c].gen = link_gen_last;
+            codeblock[c].link_gen = link_gen_last;
+            codegen_block_hot[c]  = (codegen_block_hot[c] & ~CODEGEN_HOT_GEN_MASK) | link_gen_last;
         }
         link_gen_last++;
     }
-    codeblock[nr].link_gen    = link_gen_last;
-    codegen_block_hot[nr].gen = link_gen_last;
+    codeblock[nr].link_gen = link_gen_last;
+    codegen_block_hot[nr]  = (codegen_block_hot[nr] & ~CODEGEN_HOT_GEN_MASK) | link_gen_last;
 }
 #    endif
 
@@ -579,7 +591,11 @@ codegen_link_block_changed(codeblock_t *block)
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     codegen_direct_unlink_target(nr);
 #    endif
+#    if defined(__amd64__) || defined(_M_X64)
+    link_gen_last = (link_gen_last + 1u) & CODEGEN_HOT_GEN_MASK;
+#    else
     link_gen_last++;
+#    endif
     if (!link_gen_last) {
         /*Wrapped. Empty every slot and renumber every block, so no value
           given out before the wrap can come back to the same block.*/
@@ -588,14 +604,14 @@ codegen_link_block_changed(codeblock_t *block)
             link_gen_last++;
             codeblock[c].link_gen = link_gen_last;
 #    if defined(__amd64__) || defined(_M_X64)
-            codegen_block_hot[c].gen = link_gen_last;
+            codegen_block_hot[c] = (codegen_block_hot[c] & ~CODEGEN_HOT_GEN_MASK) | link_gen_last;
 #    endif
         }
         link_gen_last++;
     }
     block->link_gen = link_gen_last;
 #    if defined(__amd64__) || defined(_M_X64)
-    codegen_block_hot[nr].gen = link_gen_last;
+    codegen_block_hot[nr] = (codegen_block_hot[nr] & ~CODEGEN_HOT_GEN_MASK) | link_gen_last;
 #    endif
 }
 
@@ -625,12 +641,15 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
     const uint32_t nr = get_block_nr(block);
 #    if defined(__amd64__) || defined(_M_X64)
     {
-        const uint32_t  gen        = codegen_block_hot[nr].gen;
+        const uint32_t  hot        = codegen_block_hot[nr];
+        const uint32_t  gen        = hot & CODEGEN_HOT_GEN_MASK;
+        const uint8_t   runs_left  = (uint8_t) (hot >> CODEGEN_HOT_RUNS_SHIFT);
         const uint8_t   cr0_top2   = (uint8_t) (cr0 >> 30);
         const uintptr_t xval       = (cr0 >> 31) ? readlookup2[virt >> 12] : (uintptr_t) rammask;
         const uint8_t   sflags     = (uint8_t) ((block->page_mask2 ? LINK_SLOT_FLAG_TWO_PAGE : 0u)
                                                 | (block->chk_dirty ? LINK_SLOT_FLAG_CHK_DIRTY : 0u));
-        const uint8_t   schecked   = (block->flags & CODEBLOCK_CHECKED) ? 1u : 0u;
+        const uint8_t   top_spec   = (uint8_t) (((block->flags & CODEBLOCK_STATIC_TOP) ? (0x70u | (block->TOP & 7u)) : 0u)
+                                                | ((block->flags & CODEBLOCK_CHECKED) ? LINK_SLOT_TOP_CHECKED : 0u));
         const int       prev_valid = (slot->entry != NULL);
         const uint32_t  prev_nr    = slot->block_nr;
         const uint32_t  prev_gen   = slot->gen;
@@ -642,9 +661,9 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
             && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
             && (slot->cr0_top2 == cr0_top2) && (slot->xlat_val == xval)
             && (slot->mem_exec_gen == mem_exec_gen) && (slot->flags == sflags)
-            && (slot->checked == schecked)) {
+            && (slot->top_spec == top_spec)) {
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-            if ((from->direct_need & 1u) && (codegen_block_hot[nr].runs_left <= 1))
+            if ((from->direct_need & 1u) && (runs_left <= 1))
                 codegen_direct_patch(from, block, nr);
 #        endif
             return;
@@ -674,11 +693,10 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
         slot->xlat_val     = xval;
         slot->dirty_mask   = block->dirty_mask;
         slot->page_mask    = block->page_mask;
+        slot->dirty_bit    = codegen_slot_dirty_bit(block);
         slot->cr0_top2     = cr0_top2;
         slot->flags        = sflags;
-        slot->top_mask     = (block->flags & CODEBLOCK_STATIC_TOP) ? 7 : 0;
-        slot->top          = (block->flags & CODEBLOCK_STATIC_TOP) ? block->TOP : 0;
-        slot->checked      = schecked;
+        slot->top_spec     = top_spec;
         slot->entry        = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
         {
@@ -689,7 +707,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
                     need              = 3u;
                     from->direct_need = 3u;
                 }
-                if ((need & 1u) && (codegen_block_hot[nr].runs_left <= 1))
+                if ((need & 1u) && (runs_left <= 1))
                     codegen_direct_patch(from, block, nr);
             }
         }
@@ -1653,6 +1671,13 @@ codegen_check_flush(page_t *page, UNUSED(uint64_t mask), UNUSED(uint32_t phys_ad
         remove_from_evict_list = 1;
     page->code_present_mask &= ~page->dirty_mask;
     page->dirty_mask = 0;
+    if (page->dirty_bit != 0u) {
+        const uint32_t pfn     = (uint32_t) (page - pages);
+        const uint32_t partner = pfn ^ 1u;
+
+        if ((partner >= pages_sz) || (pages[partner].dirty_mask == 0))
+            mem_page_dirty_clear(page->dirty_bit);
+    }
 
     /* A page with no RAM behind it has no byte masks of its own */
     for (uint8_t c = 0; (c < 64) && (page->mem != page_ff); c++) {

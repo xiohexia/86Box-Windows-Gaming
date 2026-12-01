@@ -259,11 +259,41 @@ typedef struct page_t {
 
     /*byte_dirty_mask and byte_code_present_mask are this page's own, not
       those of another page it aliases*/
-    uint8_t byte_masks_own;
+    uint8_t  byte_masks_own;
+    /*1-based bit index into mem_page_dirty_bitmap[] (0 = sentinel -> slow check)*/
+    uint32_t dirty_bit;
 
     uint64_t *byte_dirty_mask;
     uint64_t *byte_code_present_mask;
 } page_t;
+
+/* L1-resident 1-bit-per-8KB-pair dirty summary bitmap (8 KB total for 512 MB RAM;
+   only 4 KB touched for 256 MB RAM). Bit 0 is permanently 1 (sentinel for
+   byte_dirty_mask / untracked / >=512 MB pages); bit ((pfn >> 1) + 1) is 0 only
+   when both pages in the pair have dirty_mask == 0, letting link_rout and fast-link
+   skip touching 8+ MB pages[] on clean code pages. */
+#    define MEM_PAGE_DIRTY_MAX_BITS 65536u
+extern uint64_t mem_page_dirty_bitmap[MEM_PAGE_DIRTY_MAX_BITS >> 6];
+
+static inline void
+mem_page_dirty_set(uint32_t bit)
+{
+    if (bit != 0u)
+        mem_page_dirty_bitmap[bit >> 6] |= 1ULL << (bit & 63u);
+}
+
+static inline void
+mem_page_dirty_clear(uint32_t bit)
+{
+    if (bit != 0u)
+        mem_page_dirty_bitmap[bit >> 6] &= ~(1ULL << (bit & 63u));
+}
+
+static inline int
+mem_page_dirty_test(uint32_t bit)
+{
+    return (int) ((mem_page_dirty_bitmap[bit >> 6] >> (bit & 63u)) & 1ULL);
+}
 
 extern uint32_t purgable_page_list_head;
 __attribute__((always_inline)) static inline int

@@ -130,6 +130,10 @@ int is_compare      = 0;
 uint64_t *byte_dirty_mask;
 uint64_t *byte_code_present_mask;
 
+/* Bit 0 is permanently 1 so slots with dirty_bit == 0 fall through to the
+   exact *dirty_mask & page_mask check without an extra branch. */
+uint64_t mem_page_dirty_bitmap[MEM_PAGE_DIRTY_MAX_BITS >> 6] __attribute__((aligned(64))) = { 1ULL };
+
 /* L1-resident 1-bit-per-4KB-page bitmap (16 KB for 512 MB RAM): bit pfn is 0
    iff pfn >= 256 (above 1 MB), has no compiled code (block == 0 && block_2 == 0),
    owns its byte masks, points to &ram[pfn << 12], and uses standard RAM page
@@ -3907,6 +3911,7 @@ mem_phys_written(uint32_t addr, uint32_t len)
             uint64_t bytes = (((uint64_t) 1 << len) - 1) << lo;
 
             page->dirty_mask |= mask;
+            mem_page_dirty_set(page->dirty_bit);
             page->byte_dirty_mask[c] |= bytes;
             if ((page->code_present_mask & mask) || (page->byte_code_present_mask[c] & bytes)) {
 #ifdef USE_DYNAREC
@@ -4245,6 +4250,7 @@ mem_write_ramb_page(uint32_t addr, uint8_t val, page_t *page)
 
         page->mem[addr & 0xfff] = val;
         page->dirty_mask |= mask;
+        mem_page_dirty_set(page->dirty_bit);
         if (page->code_present_mask & mask) {
 #    ifdef USE_DYNAREC
             cpu_state.chain_stop = INT32_MAX;
@@ -4282,6 +4288,7 @@ mem_write_ramw_page(uint32_t addr, uint16_t val, page_t *page)
             mask |= (mask << 1);
         *(uint16_t *) &page->mem[addr & 0xfff] = val;
         page->dirty_mask |= mask;
+        mem_page_dirty_set(page->dirty_bit);
         if (page->code_present_mask & mask) {
 #    ifdef USE_DYNAREC
             cpu_state.chain_stop = INT32_MAX;
@@ -4332,6 +4339,7 @@ mem_write_raml_page(uint32_t addr, uint32_t val, page_t *page)
             mask |= (mask << 1);
         *(uint32_t *) &page->mem[addr & 0xfff] = val;
         page->dirty_mask |= mask;
+        mem_page_dirty_set(page->dirty_bit);
         page->byte_dirty_mask[byte_offset] |= byte_mask;
         if ((page->code_present_mask & mask) || (page->byte_code_present_mask[byte_offset] & byte_mask)) {
 #    ifdef USE_DYNAREC
@@ -4387,6 +4395,7 @@ mem_phys_written_range(uint32_t addr, uint32_t len)
                     if ((page->code_present_mask & mask) || (page->byte_code_present_mask[c] & bytes))
                         code = 1;
                 }
+                mem_page_dirty_set(page->dirty_bit);
                 if (code) {
 #ifdef USE_DYNAREC
                     cpu_state.chain_stop = INT32_MAX;
@@ -4697,6 +4706,7 @@ mem_invalidate_range(uint32_t start_addr, uint32_t end_addr)
         page = &pages[start_addr >> 12];
         if (page) {
             page->dirty_mask = 0xffffffffffffffffULL;
+            mem_page_dirty_set(page->dirty_bit);
 
             if ((page->mem != page_ff) && page->byte_dirty_mask)
                 memset(page->byte_dirty_mask, 0xff, 64 * sizeof(uint64_t));
@@ -5620,6 +5630,9 @@ mem_reset(void)
     mem_page_tracked_sz = pages_sz;
     mem_page_tracked_bm = (uint64_t *) calloc(((size_t) pages_sz + 63u) >> 6, sizeof(uint64_t));
 
+    memset(mem_page_dirty_bitmap, 0x00, sizeof(mem_page_dirty_bitmap));
+    mem_page_dirty_bitmap[0] = 1ULL;
+
     for (uint32_t c = 0; c < pages_sz; c++) {
         if (((uint64_t) c << 12) >= ((uint64_t) mem_size << 10))
             pages[c].mem = page_ff;
@@ -5636,6 +5649,7 @@ mem_reset(void)
         pages[c].byte_dirty_mask        = &byte_dirty_mask[c * 64];
         pages[c].byte_code_present_mask = &byte_code_present_mask[c * 64];
         pages[c].byte_masks_own         = ((uint64_t) c << 12) < ((uint64_t) mem_size << 10);
+        pages[c].dirty_bit              = (((c >> 1) + 1u) < MEM_PAGE_DIRTY_MAX_BITS) ? ((c >> 1) + 1u) : 0u;
         mem_page_track_update(c);
     }
 

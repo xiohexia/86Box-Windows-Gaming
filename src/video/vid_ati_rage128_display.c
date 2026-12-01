@@ -1117,7 +1117,8 @@ rage128_conv_direct_kick(rage128_t *dev, svga_t *svga, uint32_t base, uint32_t c
     if (!dev->conv_pend_lut_dirty && dev->conv_snap_seq && (dev->conv_snap_seq == dev->conv_pend_seq)
         && !atomic_load_explicit(&dev->conv_stale, memory_order_relaxed)
         && (dev->conv_direct_buf == tb) && (dev->conv_direct_y == svga->y_add)
-        && (dev->conv_direct_x == svga->x_add) && (dev->conv_bpp == dev->conv_pend_bpp)
+        && (dev->conv_direct_x == svga->x_add) && (dev->conv_direct_hdisp == svga->hdisp)
+        && (dev->conv_bpp == dev->conv_pend_bpp)
         && (dev->conv_base == dev->conv_pend_base) && (dev->conv_stride == dev->conv_pend_stride)
         && (dev->conv_count == dev->conv_pend_count) && (dev->conv_lines == dev->conv_pend_lines)
         && (atomic_load_explicit(&dev->conv_done, memory_order_acquire) == (int) dev->conv_pend_lines)
@@ -1145,18 +1146,25 @@ rage128_conv_direct_kick(rage128_t *dev, svga_t *svga, uint32_t base, uint32_t c
             rage128_conv_line16(dev, src0, dst0, count);
         else
             rage128_conv_line(dev, src0, dst0, count);
+        if (svga->hdisp > 0) {
+            const int bx = svga->x_add + svga->hdisp;
+
+            for (int i = 0; (i < 2) && ((bx + i) < tb->w); i++)
+                tb->line[svga->y_add][bx + i] = 0;
+        }
     }
 
-    dev->conv_snap_seq   = dev->conv_pend_seq;
-    dev->conv_bpp        = dev->conv_pend_bpp;
-    dev->conv_base       = dev->conv_pend_base;
-    dev->conv_stride     = dev->conv_pend_stride;
-    dev->conv_count      = dev->conv_pend_count;
-    dev->conv_lines      = dev->conv_pend_lines;
-    dev->conv_start_row  = 1;
-    dev->conv_direct_buf = tb;
-    dev->conv_direct_y   = svga->y_add;
-    dev->conv_direct_x   = svga->x_add;
+    dev->conv_snap_seq     = dev->conv_pend_seq;
+    dev->conv_bpp          = dev->conv_pend_bpp;
+    dev->conv_base         = dev->conv_pend_base;
+    dev->conv_stride       = dev->conv_pend_stride;
+    dev->conv_count        = dev->conv_pend_count;
+    dev->conv_lines        = dev->conv_pend_lines;
+    dev->conv_start_row    = 1;
+    dev->conv_direct_buf   = tb;
+    dev->conv_direct_y     = svga->y_add;
+    dev->conv_direct_x     = svga->x_add;
+    dev->conv_direct_hdisp = svga->hdisp;
     atomic_store_explicit(&dev->conv_done, 1, memory_order_relaxed);
     atomic_store_explicit(&dev->conv_stale, 0, memory_order_relaxed);
     atomic_store_explicit(&dev->conv_busy, 1, memory_order_release);
@@ -1197,6 +1205,13 @@ rage128_conv_thread(void *priv)
                 rage128_conv_line16(dev, src, dst, dev->conv_count);
             else
                 rage128_conv_line(dev, src, dst, dev->conv_count);
+            if ((dbuf != NULL) && (dev->conv_direct_hdisp > 0)) {
+                uint32_t *line = dbuf->line[dev->conv_direct_y + (int) r];
+                const int bx   = dev->conv_direct_x + dev->conv_direct_hdisp;
+
+                for (int i = 0; (i < 2) && ((bx + i) < dbuf->w); i++)
+                    line[bx + i] = 0;
+            }
             atomic_store_explicit(&dev->conv_done, (int) r + 1, memory_order_release);
         }
         atomic_store_explicit(&dev->conv_busy, 0, memory_order_release);
@@ -1226,7 +1241,7 @@ rage128_conv_close(rage128_t *dev)
    memaddr advance) so the output is the same. A line the linear loop
    cannot handle, with remap_required set or a VRAM wrap inside it, goes
    to the core renderer. */
-static void
+static int
 rage128_render_32bpp_fast(svga_t *svga)
 {
     int       y = svga->displine + svga->y_add;
@@ -1234,22 +1249,23 @@ rage128_render_32bpp_fast(svga_t *svga)
     uint32_t  count;
     uint32_t  base;
     uint32_t *p;
+    int       blank_done = 0;
 
     if ((y < 0) || (svga->monitor->target_buffer == NULL)
         || (svga->monitor->target_buffer->line[y] == NULL))
-        return;
+        return 0;
 
     changed_addr = svga->remap_func(svga, svga->memaddr);
     if (!(svga->changedvram[changed_addr >> 12]
           || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange))
-        return;
+        return 0;
 
     count = (uint32_t) (svga->hdisp + svga->scrollcache) + 1;
     base  = svga->memaddr & svga->vram_display_mask;
     if (svga->remap_required
         || (uint64_t) base + count * 4 > (uint64_t) svga->vram_display_mask + 1) {
         svga_render_32bpp_highres(svga);
-        return;
+        return 0;
     }
 
     p = &svga->monitor->target_buffer->line[y][svga->x_add];
@@ -1286,7 +1302,9 @@ rage128_render_32bpp_fast(svga_t *svga)
                 if (!atomic_load_explicit(&dev->conv_stale, memory_order_relaxed)
                     && ((int) row < atomic_load_explicit(&dev->conv_done, memory_order_acquire))) {
                     dev->conv_rows_win++;
-                    served = 1;
+                    served     = 1;
+                    blank_done = (dev->conv_direct_y == svga->y_add) && (dev->conv_direct_x == svga->x_add)
+                        && (dev->conv_direct_hdisp == svga->hdisp) && (svga->hdisp > 0);
                 } else {
                     rage128_conv_drain(dev);
                     dev->conv_direct_buf = NULL;
@@ -1319,6 +1337,7 @@ rage128_render_32bpp_fast(svga_t *svga)
         }
     }
     svga->memaddr = (svga->memaddr + count * 4) & svga->vram_display_mask;
+    return blank_done;
 }
 
 /* Convert one line of 16 bpp (565) pixels through the same three
@@ -1467,7 +1486,7 @@ rage128_conv_line16(const rage128_t *dev, const uint8_t *src, uint32_t *dst,
    an indirect conv_16to32 call for every pixel, three palette reads
    each when lut_map is set. Same structure and fallbacks as the 32 bpp
    renderer above. */
-static void
+static int
 rage128_render_16bpp_fast(svga_t *svga)
 {
     int       y = svga->displine + svga->y_add;
@@ -1475,15 +1494,16 @@ rage128_render_16bpp_fast(svga_t *svga)
     uint32_t  count;
     uint32_t  base;
     uint32_t *p;
+    int       blank_done = 0;
 
     if ((y < 0) || (svga->monitor->target_buffer == NULL)
         || (svga->monitor->target_buffer->line[y] == NULL))
-        return;
+        return 0;
 
     changed_addr = svga->remap_func(svga, svga->memaddr);
     if (!(svga->changedvram[changed_addr >> 12]
           || svga->changedvram[(changed_addr >> 12) + 1] || svga->fullchange))
-        return;
+        return 0;
 
     /* The core's loop works in groups of 8 pixels and advances memaddr
        by the rounded-up width; do the same so the output and the address
@@ -1493,7 +1513,7 @@ rage128_render_16bpp_fast(svga_t *svga)
     if (svga->remap_required
         || (uint64_t) base + count * 2 > (uint64_t) svga->vram_display_mask + 1) {
         svga_render_16bpp_highres(svga);
-        return;
+        return 0;
     }
 
     p = &svga->monitor->target_buffer->line[y][svga->x_add];
@@ -1544,7 +1564,7 @@ rage128_render_16bpp_fast(svga_t *svga)
                 }
             } else
                 dev->conv_rows_win++;
-            return;
+            return 0;
         }
         {
             uint32_t row    = (uint32_t) svga->displine;
@@ -1566,7 +1586,9 @@ rage128_render_16bpp_fast(svga_t *svga)
                     if (!atomic_load_explicit(&dev->conv_stale, memory_order_relaxed)
                         && ((int) row < atomic_load_explicit(&dev->conv_done, memory_order_acquire))) {
                         dev->conv_rows_win++;
-                        served = 1;
+                        served     = 1;
+                        blank_done = (dev->conv_direct_y == svga->y_add) && (dev->conv_direct_x == svga->x_add)
+                            && (dev->conv_direct_hdisp == svga->hdisp) && (svga->hdisp > 0);
                     } else {
                         rage128_conv_drain(dev);
                         dev->conv_direct_buf = NULL;
@@ -1588,6 +1610,7 @@ rage128_render_16bpp_fast(svga_t *svga)
         }
     }
     svga->memaddr = (svga->memaddr + count * 2) & svga->vram_display_mask;
+    return blank_done;
 }
 
 /* 320-pixel-wide extended modes. The CRTC scans 320 pixels at a low
@@ -1721,7 +1744,7 @@ rage128_dac_forced_color(const rage128_t *dev)
    odd field. Comparing against dispend - 1 would clear two rows at the
    middle of the frame, which the other field draws. */
 static void
-rage128_render_blank_ring(svga_t *svga)
+rage128_render_blank_ring(svga_t *svga, int skip_right_edge)
 {
     bitmap_t *bm = svga->monitor->target_buffer;
     int       y  = svga->displine + svga->y_add;
@@ -1729,7 +1752,7 @@ rage128_render_blank_ring(svga_t *svga)
 
     if ((bm == NULL) || (y < 0) || (y >= 2048) || (svga->hdisp <= 0) || (x < 0))
         return;
-    if (bm->line[y] != NULL)
+    if (!skip_right_edge && (bm->line[y] != NULL))
         for (int i = 0; i < 2 && (x + i) < bm->w; i++)
             bm->line[y][x + i] = 0;
     if (svga->displine == ((svga->dispend << (svga->interlace ? 1 : 0)) - 1)) {
@@ -1843,22 +1866,23 @@ rage128_render_4bpp_ext(svga_t *svga)
 static void
 rage128_render_timed(svga_t *svga)
 {
-    rage128_t *dev = (rage128_t *) svga->priv;
-    uint64_t   t0  = dev->slice_prof ? rage128_now_ns() : 0;
+    rage128_t *dev        = (rage128_t *) svga->priv;
+    uint64_t   t0         = dev->slice_prof ? rage128_now_ns() : 0;
+    int        blank_done = 0;
 
     if (dev->svga_render_orig == svga_render_32bpp_highres
         && !svga->force_old_addr && (svga->hdisp + svga->scrollcache) >= 0
         && svga->lut_map) {
         rage128_lut_update(dev);
-        rage128_render_32bpp_fast(svga);
+        blank_done = rage128_render_32bpp_fast(svga);
     } else if (dev->svga_render_orig == svga_render_16bpp_highres
                && !svga->force_old_addr && (svga->hdisp + svga->scrollcache) >= 0
                && svga->lut_map) {
         rage128_lut_update(dev);
-        rage128_render_16bpp_fast(svga);
+        blank_done = rage128_render_16bpp_fast(svga);
     } else
         dev->svga_render_orig(svga);
-    rage128_render_blank_ring(svga);
+    rage128_render_blank_ring(svga, blank_done);
     if (dev->slice_prof)
         dev->svga_win_ns += rage128_now_ns() - t0;
 }

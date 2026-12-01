@@ -24,23 +24,26 @@
 #if defined(__amd64__) || defined(_M_X64)
 #    define LINK_SLOT_FLAG_TWO_PAGE  1u
 #    define LINK_SLOT_FLAG_CHK_DIRTY 2u
+#    define LINK_SLOT_TOP_CHECKED    0x80u
 
-/* Compact 8-byte L2-resident hot block metadata (512 KB for 64K blocks vs
-   12.6 MB for codeblock[]): link_rout reads gen, used, and runs_left in a
-   single 64-bit load without ever touching codeblock[]. */
-typedef struct codegen_block_hot_t {
-    uint32_t gen;       /* 0..3: block link generation */
-    uint8_t  used;      /* 4:    eviction sweep marker (1 = run since sweep) */
-    uint8_t  runs_left; /* 5:    SMC thrash countdown */
-    uint16_t pad;       /* 6..7: always 0 */
-} codegen_block_hot_t;
+/* Compact 4-byte L2-resident hot block metadata (256 KB for 64K blocks vs
+   512 KB previously / 12.6 MB for codeblock[]):
+     bits  0..22: 23-bit block link generation (1..0x007fffff, wraps with reset)
+     bit      23: unused marker (0 = used==1, 1 = needs marking used)
+     bits 24..31: SMC thrash countdown runs_left (0 when warm)
+   When used==1 && runs_left==0, the high 9 bits are 0, so a single 32-bit
+   CMP against slot->gen checks gen, used, and runs_left simultaneously! */
+#    define CODEGEN_HOT_GEN_MASK   0x007fffffu
+#    define CODEGEN_HOT_UNUSED_BIT 0x00800000u
+#    define CODEGEN_HOT_RUNS_SHIFT 24u
 
-extern codegen_block_hot_t codegen_block_hot[BLOCK_SIZE];
-extern void                codegen_link_gen_bump(uint32_t nr);
+extern uint32_t codegen_block_hot[BLOCK_SIZE];
+extern void     codegen_link_gen_bump(uint32_t nr);
 
 /* 64-byte single-cache-line slot on x86-64:
-   - block_nr indexes L2-resident codegen_block_hot[] (zero codeblock[] loads!)
-   - dirty_mask and page_mask live inline in this cache line
+   - block_nr (16-bit) indexes 256 KB L2-resident codegen_block_hot[]
+   - dirty_bit indexes 8 KB L1-resident mem_page_dirty_bitmap[] (0 -> slow *dirty_mask)
+   - dirty_mask and page_mask stay inline for dirty_slow fallback
    - vpage = (exit_cs + exit_pc) >> 12 is computed in registers for readlookup2
    - set index lives inline (eliminates 512 KB codegen_link_site_set[] miss)
    - power-of-2 size (64 B) keeps set indexing shift-only */
@@ -49,19 +52,18 @@ typedef struct codegen_link_slot_t {
     uint32_t   exit_cs;      /*  4.. 7: CS base at the exit */
     uint8_t   *entry;        /*  8..15: Link entry of the target; NULL = empty slot */
     uint32_t   block_nr;     /* 16..19: target block index into codegen_block_hot[] */
-    uint32_t   gen;          /* 20..23: expected codegen_block_hot[block_nr].gen */
+    uint32_t   gen;          /* 20..23: expected 23-bit gen (high 9 bits = 0) */
     uint16_t   status;       /* 24..25: cpu_cur_status after the FPU refresh */
     uint16_t   npxc;         /* 26..27: cpu_state.npxc & 0x0f00 */
     uint32_t   mem_exec_gen; /* 28..31: expected mem_exec_gen */
     uintptr_t  xlat_val;     /* 32..39: readlookup2[vpage] (or rammask when !paging) */
-    uint64_t  *dirty_mask;   /* 40..47: target block->dirty_mask */
+    uint64_t  *dirty_mask;   /* 40..47: target block->dirty_mask (slow fallback) */
     uint64_t   page_mask;    /* 48..55: target block->page_mask */
-    uint8_t    cr0_top2;     /* 56:     (cr0 >> 30) & 3 (PG|CD) */
-    uint8_t    flags;        /* 57:     LINK_SLOT_FLAG_TWO_PAGE | LINK_SLOT_FLAG_CHK_DIRTY */
-    uint16_t   set;          /* 58..59: set index in codegen_link_sets (0 = none) */
-    uint8_t    top_mask;     /* 60:     7 if the block has a static TOP, otherwise 0 */
-    uint8_t    top;          /* 61:     block->TOP if top_mask is 7, otherwise 0 */
-    uint8_t    checked;      /* 62:     1 if target has CODEBLOCK_CHECKED */
+    uint16_t   set;          /* 56..57: set index in codegen_link_sets (0 = none) */
+    uint16_t   dirty_bit;    /* 58..59: 1-based bit in mem_page_dirty_bitmap[] (0 = sentinel) */
+    uint8_t    cr0_top2;     /* 60:     (cr0 >> 30) & 3 (PG|CD) */
+    uint8_t    flags;        /* 61:     LINK_SLOT_FLAG_TWO_PAGE | LINK_SLOT_FLAG_CHK_DIRTY */
+    uint8_t    top_spec;     /* 62:     bits 0..2 = top, bits 4..6 = top_mask (0|7), bit 7 = checked */
     uint8_t    direct_need;  /* 63:     0 = done/ineligible, 1 = way-0 open, 2 = current target handled (way open for other target), 3 = new target pending */
 } codegen_link_slot_t;
 #else
@@ -199,22 +201,29 @@ extern void codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, 
 static inline uint8_t
 codegen_block_get_used(const codeblock_t *b)
 {
-    return codegen_block_hot[(uint32_t) (b - codeblock)].used;
+    return (codegen_block_hot[(uint32_t) (b - codeblock)] & CODEGEN_HOT_UNUSED_BIT) ? 0u : 1u;
 }
 static inline void
 codegen_block_set_used(const codeblock_t *b, uint8_t v)
 {
-    codegen_block_hot[(uint32_t) (b - codeblock)].used = v;
+    uint32_t *h = &codegen_block_hot[(uint32_t) (b - codeblock)];
+
+    if (v)
+        *h &= ~CODEGEN_HOT_UNUSED_BIT;
+    else
+        *h |= CODEGEN_HOT_UNUSED_BIT;
 }
 static inline uint8_t
 codegen_block_get_runs_left(const codeblock_t *b)
 {
-    return codegen_block_hot[(uint32_t) (b - codeblock)].runs_left;
+    return (uint8_t) (codegen_block_hot[(uint32_t) (b - codeblock)] >> CODEGEN_HOT_RUNS_SHIFT);
 }
 static inline void
 codegen_block_set_runs_left(const codeblock_t *b, uint8_t v)
 {
-    codegen_block_hot[(uint32_t) (b - codeblock)].runs_left = v;
+    uint32_t *h = &codegen_block_hot[(uint32_t) (b - codeblock)];
+
+    *h = (*h & ~(0xffu << CODEGEN_HOT_RUNS_SHIFT)) | ((uint32_t) v << CODEGEN_HOT_RUNS_SHIFT);
 }
 #else
 static inline uint8_t

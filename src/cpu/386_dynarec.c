@@ -766,12 +766,15 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
     if (slot->entry && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
         && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
         && (slot->cr0_top2 == (uint8_t) (cr0 >> 30)) && (slot->mem_exec_gen == mem_exec_gen)
-        && ((slot->flags | slot->checked) == 0) && (slot->xlat_val == xval)
-        && !((cpu_state.TOP ^ slot->top) & slot->top_mask)) {
-        codegen_block_hot_t *hot = &codegen_block_hot[slot->block_nr];
+        && (slot->flags == 0) && !(slot->top_spec & LINK_SLOT_TOP_CHECKED) && (slot->xlat_val == xval)
+        && !((cpu_state.TOP ^ slot->top_spec) & ((slot->top_spec >> 4) & 7u))) {
+        uint32_t       *hotp = &codegen_block_hot[slot->block_nr];
+        const uint32_t  hot  = *hotp;
 
-        if ((hot->gen == slot->gen) && !((*slot->dirty_mask) & slot->page_mask)) {
-            const int need_direct = (primary != NULL) && (hot->runs_left <= 1) && (primary->direct_need & 1u);
+        if (((hot & CODEGEN_HOT_GEN_MASK) == slot->gen)
+            && (!mem_page_dirty_test(slot->dirty_bit) || !((*slot->dirty_mask) & slot->page_mask))) {
+            const uint8_t runs_left   = (uint8_t) (hot >> CODEGEN_HOT_RUNS_SHIFT);
+            const int     need_direct = (primary != NULL) && (runs_left <= 1) && (primary->direct_need & 1u);
 
             if (LIKELY(!need_direct && (codegen_ras[codegen_ras_tos].entry != NULL))) {
                 codegen_link_slot_t *(*code)(void) = (void *) (slot->entry - CODEGEN_LINK_ENTRY_OFFSET);
@@ -797,10 +800,8 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
                 (void) promote_k;
 #    endif
                 cpu_fetch_device = 0;
-                if (UNLIKELY(!hot->used))
-                    hot->used = 1;
-                if (UNLIKELY(hot->runs_left))
-                    hot->runs_left >>= 1;
+                if (UNLIKELY(hot != slot->gen))
+                    *hotp = slot->gen | ((uint32_t) (runs_left >> 1) << CODEGEN_HOT_RUNS_SHIFT);
                 CPUPROF_COUNT(blocks_executed, 1);
                 x86_was_reset = 0;
                 {
@@ -952,7 +953,7 @@ exec386_dynarec_dyn(const int dbg)
            still match and the full block key verifies. */
         if (from && from->entry && (from->exit_pc == cpu_state.pc) && (from->exit_cs == cs)
             && (from->mem_exec_gen == mem_exec_gen)
-            && (codegen_block_hot[from->block_nr].gen == from->gen)) {
+            && ((codegen_block_hot[from->block_nr] & CODEGEN_HOT_GEN_MASK) == from->gen)) {
             codeblock_t *fb = &codeblock[from->block_nr];
 
             if ((codeblock_pc_cs(fb) == key) && (fb->phys == phys_addr)

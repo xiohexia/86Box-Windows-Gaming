@@ -990,6 +990,7 @@ typedef struct rage128_t {
     bitmap_t  *conv_direct_buf;
     int        conv_direct_y;
     int        conv_direct_x;
+    int        conv_direct_hdisp;
     atomic_int conv_done; /* rows the worker has finished */
     atomic_int conv_stale;
     atomic_int conv_busy;
