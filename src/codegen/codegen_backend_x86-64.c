@@ -1576,7 +1576,7 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
         static const uint8_t ret        = 0xc3;
         static const uint8_t movsb[2]   = { 0xf3, 0xa4 };
         static const uint8_t stos[3][3] = { { 0xf3, 0xaa }, { 0x66, 0xf3, 0xab }, { 0xf3, 0xab } };
-        int32_t             *fmiss[20];
+        int32_t             *fmiss[24];
         int                  nr_fmiss = 0;
 
         /*Save arg0 into R8D so slow fallback can restore it.*/
@@ -1600,11 +1600,14 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
             fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
         }
 
-        /*3. Flat DS/ES (base == 0, limit 0..4GB) and valid access bits*/
-        rx_mov_ri64(block, REG_R9, (uint64_t) (uintptr_t) &cpu_cur_status);
-        rx_rm(block, 0, 0, 0x0fb7, REG_RDX, REG_R9, 0);
-        rx_test_ri(block, REG_RDX, is_stos ? CPU_STATUS_NOTFLATES : (CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTFLATES));
-        fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
+        /*3. Non-null DS/ES selectors and valid access bits (supports arbitrary
+          base, limit_low, and limit_high in Win98 Ring-3 / DPMI / VxD).*/
+        rx_alu_mi(block, 7, REG_RBP, rx_state(&cpu_state.seg_es.base), 0xffffffffu);
+        fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_Z);
+        if (!is_stos) {
+            rx_alu_mi(block, 7, REG_RBP, rx_state(&cpu_state.seg_ds.base), 0xffffffffu);
+            fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_Z);
+        }
 
         /*seg_es must be present (0x80), writable (0x02), non-code (!(0x08))*/
         rx_rm(block, 0, 0, 0x0fb6, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_es.access));
@@ -1612,9 +1615,11 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
         rx_alu_ri(block, 0, 7, REG_RDX, 0x82);
         fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
         if (!is_stos) {
-            /*seg_ds must be present (0x80)*/
-            rx_testb_mi(block, REG_RBP, rx_state(&cpu_state.seg_ds.access), 0x80);
-            fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_Z);
+            /*seg_ds must be present (0x80) and non-code (!(0x08))*/
+            rx_rm(block, 0, 0, 0x0fb6, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_ds.access));
+            rx_alu_ri(block, 0, 4, REG_RDX, 0x88);
+            rx_alu_ri(block, 0, 7, REG_RDX, 0x80);
+            fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
         }
 
         /*4. Forward direction (DF == 0), no trap, no armed debug breakpoints*/
@@ -1641,13 +1646,41 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
         fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_A);
         rx_rr(block, 0, 0, 0x01, REG_RDX, REG_R9); /*R9D = count * elem_cyc*/
 
-        /*6. Load EDI/ESI, check alignment and single-page non-crossing (R10D = bytes)*/
+        /*6. Load EDI/ESI, check segment limits (wrap-free 64-bit), add segment
+          bases to get linear addresses, then check alignment and single-page.*/
         rx_rr(block, 0, 0, 0x89, REG_RAX, REG_R10);
         if (shift)
             rx_shift_ri(block, 4, REG_R10, shift);
         rx_rm(block, 0, 0, 0x8b, REG_RDI, REG_RBP, rx_state(&EDI));
         if (!is_stos)
             rx_rm(block, 0, 0, 0x8b, REG_RSI, REG_RBP, rx_state(&ESI));
+
+        /*ES limit check: EDI >= limit_low && (uint64_t) EDI + bytes - 1 <= limit_high*/
+        rx_rm(block, 0, 0, 0x3b, REG_RDI, REG_RBP, rx_state(&cpu_state.seg_es.limit_low));
+        fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_B);
+        rx_rr(block, 0, 1, 0x89, REG_RDI, REG_RDX);
+        rx_rr(block, 0, 1, 0x01, REG_R10, REG_RDX);
+        rx_alu_ri(block, 1, 5, REG_RDX, 1);
+        rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.seg_es.limit_high));
+        rx_rr(block, 0, 1, 0x39, REG_RCX, REG_RDX); /*CMP RDX, RCX*/
+        fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_A);
+        if (!is_stos) {
+            /*DS limit check: ESI >= limit_low && (uint64_t) ESI + bytes - 1 <= limit_high*/
+            rx_rm(block, 0, 0, 0x3b, REG_RSI, REG_RBP, rx_state(&cpu_state.seg_ds.limit_low));
+            fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_B);
+            rx_rr(block, 0, 1, 0x89, REG_RSI, REG_RDX);
+            rx_rr(block, 0, 1, 0x01, REG_R10, REG_RDX);
+            rx_alu_ri(block, 1, 5, REG_RDX, 1);
+            rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.seg_ds.limit_high));
+            rx_rr(block, 0, 1, 0x39, REG_RCX, REG_RDX); /*CMP RDX, RCX*/
+            fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_A);
+        }
+
+        /*Linear addresses (32-bit add zero-extends into RDI/RSI)*/
+        rx_rm(block, 0, 0, 0x03, REG_RDI, REG_RBP, rx_state(&cpu_state.seg_es.base));
+        if (!is_stos)
+            rx_rm(block, 0, 0, 0x03, REG_RSI, REG_RBP, rx_state(&cpu_state.seg_ds.base));
+
         if (size > 1) {
             rx_rr(block, 0, 0, 0x89, REG_RDI, REG_RDX);
             if (!is_stos)
@@ -1655,14 +1688,14 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
             rx_test_ri(block, REG_RDX, size - 1);
             fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
         }
-        /*(EDI & 0xfff) + bytes <= 0x1000*/
+        /*(lin_dst & 0xfff) + bytes <= 0x1000*/
         rx_rr(block, 0, 0, 0x89, REG_RDI, REG_RDX);
         rx_alu_ri(block, 0, 4, REG_RDX, 0xfff);
         rx_rr(block, 0, 0, 0x01, REG_R10, REG_RDX);
         rx_alu_ri(block, 0, 7, REG_RDX, 0x1000);
         fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_A);
         if (!is_stos) {
-            /*(ESI & 0xfff) + bytes <= 0x1000*/
+            /*(lin_src & 0xfff) + bytes <= 0x1000*/
             rx_rr(block, 0, 0, 0x89, REG_RSI, REG_RDX);
             rx_alu_ri(block, 0, 4, REG_RDX, 0xfff);
             rx_rr(block, 0, 0, 0x01, REG_R10, REG_RDX);
@@ -1706,7 +1739,7 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
         rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
         rx_bytes(block, &ret, 1);
 
-        if (nr_fmiss > 20)
+        if (nr_fmiss > 24)
             fatal("build_rep_routine - too many fast path branches\n");
 
         /*Fast-path miss: restore arg0 and fall through to the full routine.*/
