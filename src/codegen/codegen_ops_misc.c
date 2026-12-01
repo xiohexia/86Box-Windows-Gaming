@@ -286,8 +286,10 @@ ropF7_32(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
     uint32_t imm_data;
     int      reg;
 
+#ifndef CODEGEN_BACKEND_HAS_DIV32_UOPS
     if ((fetchdat & 0x30) == 0x30) /*DIV/IDIV*/
         return 0;
+#endif
 #ifndef CODEGEN_BACKEND_HAS_INT_UOPS
     if ((fetchdat & 0x30) == 0x20) /*MUL/IMUL*/
         return 0;
@@ -356,6 +358,33 @@ ropF7_32(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
         case 0x28: /*IMUL*/
             mul_one_operand(ir, 32, (fetchdat & 0x08) ? 1 : 0, reg);
             return op_pc + 1;
+
+#ifdef CODEGEN_BACKEND_HAS_DIV32_UOPS
+        case 0x30: /*DIV*/
+        case 0x38: /*IDIV*/
+            if ((fetchdat & 0xc0) == 0xc0)
+                uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
+            /* Stage divisor in IREG_eaaddr (not byte-accessed) and write the
+               quotient back in place so UOP_DIV32/UOP_IDIV32 only needs 2
+               byte-capable host regs (EAX, EDX) + 1 general host reg. */
+            uop_MOV(ir, IREG_eaaddr, reg);
+            if (fetchdat & 0x08)
+                uop_IDIV32(ir, IREG_eaaddr, IREG_EAX, IREG_EDX, IREG_eaaddr, codegen_de_rout);
+            else
+                uop_DIV32(ir, IREG_eaaddr, IREG_EAX, IREG_EDX, IREG_eaaddr, codegen_de_rout);
+            /* Remainder = (uint32_t)(EAX - quotient * divisor), exact mod 2^32
+               for both unsigned DIV and signed IDIV; compute before writing EAX
+               so DIV/IDIV EAX and EDX remain aliasing-safe. */
+            uop_IMUL(ir, IREG_temp2, IREG_eaaddr, reg);
+            uop_SUB(ir, IREG_EDX, IREG_EAX, IREG_temp2);
+            uop_MOV(ir, IREG_EAX, IREG_eaaddr);
+            if (!cpu_iscyrix && !is6117) {
+                uop_MOV(ir, IREG_flags_res, IREG_EAX);
+                uop_MOV_IMM(ir, IREG_flags_op, FLAGS_ZN32);
+                codegen_flags_changed = 1;
+            }
+            return op_pc + 1;
+#endif
 
         default:
             break;

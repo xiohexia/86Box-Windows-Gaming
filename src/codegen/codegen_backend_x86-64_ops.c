@@ -932,6 +932,26 @@ host_x86_IMUL64_REG_REG(codeblock_t *block, int dst_reg, int src_reg)
     emit_rr(block, 0, 1, 0, 2, 0x0faf, dst_reg, src_reg); /*IMUL dst_reg, src_reg (64-bit)*/
 }
 void
+host_x86_DIV32_REG(codeblock_t *block, int src_reg)
+{
+    emit_ext(block, 0, 0, 0, 1, 0xf7, 0x30, src_reg, 0, 0); /*DIV src_reg (32-bit)*/
+}
+void
+host_x86_IDIV64_REG(codeblock_t *block, int src_reg)
+{
+    emit_ext(block, 0, 1, 0, 1, 0xf7, 0x38, src_reg, 0, 0); /*IDIV src_reg (64-bit)*/
+}
+void
+host_x86_NEG64_REG(codeblock_t *block, int dst_reg)
+{
+    emit_ext(block, 0, 1, 0, 1, 0xf7, 0x18, dst_reg, 0, 0); /*NEG dst_reg (64-bit)*/
+}
+void
+host_x86_CQO(codeblock_t *block)
+{
+    emit_head(block, 0, 0x48, 1, 0x99, 0); /*CQO*/
+}
+void
 host_x86_MOVSXD_REG_REG(codeblock_t *block, int dst_reg, int src_reg)
 {
     emit_rr(block, 0, 1, 0, 1, 0x63, dst_reg, src_reg); /*MOVSXD dst_reg, src_reg*/
@@ -1066,6 +1086,11 @@ void
 host_x86_OR32_REG_REG(codeblock_t *block, int dst_reg, int src_reg)
 {
     emit_rr(block, 0, 0, 0, 1, 0x09, src_reg, dst_reg); /*OR dst_reg, src_reg*/
+}
+void
+host_x86_OR64_REG_REG(codeblock_t *block, int dst_reg, int src_reg)
+{
+    emit_rr(block, 0, 1, 0, 1, 0x09, src_reg, dst_reg); /*OR dst_reg, src_reg (64-bit)*/
 }
 
 void

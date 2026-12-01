@@ -33,6 +33,9 @@
    MUL_HI. A backend without them leaves those instructions to the
    interpreter. */
 #define CODEGEN_BACKEND_HAS_INT_UOPS
+/* DIV32 and IDIV32, the 32-bit unsigned and signed divide uops with inline
+   #DE trap handling (codegen_de_rout). */
+#define CODEGEN_BACKEND_HAS_DIV32_UOPS
 /* FCOM_SIGNED_ZERO, the FCOMPP compare that tells -0 from +0. A backend
    without it leaves FCOMPP to the interpreter on a 287XL or later. */
 #define CODEGEN_BACKEND_HAS_FCOM_SIGNED_ZERO

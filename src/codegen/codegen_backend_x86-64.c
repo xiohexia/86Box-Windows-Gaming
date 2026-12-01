@@ -70,6 +70,7 @@ void *codegen_mem_store_double;
 
 void *codegen_gpf_rout;
 void *codegen_ss_rout;
+void *codegen_de_rout;
 void *codegen_exit_rout;
 void *codegen_rep_rout[2][3][2];
 void *codegen_load_seg_rout[5];
@@ -84,9 +85,11 @@ void *codegen_call_far_rout[2][2];
 #    define EXIT_CHARGED_EXIT 128
 #    define EXIT_CHARGED_GPF  64
 #    define EXIT_CHARGED_SS   32
+#    define EXIT_CHARGED_DE   32
 static void *codegen_exit_charged[EXIT_CHARGED_EXIT];
 static void *codegen_gpf_charged[EXIT_CHARGED_GPF];
 static void *codegen_ss_charged[EXIT_CHARGED_SS];
+static void *codegen_de_charged[EXIT_CHARGED_DE];
 
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
 codegen_link_slot_t codegen_link_slots[BLOCK_SIZE][CODEGEN_LINK_SLOTS] __attribute__((aligned(64)));
@@ -3160,6 +3163,8 @@ codegen_exit_dest(void *route, int add)
         return codegen_gpf_charged[charge - 1];
     if ((route == codegen_ss_rout) && (charge <= EXIT_CHARGED_SS))
         return codegen_ss_charged[charge - 1];
+    if ((route == codegen_de_rout) && (charge <= EXIT_CHARGED_DE))
+        return codegen_de_charged[charge - 1];
     return NULL;
 }
 
@@ -3246,9 +3251,22 @@ codegen_backend_init(void)
     host_x86_CALL(block, (void *) x86ss);
     host_x86_JMP(block, codegen_exit_rout);
 
+    /*#DE(0): divide by zero or quotient overflow (UOP_DIV32/UOP_IDIV32)*/
+    codegen_de_rout = routine_start(block, 0x80);
+#    if _WIN64
+    host_x86_XOR32_REG_REG(block, REG_ECX, REG_ECX);
+    host_x86_XOR32_REG_REG(block, REG_EDX, REG_EDX);
+#    else
+    host_x86_XOR32_REG_REG(block, REG_EDI, REG_EDI);
+    host_x86_XOR32_REG_REG(block, REG_ESI, REG_ESI);
+#    endif
+    host_x86_CALL(block, (void *) x86de);
+    host_x86_JMP(block, codegen_exit_rout);
+
     build_exit_charged(block, codegen_exit_charged, EXIT_CHARGED_EXIT, codegen_exit_rout);
     build_exit_charged(block, codegen_gpf_charged, EXIT_CHARGED_GPF, codegen_gpf_rout);
     build_exit_charged(block, codegen_ss_charged, EXIT_CHARGED_SS, codegen_ss_rout);
+    build_exit_charged(block, codegen_de_charged, EXIT_CHARGED_DE, codegen_de_rout);
 
     for (int is_stos = 0; is_stos < 2; is_stos++) {
         for (int shift = 0; shift < 3; shift++) {
@@ -3322,9 +3340,11 @@ codegen_stub_name_at(const void *p)
         {          &codegen_gpf_rout,         "gpf_rout" },
         {         &codegen_exit_rout,        "exit_rout" },
         {           &codegen_ss_rout,          "ss_rout" },
+        {           &codegen_de_rout,          "de_rout" },
         {   &codegen_exit_charged[0],     "exit_charged" },
         {    &codegen_gpf_charged[0],      "gpf_charged" },
         {     &codegen_ss_charged[0],       "ss_charged" },
+        {     &codegen_de_charged[0],       "de_charged" },
         { &codegen_rep_rout[0][0][0],    "rep_movsb_a16" },
         { &codegen_rep_rout[0][0][1],    "rep_movsb_a32" },
         { &codegen_rep_rout[0][1][0],    "rep_movsw_a16" },

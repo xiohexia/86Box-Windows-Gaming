@@ -252,6 +252,12 @@
 #define UOP_BSF (UOP_TYPE_PARAMS_REGS | 0x79)
 /*UOP_BSR - dest_reg = src_reg_a ? index of its highest set bit : src_reg_b; all L*/
 #define UOP_BSR (UOP_TYPE_PARAMS_REGS | 0x7a)
+/*UOP_DIV32 - dest_reg = unsigned ((src_reg_b << 32) | src_reg_a) / src_reg_c;
+  jumps to ptr (codegen_de_rout) on divide-by-zero or quotient >= 2^32; all L*/
+#define UOP_DIV32 (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_POINTER | 0x7e | UOP_TYPE_ORDER_BARRIER)
+/*UOP_IDIV32 - dest_reg = signed ((src_reg_b << 32) | src_reg_a) / src_reg_c;
+  jumps to ptr (codegen_de_rout) on divide-by-zero or signed 32-bit overflow; all L*/
+#define UOP_IDIV32 (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_POINTER | 0x7f | UOP_TYPE_ORDER_BARRIER)
 
 /*UOP_FP_ENTER - must be called before any FPU register accessed*/
 #define UOP_FP_ENTER (UOP_TYPE_PARAMS_IMM | 0x80 | UOP_TYPE_BARRIER)
@@ -565,6 +571,8 @@ uop_type_can_fault(uint32_t uop_type)
         case UOP_CMP_JNWITHIN & UOP_MASK:
         case UOP_CMN_IMM_JC & UOP_MASK:
         case UOP_CMP_JNWITHIN_TOP & UOP_MASK:
+        case UOP_DIV32 & UOP_MASK:
+        case UOP_IDIV32 & UOP_MASK:
             return 1;
         default:
             return 0;
@@ -789,6 +797,19 @@ uop_gen_reg_dst_src3(uint32_t uop_type, ir_data_t *ir, int dest_reg, int src_reg
     uop->src_reg_b  = codegen_reg_read(src_reg_b);
     uop->src_reg_c  = codegen_reg_read(src_reg_c);
     uop->dest_reg_a = codegen_reg_write(dest_reg, ir->wr_pos - 1);
+}
+
+static inline void
+uop_gen_reg_dst_src3_pointer(uint32_t uop_type, ir_data_t *ir, int dest_reg, int src_reg_a, int src_reg_b, int src_reg_c, void *p)
+{
+    uop_t *uop = uop_alloc(ir, uop_type);
+
+    uop->type       = uop_type;
+    uop->src_reg_a  = codegen_reg_read(src_reg_a);
+    uop->src_reg_b  = codegen_reg_read(src_reg_b);
+    uop->src_reg_c  = codegen_reg_read(src_reg_c);
+    uop->dest_reg_a = codegen_reg_write(dest_reg, ir->wr_pos - 1);
+    uop->p          = p;
 }
 
 static inline void
@@ -1378,6 +1399,8 @@ uop_gen_mem_seg_addr_src_imm(uint32_t uop_type, ir_data_t *ir, int seg_reg, int 
 #define uop_IMUL_HI(ir, dst_reg, src_reg_a, src_reg_b)                   uop_gen_reg_dst_src2(UOP_IMUL_HI, ir, dst_reg, src_reg_a, src_reg_b)
 #define uop_BSF(ir, dst_reg, src_reg, old_reg)                           uop_gen_reg_dst_src2(UOP_BSF, ir, dst_reg, src_reg, old_reg)
 #define uop_BSR(ir, dst_reg, src_reg, old_reg)                           uop_gen_reg_dst_src2(UOP_BSR, ir, dst_reg, src_reg, old_reg)
+#define uop_DIV32(ir, dst_reg, lo_reg, hi_reg, div_reg, p)               uop_gen_reg_dst_src3_pointer(UOP_DIV32, ir, dst_reg, lo_reg, hi_reg, div_reg, p)
+#define uop_IDIV32(ir, dst_reg, lo_reg, hi_reg, div_reg, p)              uop_gen_reg_dst_src3_pointer(UOP_IDIV32, ir, dst_reg, lo_reg, hi_reg, div_reg, p)
 
 #ifdef DEBUG_EXTRA
 #    define uop_LOG_INSTR(ir, imm) uop_gen_imm(UOP_LOG_INSTR, ir, imm)

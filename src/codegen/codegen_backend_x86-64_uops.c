@@ -4288,6 +4288,111 @@ codegen_BSR(codeblock_t *block, uop_t *uop)
 }
 
 static int
+codegen_DIV32(codeblock_t *block, uop_t *uop)
+{
+    int dest_reg  = HOST_REG_GET(uop->dest_reg_a_real);
+    int src_reg_a = HOST_REG_GET(uop->src_reg_a_real); /* low32 (EAX) */
+    int src_reg_b = HOST_REG_GET(uop->src_reg_b_real); /* high32 (EDX) */
+    int src_reg_c = HOST_REG_GET(uop->src_reg_c_real); /* divisor */
+#    ifdef RECOMPILER_DEBUG
+    int dest_size  = IREG_GET_SIZE(uop->dest_reg_a_real);
+    int src_size_a = IREG_GET_SIZE(uop->src_reg_a_real);
+    int src_size_b = IREG_GET_SIZE(uop->src_reg_b_real);
+    int src_size_c = IREG_GET_SIZE(uop->src_reg_c_real);
+    if (!REG_IS_L(dest_size) || !REG_IS_L(src_size_a) || !REG_IS_L(src_size_b) || !REG_IS_L(src_size_c))
+        fatal("DIV32 %02x %02x %02x %02x\n", uop->dest_reg_a_real, uop->src_reg_a_real, uop->src_reg_b_real, uop->src_reg_c_real);
+#    endif
+
+    /* Unsigned (EDX >= divisor) catches both divisor == 0 and quotient >= 2^32
+       in one compare, before any host register is modified so lazy-writeback
+       on #DE sees exact pre-instruction state. */
+    host_x86_CMP32_REG_REG(block, src_reg_b, src_reg_c);
+    codegen_exit_Jcc(block, uop, uop->p, host_x86_JNB_long, host_x86_JB_long);
+
+    host_x86_MOV32_REG_REG(block, REG_ECX, src_reg_c);
+    host_x86_MOV32_REG_REG(block, REG_ESI, src_reg_a);
+    host_x86_MOV32_REG_REG(block, REG_EDI, src_reg_b);
+    host_x86_MOV64_REG_REG(block, REG_R8, REG_RAX);
+    host_x86_MOV64_REG_REG(block, REG_R9, REG_RDX);
+    host_x86_MOV32_REG_REG(block, REG_EAX, REG_ESI);
+    host_x86_MOV32_REG_REG(block, REG_EDX, REG_EDI);
+    host_x86_DIV32_REG(block, REG_ECX);
+    host_x86_MOV32_REG_REG(block, REG_ESI, REG_EAX);
+    host_x86_MOV64_REG_REG(block, REG_RAX, REG_R8);
+    host_x86_MOV64_REG_REG(block, REG_RDX, REG_R9);
+    host_x86_MOV32_REG_REG(block, dest_reg, REG_ESI);
+
+    return 0;
+}
+
+static int
+codegen_IDIV32(codeblock_t *block, uop_t *uop)
+{
+    int       dest_reg  = HOST_REG_GET(uop->dest_reg_a_real);
+    int       src_reg_a = HOST_REG_GET(uop->src_reg_a_real); /* low32 (EAX) */
+    int       src_reg_b = HOST_REG_GET(uop->src_reg_b_real); /* high32 (EDX) */
+    int       src_reg_c = HOST_REG_GET(uop->src_reg_c_real); /* divisor */
+    uint32_t *j_zero;
+    uint32_t *j_neg1;
+    uint32_t *j_done;
+    uint32_t *j_neg1_done;
+#    ifdef RECOMPILER_DEBUG
+    int dest_size  = IREG_GET_SIZE(uop->dest_reg_a_real);
+    int src_size_a = IREG_GET_SIZE(uop->src_reg_a_real);
+    int src_size_b = IREG_GET_SIZE(uop->src_reg_b_real);
+    int src_size_c = IREG_GET_SIZE(uop->src_reg_c_real);
+    if (!REG_IS_L(dest_size) || !REG_IS_L(src_size_a) || !REG_IS_L(src_size_b) || !REG_IS_L(src_size_c))
+        fatal("IDIV32 %02x %02x %02x %02x\n", uop->dest_reg_a_real, uop->src_reg_a_real, uop->src_reg_b_real, uop->src_reg_c_real);
+#    endif
+
+    /* Widen divisor to int64 in RCX and build 64-bit dividend in RSI.
+       All allocated host regs (including RAX/RDX/dest_reg) remain untouched
+       at the #DE exit branch below. */
+    host_x86_MOVSXD_REG_REG(block, REG_RCX, src_reg_c);
+    host_x86_MOV32_REG_REG(block, REG_ESI, src_reg_b);
+    host_x86_SHL64_IMM(block, REG_RSI, 32);
+    host_x86_MOV32_REG_REG(block, REG_EDI, src_reg_a);
+    host_x86_OR64_REG_REG(block, REG_RSI, REG_RDI);
+
+    host_x86_TEST64_REG(block, REG_RCX, REG_RCX);
+    j_zero = host_x86_JZ_long(block);
+    host_x86_CMP64_REG_IMM(block, REG_RCX, (uint32_t) -1);
+    j_neg1 = host_x86_JZ_long(block);
+
+    /* General path (divisor != 0 && divisor != -1): host 64-bit IDIV cannot trap. */
+    host_x86_MOV64_REG_REG(block, REG_R8, REG_RAX);
+    host_x86_MOV64_REG_REG(block, REG_R9, REG_RDX);
+    host_x86_MOV64_REG_REG(block, REG_RAX, REG_RSI);
+    host_x86_CQO(block);
+    host_x86_IDIV64_REG(block, REG_RCX);
+    host_x86_MOV64_REG_REG(block, REG_RSI, REG_RAX);
+    host_x86_MOV64_REG_REG(block, REG_RAX, REG_R8);
+    host_x86_MOV64_REG_REG(block, REG_RDX, REG_R9);
+    j_done = host_x86_JMP_long(block);
+
+    /* divisor == -1: NEG64 wraps INT64_MIN to INT64_MIN, caught by range check. */
+    jump_here(j_neg1);
+    host_x86_NEG64_REG(block, REG_RSI);
+    j_neg1_done = host_x86_JMP_long(block);
+
+    /* divisor == 0: force RSI = (1ULL << 32) so MOVSXD(ESI) != RSI triggers #DE. */
+    jump_here(j_zero);
+    host_x86_MOV32_REG_IMM(block, REG_ESI, 1);
+    host_x86_SHL64_IMM(block, REG_RSI, 32);
+
+    /* Check that 64-bit quotient in RSI fits in signed 32-bit int32_t. */
+    jump_here(j_done);
+    jump_here(j_neg1_done);
+    host_x86_MOVSXD_REG_REG(block, REG_RDI, REG_ESI);
+    host_x86_CMP64_REG_REG(block, REG_RSI, REG_RDI);
+    codegen_exit_Jcc(block, uop, uop->p, host_x86_JNZ_long, host_x86_JZ_long);
+
+    host_x86_MOV32_REG_REG(block, dest_reg, REG_ESI);
+
+    return 0;
+}
+
+static int
 codegen_XOR(codeblock_t *block, uop_t *uop)
 {
     int dest_reg   = HOST_REG_GET(uop->dest_reg_a_real);
@@ -4670,6 +4775,12 @@ const uOpFn uop_handlers[UOP_MAX] = {
     [UOP_BSR &
         UOP_MASK]
     = codegen_BSR,
+    [UOP_DIV32 &
+        UOP_MASK]
+    = codegen_DIV32,
+    [UOP_IDIV32 &
+        UOP_MASK]
+    = codegen_IDIV32,
 
     [UOP_FP_ENTER &
         UOP_MASK]

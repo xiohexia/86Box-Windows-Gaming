@@ -79,22 +79,23 @@ timer_enable(pc_timer_t *timer)
 
     const uint64_t ts  = timer->ts_integer;
     uint32_t       pos = timer_cnt;
+    timer_entry_t *arr = timer_arr;
 
-    while ((pos > 0) && ((int64_t) (ts - timer_arr[pos - 1].ts_integer) > 0))
-        pos--;
-
-    if (pos == timer_cnt) {
-        timer_arr[pos].ts_integer = ts;
-        timer_arr[pos].timer      = timer;
-        timer_cnt++;
+    if ((pos == 0) || ((int64_t) (ts - arr[pos - 1].ts_integer) <= 0)) {
+        arr[pos].ts_integer = ts;
+        arr[pos].timer      = timer;
+        timer_cnt           = pos + 1;
         timer_target_set(ts);
         return;
     }
 
-    for (uint32_t j = timer_cnt; j > pos; j--)
-        timer_arr[j] = timer_arr[j - 1];
-    timer_arr[pos].ts_integer = ts;
-    timer_arr[pos].timer      = timer;
+    do {
+        arr[pos] = arr[pos - 1];
+        pos--;
+    } while ((pos > 0) && ((int64_t) (ts - arr[pos - 1].ts_integer) > 0));
+
+    arr[pos].ts_integer = ts;
+    arr[pos].timer      = timer;
     timer_cnt++;
 }
 
@@ -140,6 +141,10 @@ timer_process(void)
 
         timer_cnt--;
         pc_timer_t *timer = top.timer;
+#if defined(__GNUC__) || defined(__clang__)
+        if ((timer_cnt > 0) && TIMER_VAL_LESS_THAN_VAL(timer_arr[timer_cnt - 1].ts_integer, (uint64_t) tsc))
+            __builtin_prefetch(timer_arr[timer_cnt - 1].timer, 1, 1);
+#endif
         timer->flags &= ~TIMER_ENABLED;
 
         if (timer->flags & TIMER_SPLIT)

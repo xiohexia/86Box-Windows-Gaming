@@ -841,7 +841,11 @@ codegen_record_exit(int pos, int held)
 void
 codegen_record_route(int pos, void *p)
 {
-    if ((p == codegen_exit_rout) || (p == codegen_gpf_rout) || (p == codegen_ss_rout))
+    if ((p == codegen_exit_rout) || (p == codegen_gpf_rout) || (p == codegen_ss_rout)
+#ifdef CODEGEN_BACKEND_HAS_DIV32_UOPS
+        || (p == codegen_de_rout)
+#endif
+    )
         codegen_accumulate_record(ACC_ROUTE, pos, 0, 0, 0, 0);
 }
 

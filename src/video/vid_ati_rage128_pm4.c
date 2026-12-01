@@ -219,8 +219,10 @@ rage128_pm4_reset(rage128_t *dev)
     dev->pci_gart_page      = 1; /* PCI_GART_DIS defaults to 1, table off
                                     (RRG: PCI_GART_PAGE, p. 3-207 / PDF 225) */
     atomic_store(&dev->cce_hung, 0);
-    dev->pm4_ind_busy    = 0;
-    dev->pm4_ind_pending = 0;
+    dev->pm4_ind_busy       = 0;
+    dev->pm4_ind_pending    = 0;
+    dev->cce_pop_tag        = 0;
+    dev->cce_ib_spliced_rem = 0;
     dev->pump_frame_rem  = 0;
     dev->pump_t3_pos     = 0;
     dev->pump_t3_fmt     = 0;
@@ -995,8 +997,9 @@ static uint32_t
 rage128_pm4_splice_ib(rage128_t *dev, uint32_t wr, uint32_t off, uint32_t n,
                       uint32_t rptr)
 {
-    int prev_fetch;
-    int stalled;
+    uint32_t submit_idx = (wr - 1) & RAGE128_CCE_FIFO_MASK;
+    int      prev_fetch;
+    int      stalled;
 
     if (!n)
         return wr;
@@ -1014,7 +1017,7 @@ rage128_pm4_splice_ib(rage128_t *dev, uint32_t wr, uint32_t off, uint32_t n,
            case marks the submit's size dword (the one just copied, not
            yet published) with RAGE128_CCE_TAG_LIVE for the walker. */
         if (stalled) {
-            dev->cce_fifo_tag[(wr - 1) & RAGE128_CCE_FIFO_MASK] = RAGE128_CCE_TAG_LIVE;
+            dev->cce_fifo_tag[submit_idx] = RAGE128_CCE_TAG_LIVE;
             dev->pump_stall_live++;
         }
         return wr;
@@ -1051,10 +1054,6 @@ rage128_pm4_splice_ib(rage128_t *dev, uint32_t wr, uint32_t off, uint32_t n,
             if (chunk > to_end)
                 chunk = to_end;
             memcpy(&dev->cce_fifo[idx], sp.p, (size_t) chunk * 4);
-            /* TAG_IB entries are consumed by rage128_cce_get_ib (never reading
-               cce_fifo_rptr), and rage128_cce_pop skips cce_fifo_rptr on TAG_IB
-               since the preceding submit packet already set cce_retire_pending. */
-            memset(&dev->cce_fifo_tag[idx], RAGE128_CCE_TAG_IB, chunk);
             sp.p += chunk * 4;
             sp.phys += chunk * 4;
             sp.next += chunk * 4;
@@ -1071,12 +1070,14 @@ rage128_pm4_splice_ib(rage128_t *dev, uint32_t wr, uint32_t off, uint32_t n,
             }
             dev->cce_fifo[wr & RAGE128_CCE_FIFO_MASK]      = v;
             dev->cce_fifo_rptr[wr & RAGE128_CCE_FIFO_MASK] = rptr;
-            dev->cce_fifo_tag[wr & RAGE128_CCE_FIFO_MASK]  = RAGE128_CCE_TAG_IB;
             wr++;
             i++;
         }
     }
-    rage128_ring_fetch = prev_fetch;
+    /* Single-byte marker on the submit packet's size dword: the walker reads
+       exactly n spliced body dwords from cce_fifo without per-dword tag writes. */
+    dev->cce_fifo_tag[submit_idx] = RAGE128_CCE_TAG_SPLICED;
+    rage128_ring_fetch            = prev_fetch;
     return wr;
 }
 
@@ -1378,8 +1379,10 @@ rage128_pm4_gui_reset(rage128_t *dev)
        nothing queued the status registers read idle as soon as the
        pulse returns, whenever that pass runs. */
     atomic_store(&dev->cce_work, 0);
-    dev->pm4_ind_busy    = 0;
-    dev->pm4_ind_pending = 0;
+    dev->pm4_ind_busy       = 0;
+    dev->pm4_ind_pending    = 0;
+    dev->cce_pop_tag        = 0;
+    dev->cce_ib_spliced_rem = 0;
     dev->pump_frame_rem  = 0;
     dev->pump_t3_pos     = 0;
     dev->pump_t3_fmt     = 0;
@@ -1793,12 +1796,15 @@ rage128_cce_get(rage128_t *dev, uint32_t *val)
 static int
 rage128_cce_get_ib(rage128_t *dev, uint32_t *val, uint32_t addr)
 {
-    uint32_t rd = atomic_load_explicit(&dev->cce_fifo_rd, memory_order_relaxed);
+    uint32_t rd;
 
-    if (rd == atomic_load_explicit(&dev->cce_fifo_wr, memory_order_acquire)
-        || dev->cce_fifo_tag[rd & RAGE128_CCE_FIFO_MASK] != RAGE128_CCE_TAG_IB)
+    if (!dev->cce_ib_spliced_rem)
+        return 0;
+    rd = atomic_load_explicit(&dev->cce_fifo_rd, memory_order_relaxed);
+    if (rd == atomic_load_explicit(&dev->cce_fifo_wr, memory_order_acquire))
         return 0;
     *val = dev->cce_fifo[rd & RAGE128_CCE_FIFO_MASK];
+    dev->cce_ib_spliced_rem--;
     atomic_store_explicit(&dev->cce_fifo_rd, rd + 1, memory_order_release);
     if (dev->cap_file)
         rage128_cap_run_add(dev, rage128_pm4_vm_addr(dev, addr), *val);
@@ -2220,7 +2226,8 @@ rage128_pm4_thread_init(rage128_t *dev)
     dev->pump_t3_fmt       = 0;
     dev->pump_ib_state     = 0;
     dev->pump_stall_live   = 0;
-    dev->cce_pop_tag       = 0;
+    dev->cce_pop_tag        = 0;
+    dev->cce_ib_spliced_rem = 0;
     atomic_store(&dev->cce_fifo_rd, 0);
     atomic_store(&dev->cce_fifo_wr, 0);
     atomic_store(&dev->cce_executing, 0);
@@ -2377,10 +2384,12 @@ rage128_pm4_run_indirect(rage128_t *dev)
     rage128_in_indirect = 1;
 
     /* The executor has just popped the submit's size dword, which the
-       pump tags RAGE128_CCE_TAG_LIVE when it left the body to be read
+       pump tags RAGE128_CCE_TAG_SPLICED when the body was copied into
+       the FIFO or RAGE128_CCE_TAG_LIVE when it was left to be read
        from guest memory behind a flip stall. A walk chained on below is
-       a different submit and does not inherit the tag. */
-    int stall_live = rage128_on_cce_thread && dev->cce_pop_tag == RAGE128_CCE_TAG_LIVE;
+       a different submit and does not inherit either tag. */
+    int stall_live    = rage128_on_cce_thread && dev->cce_pop_tag == RAGE128_CCE_TAG_LIVE;
+    int first_spliced = rage128_on_cce_thread && dev->cce_pop_tag == RAGE128_CCE_TAG_SPLICED;
 
     /* Cycle detection over the chained pairs, see the chain test below. */
     uint32_t loop_off = 0;
@@ -2396,18 +2405,13 @@ chain:;
     uint32_t pos = 0;
 
     /* A ring submit arrives with its body already spliced into the FIFO
-       behind the submit packet, so the walk keeps popping tagged dwords.
-       A direct MMIO submit has no body there and reads guest memory.
-       That is safe because it runs on the CPU thread, inside the guest's
-       own write, so the guest cannot change the buffer during the read. */
-    int spliced = 0;
-    {
-        uint32_t rd = atomic_load(&dev->cce_fifo_rd);
-
-        spliced = rage128_on_cce_thread
-            && rd != atomic_load(&dev->cce_fifo_wr)
-            && dev->cce_fifo_tag[rd & RAGE128_CCE_FIFO_MASK] == RAGE128_CCE_TAG_IB;
-    }
+       behind the submit packet, so the walk pops n dwords via cce_ib_spliced_rem.
+       A direct MMIO submit or chained IB has no body there and reads guest
+       memory. */
+    int spliced   = first_spliced;
+    first_spliced = 0;
+    if (spliced)
+        dev->cce_ib_spliced_rem = n;
 
     if (!spliced && rage128_on_cce_thread) {
         static int unspliced_logged = 0;
@@ -2523,6 +2527,8 @@ chain:;
 
                             if (rem > nrem)
                                 rem = nrem;
+                            if (rem > dev->cce_ib_spliced_rem)
+                                rem = dev->cce_ib_spliced_rem;
                             avail = wr - rd;
                             if (rem > avail)
                                 rem = avail;
@@ -2530,25 +2536,19 @@ chain:;
                                 uint32_t idx    = rd & RAGE128_CCE_FIFO_MASK;
                                 uint32_t to_end = RAGE128_CCE_FIFO_DWORDS - idx;
                                 uint32_t chunk  = rem < to_end ? rem : to_end;
-                                uint32_t take   = 0;
 
-                                while (take < chunk && dev->cce_fifo_tag[idx + take] == RAGE128_CCE_TAG_IB)
-                                    take++;
-                                if (!take)
-                                    break;
                                 if (i < m) {
                                     uint32_t copy = m - i;
-                                    if (copy > take)
-                                        copy = take;
+                                    if (copy > chunk)
+                                        copy = chunk;
                                     memcpy(&pl[i], &dev->cce_fifo[idx], (size_t) copy * 4);
                                 }
-                                rd += take;
-                                i += take;
-                                pos += take;
+                                rd += chunk;
+                                i += chunk;
+                                pos += chunk;
                                 filled = i;
-                                rem -= take;
-                                if (take < chunk)
-                                    break;
+                                rem -= chunk;
+                                dev->cce_ib_spliced_rem -= chunk;
                             }
                             atomic_store_explicit(&dev->cce_fifo_rd, rd, memory_order_release);
                         }
@@ -2608,11 +2608,25 @@ chain:;
        end of the body, and on any path that got here without reading
        from the splice at all. Only the executor may move the FIFO read
        index. */
-    if (rage128_on_cce_thread) {
-        uint32_t junk;
+    if (rage128_on_cce_thread && dev->cce_ib_spliced_rem) {
+        if (!dev->cap_file) {
+            uint32_t rd    = atomic_load_explicit(&dev->cce_fifo_rd, memory_order_relaxed);
+            uint32_t wr    = atomic_load_explicit(&dev->cce_fifo_wr, memory_order_acquire);
+            uint32_t skip  = dev->cce_ib_spliced_rem;
+            uint32_t avail = wr - rd;
 
-        while (rage128_cce_get_ib(dev, &junk, off + pos * 4))
-            pos++;
+            if (skip > avail)
+                skip = avail;
+            atomic_store_explicit(&dev->cce_fifo_rd, rd + skip, memory_order_release);
+            dev->cce_ib_spliced_rem = 0;
+            pos += skip;
+        } else {
+            uint32_t junk;
+
+            while (rage128_cce_get_ib(dev, &junk, off + pos * 4))
+                pos++;
+            dev->cce_ib_spliced_rem = 0;
+        }
     }
 
     /* A submit arrived while this walk ran: the registers hold the new

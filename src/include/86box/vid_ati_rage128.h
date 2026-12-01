@@ -745,17 +745,19 @@ typedef struct rage128_t {
                                   pointer, so the read pointer reported to the
                                   host counts dwords executed, not fetched.   */
     uint8_t *cce_fifo_tag;     /* one per cce_fifo slot: 0 = ring or injected
-                                  dword, 1 = indirect-buffer body copied in by
-                                  the pump, 2 = RAGE128_CCE_TAG_LIVE below.
-                                  The tag moves with its dword, so an aborted
-                                  packet cannot leave the indirect walker and
-                                  the stream disagreeing about which dwords
-                                  are body.                                  */
+                                  dword, 2 = RAGE128_CCE_TAG_LIVE,
+                                  3 = RAGE128_CCE_TAG_SPLICED on a submit
+                                  packet's size dword when its body is spliced
+                                  immediately behind it in cce_fifo.         */
 #define RAGE128_CCE_TAG_IB 1
 /* Set on a submit packet's size dword when the body found no FIFO room
    behind a flip stall. The walker then reads the body from guest memory,
    and this tag marks that as expected rather than a lost copy. */
 #define RAGE128_CCE_TAG_LIVE 2
+/* Set on a submit packet's size dword when the pump spliced all n body
+   dwords immediately behind it in cce_fifo, avoiding per-dword tag writes
+   and scans. */
+#define RAGE128_CCE_TAG_SPLICED 3
 /* Size of the three arrays above, the FIFO between the pump (CPU thread)
    and the executor (CCE thread). 2^19 dwords is 2 MB, twice the 1 MB ring
    of the SDK's example setup (SDK: Load the CCE Registers, p. 5-5 /
@@ -800,6 +802,7 @@ typedef struct rage128_t {
                                      executor parked.                             */
     uint32_t cce_scratch_pend_mask;
     uint8_t  cce_pop_tag;         /* tag of the last ring dword popped; CCE thread */
+    uint32_t cce_ib_spliced_rem;  /* remaining spliced IB dwords in cce_fifo; CCE thread */
     uint32_t cce_shadow_last;     /* last read pointer written to the host's
                                      read-pointer copy; CPU (submit) thread    */
     uint32_t  *cce_pl;            /* type-3 payload, ring executor  */

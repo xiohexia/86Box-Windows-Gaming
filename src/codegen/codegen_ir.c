@@ -187,6 +187,12 @@ codegen_uop_is_lazy(const uop_t *uop)
         case UOP_CMN_IMM_JC & UOP_MASK:
             return (uop->p == codegen_gpf_rout) || (uop->p == codegen_ss_rout) || (uop->p == codegen_exit_rout);
 
+#ifdef CODEGEN_BACKEND_HAS_DIV32_UOPS
+        case UOP_DIV32 & UOP_MASK:
+        case UOP_IDIV32 & UOP_MASK:
+            return (uop->p == codegen_de_rout);
+#endif
+
         default:
             return 0;
     }
