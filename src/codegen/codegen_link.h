@@ -25,6 +25,8 @@
 #    define LINK_SLOT_FLAG_TWO_PAGE  1u
 #    define LINK_SLOT_FLAG_CHK_DIRTY 2u
 #    define LINK_SLOT_TOP_CHECKED    0x80u
+#    define LINK_SLOT_DIRECT_MASK    0x03u
+#    define LINK_SLOT_DIRECT_TRIED   0x80u
 
 /* Compact 4-byte L2-resident hot block metadata (256 KB for 64K blocks vs
    512 KB previously / 12.6 MB for codeblock[]):

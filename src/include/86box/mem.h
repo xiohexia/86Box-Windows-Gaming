@@ -319,7 +319,7 @@ extern uint8_t *rom;
 extern uint32_t biosmask;
 extern uint32_t biosaddr;
 
-#define MEM_LOOKUP_SHIFT    12
+#define MEM_LOOKUP_SHIFT    13
 #define MEM_LOOKUP_SIZE     (1 << MEM_LOOKUP_SHIFT)
 #define MEM_READLOOKUP_SIZE (MEM_LOOKUP_SIZE * 2)
 

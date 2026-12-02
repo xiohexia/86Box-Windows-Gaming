@@ -705,7 +705,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
         slot->entry        = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
         {
-            uint8_t need = from->direct_need;
+            uint8_t need = from->direct_need & LINK_SLOT_DIRECT_MASK;
 
             if (need) {
                 if ((need == 2u) && (!prev_valid || (prev_nr != nr) || (prev_gen != gen))) {

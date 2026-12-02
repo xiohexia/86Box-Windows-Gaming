@@ -2704,6 +2704,7 @@ _Static_assert(offsetof(cpu_events_t, throttle_run) == offsetof(cpu_events_t, st
 _Static_assert(offsetof(cpu_state_t, _smi_line) == offsetof(cpu_state_t, abrt) + 1,
                "abrt and smi_line are loaded as one word");
 _Static_assert(offsetof(codegen_link_slot_t, exit_pc) == 0 && offsetof(codegen_link_slot_t, exit_cs) == 4
+                   && offsetof(codegen_link_slot_t, direct_need) == 63
                    && sizeof(codegen_link_slot_t) == 64 && offsetof(codegen_link_set_t, key) == 8
                    && offsetof(codegen_link_set_t, e) == 64 && sizeof(codegen_link_set_t) == 512,
                "64-byte cache-line slots and 512-byte power-of-2 link sets");
@@ -2962,6 +2963,17 @@ build_link_routine(codeblock_t *block)
       runs_left==0 -> zero memory writes, jump straight to R15!*/
     rx_rr(block, 0, 0, 0x85, REG_R8, REG_R8);
     slow_or_hot = rx_jcc(block, RX_CC_NZ);
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    /*If this exit's primary direct/way-0 site is still unpatched (bit 0 of
+      direct_need) while target runs_left==0 (guaranteed when R8D==0), miss
+      once to C so codegen_direct_patch() patches it instead of stranding the
+      caller in link_rout forever (e.g. when another caller warmed runs_left).*/
+    {
+        static const uint8_t test_need1[4] = { 0xf6, 0x40, 63, 1 }; /*TEST BYTE PTR [RAX+63], 1*/
+        rx_bytes(block, test_need1, 4);
+        miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
+    }
+#        endif
     rx_bytes(block, jmp_r15, 3);
 
     /*Miss: the block's own epilogue, RAX still the original slot.*/
@@ -3215,6 +3227,19 @@ build_link_routine(codeblock_t *block)
     rx_rr(block, 0, 1, 0x89, REG_RDI, REG_RBX); /*MOV RBX, RDI*/
     rx_rr(block, 0, 1, 0x01, REG_RCX, REG_RBX); /*ADD RBX, RCX*/
     rx_alu_ri(block, 1, 0, REG_RBX, LINK_SET_E(0));
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    /*If this indirect site still has open inline cache ways (direct_need & 3 != 0)
+      and this set entry hasn't been tried for direct patching yet (TRIED == 0),
+      miss once to C so codegen_direct_patch() promotes it into Ways 1..3.*/
+    {
+        static const uint8_t test_open[4]  = { 0xf6, 0x40, 63, LINK_SLOT_DIRECT_MASK };  /*TEST BYTE PTR [RAX+63], 3*/
+        static const uint8_t test_tried[4] = { 0xf6, 0x43, 63, LINK_SLOT_DIRECT_TRIED }; /*TEST BYTE PTR [RBX+63], 0x80*/
+        rx_bytes(block, test_open, 4);
+        rx_patch(rx_jcc(block, RX_CC_Z), key_done);
+        rx_bytes(block, test_tried, 4);
+        miss[nr_miss++] = rx_jcc(block, RX_CC_Z);
+    }
+#        endif
     rx_patch(rx_jmp(block), key_done);
 
     if (nr_miss > LINK_MAX_MISS)
@@ -3855,6 +3880,22 @@ codegen_direct_sync_need(uint32_t psite)
     (&codegen_link_slots[0][0])[psite].direct_need = need;
 }
 
+static inline void
+codegen_direct_clear_tried(uint32_t psite)
+{
+    codegen_link_slot_t *pslot = &(&codegen_link_slots[0][0])[psite];
+
+    pslot->direct_need &= (uint8_t) ~LINK_SLOT_DIRECT_TRIED;
+#        ifdef CODEGEN_BACKEND_HAS_LINK_SETS
+    if ((pslot->set >= 1u) && (pslot->set < CODEGEN_LINK_SETS)) {
+        codegen_link_set_t *lset = &codegen_link_sets[pslot->set];
+
+        for (uint32_t w = 0; w < CODEGEN_LINK_SET_WAYS; w++)
+            lset->e[w].direct_need &= (uint8_t) ~LINK_SLOT_DIRECT_TRIED;
+    }
+#        endif
+}
+
 void
 codegen_direct_init(void)
 {
@@ -4054,6 +4095,7 @@ codegen_xpage_unlink_page_idx(uint16_t idx)
             if (site == psite)
                 codegen_direct_patched[psite >> 6] &= ~(1ull << (psite & 63));
             codegen_direct_sync_need(psite);
+            codegen_direct_clear_tried(psite);
             /* Clear primary slot so the first execution after CR3/INVLPG misses
                once to C and immediately re-patches the direct chain even if
                another block already refilled readlookup2 for the target page. */
@@ -4093,6 +4135,7 @@ codegen_direct_unlink_site(uint32_t site)
     if (site == psite)
         codegen_direct_patched[psite >> 6] &= ~(1ull << (psite & 63));
     codegen_direct_sync_need(psite);
+    codegen_direct_clear_tried(psite);
 }
 
 void
@@ -4119,6 +4162,7 @@ codegen_direct_unlink_target(uint32_t dst_nr)
         if (site == psite)
             codegen_direct_patched[psite >> 6] &= ~(1ull << (psite & 63));
         codegen_direct_sync_need(psite);
+        codegen_direct_clear_tried(psite);
         site = next;
     }
     codegen_ras_unlink_target(dst_nr);
@@ -4494,7 +4538,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     s = &codegen_direct_sites[site];
     if (s->cmp_imm_addr != NULL) {
         if (s->target_block == dst_nr) {
-            from->direct_need = 2;
+            from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
             return;
         }
         if (s->target_block == CODEGEN_DIRECT_NONE) {
@@ -4508,7 +4552,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
             if (sw->primary_site != site)
                 continue;
             if (sw->target_block == dst_nr) {
-                from->direct_need = 2;
+                from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
                 return;
             }
             if ((ts == NULL) && (sw->target_block == CODEGEN_DIRECT_NONE)) {
@@ -4527,7 +4571,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
             return;
         }
         if (s->target_pc != cpu_state.pc) {
-            from->direct_need = 2;
+            from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
             return;
         }
         ts = s;
@@ -4542,7 +4586,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
             codegen_direct_eligible[site >> 6] &= ~mask;
             from->direct_need = 0;
         } else {
-            from->direct_need = 2;
+            from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
         }
         return;
     }
@@ -4552,7 +4596,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
             codegen_direct_eligible[site >> 6] &= ~mask;
             from->direct_need = 0;
         } else {
-            from->direct_need = 2;
+            from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
         }
         return;
     }
@@ -4562,7 +4606,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
             codegen_direct_eligible[site >> 6] &= ~mask;
             from->direct_need = 0;
         } else {
-            from->direct_need = 2;
+            from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
         }
         return;
     }
@@ -4583,7 +4627,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
                         codegen_direct_eligible[site >> 6] &= ~mask;
                         from->direct_need = 0;
                     } else {
-                        from->direct_need = 2;
+                        from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
                     }
                     return;
                 }
@@ -4598,7 +4642,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
             codegen_direct_eligible[site >> 6] &= ~mask;
             from->direct_need = 0;
         } else {
-            from->direct_need = 2;
+            from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
         }
         return;
     }
@@ -4609,7 +4653,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     if (xpage) {
         xp_idx = codegen_xpage_page_get_or_alloc(xp_vp, xp_pp);
         if (xp_idx == CODEGEN_XPAGE_PAGE_NONE) {
-            from->direct_need = 2;
+            from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
             return;
         }
     }
@@ -4643,6 +4687,8 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
             codegen_direct_full[site >> 6] |= mask;
     }
     codegen_direct_sync_need(site);
+    if ((s->cmp_imm_addr != NULL) && (from->direct_need == 2u))
+        from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
     ts->prev_in      = CODEGEN_DIRECT_NONE;
     ts->next_in      = codegen_direct_in_head[dst_nr];
     if (ts->next_in != CODEGEN_DIRECT_NONE)

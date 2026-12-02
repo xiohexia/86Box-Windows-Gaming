@@ -866,7 +866,7 @@ exec386_try_fast_link(codegen_link_slot_t *from, uintptr_t xval)
        still open (e.g. way-1 after way-0 was patched or re-patched post-CR3),
        falling through to codegen_link_patch() patches this target into the
        open way so future executions direct-chain without hitting link_rout. */
-    if (from->entry && (from->direct_need == 0)) {
+    if (from->entry && ((from->direct_need & LINK_SLOT_DIRECT_MASK) == 0)) {
         const uint16_t set_idx = from->set;
 
         if ((set_idx >= 1u) && (set_idx < CODEGEN_LINK_SETS)) {
