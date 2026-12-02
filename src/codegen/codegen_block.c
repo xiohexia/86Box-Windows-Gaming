@@ -1385,6 +1385,9 @@ invalidate_block(codeblock_t *block)
     }
     remove_from_block_list(block, old_pc);
     block_dirty_list_add(block);
+#ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
+    link_slots_clear(block);
+#endif
     if (block->head_mem_block) {
         uint32_t block_nr = get_block_nr(block);
         uint16_t cur      = block_version_cur[block_nr];
@@ -1416,9 +1419,6 @@ invalidate_block(codeblock_t *block)
         block_version_owner_sync(block_nr);
     }
     block->head_mem_block = NULL;
-#ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
-    link_slots_clear(block);
-#endif
 }
 
 static void
@@ -1439,6 +1439,9 @@ delete_block(codeblock_t *block)
         block_dirty_list_remove(block);
     else
         remove_from_block_list(block, old_pc);
+#ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
+    link_slots_clear(block);
+#endif
     if (block->head_mem_block)
         codegen_allocator_free(block->head_mem_block);
     block->head_mem_block = NULL;
@@ -1794,6 +1797,10 @@ codegen_block_start_recompile(codeblock_t *block)
         block_version_start_cs     = CS;
         block_version_start_ok     = (block_version_start_exec != NULL);
     }
+#ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
+    codegen_link_block_changed(block);
+    link_slots_clear(block);
+#endif
     if (block->head_mem_block) {
         codegen_allocator_free(block->head_mem_block);
         block->head_mem_block = NULL;
@@ -1847,10 +1854,6 @@ codegen_block_start_recompile(codeblock_t *block)
         block_chk_dirty_sync(block);
         block->dirty_mask2 = NULL;
     }
-#ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
-    codegen_link_block_changed(block);
-    link_slots_clear(block);
-#endif
 
     ir_data        = codegen_ir_init();
     ir_data->block = block;

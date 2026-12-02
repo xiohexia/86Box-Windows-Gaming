@@ -768,10 +768,11 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
         && (slot->cr0_top2 == (uint8_t) (cr0 >> 30)) && (slot->mem_exec_gen == mem_exec_gen)
         && (slot->flags == 0) && !(slot->top_spec & LINK_SLOT_TOP_CHECKED) && (slot->xlat_val == xval)
         && !((cpu_state.TOP ^ slot->top_spec) & ((slot->top_spec >> 4) & 7u))) {
-        uint32_t       *hotp = &codegen_block_hot[slot->block_nr];
-        const uint32_t  hot  = *hotp;
+        uint32_t       *hotp     = &codegen_block_hot[slot->block_nr];
+        const uint32_t  hot      = *hotp;
+        const uint32_t  slot_gen = slot->gen;
 
-        if (((hot & CODEGEN_HOT_GEN_MASK) == slot->gen)
+        if (((hot & CODEGEN_HOT_GEN_MASK) == slot_gen)
             && (!mem_page_dirty_test(slot->dirty_bit) || !((*slot->dirty_mask) & slot->page_mask))) {
             const uint8_t              runs_left   = (uint8_t) (hot >> CODEGEN_HOT_RUNS_SHIFT);
             const int                  need_direct = (primary != NULL) && (runs_left <= 1) && (primary->direct_need & 1u);
@@ -803,8 +804,8 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
                 (void) promote_k;
 #    endif
                 cpu_fetch_device = 0;
-                if (UNLIKELY(hot != slot->gen))
-                    *hotp = slot->gen | ((uint32_t) (runs_left >> 1) << CODEGEN_HOT_RUNS_SHIFT);
+                if (UNLIKELY(hot != slot_gen))
+                    *hotp = slot_gen | ((uint32_t) (runs_left >> 1) << CODEGEN_HOT_RUNS_SHIFT);
                 CPUPROF_COUNT(blocks_executed, 1);
                 x86_was_reset = 0;
                 {
