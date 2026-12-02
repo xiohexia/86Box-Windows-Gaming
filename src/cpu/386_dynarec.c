@@ -979,6 +979,12 @@ exec386_dynarec_dyn(const int dbg)
         }
 #    endif
         if (!valid_block) {
+#    ifdef CODEGEN_HASH_2WAY
+            const uint32_t hbase = HASH_BASE(phys_addr, cpu_cur_status);
+#        if defined(__GNUC__) || defined(__clang__)
+            __builtin_prefetch(&codeblock_hash[hbase], 0, 1);
+#        endif
+#    endif
             /* Code in device memory (a BIOS copying a routine into video memory) is
                fetched through the device's read handlers, and nothing tracks writes
                there, so it is interpreted every time rather than kept in a block. */
@@ -990,7 +996,6 @@ exec386_dynarec_dyn(const int dbg)
                and physical address. The physical address check will
                also catch any page faults at this stage */
 #    ifdef CODEGEN_HASH_2WAY
-            const uint32_t hbase = HASH_BASE(phys_addr, cpu_cur_status);
             const uint32_t htag  = HASH_TAG(phys_addr, cpu_cur_status);
             const uint32_t nr0   = (codeblock_hash[hbase].tag == htag) ? codeblock_hash[hbase].nr : BLOCK_INVALID;
             const uint32_t nr1   = (codeblock_hash[hbase + 1].tag == htag) ? codeblock_hash[hbase + 1].nr : BLOCK_INVALID;

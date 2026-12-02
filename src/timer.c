@@ -14,8 +14,9 @@ uint64_t timer_target;
 
 /* Enabled timers live in a compact L1d-resident array sorted descending by
    ts_integer so the soonest-to-expire timer sits at timer_arr[timer_cnt - 1]:
-   - timer_process() pops in O(1) with zero pointer chasing or memmove
-   - frequent short-period timers insert near the end in 1-2 cache lines
+   - timer_process() pops in O(1) and prefetches the next expiring pc_timer_t
+   - frequent short-period timers insert near the end in 1-2 cache lines with a
+     single 16-byte move per shifted element
    - tie-breaking matches the original linked list (new <= existing fires first). */
 typedef struct timer_entry_t {
     uint64_t    ts_integer;
@@ -72,7 +73,7 @@ timer_enable(pc_timer_t *timer)
     if (timer->next || timer->prev)
         fatal("timer_enable - timer->next\n");
 
-    if (timer_cnt == timer_cap)
+    if (UNLIKELY(timer_cnt == timer_cap))
         timer_grow();
 
     timer->flags |= TIMER_ENABLED;
@@ -89,7 +90,7 @@ timer_enable(pc_timer_t *timer)
         return;
     }
 
-    if ((pos >= 2) && ((int64_t) (ts - arr[pos - 2].ts_integer) <= 0)) {
+    if ((pos == 1) || ((int64_t) (ts - arr[pos - 2].ts_integer) <= 0)) {
         arr[pos]                = arr[pos - 1];
         arr[pos - 1].ts_integer = ts;
         arr[pos - 1].timer      = timer;
@@ -97,10 +98,13 @@ timer_enable(pc_timer_t *timer)
         return;
     }
 
-    do {
+    arr[pos]     = arr[pos - 1];
+    arr[pos - 1] = arr[pos - 2];
+    pos -= 2;
+    while ((pos > 0) && ((int64_t) (ts - arr[pos - 1].ts_integer) > 0)) {
         arr[pos] = arr[pos - 1];
         pos--;
-    } while ((pos > 0) && ((int64_t) (ts - arr[pos - 1].ts_integer) > 0));
+    }
 
     arr[pos].ts_integer = ts;
     arr[pos].timer      = timer;
@@ -150,7 +154,7 @@ timer_process(void)
         timer_cnt--;
         pc_timer_t *timer = top.timer;
 #if defined(__GNUC__) || defined(__clang__)
-        if ((timer_cnt > 0) && TIMER_VAL_LESS_THAN_VAL(timer_arr[timer_cnt - 1].ts_integer, (uint64_t) tsc))
+        if (timer_cnt > 0)
             __builtin_prefetch(timer_arr[timer_cnt - 1].timer, 1, 1);
 #endif
         timer->flags &= ~TIMER_ENABLED;
@@ -170,8 +174,12 @@ timer_process(void)
         }
     }
 
-    if (timer_cnt)
+    if (timer_cnt) {
         timer_target_set(timer_arr[timer_cnt - 1].ts_integer);
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(timer_arr[timer_cnt - 1].timer, 1, 1);
+#endif
+    }
 }
 
 void
