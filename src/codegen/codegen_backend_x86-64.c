@@ -119,8 +119,9 @@ _Static_assert(sizeof(codegen_ras_entry_t) == 32
                    && offsetof(codegen_ras_entry_t, call_nr) == 20,
                "codegen_ras_entry_t layout mismatch for JIT RAS stubs");
 
+#            define CODEGEN_DIRECT_SEC_WAYS      3
 #            define CODEGEN_DIRECT_PRIMARY_SITES (BLOCK_SIZE * CODEGEN_LINK_SLOTS)
-#            define CODEGEN_DIRECT_TOTAL_SITES   (BLOCK_SIZE * (CODEGEN_LINK_SLOTS + 1))
+#            define CODEGEN_DIRECT_TOTAL_SITES   (BLOCK_SIZE * (CODEGEN_LINK_SLOTS + CODEGEN_DIRECT_SEC_WAYS))
 
 typedef struct codegen_direct_site_t {
     uint8_t *patch_addr;   /* 0xE9 JMP rel32 in source block, or NULL */
@@ -146,7 +147,7 @@ codegen_direct_site_src_nr(uint32_t site)
 {
     return (site < CODEGEN_DIRECT_PRIMARY_SITES)
         ? (site / CODEGEN_LINK_SLOTS)
-        : (site - CODEGEN_DIRECT_PRIMARY_SITES);
+        : ((site - CODEGEN_DIRECT_PRIMARY_SITES) / CODEGEN_DIRECT_SEC_WAYS);
 }
 #            define CODEGEN_XPAGE_MAX_PAGES  2048
 #            define CODEGEN_XPAGE_PAGE_NONE  0xffffu
@@ -3653,7 +3654,9 @@ codegen_backend_prologue(codeblock_t *block)
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
     if (block_pos != BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET)
         fatal("codegen_backend_prologue - link entry at %i\n", block_pos);
-    link_site = 0;
+    /* Reserve slot 0 exclusively for the block's end epilogue (matching the
+       PREFETCHT0 below); mid-block Jcc exits start at slot 1. */
+    link_site = 1;
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     direct_exit_valid    = 0;
     ras_epilogue_call_ok = 0;
@@ -4413,7 +4416,7 @@ codegen_direct_revalidate_xpage(void)
 void
 codegen_direct_clear_block(uint32_t src_nr)
 {
-    const uint32_t sec_site = CODEGEN_DIRECT_PRIMARY_SITES + src_nr;
+    const uint32_t sec_base = CODEGEN_DIRECT_PRIMARY_SITES + src_nr * CODEGEN_DIRECT_SEC_WAYS;
 
     codegen_direct_unlink_target(src_nr);
     codegen_ras_unlink_caller(src_nr);
@@ -4432,12 +4435,16 @@ codegen_direct_clear_block(uint32_t src_nr)
             (&codegen_link_slots[0][0])[site].direct_need = 0;
         }
     }
-    if (codegen_direct_sites[sec_site].patch_addr != NULL) {
-        codegen_direct_unlink_site(sec_site);
-        codegen_direct_sites[sec_site].patch_addr   = NULL;
-        codegen_direct_sites[sec_site].cmp_imm_addr = NULL;
-        codegen_direct_sites[sec_site].target_pc    = 0;
-        codegen_direct_sites[sec_site].primary_site = CODEGEN_DIRECT_NONE;
+    for (uint32_t w = 0; w < CODEGEN_DIRECT_SEC_WAYS; w++) {
+        const uint32_t sec_site = sec_base + w;
+
+        if (codegen_direct_sites[sec_site].patch_addr != NULL) {
+            codegen_direct_unlink_site(sec_site);
+            codegen_direct_sites[sec_site].patch_addr   = NULL;
+            codegen_direct_sites[sec_site].cmp_imm_addr = NULL;
+            codegen_direct_sites[sec_site].target_pc    = 0;
+            codegen_direct_sites[sec_site].primary_site = CODEGEN_DIRECT_NONE;
+        }
     }
 }
 
@@ -4461,20 +4468,22 @@ codegen_direct_reset_all(void)
 void
 codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst_nr)
 {
-    const uint32_t         site   = (uint32_t) (from - &codegen_link_slots[0][0]);
-    const uint64_t         mask   = 1ull << (site & 63);
-    const uint32_t         src_nr = site / CODEGEN_LINK_SLOTS;
+    const uint32_t         site     = (uint32_t) (from - &codegen_link_slots[0][0]);
+    const uint64_t         mask     = 1ull << (site & 63);
+    const uint32_t         src_nr   = site / CODEGEN_LINK_SLOTS;
+    const uint32_t         sec_base = CODEGEN_DIRECT_PRIMARY_SITES + src_nr * CODEGEN_DIRECT_SEC_WAYS;
     const codeblock_t     *src;
     codegen_direct_site_t *s;
-    codegen_direct_site_t *s2 = NULL;
-    codegen_direct_site_t *ts;
+    codegen_direct_site_t *ts         = NULL;
     uint32_t               patch_site = site;
     uint8_t               *entry;
     int32_t                rel;
     int                    xpage;
+    uint32_t               xp_vp;
+    uint32_t               xp_pp;
 
     /* Fast L2-resident bitmap filter: skip ineligible sites and sites already
-       full (direct target patched, or both ways of a 2-way indirect cache full)
+       full (direct target patched, or all ways of a 4-way indirect cache full)
        before touching cold arrays. */
     if (!((codegen_direct_eligible[site >> 6] & ~codegen_direct_full[site >> 6]) & mask)) {
         from->direct_need = 0;
@@ -4488,21 +4497,26 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
             from->direct_need = 2;
             return;
         }
-        const uint32_t sec_site = CODEGEN_DIRECT_PRIMARY_SITES + src_nr;
-
-        if (codegen_direct_sites[sec_site].primary_site == site)
-            s2 = &codegen_direct_sites[sec_site];
-        if ((s2 != NULL) && (s2->target_block == dst_nr)) {
-            from->direct_need = 2;
-            return;
-        }
         if (s->target_block == CODEGEN_DIRECT_NONE) {
             patch_site = site;
             ts         = s;
-        } else if ((s2 != NULL) && (s2->target_block == CODEGEN_DIRECT_NONE)) {
-            patch_site = sec_site;
-            ts         = s2;
-        } else {
+        }
+        for (uint32_t w = 0; w < CODEGEN_DIRECT_SEC_WAYS; w++) {
+            const uint32_t         sw_idx = sec_base + w;
+            codegen_direct_site_t *sw     = &codegen_direct_sites[sw_idx];
+
+            if (sw->primary_site != site)
+                continue;
+            if (sw->target_block == dst_nr) {
+                from->direct_need = 2;
+                return;
+            }
+            if ((ts == NULL) && (sw->target_block == CODEGEN_DIRECT_NONE)) {
+                patch_site = sw_idx;
+                ts         = sw;
+            }
+        }
+        if (ts == NULL) {
             codegen_direct_full[site >> 6] |= mask;
             from->direct_need = 0;
             return;
@@ -4523,12 +4537,9 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         from->direct_need = 0;
         return;
     }
-    if (block->page_mask2 || (block->flags & (CODEBLOCK_NO_IMMEDIATES | CODEBLOCK_CHECKED))) {
+    if (block->flags & (CODEBLOCK_NO_IMMEDIATES | CODEBLOCK_CHECKED)) {
         if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
-            from->direct_need = 0;
-        } else if (patch_site != site) {
-            codegen_direct_full[site >> 6] |= mask;
             from->direct_need = 0;
         } else {
             from->direct_need = 2;
@@ -4540,9 +4551,6 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
             from->direct_need = 0;
-        } else if (patch_site != site) {
-            codegen_direct_full[site >> 6] |= mask;
-            from->direct_need = 0;
         } else {
             from->direct_need = 2;
         }
@@ -4553,21 +4561,41 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
             from->direct_need = 0;
-        } else if (patch_site != site) {
-            codegen_direct_full[site >> 6] |= mask;
-            from->direct_need = 0;
         } else {
             from->direct_need = 2;
         }
         return;
     }
-    xpage = (((block->phys ^ src->phys) & ~0xfffu) || ((block->pc ^ src->pc) & ~0xfffu)) ? 1 : 0;
+    {
+        const int same_p1 = !(((block->phys ^ src->phys) & ~0xfffu) || ((block->pc ^ src->pc) & ~0xfffu));
+
+        xpage = same_p1 ? 0 : 1;
+        xp_vp = block->pc >> 12;
+        xp_pp = block->phys & ~0xfffu;
+        if (block->page_mask2) {
+            const uint32_t vp2 = (block->pc + ((block->flags & CODEBLOCK_BYTE_MASK) ? 0x40u : 0x400u)) >> 12;
+
+            if (vp2 != xp_vp) {
+                if (!same_p1) {
+                    /* Cross-page entry to a target that also crosses a 4 KB boundary
+                       would need two independent xpage tracks; leave on link_rout. */
+                    if (s->cmp_imm_addr == NULL) {
+                        codegen_direct_eligible[site >> 6] &= ~mask;
+                        from->direct_need = 0;
+                    } else {
+                        from->direct_need = 2;
+                    }
+                    return;
+                }
+                xpage = 1;
+                xp_vp = vp2;
+                xp_pp = block->phys_2 & ~0xfffu;
+            }
+        }
+    }
     if (xpage && (cr0 >> 31) && (CPL != 3)) {
         if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
-            from->direct_need = 0;
-        } else if (patch_site != site) {
-            codegen_direct_full[site >> 6] |= mask;
             from->direct_need = 0;
         } else {
             from->direct_need = 2;
@@ -4579,7 +4607,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
 
     uint16_t xp_idx = CODEGEN_XPAGE_PAGE_NONE;
     if (xpage) {
-        xp_idx = codegen_xpage_page_get_or_alloc(block->pc >> 12, block->phys & ~0xfffu);
+        xp_idx = codegen_xpage_page_get_or_alloc(xp_vp, xp_pp);
         if (xp_idx == CODEGEN_XPAGE_PAGE_NONE) {
             from->direct_need = 2;
             return;
@@ -4597,13 +4625,23 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     ts->target_block = dst_nr;
     /* Mark way-0 patched immediately so 386_dynarec.c stays on its L1-hot fast
        path for monomorphic indirect sites; mark full only when all ways are
-       populated so a second distinct indirect target can still fill way 1. */
+       populated so up to 4 distinct indirect targets can chain inline. */
     if (patch_site == site)
         codegen_direct_patched[site >> 6] |= mask;
-    if ((s->cmp_imm_addr == NULL)
-        || ((s->target_block != CODEGEN_DIRECT_NONE)
-            && ((s2 == NULL) || (s2->target_block != CODEGEN_DIRECT_NONE))))
+    if (s->cmp_imm_addr == NULL) {
         codegen_direct_full[site >> 6] |= mask;
+    } else {
+        int all_full = (s->target_block != CODEGEN_DIRECT_NONE);
+
+        for (uint32_t w = 0; all_full && (w < CODEGEN_DIRECT_SEC_WAYS); w++) {
+            const codegen_direct_site_t *sw = &codegen_direct_sites[sec_base + w];
+
+            if ((sw->primary_site == site) && (sw->target_block == CODEGEN_DIRECT_NONE))
+                all_full = 0;
+        }
+        if (all_full)
+            codegen_direct_full[site >> 6] |= mask;
+    }
     codegen_direct_sync_need(site);
     ts->prev_in      = CODEGEN_DIRECT_NONE;
     ts->next_in      = codegen_direct_in_head[dst_nr];
@@ -4658,31 +4696,29 @@ codegen_direct_emit_entry(codeblock_t *block)
   a miss. Each exit has a slot of its own, so the block's end and its taken
   branches do not take turns filling the same one; a block with more exits
   than slots shares them from the first again.*/
-void
-codegen_link_exit(codeblock_t *block)
+static void
+codegen_link_exit_slot(codeblock_t *block, int slot_idx, int can_direct)
 {
-    const int            idx  = link_site++;
-    codegen_link_slot_t *slot = &codegen_link_slots[get_block_nr(block)][idx % CODEGEN_LINK_SLOTS];
+    const uint32_t       src_nr = get_block_nr(block);
+    codegen_link_slot_t *slot   = &codegen_link_slots[src_nr][slot_idx];
 
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    if (direct_exit_valid && (idx < CODEGEN_LINK_SLOTS)) {
-        const uint32_t         src_nr = get_block_nr(block);
-        const uint32_t         site   = src_nr * CODEGEN_LINK_SLOTS + (uint32_t) idx;
-        codegen_direct_site_t *s      = &codegen_direct_sites[site];
+    if (direct_exit_valid && can_direct) {
+        const uint32_t         site = src_nr * CODEGEN_LINK_SLOTS + (uint32_t) slot_idx;
+        codegen_direct_site_t *s    = &codegen_direct_sites[site];
 
-        codegen_alloc(block, 80);
+        codegen_alloc(block, 128);
         host_x86_MOV32_REG_ABS(block, REG_EAX, &cpu_state._cycles);
         rx_rm(block, 0, 0, 0x3b, REG_RAX, REG_RBP, rx_state(&cpu_state.chain_stop));
         if (direct_exit_valid == 2) {
-            /* 2-way bimorphic inline indirect-branch cache (JMP/CALL r/m32):
-               compares runtime pc against up to two in-stream patched imm32s
+            /* 4-way polymorphic inline indirect-branch cache (JMP/CALL r/m32):
+               compares runtime pc against up to four in-stream patched imm32s
                before taking a direct rel32 jump to the cached target. */
-            static const uint8_t   jle_op[2]  = { 0x7e, 0x00 };
-            static const uint8_t   cmp_eax[5] = { 0x3d, 0xff, 0xff, 0xff, 0xff };
-            static const uint8_t   jne_5[2]   = { 0x75, 0x05 };
-            const uint32_t         sec_site   = CODEGEN_DIRECT_PRIMARY_SITES + src_nr;
-            codegen_direct_site_t *s2         = &codegen_direct_sites[sec_site];
-            uint8_t               *jle_disp;
+            static const uint8_t jle_op[2]  = { 0x7e, 0x00 };
+            static const uint8_t cmp_eax[5] = { 0x3d, 0xff, 0xff, 0xff, 0xff };
+            static const uint8_t jne_5[2]   = { 0x75, 0x05 };
+            const uint32_t       sec_base   = CODEGEN_DIRECT_PRIMARY_SITES + src_nr * CODEGEN_DIRECT_SEC_WAYS;
+            uint8_t             *jle_disp;
 
             rx_bytes(block, jle_op, 2);
             jle_disp = &block_write_data[block_pos - 1];
@@ -4701,21 +4737,25 @@ codegen_link_exit(codeblock_t *block)
             s->primary_site = site;
             s->xpage_idx    = CODEGEN_XPAGE_PAGE_NONE;
             rx_jmp(block); /* 0xE9 0x00000000: falls through to way 1 until patched */
-            /* Way 1 (one secondary slot per block, used by the block's indirect exit) */
-            if (s2->patch_addr == NULL) {
-                rx_bytes(block, cmp_eax, 5);
-                s2->cmp_imm_addr = &block_write_data[block_pos - 4];
-                rx_bytes(block, jne_5, 2);
-                s2->patch_addr   = &block_write_data[block_pos];
-                s2->target_pc    = 0xffffffffu;
-                s2->target_block = CODEGEN_DIRECT_NONE;
-                s2->prev_in      = CODEGEN_DIRECT_NONE;
-                s2->next_in      = CODEGEN_DIRECT_NONE;
-                s2->prev_xp      = CODEGEN_DIRECT_NONE;
-                s2->next_xp      = CODEGEN_DIRECT_NONE;
-                s2->primary_site = site;
-                s2->xpage_idx    = CODEGEN_XPAGE_PAGE_NONE;
-                rx_jmp(block); /* 0xE9 0x00000000: falls through to slow_exit until patched */
+            /* Ways 1..3 (three secondary slots per block for polymorphic indirect exits) */
+            for (uint32_t w = 0; w < CODEGEN_DIRECT_SEC_WAYS; w++) {
+                codegen_direct_site_t *sw = &codegen_direct_sites[sec_base + w];
+
+                if (sw->patch_addr == NULL) {
+                    rx_bytes(block, cmp_eax, 5);
+                    sw->cmp_imm_addr = &block_write_data[block_pos - 4];
+                    rx_bytes(block, jne_5, 2);
+                    sw->patch_addr   = &block_write_data[block_pos];
+                    sw->target_pc    = 0xffffffffu;
+                    sw->target_block = CODEGEN_DIRECT_NONE;
+                    sw->prev_in      = CODEGEN_DIRECT_NONE;
+                    sw->next_in      = CODEGEN_DIRECT_NONE;
+                    sw->prev_xp      = CODEGEN_DIRECT_NONE;
+                    sw->next_xp      = CODEGEN_DIRECT_NONE;
+                    sw->primary_site = site;
+                    sw->xpage_idx    = CODEGEN_XPAGE_PAGE_NONE;
+                    rx_jmp(block); /* 0xE9 0x00000000: falls through until patched */
+                }
             }
             codegen_direct_eligible[site >> 6] |= (1ull << (site & 63));
             codegen_direct_patched[site >> 6] &= ~(1ull << (site & 63));
@@ -4747,6 +4787,15 @@ codegen_link_exit(codeblock_t *block)
 #        endif
     host_x86_MOV64_REG_ADDR(block, REG_RAX, slot);
     host_x86_JMP(block, codegen_link_rout);
+}
+
+void
+codegen_link_exit(codeblock_t *block)
+{
+    const int idx      = link_site++;
+    const int slot_idx = (idx < CODEGEN_LINK_SLOTS) ? idx : (1 + ((idx - 1) % (CODEGEN_LINK_SLOTS - 1)));
+
+    codegen_link_exit_slot(block, slot_idx, idx < CODEGEN_LINK_SLOTS);
 }
 #    endif
 
@@ -4782,8 +4831,7 @@ codegen_backend_epilogue(codeblock_t *block)
             rx_rm(block, 0, 1, 0x89, REG_RDX, REG_R11, (int32_t) offsetof(codegen_ras_entry_t, status));
         }
         if (ras_ret_valid && ras_epilogue_ret_ok) {
-            const int            idx  = link_site++;
-            codegen_link_slot_t *slot = &codegen_link_slots[get_block_nr(block)][idx % CODEGEN_LINK_SLOTS];
+            codegen_link_slot_t *slot = &codegen_link_slots[get_block_nr(block)][0];
 
             direct_exit_valid = 0;
             ras_call_valid    = 0;
@@ -4798,7 +4846,7 @@ codegen_backend_epilogue(codeblock_t *block)
         ras_call_valid = 0;
         ras_ret_valid  = 0;
 #        endif
-        codegen_link_exit(block);
+        codegen_link_exit_slot(block, 0, 1);
         codegen_mem_slow_emit(block);
         codegen_lazy_stubs_emit(block);
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
