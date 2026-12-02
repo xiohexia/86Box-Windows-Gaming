@@ -2216,10 +2216,15 @@ rage128_recalctimings_apply(rage128_t *dev)
     rage128_scanout_tile_line_refresh(dev);
     if (dev->scanout_tiled)
         rage128_scanout_tile_anchor(dev, dev->scanout_seed_base);
-    /* The renderer wrapper waits for the next vsync, so code that checks
-       svga->render right after a register write sees the renderer the
-       core just chose. */
-    rage128_scan_install(dev, dev->scanout_tiled, 0);
+    /* Re-wrap the 16/32 bpp fast renderers immediately so mid-frame CRTC
+       writes do not drop back to per-pixel svga_render_*_highres until the
+       next vsync, while leaving blank / DAC-constant renderers unwrapped so
+       register-level callers checking svga->render still see the core choice. */
+    {
+        const int wrap_fast = (svga->render == svga_render_16bpp_highres)
+            || (svga->render == svga_render_32bpp_highres);
+        rage128_scan_install(dev, dev->scanout_tiled, wrap_fast);
+    }
 }
 
 /* A write to PMI_POWER_STATE (the PCI configuration handler stores the

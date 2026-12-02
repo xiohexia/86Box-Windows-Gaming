@@ -773,10 +773,13 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
 
         if (((hot & CODEGEN_HOT_GEN_MASK) == slot->gen)
             && (!mem_page_dirty_test(slot->dirty_bit) || !((*slot->dirty_mask) & slot->page_mask))) {
-            const uint8_t runs_left   = (uint8_t) (hot >> CODEGEN_HOT_RUNS_SHIFT);
-            const int     need_direct = (primary != NULL) && (runs_left <= 1) && (primary->direct_need & 1u);
+            const uint8_t              runs_left   = (uint8_t) (hot >> CODEGEN_HOT_RUNS_SHIFT);
+            const int                  need_direct = (primary != NULL) && (runs_left <= 1) && (primary->direct_need & 1u);
+            const codegen_ras_entry_t *ras_top     = (primary != NULL) ? codegen_ras_top() : NULL;
+            const int                  need_ras    = (ras_top != NULL) && UNLIKELY(ras_top->entry == NULL)
+                                                     && (ras_top->key == (((uint64_t) cs << 32) | (uint64_t) cpu_state.pc));
 
-            if (LIKELY(!need_direct && (codegen_ras[codegen_ras_tos].entry != NULL))) {
+            if (LIKELY(!need_direct && !need_ras)) {
                 codegen_link_slot_t *(*code)(void) = (void *) (slot->entry - CODEGEN_LINK_ENTRY_OFFSET);
 
 #    ifdef CODEGEN_BACKEND_HAS_LINK_SETS
@@ -1059,7 +1062,7 @@ exec386_dynarec_dyn(const int dbg)
         if (valid_block && !put_back &&
             ((((block->flags & (CODEBLOCK_WAS_RECOMPILED | CODEBLOCK_IN_DIRTY_LIST | CODEBLOCK_HAS_PAGE2)) ^ CODEBLOCK_WAS_RECOMPILED) |
               ((block->TOP ^ cpu_state.TOP) & ((block->flags & CODEBLOCK_STATIC_TOP) ? 7 : 0))) |
-             (block->page_mask & *block->dirty_mask))) {
+             (((block->flags & CODEBLOCK_BYTE_MASK) || mem_page_dirty_test_phys(phys_addr)) ? (block->page_mask & *block->dirty_mask) : 0ULL))) {
             page_t *page = &pages[phys_addr >> 12];
 
             /* This block keeps getting its freshly-compiled code rewritten
@@ -1184,7 +1187,7 @@ exec386_dynarec_dyn(const int dbg)
         codegen_block_set_used(block, 1); /* run: the eviction sweep passes it over once */
         codegen_block_set_runs_left(block, codegen_block_get_runs_left(block) >> 1); /* reached via block->data */
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-        if (link && UNLIKELY(codegen_ras[codegen_ras_tos].entry == NULL))
+        if (link && UNLIKELY(codegen_ras_top()->entry == NULL))
             codegen_ras_try_bind(block, get_block_nr(block));
 #    endif
         CPUPROF_COUNT(blocks_executed, 1);

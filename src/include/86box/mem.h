@@ -295,6 +295,14 @@ mem_page_dirty_test(uint32_t bit)
     return (int) ((mem_page_dirty_bitmap[bit >> 6] >> (bit & 63u)) & 1ULL);
 }
 
+static inline int
+mem_page_dirty_test_phys(uint32_t phys)
+{
+    const uint32_t bit = (phys >> 13) + 1u;
+
+    return (bit < MEM_PAGE_DIRTY_MAX_BITS) ? mem_page_dirty_test(bit) : 1;
+}
+
 extern uint32_t purgable_page_list_head;
 __attribute__((always_inline)) static inline int
 page_in_evict_list(page_t *page)
