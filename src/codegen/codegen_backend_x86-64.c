@@ -1193,6 +1193,74 @@ rx_state(void *p)
     return (int32_t) ((uintptr_t) p - (uintptr_t) &cpu_state) - 128;
 }
 
+/*op reg, [base + (index << scale)]*/
+static void
+rx_rm_index(codeblock_t *block, int p66, int w, uint16_t op, int reg, int base, int index, int scale)
+{
+    uint8_t b[12];
+    int     n   = 0;
+    uint8_t rex = 0x40 | (w ? 8 : 0) | ((reg & 8) ? 4 : 0) | ((index & 8) ? 2 : 0) | ((base & 8) ? 1 : 0);
+
+    if (p66)
+        b[n++] = 0x66;
+    if (rex != 0x40)
+        b[n++] = rex;
+    if (op > 0xff)
+        b[n++] = op >> 8;
+    b[n++] = op & 0xff;
+    b[n++] = 0x44 | ((reg & 7) << 3); /*SIB and an 8-bit displacement of 0*/
+    b[n++] = (scale << 6) | ((index & 7) << 3) | (base & 7);
+    b[n++] = 0;
+    rx_bytes(block, b, n);
+}
+
+/*op reg, [p] for a global p: RBP-relative when in reach, as globals in the
+  image next to cpu_state are, otherwise through R11*/
+static void
+lx_abs(codeblock_t *block, int p66, int w, uint16_t op, int reg, void *p)
+{
+    intptr_t disp = (intptr_t) p - ((intptr_t) &cpu_state + 128);
+
+    if (disp == (int32_t) disp)
+        rx_rm(block, p66, w, op, reg, REG_RBP, (int32_t) disp);
+    else {
+        rx_mov_ri64(block, REG_R11, (uint64_t) (uintptr_t) p);
+        rx_rm(block, p66, w, op, reg, REG_R11, 0);
+    }
+}
+
+/*op reg, [p + index*(1<<scale)] for a global array p: single RBP-relative
+  SIB+disp32 instruction when within +-2 GB of &cpu_state + 128, otherwise
+  through R11. index must not be REG_RSP.*/
+static void
+lx_abs_index(codeblock_t *block, int p66, int w, uint16_t op, int reg, void *p, int index, int scale)
+{
+    intptr_t disp = (intptr_t) p - ((intptr_t) &cpu_state + 128);
+
+    if (disp == (int32_t) disp) {
+        uint8_t b[12];
+        int     n   = 0;
+        int32_t d32 = (int32_t) disp;
+        uint8_t rex = 0x40 | (w ? 8 : 0) | ((reg & 8) ? 4 : 0) | ((index & 8) ? 2 : 0);
+
+        if (p66)
+            b[n++] = 0x66;
+        if (rex != 0x40)
+            b[n++] = rex;
+        if (op > 0xff)
+            b[n++] = op >> 8;
+        b[n++] = op & 0xff;
+        b[n++] = 0x84 | ((reg & 7) << 3); /*mod=2 (disp32), rm=4 (SIB)*/
+        b[n++] = (scale << 6) | ((index & 7) << 3) | (REG_RBP & 7);
+        memcpy(&b[n], &d32, 4);
+        n += 4;
+        rx_bytes(block, b, n);
+    } else {
+        rx_mov_ri64(block, REG_R11, (uint64_t) (uintptr_t) p);
+        rx_rm_index(block, p66, w, op, reg, REG_R11, index, scale);
+    }
+}
+
 static void
 rx_load_regs(codeblock_t *block, int is_stos, int a32)
 {
@@ -1404,24 +1472,22 @@ rx_epilogue(codeblock_t *block)
     rx_bytes(block, &ret, 1);
 }
 
-/*Fast inline copy for small disjoint forward REP MOVS runs (1..64 bytes).
-  Avoids hardware REP MOVSB microcode startup latency (~25-35 cycles) on
-  short struct/vertex copies and memcpy tails.
-  In  - RSI = host src, RDI = host dst, RCX = byte count (>= 1, zero-ext)
-  Out - falls through to REP MOVSB if >64 bytes or overlapping, else jumps
-        to done_patch (patched by caller).
-  Clobbers RAX, RDX, XMM0 (REG_XMM_TEMP).*/
 /*In-line small forward memcpy for 1..64 bytes using volatile XMM0..XMM3 / GP
   registers. Every branch loads all source bytes before storing any destination
   bytes, so backward overlap (RSI >= RDI) is exact and only forward overlap
   (0 <= (RDI - RSI) < RCX) needs to fall back to REP MOVSB.
+  16..32 bytes (dominant copy size) is straight-line fall-through with zero
+  taken branches; when inline_ret is set, each completed copy returns directly
+  (XOR EAX, EAX; RET) instead of jumping to a shared epilogue.
   In:  RSI = host src, RDI = host dst, RCX = byte count (1..4096).
   Out: falls through to REP MOVSB if > 64 bytes or forward-overlapping; else
-       jumps to done_out (patched by caller).
+       returns 0 (inline_ret) or jumps to done_out (patched by caller).
   Clobbers RAX, RDX, XMM0..XMM3 (all volatile on Win64 & SysV).*/
 static void
-rx_emit_small_memcpy(codeblock_t *block, int shift, int32_t **done_out, int *nr_done)
+rx_emit_small_memcpy(codeblock_t *block, int shift, int32_t **done_out, int *nr_done, int inline_ret)
 {
+    static const uint8_t ret                = 0xc3;
+    static const uint8_t lea_eax_rcx_m16[3] = { 0x8d, 0x41, 0xf0 };                   /*LEA EAX, [RCX-16]*/
     static const uint8_t movdqu_ld0[4]      = { 0xf3, 0x0f, 0x6f, 0x06 };             /*MOVDQU XMM0, [RSI]*/
     static const uint8_t movdqu_ld16_x1[5]  = { 0xf3, 0x0f, 0x6f, 0x4e, 0x10 };       /*MOVDQU XMM1, [RSI+16]*/
     static const uint8_t movdqu_ldm32_x2[6] = { 0xf3, 0x0f, 0x6f, 0x54, 0x0e, 0xe0 }; /*MOVDQU XMM2, [RSI+RCX-32]*/
@@ -1446,28 +1512,59 @@ rx_emit_small_memcpy(codeblock_t *block, int shift, int32_t **done_out, int *nr_
     static const uint8_t mov8_stm1[4]       = { 0x88, 0x54, 0x0f, 0xff };             /*MOV [RDI+RCX-1], DL*/
     static const uint8_t mov8_ld0[2]        = { 0x8a, 0x06 };                         /*MOV AL, [RSI]*/
     static const uint8_t mov8_st0[2]        = { 0x88, 0x07 };                         /*MOV [RDI], AL*/
-    int32_t *to_rep[2];
-    int32_t *lt16;
-    int32_t *le32;
+    int32_t *to_rep[3];
+    int32_t *other_sizes;
+    int32_t *copy_33_64;
     int32_t *lt8;
     int32_t *lt4 = NULL;
     int32_t *eq1 = NULL;
 
-    rx_alu_ri(block, 0, 7, REG_RCX, 64);
-    to_rep[0] = rx_jcc(block, RX_CC_A);
+    /*16..32 bytes straight-line fast path: (uint32_t)(RCX - 16) <= 16*/
+    rx_bytes(block, lea_eax_rcx_m16, 3);
+    rx_alu_ri(block, 0, 7, REG_RAX, 16);
+    other_sizes = rx_jcc(block, RX_CC_A);
     /*Forward-overlap check only: reject if 0 <= (RDI - RSI) < RCX.
       Backward overlap (RSI > RDI) is exact because all loads precede all stores.*/
     rx_rr(block, 0, 1, 0x89, REG_RDI, REG_RAX);
     rx_rr(block, 0, 1, 0x29, REG_RSI, REG_RAX);
     rx_rr(block, 0, 1, 0x39, REG_RCX, REG_RAX);
-    to_rep[1] = rx_jcc(block, RX_CC_B);
+    to_rep[0] = rx_jcc(block, RX_CC_B);
+    rx_bytes(block, movdqu_ld0, 4);
+    rx_bytes(block, movdqu_ldm16_x1, 6);
+    rx_bytes(block, movdqu_st0, 4);
+    rx_bytes(block, movdqu_stm16_x1, 6);
+    if (inline_ret) {
+        rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
+        rx_bytes(block, &ret, 1);
+    } else
+        done_out[(*nr_done)++] = rx_jmp(block);
 
-    /*16..64 bytes*/
-    rx_alu_ri(block, 0, 7, REG_RCX, 16);
-    lt16 = rx_jcc(block, RX_CC_B);
-    rx_alu_ri(block, 0, 7, REG_RCX, 33);
-    le32 = rx_jcc(block, RX_CC_B);
+    /*Other sizes: 1..15, 33..64, or >64 (to REP MOVSB)*/
+    rx_patch(other_sizes, rx_here());
+    rx_alu_ri(block, 0, 7, REG_RCX, 64);
+    to_rep[1] = rx_jcc(block, RX_CC_A);
+    rx_rr(block, 0, 1, 0x89, REG_RDI, REG_RAX);
+    rx_rr(block, 0, 1, 0x29, REG_RSI, REG_RAX);
+    rx_rr(block, 0, 1, 0x39, REG_RCX, REG_RAX);
+    to_rep[2] = rx_jcc(block, RX_CC_B);
+    rx_alu_ri(block, 0, 7, REG_RCX, 32);
+    copy_33_64 = rx_jcc(block, RX_CC_A);
+
+    /*8..15 bytes*/
+    rx_alu_ri(block, 0, 7, REG_RCX, 8);
+    lt8 = rx_jcc(block, RX_CC_B);
+    rx_bytes(block, mov64_ld0, 3);
+    rx_bytes(block, mov64_ldm8, 5);
+    rx_bytes(block, mov64_st0, 3);
+    rx_bytes(block, mov64_stm8, 5);
+    if (inline_ret) {
+        rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
+        rx_bytes(block, &ret, 1);
+    } else
+        done_out[(*nr_done)++] = rx_jmp(block);
+
     /*33..64 bytes: load all 4 XMMs before storing*/
+    rx_patch(copy_33_64, rx_here());
     rx_bytes(block, movdqu_ld0, 4);
     rx_bytes(block, movdqu_ld16_x1, 5);
     rx_bytes(block, movdqu_ldm32_x2, 6);
@@ -1476,25 +1573,11 @@ rx_emit_small_memcpy(codeblock_t *block, int shift, int32_t **done_out, int *nr_
     rx_bytes(block, movdqu_st16_x1, 5);
     rx_bytes(block, movdqu_stm32_x2, 6);
     rx_bytes(block, movdqu_stm16_x3, 6);
-    done_out[(*nr_done)++] = rx_jmp(block);
-
-    /*16..32 bytes: load both XMMs before storing*/
-    rx_patch(le32, rx_here());
-    rx_bytes(block, movdqu_ld0, 4);
-    rx_bytes(block, movdqu_ldm16_x1, 6);
-    rx_bytes(block, movdqu_st0, 4);
-    rx_bytes(block, movdqu_stm16_x1, 6);
-    done_out[(*nr_done)++] = rx_jmp(block);
-
-    /*8..15 bytes*/
-    rx_patch(lt16, rx_here());
-    rx_alu_ri(block, 0, 7, REG_RCX, 8);
-    lt8 = rx_jcc(block, RX_CC_B);
-    rx_bytes(block, mov64_ld0, 3);
-    rx_bytes(block, mov64_ldm8, 5);
-    rx_bytes(block, mov64_st0, 3);
-    rx_bytes(block, mov64_stm8, 5);
-    done_out[(*nr_done)++] = rx_jmp(block);
+    if (inline_ret) {
+        rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
+        rx_bytes(block, &ret, 1);
+    } else
+        done_out[(*nr_done)++] = rx_jmp(block);
 
     /*4..7 bytes*/
     rx_patch(lt8, rx_here());
@@ -1506,7 +1589,11 @@ rx_emit_small_memcpy(codeblock_t *block, int shift, int32_t **done_out, int *nr_
     rx_bytes(block, mov32_ldm4, 4);
     rx_bytes(block, mov32_st0, 2);
     rx_bytes(block, mov32_stm4, 4);
-    done_out[(*nr_done)++] = rx_jmp(block);
+    if (inline_ret) {
+        rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
+        rx_bytes(block, &ret, 1);
+    } else
+        done_out[(*nr_done)++] = rx_jmp(block);
 
     if (shift < 2) {
         /*2..3 bytes*/
@@ -1519,18 +1606,26 @@ rx_emit_small_memcpy(codeblock_t *block, int shift, int32_t **done_out, int *nr_
         rx_bytes(block, mov8_ldm1, 4);
         rx_bytes(block, mov16_st0, 3);
         rx_bytes(block, mov8_stm1, 4);
-        done_out[(*nr_done)++] = rx_jmp(block);
+        if (inline_ret) {
+            rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
+            rx_bytes(block, &ret, 1);
+        } else
+            done_out[(*nr_done)++] = rx_jmp(block);
 
         if (shift == 0) {
             /*1 byte*/
             rx_patch(eq1, rx_here());
             rx_bytes(block, mov8_ld0, 2);
             rx_bytes(block, mov8_st0, 2);
-            done_out[(*nr_done)++] = rx_jmp(block);
+            if (inline_ret) {
+                rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
+                rx_bytes(block, &ret, 1);
+            } else
+                done_out[(*nr_done)++] = rx_jmp(block);
         }
     }
 
-    for (int c = 0; c < 2; c++)
+    for (int c = 0; c < 3; c++)
         rx_patch(to_rep[c], rx_here());
 }
 
@@ -1588,12 +1683,18 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
 
     if (a32) {
         /*Zero-push flat-32 single-page fast path: handles forward, aligned,
-          non-trapped, flat DS/ES single-page copies/fills within the cycle
-          budget using only volatile registers (no 5-reg push/pop, no segment
-          walk, no limit/offset room, no DIV).*/
-        static const uint8_t ret        = 0xc3;
-        static const uint8_t movsb[2]   = { 0xf3, 0xa4 };
-        static const uint8_t stos[3][3] = { { 0xf3, 0xaa }, { 0x66, 0xf3, 0xab }, { 0xf3, 0xab } };
+          non-trapped, flat DS/ES single-page copies/fills within the 486+
+          cycle budget using only volatile registers (no 5-reg push/pop, no
+          movabs, no IMUL/DIV, no segment base/limit walks).*/
+        static const uint8_t ret             = 0xc3;
+        static const uint8_t movsb[2]        = { 0xf3, 0xa4 };
+        static const uint8_t stos[3][3]      = { { 0xf3, 0xaa }, { 0x66, 0xf3, 0xab }, { 0xf3, 0xab } };
+        static const uint8_t lea_r9d_3eax[4] = { 0x44, 0x8d, 0x0c, 0x40 };       /*LEA R9D, [RAX + RAX*2]*/
+        static const uint8_t lea_rdx_es[5]   = { 0x4a, 0x8d, 0x54, 0x17, 0xff }; /*LEA RDX, [RDI + R10 - 1]*/
+        static const uint8_t lea_rdx_ds[5]   = { 0x4a, 0x8d, 0x54, 0x16, 0xff }; /*LEA RDX, [RSI + R10 - 1]*/
+        const uint32_t       ds_off          = (uint32_t) ((uintptr_t) &cpu_state.seg_ds - (uintptr_t) &cpu_state);
+        const uint32_t       expected_arg    = (is_stos ? 0u : ds_off) | (1000u << 12) | ((is_stos ? 4u : 3u) << 24);
+        const uint32_t       max_count       = is_stos ? 251u : 334u;
         int32_t             *fmiss[24];
         int                  nr_fmiss = 0;
 
@@ -1604,92 +1705,78 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
         rx_rr(block, 0, 0, 0x89, REG_RDI, REG_R8);
 #    endif
 
-        /*1. Count <= (4096 >> shift) (EAX = guest ECX > 0 from early check above)*/
-        rx_alu_ri(block, 0, 7, REG_RAX, 4096u >> shift);
+        /*1. Verify default DS segment (MOVS), 1000-cycle budget, and 486+
+          elem_cycles (3 MOVS / 4 STOS) in one CMP, and count <= max_count
+          (guarantees both exact cycle budget and bytes <= 4096).*/
+        rx_alu_ri(block, 0, 7, REG_R8, expected_arg);
+        fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
+        rx_alu_ri(block, 0, 7, REG_RAX, max_count);
         fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_A);
 
-        /*2. Source segment must be DS (for MOVS)*/
+        /*2. Load EDI/ESI early and immediately hoist writelookup2/readlookup2
+          using (offset + seg.base) >> 12 via RBP-relative SIB+disp32 so L2/L3
+          TLB misses overlap all L1 segment/limit/page checks. Supports
+          arbitrary base, limit_low, and limit_high (Win98 Ring-3 / DPMI / VxD).
+          Keep results in RCX (write) and R9 (read) — never R11 (lx_abs scratch).*/
+        rx_rm(block, 0, 0, 0x8b, REG_RDI, REG_RBP, rx_state(&EDI));
+        if (!is_stos)
+            rx_rm(block, 0, 0, 0x8b, REG_RSI, REG_RBP, rx_state(&ESI));
+        rx_rr(block, 0, 0, 0x89, REG_RDI, REG_RDX);
+        rx_rm(block, 0, 0, 0x03, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_es.base));
+        rx_shift_ri(block, 5, REG_RDX, 12);
+        lx_abs_index(block, 0, 1, 0x8b, REG_RCX, writelookup2, REG_RDX, 3);
         if (!is_stos) {
-            const uint32_t ds_off = (uint32_t) ((uintptr_t) &cpu_state.seg_ds - (uintptr_t) &cpu_state);
-
-            rx_rr(block, 0, 0, 0x89, REG_R8, REG_RDX);
-            rx_alu_ri(block, 0, 4, REG_RDX, 0xfff);
-            rx_alu_ri(block, 0, 7, REG_RDX, ds_off);
-            fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
+            rx_rr(block, 0, 0, 0x89, REG_RSI, REG_RDX);
+            rx_rm(block, 0, 0, 0x03, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_ds.base));
+            rx_shift_ri(block, 5, REG_RDX, 12);
+            lx_abs_index(block, 0, 1, 0x8b, REG_R9, readlookup2, REG_RDX, 3);
         }
 
-        /*3. Non-null DS/ES selectors and valid access bits (supports arbitrary
-          base, limit_low, and limit_high in Win98 Ring-3 / DPMI / VxD).*/
+        /*3. Non-null selectors + combined L1 invariant check (zero movabs):
+          DF == 0, seg_es present/writable/non-code, seg_ds present/non-code,
+          trap == 0, cpu_dr_armed == 0.*/
         rx_alu_mi(block, 7, REG_RBP, rx_state(&cpu_state.seg_es.base), 0xffffffffu);
         fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_Z);
         if (!is_stos) {
             rx_alu_mi(block, 7, REG_RBP, rx_state(&cpu_state.seg_ds.base), 0xffffffffu);
             fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_Z);
         }
-
-        /*seg_es must be present (0x80), writable (0x02), non-code (!(0x08))*/
-        rx_rm(block, 0, 0, 0x0fb6, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_es.access));
-        rx_alu_ri(block, 0, 4, REG_RDX, 0x8a);
-        rx_alu_ri(block, 0, 7, REG_RDX, 0x82);
-        fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
-        if (!is_stos) {
-            /*seg_ds must be present (0x80) and non-code (!(0x08))*/
-            rx_rm(block, 0, 0, 0x0fb6, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_ds.access));
-            rx_alu_ri(block, 0, 4, REG_RDX, 0x88);
-            rx_alu_ri(block, 0, 7, REG_RDX, 0x80);
-            fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
-        }
-
-        /*4. Forward direction (DF == 0), no trap, no armed debug breakpoints*/
         rx_rm(block, 0, 0, 0x0fb7, REG_RDX, REG_RBP, rx_state(&cpu_state.flags));
-        rx_test_ri(block, REG_RDX, D_FLAG);
-        fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
-        rx_mov_ri64(block, REG_R9, (uint64_t) (uintptr_t) &trap);
-        rx_rm(block, 0, 0, 0x8b, REG_RDX, REG_R9, 0);
-        rx_mov_ri64(block, REG_R9, (uint64_t) (uintptr_t) &cpu_dr_armed);
-        rx_rm(block, 0, 0, 0x0fb6, REG_R10, REG_R9, 0);
+        rx_alu_ri(block, 0, 4, REG_RDX, D_FLAG);
+        rx_rm(block, 0, 0, 0x0fb6, REG_R10, REG_RBP, rx_state(&cpu_state.seg_es.access));
+        rx_alu_ri(block, 0, 4, REG_R10, 0x8a);
+        rx_alu_ri(block, 0, 6, REG_R10, 0x82);
         rx_rr(block, 0, 0, 0x09, REG_R10, REG_RDX);
+        if (!is_stos) {
+            rx_rm(block, 0, 0, 0x0fb6, REG_R10, REG_RBP, rx_state(&cpu_state.seg_ds.access));
+            rx_alu_ri(block, 0, 4, REG_R10, 0x88);
+            rx_alu_ri(block, 0, 6, REG_R10, 0x80);
+            rx_rr(block, 0, 0, 0x09, REG_R10, REG_RDX);
+        }
+        lx_abs(block, 0, 0, 0x0b, REG_RDX, &trap);
+        lx_abs(block, 0, 0, 0x0b, REG_RDX, &cpu_dr_armed);
         fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
 
-        /*5. Exact cycle budget: count * elem_cyc <= budget + elem_cyc
-          (equiv to (count - 1) * elem_cyc <= budget); leaves R9D = count * elem_cyc.*/
-        rx_rr(block, 0, 0, 0x89, REG_R8, REG_R9);
-        rx_shift_ri(block, 5, REG_R9, 24); /*R9D = elem_cyc*/
-        rx_rr(block, 0, 0, 0x89, REG_R8, REG_R10);
-        rx_shift_ri(block, 5, REG_R10, 12);
-        rx_alu_ri(block, 0, 4, REG_R10, 0xfff);     /*R10D = budget*/
-        rx_rr(block, 0, 0, 0x01, REG_R9, REG_R10);  /*R10D = budget + elem_cyc*/
-        rx_rr(block, 0, 0, 0x0faf, REG_R9, REG_RAX); /*IMUL R9D, EAX = count * elem_cyc*/
-        rx_rr(block, 0, 0, 0x39, REG_R10, REG_R9);  /*CMP R9D, R10D*/
-        fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_A);
-
-        /*6. Load EDI/ESI, check segment limits (wrap-free 64-bit), add segment
-          bases to get linear addresses, then check alignment and single-page.*/
+        /*4. Byte count, wrap-free 64-bit segment limits, linear addresses,
+          alignment (mem.c charges timing_misaligned), and single-page bounds.*/
         rx_rr(block, 0, 0, 0x89, REG_RAX, REG_R10);
         if (shift)
             rx_shift_ri(block, 4, REG_R10, shift);
-        rx_rm(block, 0, 0, 0x8b, REG_RDI, REG_RBP, rx_state(&EDI));
-        if (!is_stos)
-            rx_rm(block, 0, 0, 0x8b, REG_RSI, REG_RBP, rx_state(&ESI));
 
         /*ES limit check: EDI >= limit_low && (uint64_t) EDI + bytes - 1 <= limit_high*/
         rx_rm(block, 0, 0, 0x3b, REG_RDI, REG_RBP, rx_state(&cpu_state.seg_es.limit_low));
         fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_B);
-        rx_rr(block, 0, 1, 0x89, REG_RDI, REG_RDX);
-        rx_rr(block, 0, 1, 0x01, REG_R10, REG_RDX);
-        rx_alu_ri(block, 1, 5, REG_RDX, 1);
-        rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.seg_es.limit_high));
-        rx_rr(block, 0, 1, 0x39, REG_RCX, REG_RDX); /*CMP RDX, RCX*/
+        rx_bytes(block, lea_rdx_es, 5);
+        rx_rm(block, 0, 0, 0x8b, REG_R11, REG_RBP, rx_state(&cpu_state.seg_es.limit_high));
+        rx_rr(block, 0, 1, 0x39, REG_R11, REG_RDX); /*CMP RDX, R11*/
         fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_A);
         if (!is_stos) {
             /*DS limit check: ESI >= limit_low && (uint64_t) ESI + bytes - 1 <= limit_high*/
             rx_rm(block, 0, 0, 0x3b, REG_RSI, REG_RBP, rx_state(&cpu_state.seg_ds.limit_low));
             fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_B);
-            rx_rr(block, 0, 1, 0x89, REG_RSI, REG_RDX);
-            rx_rr(block, 0, 1, 0x01, REG_R10, REG_RDX);
-            rx_alu_ri(block, 1, 5, REG_RDX, 1);
-            rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.seg_ds.limit_high));
-            rx_rr(block, 0, 1, 0x39, REG_RCX, REG_RDX); /*CMP RDX, RCX*/
+            rx_bytes(block, lea_rdx_ds, 5);
+            rx_rm(block, 0, 0, 0x8b, REG_R11, REG_RBP, rx_state(&cpu_state.seg_ds.limit_high));
+            rx_rr(block, 0, 1, 0x39, REG_R11, REG_RDX); /*CMP RDX, R11*/
             fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_A);
         }
 
@@ -1720,52 +1807,39 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
             fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_A);
         }
 
-        /*7. Direct lookups (RSI/RDI become host pointers; bail cleanly on miss).
-          For MOVS, issue both readlookup2 and writelookup2 loads before testing
-          either for -1 so their L2/L3 misses overlap in hardware.*/
+        /*5. Consume preloaded TLB entries (RCX = write, R9 = read) and convert
+          zero-extended flat linear addresses RDI/RSI to host pointers.*/
+        rx_alu_ri(block, 1, 7, REG_RCX, 0xffffffffu);
+        fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_Z);
         if (!is_stos) {
-            static const uint8_t ld_rdx_rax_rcx[4] = { 0x48, 0x8b, 0x14, 0xc8 }; /*MOV RDX, [RAX + RCX*8]*/
-            static const uint8_t ld_r11_rax_rcx[4] = { 0x4c, 0x8b, 0x1c, 0xc8 }; /*MOV R11, [RAX + RCX*8]*/
-
-            rx_rr(block, 0, 0, 0x89, REG_RSI, REG_RCX);
-            rx_shift_ri(block, 5, REG_RCX, 12);
-            rx_mov_ri64(block, REG_RAX, (uint64_t) (uintptr_t) readlookup2);
-            rx_bytes(block, ld_rdx_rax_rcx, 4);
-
-            rx_rr(block, 0, 0, 0x89, REG_RDI, REG_RCX);
-            rx_shift_ri(block, 5, REG_RCX, 12);
-            rx_mov_ri64(block, REG_RAX, (uint64_t) (uintptr_t) writelookup2);
-            rx_bytes(block, ld_r11_rax_rcx, 4);
-
-            rx_alu_ri(block, 1, 7, REG_RDX, 0xffffffffu);
+            rx_alu_ri(block, 1, 7, REG_R9, 0xffffffffu);
             fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_Z);
-            rx_alu_ri(block, 1, 7, REG_R11, 0xffffffffu);
-            fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_Z);
-
-            rx_rr(block, 0, 1, 0x01, REG_RDX, REG_RSI); /*ADD RSI, RDX*/
-            rx_rr(block, 0, 1, 0x01, REG_R11, REG_RDI); /*ADD RDI, R11*/
-        } else {
-            rx_lookup(block, REG_RDI, writelookup2, fmiss, &nr_fmiss);
+            rx_rr(block, 0, 1, 0x01, REG_R9, REG_RSI); /*ADD RSI, R9*/
         }
+        rx_rr(block, 0, 1, 0x01, REG_RCX, REG_RDI); /*ADD RDI, RCX*/
 
-        /*8. Commit guest state (nothing can fault from here on)*/
+        /*6. Commit guest state and subtract exact cycles (nothing can fault).*/
         rx_rr(block, 0, 0, 0x31, REG_RDX, REG_RDX);
         rx_rm(block, 0, 0, 0x89, REG_RDX, REG_RBP, rx_state(&ECX));
         rx_rm(block, 0, 0, 0x01, REG_R10, REG_RBP, rx_state(&EDI));
-        if (!is_stos)
-            rx_rm(block, 0, 0, 0x01, REG_R10, REG_RBP, rx_state(&ESI));
-        rx_rm(block, 0, 0, 0x29, REG_R9, REG_RBP, rx_state(&cpu_state._cycles));
-
-        /*9. Perform the forward copy / fill*/
         if (!is_stos) {
-            int32_t *fdone[6];
-            int      nr_fdone = 0;
+            rx_rm(block, 0, 0, 0x01, REG_R10, REG_RBP, rx_state(&ESI));
+            rx_bytes(block, lea_r9d_3eax, 4); /*R9D = count * 3*/
+            rx_rm(block, 0, 0, 0x29, REG_R9, REG_RBP, rx_state(&cpu_state._cycles));
+        } else if (shift == 2) {
+            /*STOSL: R10D == count * 4 == exact cycles*/
+            rx_rm(block, 0, 0, 0x29, REG_R10, REG_RBP, rx_state(&cpu_state._cycles));
+        } else {
+            rx_rr(block, 0, 0, 0x89, REG_RAX, REG_R9);
+            rx_shift_ri(block, 4, REG_R9, 2); /*R9D = count * 4*/
+            rx_rm(block, 0, 0, 0x29, REG_R9, REG_RBP, rx_state(&cpu_state._cycles));
+        }
 
+        /*7. Perform the forward copy / fill*/
+        if (!is_stos) {
             rx_rr(block, 0, 0, 0x89, REG_R10, REG_RCX); /*RCX = bytes (zero-ext)*/
-            rx_emit_small_memcpy(block, shift, fdone, &nr_fdone);
+            rx_emit_small_memcpy(block, shift, NULL, NULL, 1);
             rx_bytes(block, movsb, 2);
-            for (int c = 0; c < nr_fdone; c++)
-                rx_patch(fdone[c], rx_here());
         } else {
             rx_rr(block, 0, 0, 0x89, REG_RAX, REG_RCX); /*RCX = count (zero-ext)*/
             if (size == 1)
@@ -2008,7 +2082,7 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
 
         if (shift)
             rx_shift_ri(block, 4, REG_RCX, shift);
-        rx_emit_small_memcpy(block, shift, small_done, &nr_small_done);
+        rx_emit_small_memcpy(block, shift, small_done, &nr_small_done, 0);
         rx_bytes(block, movsb, 2);
     } else {
         static const uint8_t stos[3][3] = { { 0xf3, 0xaa }, { 0x66, 0xf3, 0xab }, { 0xf3, 0xab } };
@@ -2305,27 +2379,6 @@ build_load_seg_routine(codeblock_t *block, x86seg *seg)
 
 #    define FAR_ENTRY(field) ((int32_t) offsetof(cs_load_cache_t, field))
 #    define FAR_MAX_MISS     24
-
-/*op reg, [base + (index << scale)]*/
-static void
-rx_rm_index(codeblock_t *block, int p66, int w, uint16_t op, int reg, int base, int index, int scale)
-{
-    uint8_t b[12];
-    int     n   = 0;
-    uint8_t rex = 0x40 | (w ? 8 : 0) | ((reg & 8) ? 4 : 0) | ((index & 8) ? 2 : 0) | ((base & 8) ? 1 : 0);
-
-    if (p66)
-        b[n++] = 0x66;
-    if (rex != 0x40)
-        b[n++] = rex;
-    if (op > 0xff)
-        b[n++] = op >> 8;
-    b[n++] = op & 0xff;
-    b[n++] = 0x44 | ((reg & 7) << 3); /*SIB and an 8-bit displacement of 0*/
-    b[n++] = (scale << 6) | ((index & 7) << 3) | (base & 7);
-    b[n++] = 0;
-    rx_bytes(block, b, n);
-}
 
 /*far_pm_fast_desc() and far_pm_fast_code() for the selector in R10D at the
   CPL in EAX, by the selector's cs_load_cache entry, left in R11: the tag,
@@ -2699,6 +2752,8 @@ build_call_far_routine(codeblock_t *block, int is32, int stack_32)
 
 _Static_assert(offsetof(codegen_link_slot_t, npxc) == offsetof(codegen_link_slot_t, status) + 2,
                "status and npxc are compared as one word");
+_Static_assert(offsetof(codegen_link_slot_t, top_spec) == offsetof(codegen_link_slot_t, flags) + 1,
+               "flags and top_spec are loaded as one word");
 _Static_assert(offsetof(cpu_events_t, throttle_run) == offsetof(cpu_events_t, stpclk) + 4,
                "stpclk and throttle_run are tested as one quadword");
 _Static_assert(offsetof(cpu_state_t, _smi_line) == offsetof(cpu_state_t, abrt) + 1,
@@ -2717,53 +2772,6 @@ _Static_assert(offsetof(cpu_events_t, flush_pending) == offsetof(cpu_events_t, w
                    && offsetof(cpu_events_t, throttle_run) == offsetof(cpu_events_t, stpclk) + 4,
                "the event flags are read as quadwords of two adjacent fields");
 #        define LINK_SET_E(n) ((int32_t) offsetof(codegen_link_set_t, e[n]))
-
-/*op reg, [p] for a global p: RBP-relative when in reach, as globals in the
-  image next to cpu_state are, otherwise through R11*/
-static void
-lx_abs(codeblock_t *block, int p66, int w, uint16_t op, int reg, void *p)
-{
-    intptr_t disp = (intptr_t) p - ((intptr_t) &cpu_state + 128);
-
-    if (disp == (int32_t) disp)
-        rx_rm(block, p66, w, op, reg, REG_RBP, (int32_t) disp);
-    else {
-        rx_mov_ri64(block, REG_R11, (uint64_t) (uintptr_t) p);
-        rx_rm(block, p66, w, op, reg, REG_R11, 0);
-    }
-}
-
-/*op reg, [p + index*(1<<scale)] for a global array p: single RBP-relative
-  SIB+disp32 instruction when within +-2 GB of &cpu_state + 128, otherwise
-  through R11. index must not be REG_RSP.*/
-static void
-lx_abs_index(codeblock_t *block, int p66, int w, uint16_t op, int reg, void *p, int index, int scale)
-{
-    intptr_t disp = (intptr_t) p - ((intptr_t) &cpu_state + 128);
-
-    if (disp == (int32_t) disp) {
-        uint8_t b[12];
-        int     n   = 0;
-        int32_t d32 = (int32_t) disp;
-        uint8_t rex = 0x40 | (w ? 8 : 0) | ((reg & 8) ? 4 : 0) | ((index & 8) ? 2 : 0);
-
-        if (p66)
-            b[n++] = 0x66;
-        if (rex != 0x40)
-            b[n++] = rex;
-        if (op > 0xff)
-            b[n++] = op >> 8;
-        b[n++] = op & 0xff;
-        b[n++] = 0x84 | ((reg & 7) << 3); /*mod=2 (disp32), rm=4 (SIB)*/
-        b[n++] = (scale << 6) | ((index & 7) << 3) | (REG_RBP & 7);
-        memcpy(&b[n], &d32, 4);
-        n += 4;
-        rx_bytes(block, b, n);
-    } else {
-        rx_mov_ri64(block, REG_R11, (uint64_t) (uintptr_t) p);
-        rx_rm_index(block, p66, w, op, reg, REG_R11, index, scale);
-    }
-}
 
 /*LEA reg, [p + index]: RBP-relative SIB+disp32 when within +-2 GB of
   &cpu_state + 128, otherwise MOVABS reg, p + ADD reg, index. index != REG_RSP.*/
@@ -2831,6 +2839,8 @@ build_link_routine(codeblock_t *block)
     int32_t *irq_ok;
     int32_t *no_paging_fast;
     int32_t *rare_flags;
+    int32_t *no_top;
+    int32_t *no_flags;
     int32_t *no_chk;
     int32_t *chk_null;
     int32_t *no_two;
@@ -2942,20 +2952,13 @@ build_link_routine(codeblock_t *block)
     dirty_slow = rx_jcc(block, RX_CC_B);
     dirty_done = rx_here();
 
-    /*Static FPU TOP check (single byte top_spec: low 3 bits = top, bits 4..6 = mask).*/
-    rx_rm(block, 0, 0, 0x0fb6, REG_RCX, REG_RBX, LINK_SLOT(top_spec));
-    rx_rr(block, 0, 0, 0x89, REG_RCX, REG_RDX);
-    rx_shift_ri(block, 5, REG_RCX, 4);
-    rx_alu_ri(block, 0, 4, REG_RCX, 7);
-    rx_rm(block, 0, 0, 0x23, REG_RCX, REG_RBP, rx_state(&cpu_state.TOP));
-    rx_alu_ri(block, 0, 4, REG_RDX, 7);
-    rx_rr(block, 0, 0, 0x39, REG_RDX, REG_RCX); /*CMP ECX, EDX*/
-    miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
-
-    /*Combined two-page / entry-check test (0 on 99.9% of blocks -> never
-      touches 12.6 MB codeblock[] on the fast path).*/
-    rx_rm(block, 0, 0, 0x0fb6, REG_RCX, REG_RBX, LINK_SLOT(flags));
-    rx_rr(block, 0, 0, 0x85, REG_RCX, REG_RCX);
+    /*Combined target flags + static FPU TOP check as one 16-bit load from
+      [RBX + offsetof(flags)]: low byte = flags (TWO_PAGE | CHK_DIRTY), high
+      byte = top_spec (bits 0..2 = top, bits 4..6 = mask 0|7, bit 7 = checked).
+      On ~90% of hits (non-FPU single-page non-chk_dirty blocks), (word & 0x70ff)
+      == 0 skips both cpu_state.TOP and 12.6 MB codeblock[] in 3 instructions.*/
+    rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBX, LINK_SLOT(flags));
+    rx_test_ri(block, REG_RCX, 0x70ff);
     rare_flags      = rx_jcc(block, RX_CC_NZ);
     rare_flags_done = rx_here();
 
@@ -3138,10 +3141,23 @@ build_link_routine(codeblock_t *block)
     miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
     rx_patch(rx_jmp(block), xlat_fast_done);
 
-    /*Rare target flags (two-page block or entry-check dirty words): only here
-      do we compute RSI = &codeblock[R13]. Preserves RAX, RBX, RDI, R8, R10,
-      R13, R14, R15.*/
+    /*Static FPU TOP and/or rare target flags (two-page block or entry-check
+      dirty words): check static TOP first without touching codeblock[], then
+      only compute RSI = &codeblock[R13] if slot->flags != 0. Preserves RAX,
+      RBX, RDI, R8, R9, R10, R13, R14, R15.*/
     rx_patch(rare_flags, rx_here());
+    rx_test_ri(block, REG_RCX, 0x7000);
+    no_top = rx_jcc(block, RX_CC_Z);
+    rx_rr(block, 0, 0, 0x89, REG_RCX, REG_RDX); /*MOV EDX, ECX*/
+    rx_shift_ri(block, 5, REG_RDX, 8);          /*SHR EDX, 8 (low 3 bits = expected TOP)*/
+    rx_rm(block, 0, 0, 0x33, REG_RDX, REG_RBP, rx_state(&cpu_state.TOP));
+    rx_test_ri(block, REG_RDX, 7);
+    miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
+    rx_patch(no_top, rx_here());
+    rx_alu_ri(block, 0, 4, REG_RCX, 0xff);
+    no_flags = rx_jcc(block, RX_CC_Z);
+    rx_patch(no_flags, rare_flags_done);
+
     rx_rr(block, 0, 0, 0x89, REG_RCX, REG_R12); /*MOV R12D, ECX (flags)*/
     rx_mov_ri(block, REG_RSI, (uint32_t) sizeof(codeblock_t));
     rx_rr(block, 0, 0, 0x0faf, REG_RSI, REG_R13); /*IMUL ESI, R13D*/
@@ -3463,7 +3479,7 @@ codegen_backend_init(void)
     for (int is_stos = 0; is_stos < 2; is_stos++) {
         for (int shift = 0; shift < 3; shift++) {
             for (int a32 = 0; a32 < 2; a32++) {
-                codegen_rep_rout[is_stos][shift][a32] = routine_start(block, 0x80);
+                codegen_rep_rout[is_stos][shift][a32] = routine_start(block, a32 ? 0x2c0 : 0x80);
                 build_rep_routine(block, is_stos, shift, a32, codegen_rep_run[is_stos][shift][a32]);
                 if (!is_stos && (shift == 2) && a32)
                     codegen_rep_movsl_end = rx_here();
