@@ -633,18 +633,29 @@ codegen_TEST_IMM_JZ_DEST(codeblock_t *block, uop_t *uop)
 static int
 codegen_CMP_JB(codeblock_t *block, uop_t *uop)
 {
-    int       src_reg_a  = HOST_REG_GET(uop->src_reg_a_real);
-    int       src_reg_b  = HOST_REG_GET(uop->src_reg_b_real);
-    int       src_size_a = IREG_GET_SIZE(uop->src_reg_a_real);
-    int       src_size_b = IREG_GET_SIZE(uop->src_reg_b_real);
+    int src_reg_a  = HOST_REG_GET(uop->src_reg_a_real);
+    int src_size_a = IREG_GET_SIZE(uop->src_reg_a_real);
 
-    if (REG_IS_L(src_size_a) && REG_IS_L(src_size_b)) {
-        host_x86_CMP32_REG_REG(block, src_reg_a, src_reg_b);
-    }
+    if (ir_reg_is_invalid(uop->src_reg_b)) {
+        if (REG_IS_L(src_size_a)) {
+            host_x86_CMP32_REG_ABS(block, src_reg_a, (uint8_t *) &cpu_state + uop->imm_data);
+        }
 #    ifdef RECOMPILER_DEBUG
-    else
-        fatal("CMP_JB %02x\n", uop->src_reg_a_real);
+        else
+            fatal("CMP_JB abs %02x\n", uop->src_reg_a_real);
 #    endif
+    } else {
+        int src_reg_b  = HOST_REG_GET(uop->src_reg_b_real);
+        int src_size_b = IREG_GET_SIZE(uop->src_reg_b_real);
+
+        if (REG_IS_L(src_size_a) && REG_IS_L(src_size_b)) {
+            host_x86_CMP32_REG_REG(block, src_reg_a, src_reg_b);
+        }
+#    ifdef RECOMPILER_DEBUG
+        else
+            fatal("CMP_JB %02x\n", uop->src_reg_a_real);
+#    endif
+    }
     codegen_exit_Jcc(block, uop, uop->p, host_x86_JB_long, host_x86_JNB_long);
 
     return 0;
@@ -673,34 +684,61 @@ static int
 codegen_CMP_JNWITHIN(codeblock_t *block, uop_t *uop)
 {
     int       src_reg  = HOST_REG_GET(uop->src_reg_a_real);
-    int       lo_reg   = HOST_REG_GET(uop->src_reg_b_real);
-    int       hi_reg   = HOST_REG_GET(uop->src_reg_c_real);
     int       src_size = IREG_GET_SIZE(uop->src_reg_a_real);
-    int       lo_size  = IREG_GET_SIZE(uop->src_reg_b_real);
-    int       hi_size  = IREG_GET_SIZE(uop->src_reg_c_real);
     uint32_t *jump_p;
     void     *exit_p;
 
-    if (REG_IS_L(src_size) && REG_IS_L(lo_size) && REG_IS_L(hi_size)) {
-        host_x86_CMP32_REG_REG(block, src_reg, lo_reg);
-        jump_p = host_x86_JB_long(block);
-        if (uop->imm_data) {
-            host_x86_LEA_REG_IMM(block, REG_ECX, src_reg, uop->imm_data);
-            host_x86_CMP32_REG_REG(block, REG_ECX, hi_reg);
-        } else
-            host_x86_CMP32_REG_REG(block, src_reg, hi_reg);
-        /*Both branches leave through one exit, the second one's arm when it
-          has one*/
-        exit_p = codegen_exit_Jcc(block, uop, uop->p, host_x86_JNBE_long, host_x86_JBE_long);
-        if (exit_p)
-            *jump_p = (uintptr_t) exit_p - ((uintptr_t) jump_p + 4);
-        else
-            codegen_lazy_exit_also(jump_p);
-    }
+    if (ir_reg_is_invalid(uop->src_reg_b)) {
+        uint8_t *seg_base   = (uint8_t *) &cpu_state + (uop->imm_data >> 16);
+        uint32_t end_offset = uop->imm_data & 0xffff;
+
+        if (REG_IS_L(src_size)) {
+            host_x86_CMP32_REG_ABS(block, src_reg, seg_base + offsetof(x86seg, limit_low));
+            jump_p = host_x86_JB_long(block);
+            if (end_offset) {
+                host_x86_LEA_REG_IMM(block, REG_ECX, src_reg, end_offset);
+                host_x86_CMP32_REG_ABS(block, REG_ECX, seg_base + offsetof(x86seg, limit_high));
+            } else
+                host_x86_CMP32_REG_ABS(block, src_reg, seg_base + offsetof(x86seg, limit_high));
+            /*Both branches leave through one exit, the second one's arm when it
+              has one*/
+            exit_p = codegen_exit_Jcc(block, uop, uop->p, host_x86_JNBE_long, host_x86_JBE_long);
+            if (exit_p)
+                *jump_p = (uintptr_t) exit_p - ((uintptr_t) jump_p + 4);
+            else
+                codegen_lazy_exit_also(jump_p);
+        }
 #    ifdef RECOMPILER_DEBUG
-    else
-        fatal("CMP_JNWITHIN %02x %02x %02x\n", uop->src_reg_a_real, uop->src_reg_b_real, uop->src_reg_c_real);
+        else
+            fatal("CMP_JNWITHIN abs %02x\n", uop->src_reg_a_real);
 #    endif
+    } else {
+        int lo_reg  = HOST_REG_GET(uop->src_reg_b_real);
+        int hi_reg  = HOST_REG_GET(uop->src_reg_c_real);
+        int lo_size = IREG_GET_SIZE(uop->src_reg_b_real);
+        int hi_size = IREG_GET_SIZE(uop->src_reg_c_real);
+
+        if (REG_IS_L(src_size) && REG_IS_L(lo_size) && REG_IS_L(hi_size)) {
+            host_x86_CMP32_REG_REG(block, src_reg, lo_reg);
+            jump_p = host_x86_JB_long(block);
+            if (uop->imm_data) {
+                host_x86_LEA_REG_IMM(block, REG_ECX, src_reg, uop->imm_data);
+                host_x86_CMP32_REG_REG(block, REG_ECX, hi_reg);
+            } else
+                host_x86_CMP32_REG_REG(block, src_reg, hi_reg);
+            /*Both branches leave through one exit, the second one's arm when it
+              has one*/
+            exit_p = codegen_exit_Jcc(block, uop, uop->p, host_x86_JNBE_long, host_x86_JBE_long);
+            if (exit_p)
+                *jump_p = (uintptr_t) exit_p - ((uintptr_t) jump_p + 4);
+            else
+                codegen_lazy_exit_also(jump_p);
+        }
+#    ifdef RECOMPILER_DEBUG
+        else
+            fatal("CMP_JNWITHIN %02x %02x %02x\n", uop->src_reg_a_real, uop->src_reg_b_real, uop->src_reg_c_real);
+#    endif
+    }
 
     return 0;
 }
@@ -730,25 +768,48 @@ static int
 codegen_CMP_JNWITHIN_TOP(codeblock_t *block, uop_t *uop)
 {
     int       src_reg  = HOST_REG_GET(uop->src_reg_a_real);
-    int       lo_reg   = HOST_REG_GET(uop->src_reg_b_real);
     int       src_size = IREG_GET_SIZE(uop->src_reg_a_real);
-    int       lo_size  = IREG_GET_SIZE(uop->src_reg_b_real);
     uint32_t *jump_p;
     void     *exit_p;
 
-    if (REG_IS_L(src_size) && REG_IS_L(lo_size)) {
-        host_x86_CMP32_REG_REG(block, src_reg, lo_reg);
-        jump_p = host_x86_JB_long(block);
-        host_x86_CMP32_REG_IMM(block, src_reg, ~uop->imm_data);
-        /*Both branches leave through one exit, the second one's arm when it
-          has one*/
-        exit_p  = codegen_exit_Jcc(block, uop, uop->p, host_x86_JNBE_long, host_x86_JBE_long);
-        *jump_p = (uintptr_t) exit_p - ((uintptr_t) jump_p + 4);
-    }
+    if (ir_reg_is_invalid(uop->src_reg_b)) {
+        if (REG_IS_L(src_size)) {
+            host_x86_CMP32_REG_ABS(block, src_reg, &cpu_state.seg_ss.limit_low);
+            jump_p = host_x86_JB_long(block);
+            host_x86_CMP32_REG_IMM(block, src_reg, ~uop->imm_data);
+            /*Both branches leave through one exit, the second one's arm when it
+              has one*/
+            exit_p = codegen_exit_Jcc(block, uop, uop->p, host_x86_JNBE_long, host_x86_JBE_long);
+            if (exit_p)
+                *jump_p = (uintptr_t) exit_p - ((uintptr_t) jump_p + 4);
+            else
+                codegen_lazy_exit_also(jump_p);
+        }
 #    ifdef RECOMPILER_DEBUG
-    else
-        fatal("CMP_JNWITHIN_TOP %02x %02x\n", uop->src_reg_a_real, uop->src_reg_b_real);
+        else
+            fatal("CMP_JNWITHIN_TOP abs %02x\n", uop->src_reg_a_real);
 #    endif
+    } else {
+        int lo_reg  = HOST_REG_GET(uop->src_reg_b_real);
+        int lo_size = IREG_GET_SIZE(uop->src_reg_b_real);
+
+        if (REG_IS_L(src_size) && REG_IS_L(lo_size)) {
+            host_x86_CMP32_REG_REG(block, src_reg, lo_reg);
+            jump_p = host_x86_JB_long(block);
+            host_x86_CMP32_REG_IMM(block, src_reg, ~uop->imm_data);
+            /*Both branches leave through one exit, the second one's arm when it
+              has one*/
+            exit_p = codegen_exit_Jcc(block, uop, uop->p, host_x86_JNBE_long, host_x86_JBE_long);
+            if (exit_p)
+                *jump_p = (uintptr_t) exit_p - ((uintptr_t) jump_p + 4);
+            else
+                codegen_lazy_exit_also(jump_p);
+        }
+#    ifdef RECOMPILER_DEBUG
+        else
+            fatal("CMP_JNWITHIN_TOP %02x %02x\n", uop->src_reg_a_real, uop->src_reg_b_real);
+#    endif
+    }
 
     return 0;
 }

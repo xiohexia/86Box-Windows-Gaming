@@ -181,6 +181,7 @@ codegen_uop_is_lazy(const uop_t *uop)
             return 1;
 
         case UOP_CMP_JNWITHIN & UOP_MASK:
+        case UOP_CMP_JNWITHIN_TOP & UOP_MASK:
         case UOP_CMP_IMM_JZ & UOP_MASK:
         case UOP_CMP_JB & UOP_MASK:
         case UOP_CMP_JNBE & UOP_MASK:

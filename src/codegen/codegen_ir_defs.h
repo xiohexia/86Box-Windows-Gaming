@@ -159,8 +159,9 @@
 #define UOP_MEM_STORE_SINGLE (UOP_TYPE_PARAMS_REGS | 0x4a | UOP_TYPE_ORDER_BARRIER)
 /*UOP_MEM_STORE_DOUBLE - src_reg_a:[src_reg_b] = src_reg_c*/
 #define UOP_MEM_STORE_DOUBLE (UOP_TYPE_PARAMS_REGS | 0x4b | UOP_TYPE_ORDER_BARRIER)
-/*UOP_CMP_JB - if (src_reg_a < src_reg_b) then jump to ptr*/
-#define UOP_CMP_JB (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_POINTER | 0x4c | UOP_TYPE_ORDER_BARRIER)
+/*UOP_CMP_JB - if (src_reg_a < src_reg_b) then jump to ptr (or if src_reg_b is
+  invalid on x86-64, src_reg_a < *(uint32_t *)((uint8_t *)&cpu_state + imm))*/
+#define UOP_CMP_JB (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_PARAMS_POINTER | 0x4c | UOP_TYPE_ORDER_BARRIER)
 /*UOP_CMP_JNBE - if (src_reg_a > src_reg_b) then jump to ptr*/
 #define UOP_CMP_JNBE (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_POINTER | 0x4d | UOP_TYPE_ORDER_BARRIER)
 /*UOP_MEM_LOAD_REG_EA - dest_reg = src_reg_a:[src_reg_b], 16 or 32 bits, loaded directly
@@ -1078,10 +1079,13 @@ extern void codegen_fpu_record_pointers(ir_data_t *ir);
 #define uop_TEST_IMM_JZ_DEST_COLD(ir, src_reg, imm)              uop_gen_reg_src1_imm(UOP_TEST_IMM_JZ_DEST_COLD, ir, src_reg, imm)
 
 #define uop_CMP_JB(ir, src_reg_a, src_reg_b, p)                  uop_gen_reg_src2_pointer(UOP_CMP_JB, ir, src_reg_a, src_reg_b, p)
+#define uop_CMP_ABS_JB(ir, src_reg_a, state_off, p)              uop_gen_reg_src_pointer_imm(UOP_CMP_JB, ir, src_reg_a, p, state_off)
 #define uop_CMP_JNBE(ir, src_reg_a, src_reg_b, p)                uop_gen_reg_src2_pointer(UOP_CMP_JNBE, ir, src_reg_a, src_reg_b, p)
 #define uop_CMP_JNWITHIN(ir, src_reg, lo_reg, hi_reg, imm, p)    uop_gen_reg_src3_imm_pointer(UOP_CMP_JNWITHIN, ir, src_reg, lo_reg, hi_reg, imm, p)
+#define uop_CMP_ABS_JNWITHIN(ir, src_reg, seg_off, end_off, p)   uop_gen_reg_src_pointer_imm(UOP_CMP_JNWITHIN, ir, src_reg, p, ((uint32_t) (seg_off) << 16) | (uint32_t) (end_off))
 #define uop_CMN_IMM_JC(ir, src_reg, imm, p)                      uop_gen_reg_src_pointer_imm(UOP_CMN_IMM_JC, ir, src_reg, p, imm)
 #define uop_CMP_JNWITHIN_TOP(ir, src_reg, lo_reg, imm, p)        uop_gen_reg_src2_imm_pointer(UOP_CMP_JNWITHIN_TOP, ir, src_reg, lo_reg, imm, p)
+#define uop_CMP_ABS_JNWITHIN_TOP(ir, src_reg, imm, p)            uop_gen_reg_src_pointer_imm(UOP_CMP_JNWITHIN_TOP, ir, src_reg, p, imm)
 
 #define uop_FCMP_JWITHIN_DEST(ir, src_reg, lo_reg, hi_reg)      uop_gen_reg_src3(UOP_FCMP_JWITHIN_DEST, ir, src_reg, lo_reg, hi_reg)
 #define uop_FCMP_JWITHIN_DEST_COLD(ir, src_reg, lo_reg, hi_reg) uop_gen_reg_src3(UOP_FCMP_JWITHIN_DEST_COLD, ir, src_reg, lo_reg, hi_reg)
@@ -1210,15 +1214,22 @@ extern void codegen_fpu_record_pointers(ir_data_t *ir);
 extern int codegen_flat_ds;
 extern int codegen_flat_ss;
 extern int codegen_flat_es;
+extern int codegen_wide_ds;
+extern int codegen_wide_ss;
 
-/* Flat 32-bit DS/SS/ES have base == 0 for the whole block (or until a mid-block
-   segment load clears codegen_flat_*): omitting the segment base register frees
-   2 of the host integer registers and eliminates the base-load + LEA add. */
+/* Flat or wide 32-bit DS/SS/ES have base == 0 for the whole block (or until a
+   mid-block segment load clears codegen_flat_* / codegen_wide_*): omitting the
+   segment base register frees 2 of the 7 host integer registers and eliminates
+   the base-load + LEA add. */
 static inline ir_reg_t
 codegen_reg_read_seg(int seg_reg)
 {
-    if (((seg_reg == IREG_DS_base) && codegen_flat_ds && !(cpu_cur_status & CPU_STATUS_NOTFLATDS))
-        || ((seg_reg == IREG_SS_base) && codegen_flat_ss && !(cpu_cur_status & CPU_STATUS_NOTFLATSS))
+    if (((seg_reg == IREG_DS_base)
+         && ((codegen_flat_ds && !(cpu_cur_status & CPU_STATUS_NOTFLATDS))
+             || (codegen_wide_ds && !(cpu_cur_status & CPU_STATUS_NOTWIDEDS))))
+        || ((seg_reg == IREG_SS_base)
+            && ((codegen_flat_ss && !(cpu_cur_status & CPU_STATUS_NOTFLATSS))
+                || (codegen_wide_ss && !(cpu_cur_status & CPU_STATUS_NOTWIDESS))))
         || ((seg_reg == IREG_ES_base) && codegen_flat_es && !(cpu_cur_status & CPU_STATUS_NOTFLATES)))
         return invalid_ir_reg;
     return codegen_reg_read(seg_reg);

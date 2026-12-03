@@ -364,11 +364,13 @@ typedef struct {
 #define CPU_STATUS_NOTFLATDS (1 << 8)
 #define CPU_STATUS_NOTFLATSS (1 << 9)
 #define CPU_STATUS_NOTFLATES (1 << 10)
-/* DS (SS) not "wide": wide is a limit_high of 0xffffffff, which an
-   expand-down segment with B set has (Win9x's Win32 DS and SS), and for DS
-   a writable data segment that is not null as well. The compiled limit check of a wide
-   segment needs only its low bound, and a wide DS needs no null or
-   writable check (CHECK_SEG_LIMITS, codegen_check_seg_read/write). */
+/* DS (SS) not "wide": wide is base == 0 and limit_high == 0xffffffff, which
+   an expand-down segment with B set has (Win9x's Win32 DS and SS), and for DS
+   a writable data segment as well (base == 0 excludes the 0xffffffff null
+   selector mark). The compiled limit check of a wide segment needs only its
+   low bound, its memory accesses omit the zero segment base register, and a
+   wide DS needs no null or writable check (CHECK_SEG_LIMITS,
+   codegen_reg_read_seg, codegen_check_seg_read/write). */
 #define CPU_STATUS_NOTWIDEDS (1 << 11)
 #define CPU_STATUS_NOTWIDESS (1 << 12)
 /* Some segment register (CS, DS, ES, SS, FS or GS) has limits other than
@@ -540,14 +542,13 @@ __attribute__((always_inline)) static inline uint16_t
 cpu_wide_status(const x86seg *s, uint16_t status)
 {
     if (s == &cpu_state.seg_ds) {
-        /*A base of 0xffffffff is the null selector's mark, faulted on
-          every access (SEG_CHECK_READ/WRITE) whatever the descriptor*/
-        if ((s->limit_high == 0xffffffff) && ((s->access & 0x0a) == 0x02) && (s->base != 0xffffffff))
+        /*base == 0 also excludes the null selector's 0xffffffff mark*/
+        if ((s->base == 0) && (s->limit_high == 0xffffffff) && ((s->access & 0x0a) == 0x02))
             status &= ~CPU_STATUS_NOTWIDEDS;
         else
             status |= CPU_STATUS_NOTWIDEDS;
     } else if (s == &cpu_state.seg_ss) {
-        if (s->limit_high == 0xffffffff)
+        if ((s->base == 0) && (s->limit_high == 0xffffffff))
             status &= ~CPU_STATUS_NOTWIDESS;
         else
             status |= CPU_STATUS_NOTWIDESS;

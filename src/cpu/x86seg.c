@@ -691,7 +691,7 @@ seg_load_cache_fill(uint16_t seg, const x86seg *dt, uint32_t addr, uint32_t lo, 
 {
     seg_load_cache_t *e    = &seg_load_cache[(seg >> 2) & (SEG_LOAD_CACHE_SIZE - 1)];
     const int         flat = (s->base == 0) && (s->limit_low == 0) && (s->limit_high == 0xffffffff);
-    const int         wide = (s->limit_high == 0xffffffff) && ((s->access & 0x0a) == 0x02) && (s->base != 0xffffffff);
+    const int         wide = (s->base == 0) && (s->limit_high == 0xffffffff) && ((s->access & 0x0a) == 0x02);
     const uint16_t    n64  = (s->limit_low || (s->limit_high != 0xffff)) ? CPU_STATUS_NOT64K : 0;
 
     e->tag       = seg | (CPL << 16) | SEG_LOAD_CACHE_VALID;

@@ -92,7 +92,11 @@ CHECK_SEG_LIMITS(UNUSED(codeblock_t *block), ir_data_t *ir, x86seg *seg, int add
     /*A wide DS or SS has limit_high 0xffffffff, which the 32-bit end of the
       access can't exceed: only the low bound is tested*/
     if ((seg == &cpu_state.seg_ds && codegen_wide_ds && !(cpu_cur_status & CPU_STATUS_NOTWIDEDS)) || (seg == &cpu_state.seg_ss && codegen_wide_ss && !(cpu_cur_status & CPU_STATUS_NOTWIDESS))) {
+#if defined __amd64__ || defined _M_X64
+        uop_CMP_ABS_JB(ir, addr_reg, (uint32_t) ((uintptr_t) &seg->limit_low - (uintptr_t) &cpu_state), rout);
+#else
         uop_CMP_JB(ir, addr_reg, ireg_seg_limit_low(seg), rout);
+#endif
         return;
     }
 
@@ -117,7 +121,14 @@ CHECK_SEG_LIMITS(UNUSED(codeblock_t *block), ir_data_t *ir, x86seg *seg, int add
     }
 #endif
 
-#if defined __aarch64__ || defined _M_ARM64 || defined __amd64__ || defined _M_X64
+#if defined __amd64__ || defined _M_X64
+    /*Non-CS segment limits are never written by IR uops: compare directly
+      against cpu_state via [RBP+disp] to avoid occupying host GP registers.*/
+    if (seg != &cpu_state.seg_cs)
+        uop_CMP_ABS_JNWITHIN(ir, addr_reg, (uint32_t) ((uintptr_t) seg - (uintptr_t) &cpu_state), end_offset, rout);
+    else
+        uop_CMP_JNWITHIN(ir, addr_reg, ireg_seg_limit_low(seg), ireg_seg_limit_high(seg), end_offset, rout);
+#elif defined __aarch64__ || defined _M_ARM64
     uop_CMP_JNWITHIN(ir, addr_reg, ireg_seg_limit_low(seg), ireg_seg_limit_high(seg), end_offset, rout);
 #else
     /*Only the arm64 and x86-64 backends implement UOP_CMP_JNWITHIN*/
@@ -150,7 +161,11 @@ CHECK_STACK_LIMITS(codeblock_t *block, ir_data_t *ir, int addr_reg, int n, int t
     if (codegen_flat_ss && !(cpu_cur_status & CPU_STATUS_NOTFLATSS))
         uop_CMN_IMM_JC(ir, addr_reg, n - 1, codegen_ss_rout);
     else if (codegen_wide_ss && !(cpu_cur_status & CPU_STATUS_NOTWIDESS))
+#if defined __amd64__ || defined _M_X64
+        uop_CMP_ABS_JNWITHIN_TOP(ir, addr_reg, n - 1, codegen_ss_rout);
+#else
         uop_CMP_JNWITHIN_TOP(ir, addr_reg, ireg_seg_limit_low(&cpu_state.seg_ss), n - 1, codegen_ss_rout);
+#endif
     else {
         /*A 32-bit end that wrapped passes the high limit test*/
         CHECK_SEG_LIMITS(block, ir, &cpu_state.seg_ss, addr_reg, n - 1);

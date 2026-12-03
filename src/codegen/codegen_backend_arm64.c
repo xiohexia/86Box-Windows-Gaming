@@ -1353,15 +1353,14 @@ build_load_seg_routine(codeblock_t *block, x86seg *seg)
     host_arm64_MOVX_IMM(block, REG_X6, (uint64_t) &cpu_cur_status);
     host_arm64_LDRH_IMM(block, REG_W7, REG_X6, 0);
     if (seg == &cpu_state.seg_ss) {
-        /*NOTFLATSS from the entry's NOTFLATES, NOT64K, NOTWIDESS from
-          limit_high, then set_stack32() from the B bit*/
-        host_arm64_LDRH_IMM(block, REG_W8, REG_X1, LOAD_SEG_ENTRY(status_es));
+        /*NOTFLATSS from the entry's NOTFLATDS (bit 8 << 1), NOTWIDESS from
+          NOTWIDEDS (bit 11 << 1), NOT64K directly; then set_stack32() from
+          the B bit. SS already passed the writable-data check above.*/
+        host_arm64_LDRH_IMM(block, REG_W8, REG_X1, LOAD_SEG_ENTRY(status_ds));
         host_arm64_AND_IMM(block, REG_W7, REG_W7, 0xffff & ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS | CPU_STATUS_STACK32));
-        host_arm64_UBFX(block, REG_W5, REG_W8, 10, 1);
+        host_arm64_UBFX(block, REG_W5, REG_W8, 8, 1);
         host_arm64_ORR_REG(block, REG_W7, REG_W7, REG_W5, 9);
-        host_arm64_LDR_IMM_W(block, REG_W5, REG_X1, LOAD_SEG_ENTRY(image) + (int) offsetof(x86seg, limit_high));
-        host_arm64_CMN_IMM(block, REG_W5, 1);
-        host_arm64_CSET_NE(block, REG_W5);
+        host_arm64_UBFX(block, REG_W5, REG_W8, 11, 1);
         host_arm64_ORR_REG(block, REG_W7, REG_W7, REG_W5, 12);
         host_arm64_LDR_IMM_W(block, REG_W5, REG_X1, LOAD_SEG_ENTRY(desc) + 4);
         host_arm64_UBFX(block, REG_W5, REG_W5, 22, 1);

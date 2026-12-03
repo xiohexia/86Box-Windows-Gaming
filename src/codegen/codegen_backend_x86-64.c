@@ -2294,22 +2294,20 @@ build_load_seg_routine(codeblock_t *block, x86seg *seg)
     rx_mov_ri64(block, REG_R9, (uint64_t) (uintptr_t) &cpu_cur_status);
     rx_rm(block, 0, 0, 0x0fb7, REG_R10, REG_R9, 0);
     if (seg == &cpu_state.seg_ss) {
-        int32_t *wide;
-
-        /*NOTFLATSS from the entry's NOTFLATES, NOTWIDESS from limit_high,
-          then set_stack32() from the B bit; NOT64K below*/
+        /*NOTFLATSS from the entry's NOTFLATDS (bit 8 << 1), NOTWIDESS from
+          NOTWIDEDS (bit 11 << 1), NOT64K directly; then set_stack32() from
+          the B bit. SS already passed the writable-data check above so
+          (access & 0x0a) == 0x02 holds and status_ds's NOTWIDEDS matches
+          cpu_wide_status(&seg_ss).*/
+        _Static_assert(((CPU_STATUS_NOTFLATDS << 1) == CPU_STATUS_NOTFLATSS) && ((CPU_STATUS_NOTWIDEDS << 1) == CPU_STATUS_NOTWIDESS),
+                       "CPU_STATUS_NOTFLAT/NOTWIDE SS bits must be DS bits << 1");
         rx_alu_ri(block, 0, 4, REG_R10, 0xffff & ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS | CPU_STATUS_STACK32));
-        rx_rm(block, 0, 0, 0x0fb7, REG_R11, REG_R8, LOAD_SEG_ENTRY(status_es));
+        rx_rm(block, 0, 0, 0x0fb7, REG_R11, REG_R8, LOAD_SEG_ENTRY(status_ds));
         rx_rr(block, 0, 0, 0x89, REG_R11, REG_RAX);
-        rx_alu_ri(block, 0, 4, REG_RAX, CPU_STATUS_NOTFLATES);
-        rx_shift_ri(block, 5, REG_RAX, 1);
+        rx_alu_ri(block, 0, 4, REG_RAX, CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTWIDEDS);
+        rx_shift_ri(block, 4, REG_RAX, 1); /*SHL EAX, 1 -> NOTFLATSS | NOTWIDESS*/
         rx_rr(block, 0, 0, 0x09, REG_RAX, REG_R10); /*OR R10D, EAX*/
         rx_alu_ri(block, 0, 4, REG_R11, CPU_STATUS_NOT64K);
-        rx_rm(block, 0, 0, 0x8b, REG_RAX, REG_R8, LOAD_SEG_ENTRY(image) + (int32_t) offsetof(x86seg, limit_high));
-        rx_alu_ri(block, 0, 7, REG_RAX, 0xffffffff);
-        wide = rx_jcc(block, RX_CC_Z);
-        rx_alu_ri(block, 0, 1, REG_R10, CPU_STATUS_NOTWIDESS);
-        rx_patch(wide, rx_here());
         rx_rm(block, 0, 0, 0x8b, REG_RAX, REG_R8, LOAD_SEG_ENTRY(desc) + 4);
         rx_shift_ri(block, 5, REG_RAX, 22);
         rx_alu_ri(block, 0, 4, REG_RAX, 1);

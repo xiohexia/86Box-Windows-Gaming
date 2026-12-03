@@ -266,6 +266,20 @@ host_x86_CMP32_REG_REG(codeblock_t *block, int src_reg_a, int src_reg_b)
     emit_rr(block, 0, 0, 0, 1, 0x39, src_reg_b, src_reg_a); /*CMP src_reg_a, src_reg_b*/
 }
 void
+host_x86_CMP32_REG_ABS(codeblock_t *block, int src_reg, void *p)
+{
+    int64_t offset = rbp_offset(p);
+
+    if (offset >= -128 && offset <= 127)
+        emit_mem(block, 0, 0, 0, 1, 0x3b, src_reg, REG_RBP, NO_INDEX, 0, offset, DISP_8, 0, 0); /*CMP src_reg, offset[RBP]*/
+    else if (fits_disp32(offset))
+        emit_mem(block, 0, 0, 0, 1, 0x3b, src_reg, REG_RBP, NO_INDEX, 0, offset, DISP_32, 0, 0); /*CMP src_reg, offset[RBP]*/
+    else {
+        host_x86_MOV64_REG_IMM(block, REG_R9, (uintptr_t) p);
+        emit_mem(block, 0, 0, 0, 1, 0x3b, src_reg, REG_R9, NO_INDEX, 0, 0, DISP_AUTO, 0, 0); /*CMP src_reg, [R9]*/
+    }
+}
+void
 host_x86_CMP64_REG_REG(codeblock_t *block, int src_reg_a, int src_reg_b)
 {
     emit_rr(block, 0, 1, 0, 1, 0x39, src_reg_b, src_reg_a); /*CMP src_reg_a, src_reg_b (64-bit)*/
