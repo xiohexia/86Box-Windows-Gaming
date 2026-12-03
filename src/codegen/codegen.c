@@ -35,6 +35,7 @@ static struct {
     int      mmx_entered;  /*codegen_mmx_entered as the instruction was compiled*/
     uint8_t  tag_valid;    /*codegen_fpu_tag_valid as the instruction was compiled*/
     uint8_t  tag_empty;    /*codegen_fpu_tag_empty as the instruction was compiled*/
+    uint8_t  tag_not_i64;  /*codegen_fpu_tag_not_i64 as the instruction was compiled*/
 } codegen_instructions[MAX_INSTRUCTION_COUNT];
 
 int
@@ -62,13 +63,14 @@ codegen_get_instruction_entered(int ins, int *fpu_entered, int *fpu_es_check, in
     *mmx_entered  = codegen_instructions[ins].mmx_entered;
 }
 
-/*The x87 tags known valid and empty as instruction number ins of the block
-  was compiled*/
+/*The x87 tags known valid, empty, and non-UINT64 as instruction number ins
+  of the block was compiled*/
 void
-codegen_get_instruction_tags(int ins, uint8_t *tag_valid, uint8_t *tag_empty)
+codegen_get_instruction_tags(int ins, uint8_t *tag_valid, uint8_t *tag_empty, uint8_t *tag_not_i64)
 {
-    *tag_valid = codegen_instructions[ins].tag_valid;
-    *tag_empty = codegen_instructions[ins].tag_empty;
+    *tag_valid   = codegen_instructions[ins].tag_valid;
+    *tag_empty   = codegen_instructions[ins].tag_empty;
+    *tag_not_i64 = codegen_instructions[ins].tag_not_i64;
 }
 
 /*Set with the address of a MOV SS whose handler compiled it as the first of
@@ -348,26 +350,32 @@ codegen_generate_ea_32_long(ir_data_t *ir, x86seg *op_ea_seg, uint32_t fetchdat,
                 if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
                     LOAD_IMMEDIATE_FROM_RAM_8(block, ir, IREG_temp0, cs + (*op_pc) + 1);
                     uop_MOVSX(ir, IREG_eaaddr, IREG_temp0_B);
+                    uop_ADD(ir, IREG_eaaddr, IREG_eaaddr, sib & 7);
                     extra_bytes = 1;
                 } else {
                     new_eaaddr = (uint32_t) (int8_t) fastreadb(cs + (*op_pc) + 1);
-                    uop_MOV_IMM(ir, IREG_eaaddr, new_eaaddr);
+                    if (new_eaaddr)
+                        uop_ADD_IMM(ir, IREG_eaaddr, sib & 7, new_eaaddr);
+                    else
+                        uop_MOV(ir, IREG_eaaddr, sib & 7);
                     extra_bytes = 2;
                 }
-                uop_ADD(ir, IREG_eaaddr, IREG_eaaddr, sib & 7);
                 (*op_pc)++;
                 break;
             case 2:
                 if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
                     LOAD_IMMEDIATE_FROM_RAM_32(block, ir, IREG_eaaddr, cs + (*op_pc) + 1);
+                    uop_ADD(ir, IREG_eaaddr, IREG_eaaddr, sib & 7);
                     extra_bytes = 1;
                 } else {
                     new_eaaddr = fastreadl(cs + (*op_pc) + 1);
-                    uop_MOV_IMM(ir, IREG_eaaddr, new_eaaddr);
+                    if (new_eaaddr)
+                        uop_ADD_IMM(ir, IREG_eaaddr, sib & 7, new_eaaddr);
+                    else
+                        uop_MOV(ir, IREG_eaaddr, sib & 7);
                     extra_bytes = 5;
                 }
                 (*op_pc) += 4;
-                uop_ADD(ir, IREG_eaaddr, IREG_eaaddr, sib & 7);
                 break;
 
             default:
@@ -416,32 +424,38 @@ codegen_generate_ea_32_long(ir_data_t *ir, x86seg *op_ea_seg, uint32_t fetchdat,
             }
 
             (*op_pc) += 4;
-        } else {
+        } else if (!cpu_mod) {
             uop_MOV(ir, IREG_eaaddr, cpu_rm);
-            if (cpu_mod) {
-                if (cpu_rm == 5 && !op_ssegs)
-                    op_ea_seg = &cpu_state.seg_ss;
-                if (cpu_mod == 1) {
-                    if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
-                        LOAD_IMMEDIATE_FROM_RAM_8(block, ir, IREG_temp0, cs + (*op_pc) + 1);
-                        uop_MOVSX(ir, IREG_temp0, IREG_temp0_B);
-                        uop_ADD(ir, IREG_eaaddr, IREG_eaaddr, IREG_temp0);
-                    } else {
-                        uop_ADD_IMM(ir, IREG_eaaddr, IREG_eaaddr, (uint32_t) (int8_t) (fetchdat >> 8));
-                        extra_bytes = 1;
-                    }
-                    (*op_pc)++;
+        } else {
+            if (cpu_rm == 5 && !op_ssegs)
+                op_ea_seg = &cpu_state.seg_ss;
+            if (cpu_mod == 1) {
+                if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
+                    LOAD_IMMEDIATE_FROM_RAM_8(block, ir, IREG_temp0, cs + (*op_pc) + 1);
+                    uop_MOVSX(ir, IREG_temp0, IREG_temp0_B);
+                    uop_ADD(ir, IREG_eaaddr, cpu_rm, IREG_temp0);
                 } else {
-                    if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
-                        LOAD_IMMEDIATE_FROM_RAM_32(block, ir, IREG_temp0, cs + (*op_pc) + 1);
-                        uop_ADD(ir, IREG_eaaddr, IREG_eaaddr, IREG_temp0);
-                    } else {
-                        new_eaaddr = fastreadl(cs + (*op_pc) + 1);
-                        uop_ADD_IMM(ir, IREG_eaaddr, IREG_eaaddr, new_eaaddr);
-                        extra_bytes = 4;
-                    }
-                    (*op_pc) += 4;
+                    new_eaaddr = (uint32_t) (int8_t) (fetchdat >> 8);
+                    if (new_eaaddr)
+                        uop_ADD_IMM(ir, IREG_eaaddr, cpu_rm, new_eaaddr);
+                    else
+                        uop_MOV(ir, IREG_eaaddr, cpu_rm);
+                    extra_bytes = 1;
                 }
+                (*op_pc)++;
+            } else {
+                if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
+                    LOAD_IMMEDIATE_FROM_RAM_32(block, ir, IREG_temp0, cs + (*op_pc) + 1);
+                    uop_ADD(ir, IREG_eaaddr, cpu_rm, IREG_temp0);
+                } else {
+                    new_eaaddr = fastreadl(cs + (*op_pc) + 1);
+                    if (new_eaaddr)
+                        uop_ADD_IMM(ir, IREG_eaaddr, cpu_rm, new_eaaddr);
+                    else
+                        uop_MOV(ir, IREG_eaaddr, cpu_rm);
+                    extra_bytes = 4;
+                }
+                (*op_pc) += 4;
             }
         }
     }
@@ -1043,9 +1057,17 @@ codegen_fpu_guard_int_indefinite(ir_data_t *ir, uint32_t fetchdat, uint32_t op_3
     codegen_accumulate_flush(ir);
     if (indefinite == 0x8000) {
         uop_MOVZX(ir, IREG_temp1, src_reg);
+#ifdef CODEGEN_BACKEND_HAS_COLD_REGION
+        jump_uop = uop_CMP_IMM_JNZ_DEST_COLD(ir, IREG_temp1, indefinite);
+#else
         jump_uop = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp1, indefinite);
+#endif
     } else
+#ifdef CODEGEN_BACKEND_HAS_COLD_REGION
+        jump_uop = uop_CMP_IMM_JNZ_DEST_COLD(ir, src_reg, indefinite);
+#else
         jump_uop = uop_CMP_IMM_JNZ_DEST(ir, src_reg, indefinite);
+#endif
     codegen_fpu_handover(ir, fetchdat, op_32, interp_pc, target_seg);
     uop_set_jump_dest(ir, jump_uop);
 }
@@ -1721,14 +1743,16 @@ generate_call:
     /*Whatever cleared the entry (the block's start, an MMX instruction, an
       interpreted one, LMSW) may have changed the tags behind the IR*/
     if (!codegen_fpu_entered) {
-        codegen_fpu_tag_valid = 0;
-        codegen_fpu_tag_empty = 0;
+        codegen_fpu_tag_valid   = 0;
+        codegen_fpu_tag_empty   = 0;
+        codegen_fpu_tag_not_i64 = 0;
     }
     codegen_instructions[block->ins].fpu_entered  = codegen_fpu_entered;
     codegen_instructions[block->ins].fpu_es_check = codegen_fpu_es_check;
     codegen_instructions[block->ins].mmx_entered  = codegen_mmx_entered;
     codegen_instructions[block->ins].tag_valid    = codegen_fpu_tag_valid;
     codegen_instructions[block->ins].tag_empty    = codegen_fpu_tag_empty;
+    codegen_instructions[block->ins].tag_not_i64  = codegen_fpu_tag_not_i64;
 
     /*An instruction behind a LOCK it can't take is a hand-over, which no
       unrolled copy repeats, so its event is not replayed*/
@@ -2066,8 +2090,9 @@ codegen_skip:
     }
     /*Nor are the tags known after any interpreted instruction: an x87 one
       can load them, and any can reach a reset through its I/O*/
-    codegen_fpu_tag_valid = 0;
-    codegen_fpu_tag_empty = 0;
+    codegen_fpu_tag_valid   = 0;
+    codegen_fpu_tag_empty   = 0;
+    codegen_fpu_tag_not_i64 = 0;
     /*An interpreted x87 or 0F instruction can undo what the block took as
       done (FNINIT, FRSTOR, FXRSTOR and FEMMS empty the tags and leave MMX
       mode, CLTS changes CR0): the next compiled FPU or MMX instruction

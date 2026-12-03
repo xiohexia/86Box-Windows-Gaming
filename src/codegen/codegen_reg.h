@@ -428,6 +428,7 @@ int ireg_is_byte_accessed(int ireg);
   (codegen_generate_call), and a tag's bits whenever any uop writes it.*/
 extern uint8_t codegen_fpu_tag_valid;
 extern uint8_t codegen_fpu_tag_empty;
+extern uint8_t codegen_fpu_tag_not_i64;
 
 static inline ir_reg_t
 codegen_reg_write(int reg, int uop_nr)
@@ -438,8 +439,9 @@ codegen_reg_write(int reg, int uop_nr)
 
     reg_touched[IREG_GET_REG(reg) >> 6] |= 1ull << (IREG_GET_REG(reg) & 0x3f);
     if ((unsigned) (IREG_GET_REG(reg) - IREG_tag0) < 8) {
-        codegen_fpu_tag_valid &= ~(1 << (IREG_GET_REG(reg) - IREG_tag0));
-        codegen_fpu_tag_empty &= ~(1 << (IREG_GET_REG(reg) - IREG_tag0));
+        codegen_fpu_tag_valid   &= ~(1 << (IREG_GET_REG(reg) - IREG_tag0));
+        codegen_fpu_tag_empty   &= ~(1 << (IREG_GET_REG(reg) - IREG_tag0));
+        codegen_fpu_tag_not_i64 &= ~(1 << (IREG_GET_REG(reg) - IREG_tag0));
     }
 
     if (dirty_ir_regs[(IREG_GET_REG(reg) >> 6) & 3] & (1ull << ((uint64_t)IREG_GET_REG(reg) & 0x3full))) {

@@ -195,6 +195,8 @@
 #define UOP_CMP_IMM_JNZ_DEST (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_PARAMS_POINTER | 0x61 | UOP_TYPE_ORDER_BARRIER | UOP_TYPE_JUMP)
 /*UOP_CMP_IMM_JZ_DEST_COLD - UOP_CMP_IMM_JZ_DEST over a cold region*/
 #define UOP_CMP_IMM_JZ_DEST_COLD (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_PARAMS_POINTER | 0x6e | UOP_TYPE_COLD | UOP_TYPE_JUMP)
+/*UOP_CMP_IMM_JNZ_DEST_COLD - UOP_CMP_IMM_JNZ_DEST over a cold region*/
+#define UOP_CMP_IMM_JNZ_DEST_COLD (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_PARAMS_POINTER | 0xd7 | UOP_TYPE_COLD | UOP_TYPE_JUMP)
 /*UOP_TEST_IMM_JZ_DEST_COLD - if (!(src_reg_a & imm_data)) then jump to ptr, over a
   cold region*/
 #define UOP_TEST_IMM_JZ_DEST_COLD (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_PARAMS_POINTER | 0x7b | UOP_TYPE_COLD | UOP_TYPE_JUMP)
@@ -454,7 +456,7 @@
   UOP_FCOM_SIGNED_ZERO*/
 #define UOP_FCOM_CHKCOP (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | 0xd4)
 
-#define UOP_MAX     0xd7
+#define UOP_MAX     0xd8
 
 #define UOP_INVALID 0xff
 
@@ -707,10 +709,13 @@ uop_gen_reg_dst_imm(uint32_t uop_type, ir_data_t *ir, int dest_reg, uint32_t imm
       TAG_EMPTY (0) (x87.h). No constant has TAG_DENORMAL, which a valid one
       must not (codegen_fpu_guard_stack)*/
     if (((uop_type & UOP_MASK) == (UOP_MOV_IMM & UOP_MASK)) && ((unsigned) (IREG_GET_REG(dest_reg) - IREG_tag0) < 8)) {
-        if (imm & 1)
-            codegen_fpu_tag_valid |= 1 << (IREG_GET_REG(dest_reg) - IREG_tag0);
-        else if (!imm)
-            codegen_fpu_tag_empty |= 1 << (IREG_GET_REG(dest_reg) - IREG_tag0);
+        const uint8_t bit = (uint8_t) (1u << (IREG_GET_REG(dest_reg) - IREG_tag0));
+        if (imm & 1) {
+            codegen_fpu_tag_valid |= bit;
+            if (!(imm & 0x80))
+                codegen_fpu_tag_not_i64 |= bit;
+        } else if (!imm)
+            codegen_fpu_tag_empty |= bit;
     }
 }
 
@@ -732,19 +737,22 @@ uop_gen_reg_dst_src1(uint32_t uop_type, ir_data_t *ir, int dest_reg, int src_reg
     const int dest_tag = IREG_GET_REG(dest_reg) - IREG_tag0;
     int       valid    = 0;
     int       empty    = 0;
+    int       not_i64  = 0;
 
     /*A tag copied from another keeps what is known of it, read before the
       write forgets the destination's (the two can be one)*/
     if (((uop_type & UOP_MASK) == (UOP_MOV & UOP_MASK)) && ((unsigned) src_tag < 8)) {
-        valid = (codegen_fpu_tag_valid >> src_tag) & 1;
-        empty = (codegen_fpu_tag_empty >> src_tag) & 1;
+        valid   = (codegen_fpu_tag_valid >> src_tag) & 1;
+        empty   = (codegen_fpu_tag_empty >> src_tag) & 1;
+        not_i64 = (codegen_fpu_tag_not_i64 >> src_tag) & 1;
     }
     uop->type       = uop_type;
     uop->src_reg_a  = codegen_reg_read(src_reg);
     uop->dest_reg_a = codegen_reg_write(dest_reg, ir->wr_pos - 1);
     if ((unsigned) dest_tag < 8) {
-        codegen_fpu_tag_valid |= valid << dest_tag;
-        codegen_fpu_tag_empty |= empty << dest_tag;
+        codegen_fpu_tag_valid   |= valid << dest_tag;
+        codegen_fpu_tag_empty   |= empty << dest_tag;
+        codegen_fpu_tag_not_i64 |= not_i64 << dest_tag;
     }
 }
 
@@ -1076,6 +1084,7 @@ extern void codegen_fpu_record_pointers(ir_data_t *ir);
 #define uop_CMP_IMM_JNZ_DEST(ir, src_reg, imm)                   uop_gen_reg_src1_imm(UOP_CMP_IMM_JNZ_DEST, ir, src_reg, imm)
 #define uop_CMP_IMM_JZ_DEST(ir, src_reg, imm)                    uop_gen_reg_src1_imm(UOP_CMP_IMM_JZ_DEST, ir, src_reg, imm)
 #define uop_CMP_IMM_JZ_DEST_COLD(ir, src_reg, imm)               uop_gen_reg_src1_imm(UOP_CMP_IMM_JZ_DEST_COLD, ir, src_reg, imm)
+#define uop_CMP_IMM_JNZ_DEST_COLD(ir, src_reg, imm)              uop_gen_reg_src1_imm(UOP_CMP_IMM_JNZ_DEST_COLD, ir, src_reg, imm)
 #define uop_TEST_IMM_JZ_DEST_COLD(ir, src_reg, imm)              uop_gen_reg_src1_imm(UOP_TEST_IMM_JZ_DEST_COLD, ir, src_reg, imm)
 
 #define uop_CMP_JB(ir, src_reg_a, src_reg_b, p)                  uop_gen_reg_src2_pointer(UOP_CMP_JB, ir, src_reg_a, src_reg_b, p)

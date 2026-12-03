@@ -4235,6 +4235,9 @@ const uOpFn uop_handlers[UOP_MAX] = {
     [UOP_CMP_IMM_JZ_DEST_COLD &
         UOP_MASK]
     = codegen_CMP_IMM_JZ_DEST,
+    [UOP_CMP_IMM_JNZ_DEST_COLD &
+        UOP_MASK]
+    = codegen_CMP_IMM_JNZ_DEST,
     [UOP_TEST_IMM_JZ_DEST_COLD &
         UOP_MASK]
     = codegen_TEST_IMM_JZ_DEST,
