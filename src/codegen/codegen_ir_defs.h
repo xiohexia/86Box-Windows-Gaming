@@ -483,6 +483,15 @@ typedef enum uop_cc_t {
     UOP_CC_NLE = 0xf
 } uop_cc_t;
 
+enum {
+    MEM_GUARD_NONE = 0,
+    MEM_GUARD_DS,
+    MEM_GUARD_SS,
+    MEM_GUARD_ES,
+    MEM_GUARD_SS_TOP2,
+    MEM_GUARD_SS_TOP4
+};
+
 typedef struct uop_t {
     uint32_t      type;
     ir_reg_t      dest_reg_a;
@@ -505,6 +514,7 @@ typedef struct uop_t {
     int           jump_list_next;
     void         *jump_dest;
     uint32_t      pc;
+    uint8_t       mem_guard;
 } uop_t;
 
 #define UOP_NR_MAX 4096
@@ -595,6 +605,7 @@ uop_alloc(ir_data_t *ir, uint32_t uop_type)
         ir->jump_uops[ir->nr_jump_uops++] = ir->wr_pos - 1;
 
     uop->is_a16     = 0;
+    uop->mem_guard  = MEM_GUARD_NONE;
     if (uop_type_can_fault(uop_type)) {
         uop->imm_data2 = codegen_exit_cycles(EXIT_FAULT_HELD);
         codegen_record_exit(ir->wr_pos - 1, EXIT_FAULT_HELD);
@@ -630,6 +641,7 @@ uop_alloc_unroll(ir_data_t *ir, uint32_t uop_type)
         ir->jump_uops[ir->nr_jump_uops++] = ir->wr_pos - 1;
 
     uop->is_a16     = 0;
+    uop->mem_guard  = MEM_GUARD_NONE;
 
     uop->dest_reg_a = invalid_ir_reg;
     uop->src_reg_a  = invalid_ir_reg;
@@ -784,14 +796,16 @@ uop_gen_reg_dst_src2_imm(uint32_t uop_type, ir_data_t *ir, int dest_reg, int src
     uop_t *uop = uop_alloc(ir, uop_type);
 
     uop->type       = uop_type;
-    uop->is_a16     = 0;    
+    uop->is_a16     = 0;
+    uop->mem_guard  = MEM_GUARD_NONE;    
     uop->src_reg_a  = codegen_reg_read(src_reg_a);
     if (src_reg_b == IREG_eaa16) {
         uop->src_reg_b  = codegen_reg_read(IREG_eaaddr);
         uop->is_a16     = 1;
     } else
         uop->src_reg_b  = codegen_reg_read(src_reg_b);
-    uop->is_a16     = 0;    
+    uop->is_a16     = 0;
+    uop->mem_guard  = MEM_GUARD_NONE;    
     uop->dest_reg_a = codegen_reg_write(dest_reg, ir->wr_pos - 1);
     uop->imm_data   = imm;
 }
@@ -1225,6 +1239,7 @@ extern int codegen_flat_ss;
 extern int codegen_flat_es;
 extern int codegen_wide_ds;
 extern int codegen_wide_ss;
+extern int codegen_wide_es;
 
 /* Flat or wide 32-bit DS/SS/ES have base == 0 for the whole block (or until a
    mid-block segment load clears codegen_flat_* / codegen_wide_*): omitting the
@@ -1239,7 +1254,9 @@ codegen_reg_read_seg(int seg_reg)
         || ((seg_reg == IREG_SS_base)
             && ((codegen_flat_ss && !(cpu_cur_status & CPU_STATUS_NOTFLATSS))
                 || (codegen_wide_ss && !(cpu_cur_status & CPU_STATUS_NOTWIDESS))))
-        || ((seg_reg == IREG_ES_base) && codegen_flat_es && !(cpu_cur_status & CPU_STATUS_NOTFLATES)))
+        || ((seg_reg == IREG_ES_base)
+            && ((codegen_flat_es && !(cpu_cur_status & CPU_STATUS_NOTFLATES))
+                || (codegen_wide_es && !(cpu_cur_status & CPU_STATUS_NOTWIDEES)))))
         return invalid_ir_reg;
     return codegen_reg_read(seg_reg);
 }
@@ -1276,6 +1293,7 @@ uop_gen_mem_dst_seg_addr_imm(uint32_t uop_type, ir_data_t *ir, int dest_reg, int
     } else
         uop->src_reg_b = codegen_reg_read(addr_reg);
     uop->is_a16     = 0;
+    uop->mem_guard  = MEM_GUARD_NONE;
     uop->dest_reg_a = codegen_reg_write(dest_reg, ir->wr_pos - 1);
     uop->imm_data   = imm;
 }

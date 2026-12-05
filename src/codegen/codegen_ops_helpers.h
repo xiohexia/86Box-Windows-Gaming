@@ -89,9 +89,9 @@ CHECK_SEG_LIMITS(UNUSED(codeblock_t *block), ir_data_t *ir, x86seg *seg, int add
     /*#SS(0) through SS, #GP(0) through the others*/
     void *rout = (seg == &cpu_state.seg_ss) ? codegen_ss_rout : codegen_gpf_rout;
 
-    /*A wide DS or SS has limit_high 0xffffffff, which the 32-bit end of the
+    /*A wide DS, SS or ES has limit_high 0xffffffff, which the 32-bit end of the
       access can't exceed: only the low bound is tested*/
-    if ((seg == &cpu_state.seg_ds && codegen_wide_ds && !(cpu_cur_status & CPU_STATUS_NOTWIDEDS)) || (seg == &cpu_state.seg_ss && codegen_wide_ss && !(cpu_cur_status & CPU_STATUS_NOTWIDESS))) {
+    if ((seg == &cpu_state.seg_ds && codegen_wide_ds && !(cpu_cur_status & CPU_STATUS_NOTWIDEDS)) || (seg == &cpu_state.seg_ss && codegen_wide_ss && !(cpu_cur_status & CPU_STATUS_NOTWIDESS)) || (seg == &cpu_state.seg_es && codegen_wide_es && !(cpu_cur_status & CPU_STATUS_NOTWIDEES))) {
 #if defined __amd64__ || defined _M_X64
         uop_CMP_ABS_JB(ir, addr_reg, (uint32_t) ((uintptr_t) &seg->limit_low - (uintptr_t) &cpu_state), rout);
 #else

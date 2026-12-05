@@ -76,6 +76,7 @@ call_gate_undo_restore(void)
     stack32          = call_gate_undo.stack32;
     use32            = call_gate_undo.use32;
     cpu_cur_status   = (cpu_cur_status & ~CALL_GATE_STATUS) | (call_gate_undo.status & CALL_GATE_STATUS);
+    mem_wide_guard_update();
     /* Back in ring 3: what the transfer added to the lookup tables at the
        gate's level skipped the ring 3 checks of the page walk */
     if ((CPL == 3) && (oldcpl != 3))

@@ -24,6 +24,11 @@
 #include <stdatomic.h>
 #endif
 
+#define MEM_WIDE_GUARD_LIMIT       0x10000u
+
+extern uint32_t mem_wide_guard_pages;
+extern void     mem_wide_guard_update(void);
+
 #define MEM_MAP_TO_SHADOW_RAM_MASK 1
 #define MEM_MAP_TO_RAM_ADDR_MASK   2
 

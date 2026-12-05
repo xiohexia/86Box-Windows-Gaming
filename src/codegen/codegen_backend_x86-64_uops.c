@@ -258,7 +258,8 @@ codegen_exit_arm(codeblock_t *block, int add, void *route)
 /*A lazy site's exit (codegen_lazy_site): its branches go to a stub after the
   block that makes the site's stores, then leaves as the exit would.
   Identical stubs are emitted once.*/
-#    define LAZY_STUB_PATCHES 2
+#    define LAZY_STUB_PATCHES 3
+#    define LAZY_STUBS_MAX    (CODEGEN_LAZY_SITES_MAX * 2)
 typedef struct lazy_stub_t {
     uint32_t                  *patch[LAZY_STUB_PATCHES];
     int                        nr_patches;
@@ -268,7 +269,7 @@ typedef struct lazy_stub_t {
     void                      *addr;
 } lazy_stub_t;
 
-static lazy_stub_t lazy_stubs[CODEGEN_LAZY_SITES_MAX];
+static lazy_stub_t lazy_stubs[LAZY_STUBS_MAX];
 static int         nr_lazy_stubs;
 
 static void
@@ -276,8 +277,9 @@ codegen_lazy_exit(int add, uint32_t *patch, void *route)
 {
     lazy_stub_t *stub;
 
-    /*One exit per lazy uop, and no more lazy uops with stores than lists*/
-    if (nr_lazy_stubs == CODEGEN_LAZY_SITES_MAX)
+    /*At most two exits per lazy uop (fault guard + miss/abort), and no more
+      lazy uops with stores than lists*/
+    if (nr_lazy_stubs == LAZY_STUBS_MAX)
         fatal("codegen_lazy_exit - out of stubs\n");
     stub             = &lazy_stubs[nr_lazy_stubs++];
     stub->patch[0]   = patch;
@@ -335,7 +337,7 @@ codegen_lazy_stubs_emit(codeblock_t *block)
     /*The first stub of each set of equal ones, chained by hash: a later
       stub equal to it takes its code*/
     int16_t first[1 << LAZY_STUB_HASH_BITS];
-    int16_t next[CODEGEN_LAZY_SITES_MAX];
+    int16_t next[LAZY_STUBS_MAX];
 
     for (int h = 0; h < (1 << LAZY_STUB_HASH_BITS); h++)
         first[h] = -1;
@@ -2030,17 +2032,70 @@ typedef struct mem_slow_t {
     int                  src_reg;
     int                  store;
     int                  add;
+    uint8_t              mem_guard;
 } mem_slow_t;
 
 static mem_slow_t mem_slow[MEM_SLOW_MAX];
 static int        nr_mem_slow;
 
+static void *
+codegen_mem_slow_guard(codeblock_t *block, const mem_slow_t *slow, int check_reg, int has_prev, void *prev_exit)
+{
+    void *limit_low_ptr;
+    void *fault_rout;
+
+    if (slow->mem_guard == MEM_GUARD_NONE)
+        return NULL;
+
+    switch (slow->mem_guard) {
+        case MEM_GUARD_DS:
+            limit_low_ptr = &cpu_state.seg_ds.limit_low;
+            fault_rout    = codegen_gpf_rout;
+            break;
+        case MEM_GUARD_ES:
+            limit_low_ptr = &cpu_state.seg_es.limit_low;
+            fault_rout    = codegen_gpf_rout;
+            break;
+        default:
+            limit_low_ptr = &cpu_state.seg_ss.limit_low;
+            fault_rout    = codegen_ss_rout;
+            break;
+    }
+
+    host_x86_CMP32_REG_ABS(block, check_reg, limit_low_ptr);
+    if (has_prev) {
+        /* Second entry (miss_p, aligned access): cannot wrap past 4 GB, so only
+           limit_low needs testing and shares the first guard's exit target. */
+        uint32_t *jb_p = host_x86_JB_long(block);
+
+        if (prev_exit)
+            *jb_p = (uint32_t) ((uintptr_t) prev_exit - ((uintptr_t) jb_p + 4));
+        else
+            codegen_lazy_exit_also(jb_p);
+        return prev_exit;
+    }
+    if ((slow->mem_guard == MEM_GUARD_SS_TOP2) || (slow->mem_guard == MEM_GUARD_SS_TOP4)) {
+        uint32_t *jb_p   = host_x86_JB_long(block);
+        void     *exit_p;
+
+        host_x86_CMP32_REG_IMM(block, check_reg, (slow->mem_guard == MEM_GUARD_SS_TOP2) ? ~1u : ~3u);
+        exit_p = codegen_exit_Jcc_add(block, slow->add, fault_rout, host_x86_JNBE_long, host_x86_JBE_long);
+        if (exit_p)
+            *jb_p = (uint32_t) ((uintptr_t) exit_p - ((uintptr_t) jb_p + 4));
+        else
+            codegen_lazy_exit_also(jb_p);
+        return exit_p;
+    }
+    return codegen_exit_Jcc_add(block, slow->add, fault_rout, host_x86_JB_long, host_x86_JNB_long);
+}
+
 static void
 codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
 {
     if (!slow->store) {
-        void *miss_rout  = NULL;
-        void *misal_rout = NULL;
+        const int check_reg = (slow->addr_reg >= 0) ? slow->addr_reg : REG_ECX;
+        void     *miss_rout = NULL;
+        void     *misal_rout = NULL;
 
         if (slow->rout == codegen_mem_load_byte) {
             miss_rout = codegen_mem_load_byte_miss;
@@ -2064,13 +2119,16 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
         if (miss_rout != NULL) {
             if (slow->misaligned_p && (misal_rout != NULL)) {
                 uint32_t *done_call;
+                void     *guard_exit;
 
                 jump_here(slow->misaligned_p);
+                guard_exit = codegen_mem_slow_guard(block, slow, check_reg, 0, NULL);
                 if (slow->addr_reg >= 0)
                     host_x86_MOV32_REG_REG(block, REG_ECX, slow->addr_reg);
                 host_x86_CALL(block, misal_rout);
                 done_call = host_x86_JMP_long(block);
                 jump_here(slow->miss_p);
+                codegen_mem_slow_guard(block, slow, check_reg, 1, guard_exit);
                 if (slow->addr_reg >= 0)
                     host_x86_MOV32_REG_REG(block, REG_ECX, slow->addr_reg);
                 host_x86_CALL(block, miss_rout);
@@ -2079,6 +2137,7 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
                 if (slow->misaligned_p)
                     jump_here(slow->misaligned_p);
                 jump_here(slow->miss_p);
+                codegen_mem_slow_guard(block, slow, check_reg, 0, NULL);
                 if (slow->addr_reg >= 0)
                     host_x86_MOV32_REG_REG(block, REG_ECX, slow->addr_reg);
                 host_x86_CALL(block, miss_rout);
@@ -2087,13 +2146,17 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
             if (slow->misaligned_p)
                 jump_here(slow->misaligned_p);
             jump_here(slow->miss_p);
+            codegen_mem_slow_guard(block, slow, check_reg, 0, NULL);
             host_x86_MOV32_REG_REG(block, REG_ESI, (slow->addr_reg >= 0) ? slow->addr_reg : REG_ECX);
             host_x86_CALL(block, slow->rout);
         }
     } else {
+        const int check_reg = (slow->addr_reg >= 0) ? slow->addr_reg : REG_EDI;
+
         if (slow->misaligned_p)
             jump_here(slow->misaligned_p);
         jump_here(slow->miss_p);
+        codegen_mem_slow_guard(block, slow, check_reg, 0, NULL);
         if (slow->src_reg >= 0) {
             switch (slow->kind) {
                 case MEM_B:
@@ -2168,6 +2231,7 @@ codegen_mem_slow_add(codeblock_t *block, uop_t *uop, uint32_t *misaligned_p, uin
     slow->src_reg      = src_reg;
     slow->store        = store;
     slow->add          = uop->imm_data2;
+    slow->mem_guard    = uop->mem_guard;
     if (slow != &inline_slow) {
         slow->ret = &block_write_data[block_pos];
         return;

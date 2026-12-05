@@ -614,7 +614,8 @@ reset_common(int hard, int src)
 #ifdef USE_DYNAREC
     /* The data segments come out of reset with a 64K limit: not flat, so
        the recompiler keeps their limit checks */
-    cpu_cur_status |= CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTFLATES | CPU_STATUS_NOTWIDEDS | CPU_STATUS_NOTWIDESS;
+    cpu_cur_status |= CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTFLATES | CPU_STATUS_NOTWIDEDS | CPU_STATUS_NOTWIDESS | CPU_STATUS_NOTWIDEES;
+    mem_wide_guard_update();
 #endif
 #ifdef USE_DYNAREC
     if (hard)

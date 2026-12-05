@@ -973,7 +973,7 @@ loadall_load_segment(uint32_t addr, x86seg *s)
     if (s == &cpu_state.seg_ss)
         codegen_flat_ss = codegen_wide_ss = 0;
     if (s == &cpu_state.seg_es)
-        codegen_flat_es = 0;
+        codegen_flat_es = codegen_wide_es = 0;
 #endif
 
     set_segment_limit(s, 0x00);
@@ -1056,7 +1056,7 @@ loadall386_load_segment(uint32_t addr, x86seg *s)
     if (s == &cpu_state.seg_ss)
         codegen_flat_ss = codegen_wide_ss = 0;
     if (s == &cpu_state.seg_es)
-        codegen_flat_es = 0;
+        codegen_flat_es = codegen_wide_es = 0;
 #endif
 
     if (s == &cpu_state.seg_cs)

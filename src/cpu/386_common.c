@@ -2308,6 +2308,7 @@ sysenter(UNUSED(uint32_t fetchdat))
 #endif
 
     cpu_cur_status &= ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS | CPU_STATUS_V86);
+    mem_wide_guard_update();
     cpu_cur_status |= (CPU_STATUS_USE32 | CPU_STATUS_STACK32 | CPU_STATUS_NOT64K /* | CPU_STATUS_PMODE*/);
     set_use32(1);
     set_stack32(1);
@@ -2393,6 +2394,7 @@ sysexit(UNUSED(uint32_t fetchdat))
 #endif
 
     cpu_cur_status &= ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS /* | CPU_STATUS_V86*/);
+    mem_wide_guard_update();
     cpu_cur_status |= (CPU_STATUS_USE32 | CPU_STATUS_STACK32 | CPU_STATUS_PMODE);
     flushmmucache_ring3();
     set_use32(1);
@@ -2453,6 +2455,7 @@ syscall_op(UNUSED(uint32_t fetchdat))
 #endif
 
     cpu_cur_status &= ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS | CPU_STATUS_V86);
+    mem_wide_guard_update();
     cpu_cur_status |= (CPU_STATUS_USE32 | CPU_STATUS_STACK32 | CPU_STATUS_PMODE | CPU_STATUS_NOT64K);
     set_use32(1);
     set_stack32(1);
@@ -2512,6 +2515,7 @@ sysret(UNUSED(uint32_t fetchdat))
 #endif
 
     cpu_cur_status &= ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS /* | CPU_STATUS_V86*/);
+    mem_wide_guard_update();
     cpu_cur_status |= (CPU_STATUS_USE32 | CPU_STATUS_STACK32 | CPU_STATUS_PMODE);
     flushmmucache_ring3();
     set_use32(1);

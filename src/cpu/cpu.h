@@ -364,13 +364,16 @@ typedef struct {
 #define CPU_STATUS_NOTFLATDS (1 << 8)
 #define CPU_STATUS_NOTFLATSS (1 << 9)
 #define CPU_STATUS_NOTFLATES (1 << 10)
-/* DS (SS) not "wide": wide is base == 0 and limit_high == 0xffffffff, which
-   an expand-down segment with B set has (Win9x's Win32 DS and SS), and for DS
-   a writable data segment as well (base == 0 excludes the 0xffffffff null
-   selector mark). The compiled limit check of a wide segment needs only its
-   low bound, its memory accesses omit the zero segment base register, and a
-   wide DS needs no null or writable check (CHECK_SEG_LIMITS,
-   codegen_reg_read_seg, codegen_check_seg_read/write). */
+/* DS (SS, ES) not "wide": wide is base == 0, limit_high == 0xffffffff,
+   limit_low <= MEM_WIDE_GUARD_LIMIT (so mem_wide_guard_pages holds every
+   page below limit_low at LOOKUP_INV in readlookup2/writelookup2), which an
+   expand-down segment with B set has (Win9x's Win32 DS, ES and SS), and for
+   DS/ES a writable data segment as well (base == 0 excludes the 0xffffffff
+   null selector mark). The compiled limit check of a wide segment needs only
+   its low bound (and can be folded into mem_slow on x86-64), its memory
+   accesses omit the zero segment base register, and a wide DS/ES needs no
+   null or writable check (CHECK_SEG_LIMITS, codegen_reg_read_seg,
+   codegen_check_seg_read/write). */
 #define CPU_STATUS_NOTWIDEDS (1 << 11)
 #define CPU_STATUS_NOTWIDESS (1 << 12)
 /* Some segment register (CS, DS, ES, SS, FS or GS) has limits other than
@@ -380,6 +383,7 @@ typedef struct {
    interrupt's stack switch undone after a faulting frame push puts back
    the value from before the switch. */
 #define CPU_STATUS_NOT64K    (1 << 13)
+#define CPU_STATUS_NOTWIDEES (1 << 14)
 #define CPU_STATUS_MASK      0xff00
 
 
@@ -536,22 +540,32 @@ extern int cpu_soft_reset_keeps_fpu(void);
 
 extern uint16_t cpu_cur_status;
 
-/* The NOTWIDEDS/NOTWIDESS bit of a segment just loaded, set wherever its
-   NOTFLAT bit is: status with that bit updated */
+#ifndef MEM_WIDE_GUARD_LIMIT
+#    define MEM_WIDE_GUARD_LIMIT 0x10000u
+#endif
+extern void mem_wide_guard_update(void);
+
+/* The NOTWIDEDS/NOTWIDESS/NOTWIDEES bit of a segment just loaded, set
+   wherever its NOTFLAT bit is: status with that bit updated */
 __attribute__((always_inline)) static inline uint16_t
 cpu_wide_status(const x86seg *s, uint16_t status)
 {
     if (s == &cpu_state.seg_ds) {
         /*base == 0 also excludes the null selector's 0xffffffff mark*/
-        if ((s->base == 0) && (s->limit_high == 0xffffffff) && ((s->access & 0x0a) == 0x02))
+        if ((s->base == 0) && (s->limit_high == 0xffffffff) && (s->limit_low <= MEM_WIDE_GUARD_LIMIT) && ((s->access & 0x0a) == 0x02))
             status &= ~CPU_STATUS_NOTWIDEDS;
         else
             status |= CPU_STATUS_NOTWIDEDS;
     } else if (s == &cpu_state.seg_ss) {
-        if ((s->base == 0) && (s->limit_high == 0xffffffff))
+        if ((s->base == 0) && (s->limit_high == 0xffffffff) && (s->limit_low <= MEM_WIDE_GUARD_LIMIT))
             status &= ~CPU_STATUS_NOTWIDESS;
         else
             status |= CPU_STATUS_NOTWIDESS;
+    } else if (s == &cpu_state.seg_es) {
+        if ((s->base == 0) && (s->limit_high == 0xffffffff) && (s->limit_low <= MEM_WIDE_GUARD_LIMIT) && ((s->access & 0x0a) == 0x02))
+            status &= ~CPU_STATUS_NOTWIDEES;
+        else
+            status |= CPU_STATUS_NOTWIDEES;
     }
     return status;
 }
@@ -560,6 +574,7 @@ static inline void
 cpu_set_wide_status(const x86seg *s)
 {
     cpu_cur_status = cpu_wide_status(s, cpu_cur_status);
+    mem_wide_guard_update();
 }
 
 /* A segment's limits were just written: other than 0..0xffff, NOT64K is

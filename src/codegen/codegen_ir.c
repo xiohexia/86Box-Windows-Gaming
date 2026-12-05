@@ -107,6 +107,7 @@ duplicate_uop(ir_data_t *ir, uop_t *uop, int offset)
     new_uop->imm_data2 = uop->imm_data2;
     new_uop->p         = uop->p;
     new_uop->pc        = uop->pc;
+    new_uop->mem_guard = uop->mem_guard;
 #if defined __ARM_EABI__ || defined _ARM_ || defined _M_ARM || defined __aarch64__ || defined _M_ARM64 || defined __loongarch_lp64
     new_uop->is_a16   = uop->is_a16;
 #endif
@@ -824,6 +825,241 @@ codegen_cold_drop_written(ir_data_t *ir, codeblock_t *block, int c)
 }
 #endif
 
+#if (defined __amd64__ || defined _M_X64) && defined CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
+/* Post-dead-list memory peephole pass on x86-64:
+   1) Fuse wide DS/SS/ES limit checks (UOP_CMP_JB on limit_low, and
+      UOP_CMP_JNWITHIN_TOP on wide SS stack ops) into the immediately following
+      inline memory load/store's cold mem_slow path. mem_wide_guard_pages keeps
+      all pages below limit_low at LOOKUP_INV in readlookup2/writelookup2, and
+      aligned 2/4-byte accesses cannot wrap past 4 GB, so any address failing
+      the segment limit is guaranteed to trap to mem_slow first.
+   2) Fold single-use volatile IREG_ea_tmp ADD_IMM/SUB_IMM offsets directly
+      into MEM_LOAD / MEM_STORE imm_data, and convert aligned single-use
+      MOV_IMM addresses into MEM_LOAD_ABS / MEM_STORE_ABS. */
+static uint8_t mem_peep_jump_dest[UOP_NR_MAX + 1];
+
+static int
+mem_peep_next_uop(const ir_data_t *ir, int c)
+{
+    int d = c + 1;
+
+    while (d < ir->wr_pos) {
+        if (mem_peep_jump_dest[d])
+            return -1;
+        if ((ir->uops[d].type & UOP_MASK) != UOP_INVALID)
+            return d;
+        d++;
+    }
+    return -1;
+}
+
+static int
+mem_peep_uop_size(const uop_t *m, uint32_t mt)
+{
+    int reg_size;
+
+    switch (mt) {
+        case UOP_MEM_LOAD_REG & UOP_MASK:
+            reg_size = IREG_GET_SIZE(m->dest_reg_a.reg);
+            if ((reg_size == IREG_SIZE_B) || (reg_size == IREG_SIZE_BH))
+                return 1;
+            if (reg_size == IREG_SIZE_W)
+                return 2;
+            if (reg_size == IREG_SIZE_L)
+                return 4;
+            if (reg_size == IREG_SIZE_Q)
+                return 8;
+            return 0;
+        case UOP_MEM_STORE_REG & UOP_MASK:
+            reg_size = IREG_GET_SIZE(m->src_reg_c.reg);
+            if ((reg_size == IREG_SIZE_B) || (reg_size == IREG_SIZE_BH))
+                return 1;
+            if (reg_size == IREG_SIZE_W)
+                return 2;
+            if (reg_size == IREG_SIZE_L)
+                return 4;
+            if (reg_size == IREG_SIZE_Q)
+                return 8;
+            return 0;
+        case UOP_MEM_LOAD_SINGLE & UOP_MASK:
+        case UOP_MEM_STORE_SINGLE & UOP_MASK:
+        case UOP_MEM_STORE_IMM_32 & UOP_MASK:
+            return 4;
+        case UOP_MEM_LOAD_DOUBLE & UOP_MASK:
+        case UOP_MEM_STORE_DOUBLE & UOP_MASK:
+            return 8;
+        case UOP_MEM_STORE_IMM_8 & UOP_MASK:
+            return 1;
+        case UOP_MEM_STORE_IMM_16 & UOP_MASK:
+            return 2;
+        default:
+            return 0;
+    }
+}
+
+static void
+codegen_mem_peephole_pass(ir_data_t *ir)
+{
+    const uint32_t ds_lim_off = (uint32_t) offsetof(cpu_state_t, seg_ds.limit_low);
+    const uint32_t ss_lim_off = (uint32_t) offsetof(cpu_state_t, seg_ss.limit_low);
+    const uint32_t es_lim_off = (uint32_t) offsetof(cpu_state_t, seg_es.limit_low);
+
+    memset(mem_peep_jump_dest, 0, (size_t) (ir->wr_pos + 1));
+    for (int j = 0; j < ir->nr_jump_uops; j++) {
+        const uop_t *ju = &ir->uops[ir->jump_uops[j]];
+
+        if (((ju->type & UOP_MASK) != UOP_INVALID) && (ju->jump_dest_uop >= 0) && (ju->jump_dest_uop <= ir->wr_pos))
+            mem_peep_jump_dest[ju->jump_dest_uop] = 1;
+    }
+
+    /* Pass 1: fuse wide limit checks into immediately following inline mem uops */
+    for (int c = 0; c < ir->wr_pos; c++) {
+        uop_t         *u     = &ir->uops[c];
+        const uint32_t ut    = u->type & UOP_MASK;
+        uint8_t        guard = MEM_GUARD_NONE;
+        int            d;
+        uop_t         *m;
+        uint32_t       mt;
+
+        if (ut == UOP_INVALID)
+            continue;
+        if ((ut == (UOP_CMP_JB & UOP_MASK)) && ir_reg_is_invalid(u->src_reg_b)) {
+            if ((u->imm_data == ds_lim_off) && (u->p == codegen_gpf_rout))
+                guard = MEM_GUARD_DS;
+            else if ((u->imm_data == ss_lim_off) && (u->p == codegen_ss_rout))
+                guard = MEM_GUARD_SS;
+            else if ((u->imm_data == es_lim_off) && (u->p == codegen_gpf_rout))
+                guard = MEM_GUARD_ES;
+        } else if ((ut == (UOP_CMP_JNWITHIN_TOP & UOP_MASK)) && ir_reg_is_invalid(u->src_reg_b) && (u->p == codegen_ss_rout)) {
+            if (u->imm_data == 1)
+                guard = MEM_GUARD_SS_TOP2;
+            else if (u->imm_data == 3)
+                guard = MEM_GUARD_SS_TOP4;
+        }
+        if (guard == MEM_GUARD_NONE)
+            continue;
+
+        d = mem_peep_next_uop(ir, c);
+        if (d < 0)
+            continue;
+        m  = &ir->uops[d];
+        mt = m->type & UOP_MASK;
+        if ((m->mem_guard != MEM_GUARD_NONE) || !ir_reg_is_invalid(m->src_reg_a) || (m->imm_data2 != u->imm_data2))
+            continue;
+
+        if ((mt == (UOP_MEM_LOAD_ABS & UOP_MASK)) || (mt == (UOP_MEM_STORE_ABS & UOP_MASK))) {
+            int prev = c - 1;
+
+            if ((guard == MEM_GUARD_SS_TOP2) || (guard == MEM_GUARD_SS_TOP4))
+                continue;
+            while ((prev >= 0) && ((ir->uops[prev].type & UOP_MASK) == UOP_INVALID))
+                prev--;
+            if ((prev < 0) || ((ir->uops[prev].type & UOP_MASK) != (UOP_MOV_IMM & UOP_MASK)))
+                continue;
+            if ((ir->uops[prev].dest_reg_a.reg != u->src_reg_a.reg) || (ir->uops[prev].dest_reg_a.version != u->src_reg_a.version) || (ir->uops[prev].imm_data != m->imm_data))
+                continue;
+            if (m->imm_data < MEM_WIDE_GUARD_LIMIT)
+                m->mem_guard = guard;
+            flags_dead_unread(u->src_reg_a);
+            u->type = UOP_INVALID;
+            continue;
+        }
+
+        {
+            const int sz         = mem_peep_uop_size(m, mt);
+            const int is_imm_str = (mt == (UOP_MEM_STORE_IMM_8 & UOP_MASK)) || (mt == (UOP_MEM_STORE_IMM_16 & UOP_MASK)) || (mt == (UOP_MEM_STORE_IMM_32 & UOP_MASK));
+
+            if (!sz)
+                continue;
+            if ((m->src_reg_b.reg != u->src_reg_a.reg) || (m->src_reg_b.version != u->src_reg_a.version))
+                continue;
+            if (!is_imm_str && (m->imm_data != 0))
+                continue;
+            if ((guard == MEM_GUARD_SS_TOP2) && (sz != 2))
+                continue;
+            if ((guard == MEM_GUARD_SS_TOP4) && (sz != 4))
+                continue;
+
+            m->mem_guard = guard;
+            flags_dead_unread(u->src_reg_a);
+            u->type = UOP_INVALID;
+        }
+    }
+
+    /* Pass 2: fold single-use volatile IREG_ea_tmp ADD_IMM/SUB_IMM/MOV_IMM */
+    for (int c = 0; c < ir->wr_pos; c++) {
+        uop_t         *a  = &ir->uops[c];
+        const uint32_t at = a->type & UOP_MASK;
+        int            rc;
+        int            d;
+        uop_t         *m;
+        uint32_t       mt;
+
+        if ((at != (UOP_ADD_IMM & UOP_MASK)) && (at != (UOP_SUB_IMM & UOP_MASK)) && (at != (UOP_MOV_IMM & UOP_MASK)))
+            continue;
+        if (ir_reg_is_invalid(a->dest_reg_a) || (IREG_GET_REG(a->dest_reg_a.reg) != IREG_ea_tmp) || (IREG_GET_SIZE(a->dest_reg_a.reg) != IREG_SIZE_L))
+            continue;
+
+        rc = reg_version[IREG_GET_REG(a->dest_reg_a.reg)][a->dest_reg_a.version].refcount;
+        if (rc == 0) {
+            flags_dead_unread(a->src_reg_a);
+            a->type = UOP_INVALID;
+            continue;
+        }
+        if (rc != 1)
+            continue;
+
+        d = mem_peep_next_uop(ir, c);
+        if (d < 0)
+            continue;
+        m  = &ir->uops[d];
+        mt = m->type & UOP_MASK;
+        if (!ir_reg_is_invalid(m->src_reg_a) || m->is_a16 || (m->imm_data != 0))
+            continue;
+        if ((m->src_reg_b.reg != a->dest_reg_a.reg) || (m->src_reg_b.version != a->dest_reg_a.version))
+            continue;
+
+        if (at == (UOP_MOV_IMM & UOP_MASK)) {
+            int sz;
+
+            if ((mt != (UOP_MEM_LOAD_REG & UOP_MASK)) && (mt != (UOP_MEM_STORE_REG & UOP_MASK)))
+                continue;
+            if ((m->mem_guard == MEM_GUARD_SS_TOP2) || (m->mem_guard == MEM_GUARD_SS_TOP4))
+                continue;
+            sz = mem_peep_uop_size(m, mt);
+            if ((sz != 1) && (sz != 2) && (sz != 4))
+                continue;
+            if ((a->imm_data & (uint32_t) (sz - 1)) != 0)
+                continue;
+
+            if (mt == (UOP_MEM_LOAD_REG & UOP_MASK)) {
+                m->type      = UOP_MEM_LOAD_ABS;
+                m->src_reg_b = invalid_ir_reg;
+            } else {
+                m->type      = UOP_MEM_STORE_ABS;
+                m->src_reg_b = m->src_reg_c;
+                m->src_reg_c = invalid_ir_reg;
+            }
+            m->imm_data = a->imm_data;
+            if ((m->mem_guard != MEM_GUARD_NONE) && (m->imm_data >= MEM_WIDE_GUARD_LIMIT))
+                m->mem_guard = MEM_GUARD_NONE;
+            flags_dead_unread(a->dest_reg_a);
+            a->type = UOP_INVALID;
+        } else {
+            if (ir_reg_is_invalid(a->src_reg_a) || (IREG_GET_SIZE(a->src_reg_a.reg) != IREG_SIZE_L))
+                continue;
+            if ((mt != (UOP_MEM_LOAD_REG & UOP_MASK)) && (mt != (UOP_MEM_LOAD_SINGLE & UOP_MASK)) && (mt != (UOP_MEM_LOAD_DOUBLE & UOP_MASK)) && (mt != (UOP_MEM_STORE_REG & UOP_MASK)) && (mt != (UOP_MEM_STORE_SINGLE & UOP_MASK)) && (mt != (UOP_MEM_STORE_DOUBLE & UOP_MASK)))
+                continue;
+
+            m->src_reg_b = a->src_reg_a;
+            m->imm_data  = (at == (UOP_SUB_IMM & UOP_MASK)) ? (uint32_t) (-(int32_t) a->imm_data) : a->imm_data;
+            flags_dead_unread(a->dest_reg_a);
+            a->type = UOP_INVALID;
+        }
+    }
+}
+#endif
+
 void
 codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 {
@@ -904,6 +1140,9 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
     codegen_flags_dead_note_ops(ir);
     codegen_reg_process_dead_list(ir);
     codegen_flags_dead_pass(ir, codegen_unroll_count ? codegen_unroll_start : 0, unroll_end);
+#if (defined __amd64__ || defined _M_X64) && defined CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
+    codegen_mem_peephole_pass(ir);
+#endif
 #ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     if (!env_dirty || !ras_flags_dirty || !indirect_dirty) {
         for (c = 0; c < ir->wr_pos; c++) {

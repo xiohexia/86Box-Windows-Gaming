@@ -106,6 +106,10 @@ uintptr_t readlookup2[2097152] = { 0 };
    remapping read handler made (its RAM page is not the bus page). */
 static uint8_t readlookup_fetch[1048576];
 uintptr_t writelookup2[1048576] = { 0 };
+/* Number of low 4 KB pages (0..16) forced to stay LOOKUP_INV in
+   readlookup2/writelookup2 while any wide DS/SS/ES segment has limit_low > 0,
+   so x86-64 JIT fast-path hits guarantee addr >= limit_low. */
+uint32_t  mem_wide_guard_pages = 0;
 
 
 uint32_t mem_logical_addr;
@@ -684,7 +688,8 @@ mem_held_promote_read_locked(int slot)
         return;
     index = ((slot & MEM_LOOKUP_SIZE) ? 1048576 : 0) | (uint32_t) readlookup[slot];
     if (readlookup_held[index] == (slot + 1)) {
-        readlookup2[index]     = readlookup_held_ptr[slot];
+        if ((index & 0xfffffu) >= mem_wide_guard_pages)
+            readlookup2[index] = readlookup_held_ptr[slot];
         readlookup_held[index] = 0;
     }
 }
@@ -703,7 +708,7 @@ mem_held_promote_write_locked(int slot)
     if (writelookup_held[page] == (slot + 1)) {
         if (writelookup_held_page[slot])
             page_lookup[page] = writelookup_held_page[slot];
-        if (writelookup_held_ptr[slot] != (uintptr_t) LOOKUP_INV)
+        if ((writelookup_held_ptr[slot] != (uintptr_t) LOOKUP_INV) && (page >= mem_wide_guard_pages))
             writelookup2[page] = writelookup_held_ptr[slot];
         writelookup_held[page] = 0;
     }
@@ -864,6 +869,50 @@ flush_write_lookup(void)
     writel_used = 0;
     writelnext  = 0;
     mem_held_lock_drop();
+}
+
+void
+mem_wide_guard_update(void)
+{
+    uint32_t lim = 0;
+    uint32_t pages;
+
+    if (!(cpu_cur_status & CPU_STATUS_NOTWIDEDS) && (cpu_state.seg_ds.limit_low > lim))
+        lim = cpu_state.seg_ds.limit_low;
+    if (!(cpu_cur_status & CPU_STATUS_NOTWIDESS) && (cpu_state.seg_ss.limit_low > lim))
+        lim = cpu_state.seg_ss.limit_low;
+    if (!(cpu_cur_status & CPU_STATUS_NOTWIDEES) && (cpu_state.seg_es.limit_low > lim))
+        lim = cpu_state.seg_es.limit_low;
+
+    if (lim > MEM_WIDE_GUARD_LIMIT)
+        lim = MEM_WIDE_GUARD_LIMIT;
+    pages = lim ? ((lim + 0xfffu) >> 12) : 0;
+
+    if (pages > mem_wide_guard_pages) {
+        mem_held_lock_take();
+        for (uint32_t p = mem_wide_guard_pages; p < pages; p++) {
+            if (readlookup2[p] != (uintptr_t) LOOKUP_INV) {
+                readlookup2[p]      = LOOKUP_INV;
+                readlookup_fetch[p] = 0;
+            }
+            if (readlookup2[p | 1048576] != (uintptr_t) LOOKUP_INV)
+                readlookup2[p | 1048576] = LOOKUP_INV;
+            if (writelookup2[p] != (uintptr_t) LOOKUP_INV)
+                writelookup2[p] = LOOKUP_INV;
+            if (is_cpu_thread) {
+                if (mmut_hit_r_page == p)
+                    mmut_hit_r = (uintptr_t) LOOKUP_INV;
+                if (mmut_hit_r2_page == p)
+                    mmut_hit_r2 = (uintptr_t) LOOKUP_INV;
+                if (mmut_hit_w_page == p)
+                    mmut_hit_w = (uintptr_t) LOOKUP_INV;
+            }
+        }
+        mem_wide_guard_pages = pages;
+        mem_held_lock_drop();
+    } else {
+        mem_wide_guard_pages = pages;
+    }
 }
 
 void
@@ -1529,6 +1578,9 @@ addreadlookup(uint32_t virt, uint32_t phys)
     if ((virt == 0xffffffff) || cpu_dr_armed)
         return;
 
+    if (UNLIKELY((virt >> 12) < mem_wide_guard_pages))
+        return;
+
     if (GDBSTUB_WATCHED(virt))
         return;
 
@@ -1600,6 +1652,8 @@ addreadlookup_fast(uint32_t virt, uint32_t phys)
             return;
 #endif
         const uint32_t index = virt >> 12;
+        if (UNLIKELY(index < mem_wide_guard_pages))
+            return;
         if (UNLIKELY(readlookup2[index] != (uintptr_t) LOOKUP_INV))
             return;
         const int cur_rln = readlnext[0];
@@ -1642,6 +1696,8 @@ addwritelookup_fast_untracked(uint32_t virt, uint32_t phys)
             return;
 #endif
         const uint32_t index = virt >> 12;
+        if (UNLIKELY(index < mem_wide_guard_pages))
+            return;
         if (UNLIKELY(page_lookup[index] != NULL))
             return;
         const int cur_wln = writelnext;
@@ -1690,6 +1746,9 @@ addwritelookup_remapped(uint32_t virt, uint32_t phys, uint32_t ram_addr)
     /* As in addreadlookup(). The RAM write handlers mark code pages dirty
        themselves, so page_lookup is not needed for that meanwhile. */
     if ((virt == 0xffffffff) || cpu_dr_armed)
+        return;
+
+    if (UNLIKELY((virt >> 12) < mem_wide_guard_pages))
         return;
 
     if (GDBSTUB_WATCHED(virt))
@@ -5577,6 +5636,7 @@ mem_reset(void)
     uint8_t large_mem = 0;
 
     memset(page_ff, 0xff, sizeof(page_ff));
+    mem_wide_guard_pages = 0;
 
     if (byte_dirty_mask) {
         free(byte_dirty_mask);

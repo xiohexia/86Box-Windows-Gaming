@@ -202,7 +202,8 @@ null_data_seg(x86seg *s)
     if (s == &cpu_state.seg_ds)
         cpu_cur_status |= CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTWIDEDS;
     if (s == &cpu_state.seg_es)
-        cpu_cur_status |= CPU_STATUS_NOTFLATES;
+        cpu_cur_status |= CPU_STATUS_NOTFLATES | CPU_STATUS_NOTWIDEES;
+    mem_wide_guard_update();
 }
 
 #define INT_STACK_STATUS (CPU_STATUS_STACK32 | CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS | CPU_STATUS_NOT64K)
@@ -217,6 +218,7 @@ int_stack_restore(const x86seg *old_ss, uint32_t old_esp, int old_stack32, uint1
     ESP              = old_esp;
     stack32          = old_stack32;
     cpu_cur_status   = (cpu_cur_status & ~INT_STACK_STATUS) | (old_status & INT_STACK_STATUS);
+    mem_wide_guard_update();
     cpl_override     = 0;
 }
 
@@ -424,6 +426,7 @@ do_seg_load(x86seg *s, uint16_t *segdat)
 {
     seg_load_fields(s, segdat[0], segdat[1], segdat[2], segdat[3]);
     cpu_cur_status = seg_load_status(s, cpu_cur_status);
+    mem_wide_guard_update();
 }
 #endif
 
@@ -523,7 +526,8 @@ loadseg(uint16_t seg, x86seg *s)
             if (s == &cpu_state.seg_ds)
                 cpu_cur_status |= CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTWIDEDS;
             if (s == &cpu_state.seg_es)
-                cpu_cur_status |= CPU_STATUS_NOTFLATES;
+                cpu_cur_status |= CPU_STATUS_NOTFLATES | CPU_STATUS_NOTWIDEES;
+            mem_wide_guard_update();
             return 0;
         }
         addr = seg & 0xfff8;
@@ -620,7 +624,7 @@ loadseg(uint16_t seg, x86seg *s)
         if (s == &cpu_state.seg_ss)
             codegen_flat_ss = codegen_wide_ss = 0;
         if (s == &cpu_state.seg_es)
-            codegen_flat_es = 0;
+            codegen_flat_es = codegen_wide_es = 0;
 #endif
     } else {
         s->access  = 0xe2;
@@ -639,7 +643,7 @@ loadseg(uint16_t seg, x86seg *s)
         if (s == &cpu_state.seg_ss)
             codegen_flat_ss = codegen_wide_ss = 0;
         if (s == &cpu_state.seg_es)
-            codegen_flat_es = 0;
+            codegen_flat_es = codegen_wide_es = 0;
 #endif
         if (s == &cpu_state.seg_ss && (cpu_state.eflags & VM_FLAG))
             set_stack32(0);
@@ -691,8 +695,13 @@ seg_load_cache_fill(uint16_t seg, const x86seg *dt, uint32_t addr, uint32_t lo, 
 {
     seg_load_cache_t *e    = &seg_load_cache[(seg >> 2) & (SEG_LOAD_CACHE_SIZE - 1)];
     const int         flat = (s->base == 0) && (s->limit_low == 0) && (s->limit_high == 0xffffffff);
-    const int         wide = (s->base == 0) && (s->limit_high == 0xffffffff) && ((s->access & 0x0a) == 0x02);
+    const int         wide = (s->base == 0) && (s->limit_high == 0xffffffff) && (s->limit_low <= MEM_WIDE_GUARD_LIMIT) && ((s->access & 0x0a) == 0x02);
     const uint16_t    n64  = (s->limit_low || (s->limit_high != 0xffff)) ? CPU_STATUS_NOT64K : 0;
+
+    /* Wide expand-down segments with limit_low > 0 must run loadseg_pm_fast()
+       so mem_wide_guard_update() refreshes mem_wide_guard_pages. */
+    if (wide && (s->limit_low > 0))
+        return;
 
     e->tag       = seg | (CPL << 16) | SEG_LOAD_CACHE_VALID;
     e->addr      = addr;
@@ -703,7 +712,7 @@ seg_load_cache_fill(uint16_t seg, const x86seg *dt, uint32_t addr, uint32_t lo, 
     e->desc      = lo | ((uint64_t) hi << 32);
     memcpy(e->image, s, sizeof(e->image));
     e->status_ds = (flat ? 0 : CPU_STATUS_NOTFLATDS) | (wide ? 0 : CPU_STATUS_NOTWIDEDS) | n64;
-    e->status_es = (flat ? 0 : CPU_STATUS_NOTFLATES) | n64;
+    e->status_es = (flat ? 0 : CPU_STATUS_NOTFLATES) | (wide ? 0 : CPU_STATUS_NOTWIDEES) | n64;
 }
 
 /* loadseg() for DS, ES, FS or GS, and for SS on the processors
@@ -774,10 +783,11 @@ loadseg_pm_fast(uint16_t seg, x86seg *s)
        from the same fields */
     seg_load_fields(s, lo & 0xffff, lo >> 16, hi & 0xffff, hi >> 16);
     cpu_cur_status = seg_load_status(s, cpu_cur_status);
+    mem_wide_guard_update();
     if (s == &cpu_state.seg_ds)
         codegen_flat_ds = codegen_wide_ds = 0;
     if (s == &cpu_state.seg_es)
-        codegen_flat_es = 0;
+        codegen_flat_es = codegen_wide_es = 0;
     if (s == &cpu_state.seg_ss) {
         set_stack32((hi >> 22) & 1);
         codegen_flat_ss = codegen_wide_ss = 0;
@@ -2908,7 +2918,7 @@ pmodeiret(int is32)
             do_seg_v86_init(&cpu_state.seg_es);
             op_loadseg(segs[1], &cpu_state.seg_ds);
             do_seg_v86_init(&cpu_state.seg_ds);
-            cpu_cur_status |= CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTFLATES | CPU_STATUS_NOTWIDEDS;
+            cpu_cur_status |= CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTFLATES | CPU_STATUS_NOTWIDEDS | CPU_STATUS_NOTWIDEES;
             op_loadseg(segs[2], &cpu_state.seg_fs);
             do_seg_v86_init(&cpu_state.seg_fs);
             op_loadseg(segs[3], &cpu_state.seg_gs);
@@ -2932,6 +2942,7 @@ pmodeiret(int is32)
             op_loadseg(newss, &cpu_state.seg_ss);
             do_seg_v86_init(&cpu_state.seg_ss);
             cpu_cur_status |= CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS;
+            mem_wide_guard_update();
             cpu_update_64k_status();
             use32 = 0;
             cpu_cur_status &= ~CPU_STATUS_USE32;
@@ -3288,7 +3299,7 @@ task_load_seg(x86seg *s, uint16_t sel, const uint16_t *sd, uint32_t addr)
     if (s == &cpu_state.seg_ss)
         codegen_flat_ss = codegen_wide_ss = 0;
     if (s == &cpu_state.seg_es)
-        codegen_flat_es = 0;
+        codegen_flat_es = codegen_wide_es = 0;
 #endif
     if (s == &cpu_state.seg_ds) {
         if ((s->base == 0) && (s->limit_low == 0) && (s->limit_high == 0xffffffff))
@@ -3791,7 +3802,7 @@ cyrix_load_seg_descriptor(uint32_t addr, x86seg *seg)
         if (seg == &cpu_state.seg_ss)
             codegen_flat_ss = codegen_wide_ss = 0;
         if (seg == &cpu_state.seg_es)
-            codegen_flat_es = 0;
+            codegen_flat_es = codegen_wide_es = 0;
 #endif
         if (seg == &cpu_state.seg_ds) {
             if (seg->base == 0 && seg->limit_low == 0 && seg->limit_high == 0xffffffff)

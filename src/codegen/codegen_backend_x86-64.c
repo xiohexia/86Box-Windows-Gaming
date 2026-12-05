@@ -1017,24 +1017,46 @@ rx_rm(codeblock_t *block, int p66, int w, uint16_t op, int reg, int base, int32_
     uint8_t b[16];
     int     n = rx_head(b, p66, w, reg, base, op);
 
-    b[n++] = 0x80 | ((reg & 7) << 3) | (base & 7);
-    if ((base & 7) == 4)
-        b[n++] = 0x24; /*SIB with no index, for RSP and R12*/
-    memcpy(&b[n], &disp, 4);
-    rx_bytes(block, b, n + 4);
+    if ((disp == 0) && ((base & 7) != 5)) {
+        b[n++] = ((reg & 7) << 3) | (base & 7);
+        if ((base & 7) == 4)
+            b[n++] = 0x24; /*SIB with no index, for RSP and R12*/
+        rx_bytes(block, b, n);
+    } else if ((disp >= -128) && (disp <= 127)) {
+        b[n++] = 0x40 | ((reg & 7) << 3) | (base & 7);
+        if ((base & 7) == 4)
+            b[n++] = 0x24; /*SIB with no index, for RSP and R12*/
+        b[n++] = (uint8_t) (int8_t) disp;
+        rx_bytes(block, b, n);
+    } else {
+        b[n++] = 0x80 | ((reg & 7) << 3) | (base & 7);
+        if ((base & 7) == 4)
+            b[n++] = 0x24; /*SIB with no index, for RSP and R12*/
+        memcpy(&b[n], &disp, 4);
+        rx_bytes(block, b, n + 4);
+    }
 }
 
-/*Group-1 ALU op on a register with a 32-bit immediate: ext 0 ADD, 1 OR,
-  4 AND, 5 SUB, 7 CMP*/
+/*Group-1 ALU op on a register with a 32-bit (or sign-extended 8-bit) immediate:
+  ext 0 ADD, 1 OR, 4 AND, 5 SUB, 7 CMP*/
 static void
 rx_alu_ri(codeblock_t *block, int w, int ext, int rm, uint32_t imm)
 {
     uint8_t b[12];
-    int     n = rx_head(b, 0, w, 0, rm, 0x81);
 
-    b[n++] = 0xc0 | (ext << 3) | (rm & 7);
-    memcpy(&b[n], &imm, 4);
-    rx_bytes(block, b, n + 4);
+    if (((int32_t) imm >= -128) && ((int32_t) imm <= 127)) {
+        int n = rx_head(b, 0, w, 0, rm, 0x83);
+
+        b[n++] = 0xc0 | (ext << 3) | (rm & 7);
+        b[n++] = (uint8_t) (int8_t) (int32_t) imm;
+        rx_bytes(block, b, n);
+    } else {
+        int n = rx_head(b, 0, w, 0, rm, 0x81);
+
+        b[n++] = 0xc0 | (ext << 3) | (rm & 7);
+        memcpy(&b[n], &imm, 4);
+        rx_bytes(block, b, n + 4);
+    }
 }
 
 /*Group-1 ALU op on a 32-bit memory operand with a 32-bit immediate*/
@@ -2321,7 +2343,7 @@ build_load_seg_routine(codeblock_t *block, x86seg *seg)
     } else {
         rx_rm(block, 0, 0, 0x0fb7, REG_R11, REG_R8, LOAD_SEG_ENTRY(status_es));
         if (seg == &cpu_state.seg_es)
-            rx_alu_ri(block, 0, 4, REG_R10, 0xffff & ~CPU_STATUS_NOTFLATES);
+            rx_alu_ri(block, 0, 4, REG_R10, 0xffff & ~(CPU_STATUS_NOTFLATES | CPU_STATUS_NOTWIDEES));
         else
             rx_alu_ri(block, 0, 4, REG_R11, CPU_STATUS_NOT64K);
     }
@@ -2338,6 +2360,8 @@ build_load_seg_routine(codeblock_t *block, x86seg *seg)
         rx_rm(block, 0, 0, 0x89, REG_R11, REG_R9, 0);
     } else if (seg == &cpu_state.seg_es) {
         rx_mov_ri64(block, REG_R9, (uint64_t) (uintptr_t) &codegen_flat_es);
+        rx_rm(block, 0, 0, 0x89, REG_R11, REG_R9, 0);
+        rx_mov_ri64(block, REG_R9, (uint64_t) (uintptr_t) &codegen_wide_es);
         rx_rm(block, 0, 0, 0x89, REG_R11, REG_R9, 0);
     } else if (seg == &cpu_state.seg_ss) {
         rx_mov_ri64(block, REG_R9, (uint64_t) (uintptr_t) &codegen_flat_ss);
@@ -2365,7 +2389,7 @@ build_load_seg_routine(codeblock_t *block, x86seg *seg)
         if ((seg == &cpu_state.seg_ds) || (seg == &cpu_state.seg_es)) {
             rx_mov_ri64(block, REG_R9, (uint64_t) (uintptr_t) &cpu_cur_status);
             rx_rm(block, 0, 0, 0x0fb7, REG_R10, REG_R9, 0);
-            rx_alu_ri(block, 0, 1, REG_R10, (seg == &cpu_state.seg_ds) ? (CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTWIDEDS) : CPU_STATUS_NOTFLATES);
+            rx_alu_ri(block, 0, 1, REG_R10, (seg == &cpu_state.seg_ds) ? (CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTWIDEDS) : (CPU_STATUS_NOTFLATES | CPU_STATUS_NOTWIDEES));
             rx_rm(block, 1, 0, 0x89, REG_R10, REG_R9, 0);
         }
         rx_bytes(block, &ret, 1);
@@ -2882,13 +2906,13 @@ build_link_routine(codeblock_t *block)
     rx_rr(block, 0, 1, 0x39, REG_R9, REG_R8); /*CMP R8, R9*/
     key_miss = rx_jcc(block, RX_CC_NZ);
     key_done = rx_here();
-    /*Start L2/L3 codegen_block_hot[block_nr] load before testing entry==NULL
-      so it overlaps with the entry check and dirty_bitmap load.*/
+    /*Start L2/L3 codegen_block_hot[block_nr] load immediately after [RBX]
+      and defer consuming BOTH R15 and EDI until after all L1-hot gate,
+      status, CR0, xlat_val, and mem_exec_gen checks so polymorphic set-line
+      misses overlap with independent work.*/
     rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RBX, LINK_SLOT(entry));
     rx_rm(block, 0, 0, 0x8b, REG_R13, REG_RBX, LINK_SLOT(block_nr));
     lx_abs_index(block, 0, 0, 0x8b, REG_RDI, codegen_block_hot, REG_R13, 2);
-    rx_rr(block, 0, 1, 0x85, REG_R15, REG_R15);
-    miss[nr_miss++] = rx_jcc(block, RX_CC_Z);
 
     /*Load R12 = mem_page_dirty_bitmap[dirty_bit >> 6] (4 KB L1-resident for
       256 MB RAM) and defer consuming BOTH EDI and R12 until after all L1-hot
@@ -2938,6 +2962,10 @@ build_link_routine(codeblock_t *block)
     lx_abs(block, 0, 0, 0x8b, REG_RDX, &mem_exec_gen);
     rx_rm(block, 0, 0, 0x3b, REG_RDX, REG_RBX, LINK_SLOT(mem_exec_gen));
     miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
+
+    /*Consume preloaded target entry in R15 (NULL = unlinked slot).*/
+    rx_rr(block, 0, 1, 0x85, REG_R15, REG_R15);
+    miss[nr_miss++] = rx_jcc(block, RX_CC_Z);
 
     /*Consume preloaded codegen_block_hot[block_nr] in EDI: when used==1 and
       runs_left==0, high 9 bits are 0, so one CMP checks gen + used + runs_left.*/

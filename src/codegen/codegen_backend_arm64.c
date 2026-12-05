@@ -1374,7 +1374,7 @@ build_load_seg_routine(codeblock_t *block, x86seg *seg)
     } else {
         host_arm64_LDRH_IMM(block, REG_W8, REG_X1, LOAD_SEG_ENTRY(status_es));
         if (seg == &cpu_state.seg_es)
-            host_arm64_AND_IMM(block, REG_W7, REG_W7, 0xffff & ~CPU_STATUS_NOTFLATES);
+            host_arm64_AND_IMM(block, REG_W7, REG_W7, 0xffff & ~(CPU_STATUS_NOTFLATES | CPU_STATUS_NOTWIDEES));
         else
             host_arm64_AND_IMM(block, REG_W8, REG_W8, CPU_STATUS_NOT64K);
     }
@@ -1390,6 +1390,8 @@ build_load_seg_routine(codeblock_t *block, x86seg *seg)
         host_arm64_STR_IMM_W(block, REG_WZR, REG_X6, 0);
     } else if (seg == &cpu_state.seg_es) {
         host_arm64_MOVX_IMM(block, REG_X6, (uint64_t) &codegen_flat_es);
+        host_arm64_STR_IMM_W(block, REG_WZR, REG_X6, 0);
+        host_arm64_MOVX_IMM(block, REG_X6, (uint64_t) &codegen_wide_es);
         host_arm64_STR_IMM_W(block, REG_WZR, REG_X6, 0);
     } else if (seg == &cpu_state.seg_ss) {
         host_arm64_MOVX_IMM(block, REG_X6, (uint64_t) &codegen_flat_ss);
@@ -1417,7 +1419,7 @@ build_load_seg_routine(codeblock_t *block, x86seg *seg)
             host_arm64_MOVX_IMM(block, REG_X6, (uint64_t) &cpu_cur_status);
             host_arm64_LDRH_IMM(block, REG_W7, REG_X6, 0);
             host_arm64_ORR_IMM(block, REG_W7, REG_W7,
-                               (seg == &cpu_state.seg_ds) ? (CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTWIDEDS) : CPU_STATUS_NOTFLATES);
+                               (seg == &cpu_state.seg_ds) ? (CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTWIDEDS) : (CPU_STATUS_NOTFLATES | CPU_STATUS_NOTWIDEES));
             host_arm64_STRH_IMM(block, REG_W7, REG_X6, 0);
         }
         host_arm64_MOVZ_IMM(block, REG_W0, 0);
