@@ -107,6 +107,7 @@ duplicate_uop(ir_data_t *ir, uop_t *uop, int offset)
     new_uop->imm_data2 = uop->imm_data2;
     new_uop->p         = uop->p;
     new_uop->pc        = uop->pc;
+    new_uop->mem_off   = uop->mem_off;
     new_uop->mem_guard = uop->mem_guard;
 #if defined __ARM_EABI__ || defined _ARM_ || defined _M_ARM || defined __aarch64__ || defined _M_ARM64 || defined __loongarch_lp64
     new_uop->is_a16   = uop->is_a16;
@@ -992,6 +993,7 @@ codegen_mem_peephole_pass(ir_data_t *ir)
         const uint32_t at = a->type & UOP_MASK;
         int            rc;
         int            d;
+        int            base_reg = -1;
         uop_t         *m;
         uint32_t       mt;
 
@@ -1009,52 +1011,108 @@ codegen_mem_peephole_pass(ir_data_t *ir)
         if (rc != 1)
             continue;
 
-        d = mem_peep_next_uop(ir, c);
+        if (at != (UOP_MOV_IMM & UOP_MASK)) {
+            if (ir_reg_is_invalid(a->src_reg_a) || (IREG_GET_SIZE(a->src_reg_a.reg) != IREG_SIZE_L))
+                continue;
+            base_reg = IREG_GET_REG(a->src_reg_a.reg);
+        }
+
+        /* Scan forward past non-clobbering, non-barrier uops (such as
+           IREG_cycles / IREG_oldpc / MOV_INT_DOUBLE) to the single consumer. */
+        d = -1;
+        for (int k = c + 1; (k < ir->wr_pos) && ((k - c) <= 16); k++) {
+            const uop_t   *ku = &ir->uops[k];
+            const uint32_t kt = ku->type & UOP_MASK;
+
+            if (mem_peep_jump_dest[k])
+                break;
+            if (kt == UOP_INVALID)
+                continue;
+            if (((!ir_reg_is_invalid(ku->src_reg_a)) && (ku->src_reg_a.reg == a->dest_reg_a.reg) && (ku->src_reg_a.version == a->dest_reg_a.version))
+                || ((!ir_reg_is_invalid(ku->src_reg_b)) && (ku->src_reg_b.reg == a->dest_reg_a.reg) && (ku->src_reg_b.version == a->dest_reg_a.version))
+                || ((!ir_reg_is_invalid(ku->src_reg_c)) && (ku->src_reg_c.reg == a->dest_reg_a.reg) && (ku->src_reg_c.version == a->dest_reg_a.version))) {
+                d = k;
+                break;
+            }
+            if (ku->type & (UOP_TYPE_JUMP | UOP_TYPE_BARRIER | UOP_TYPE_ORDER_BARRIER | UOP_TYPE_COLD))
+                break;
+            if (!ir_reg_is_invalid(ku->dest_reg_a)) {
+                const int dr = IREG_GET_REG(ku->dest_reg_a.reg);
+
+                if ((dr == IREG_ea_tmp) || ((base_reg >= 0) && (dr == base_reg)))
+                    break;
+            }
+        }
         if (d < 0)
             continue;
         m  = &ir->uops[d];
         mt = m->type & UOP_MASK;
-        if (!ir_reg_is_invalid(m->src_reg_a) || m->is_a16 || (m->imm_data != 0))
+        if (!ir_reg_is_invalid(m->src_reg_a) || m->is_a16)
             continue;
         if ((m->src_reg_b.reg != a->dest_reg_a.reg) || (m->src_reg_b.version != a->dest_reg_a.version))
             continue;
 
         if (at == (UOP_MOV_IMM & UOP_MASK)) {
-            int sz;
-
-            if ((mt != (UOP_MEM_LOAD_REG & UOP_MASK)) && (mt != (UOP_MEM_STORE_REG & UOP_MASK)))
-                continue;
             if ((m->mem_guard == MEM_GUARD_SS_TOP2) || (m->mem_guard == MEM_GUARD_SS_TOP4))
                 continue;
-            sz = mem_peep_uop_size(m, mt);
-            if ((sz != 1) && (sz != 2) && (sz != 4))
-                continue;
-            if ((a->imm_data & (uint32_t) (sz - 1)) != 0)
-                continue;
+            if ((mt == (UOP_MEM_LOAD_REG & UOP_MASK)) || (mt == (UOP_MEM_STORE_REG & UOP_MASK))) {
+                int sz;
 
-            if (mt == (UOP_MEM_LOAD_REG & UOP_MASK)) {
-                m->type      = UOP_MEM_LOAD_ABS;
+                if (m->imm_data != 0)
+                    continue;
+                sz = mem_peep_uop_size(m, mt);
+                if ((sz != 1) && (sz != 2) && (sz != 4))
+                    continue;
+                if ((a->imm_data & (uint32_t) (sz - 1)) != 0)
+                    continue;
+
+                if (mt == (UOP_MEM_LOAD_REG & UOP_MASK)) {
+                    m->type      = UOP_MEM_LOAD_ABS;
+                    m->src_reg_b = invalid_ir_reg;
+                } else {
+                    m->type      = UOP_MEM_STORE_ABS;
+                    m->src_reg_b = m->src_reg_c;
+                    m->src_reg_c = invalid_ir_reg;
+                }
+                m->imm_data = a->imm_data;
+                if ((m->mem_guard != MEM_GUARD_NONE) && (m->imm_data >= MEM_WIDE_GUARD_LIMIT))
+                    m->mem_guard = MEM_GUARD_NONE;
+                flags_dead_unread(a->dest_reg_a);
+                a->type = UOP_INVALID;
+            } else if ((mt == (UOP_MEM_LOAD_SINGLE & UOP_MASK)) || (mt == (UOP_MEM_STORE_SINGLE & UOP_MASK))
+                       || (mt == (UOP_MEM_LOAD_DOUBLE & UOP_MASK)) || (mt == (UOP_MEM_STORE_DOUBLE & UOP_MASK))) {
+                const int is_dbl = (mt == (UOP_MEM_LOAD_DOUBLE & UOP_MASK)) || (mt == (UOP_MEM_STORE_DOUBLE & UOP_MASK));
+
+                if (m->imm_data != 0)
+                    continue;
+                if (is_dbl ? ((a->imm_data & 0xfffu) > 0xff8u) : ((a->imm_data & 3u) != 0))
+                    continue;
                 m->src_reg_b = invalid_ir_reg;
-            } else {
-                m->type      = UOP_MEM_STORE_ABS;
-                m->src_reg_b = m->src_reg_c;
-                m->src_reg_c = invalid_ir_reg;
+                m->imm_data  = a->imm_data;
+                if ((m->mem_guard != MEM_GUARD_NONE) && (m->imm_data >= MEM_WIDE_GUARD_LIMIT))
+                    m->mem_guard = MEM_GUARD_NONE;
+                flags_dead_unread(a->dest_reg_a);
+                a->type = UOP_INVALID;
             }
-            m->imm_data = a->imm_data;
-            if ((m->mem_guard != MEM_GUARD_NONE) && (m->imm_data >= MEM_WIDE_GUARD_LIMIT))
-                m->mem_guard = MEM_GUARD_NONE;
-            flags_dead_unread(a->dest_reg_a);
-            a->type = UOP_INVALID;
         } else {
-            if (ir_reg_is_invalid(a->src_reg_a) || (IREG_GET_SIZE(a->src_reg_a.reg) != IREG_SIZE_L))
-                continue;
-            if ((mt != (UOP_MEM_LOAD_REG & UOP_MASK)) && (mt != (UOP_MEM_LOAD_SINGLE & UOP_MASK)) && (mt != (UOP_MEM_LOAD_DOUBLE & UOP_MASK)) && (mt != (UOP_MEM_STORE_REG & UOP_MASK)) && (mt != (UOP_MEM_STORE_SINGLE & UOP_MASK)) && (mt != (UOP_MEM_STORE_DOUBLE & UOP_MASK)))
-                continue;
+            const uint32_t disp = (at == (UOP_SUB_IMM & UOP_MASK)) ? (uint32_t) (-(int32_t) a->imm_data) : a->imm_data;
 
-            m->src_reg_b = a->src_reg_a;
-            m->imm_data  = (at == (UOP_SUB_IMM & UOP_MASK)) ? (uint32_t) (-(int32_t) a->imm_data) : a->imm_data;
-            flags_dead_unread(a->dest_reg_a);
-            a->type = UOP_INVALID;
+            if ((mt == (UOP_MEM_LOAD_REG & UOP_MASK)) || (mt == (UOP_MEM_LOAD_SINGLE & UOP_MASK)) || (mt == (UOP_MEM_LOAD_DOUBLE & UOP_MASK))
+                || (mt == (UOP_MEM_STORE_REG & UOP_MASK)) || (mt == (UOP_MEM_STORE_SINGLE & UOP_MASK)) || (mt == (UOP_MEM_STORE_DOUBLE & UOP_MASK))) {
+                if (m->imm_data != 0)
+                    continue;
+                m->src_reg_b = a->src_reg_a;
+                m->imm_data  = disp;
+                flags_dead_unread(a->dest_reg_a);
+                a->type = UOP_INVALID;
+            } else if ((mt == (UOP_MEM_STORE_IMM_8 & UOP_MASK)) || (mt == (UOP_MEM_STORE_IMM_16 & UOP_MASK)) || (mt == (UOP_MEM_STORE_IMM_32 & UOP_MASK))) {
+                if (m->mem_off != 0)
+                    continue;
+                m->src_reg_b = a->src_reg_a;
+                m->mem_off   = (int32_t) disp;
+                flags_dead_unread(a->dest_reg_a);
+                a->type = UOP_INVALID;
+            }
         }
     }
 }

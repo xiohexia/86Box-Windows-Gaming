@@ -2395,11 +2395,18 @@ static inline int
 codegen_mem_store_addr_setup(codeblock_t *block, const uop_t *uop, int addr_reg, int has_addr_imm)
 {
     if (ir_reg_is_invalid(uop->src_reg_a) && (!has_addr_imm || !uop->imm_data)) {
+        if (!has_addr_imm && uop->mem_off) {
+            host_x86_LEA_REG_IMM(block, REG_ESI, addr_reg, (uint32_t) uop->mem_off);
+            host_x86_MOV32_REG_REG(block, REG_EDI, REG_ESI);
+            return REG_EDI;
+        }
         host_x86_MOV32_REG_REG(block, REG_ESI, addr_reg);
         return addr_reg;
     }
     if (!has_addr_imm) {
         host_x86_LEA_REG_REG(block, REG_ESI, HOST_REG_GET(uop->src_reg_a_real), addr_reg);
+        if (uop->mem_off)
+            host_x86_ADD32_REG_IMM(block, REG_ESI, (uint32_t) uop->mem_off);
         host_x86_MOV32_REG_REG(block, REG_EDI, REG_ESI);
     } else {
         codegen_mem_addr_reg(block, uop, addr_reg);
@@ -2513,16 +2520,22 @@ static int
 codegen_MEM_LOAD_SINGLE(codeblock_t *block, uop_t *uop)
 {
     int dest_reg = HOST_REG_GET(uop->dest_reg_a_real);
-    int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
-    int idx_reg;
 
 #    ifdef RECOMPILER_DEBUG
     int dest_size = IREG_GET_SIZE(uop->dest_reg_a_real);
     if (!REG_IS_D(dest_size))
         fatal("MEM_LOAD_SINGLE - %02x\n", uop->dest_reg_a_real);
 #    endif
-    idx_reg = codegen_mem_load_addr_setup(block, uop, MEM_SINGLE, dest_reg, addr_reg);
-    codegen_mem_load_tail(block, uop, MEM_SINGLE, dest_reg, idx_reg, codegen_mem_load_single, 0);
+    if (ir_reg_is_invalid(uop->src_reg_b) && ir_reg_is_invalid(uop->src_reg_a)) {
+        host_x86_MOV32_REG_IMM(block, REG_ECX, uop->imm_data);
+        host_x86_MOV64_REG_ABS(block, REG_RSI, &readlookup2[uop->imm_data >> 12]);
+        codegen_mem_load_tail(block, uop, MEM_SINGLE, dest_reg, REG_ECX, codegen_mem_load_single, 1);
+    } else {
+        int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
+        int idx_reg  = codegen_mem_load_addr_setup(block, uop, MEM_SINGLE, dest_reg, addr_reg);
+
+        codegen_mem_load_tail(block, uop, MEM_SINGLE, dest_reg, idx_reg, codegen_mem_load_single, 0);
+    }
 
     return 0;
 }
@@ -2530,16 +2543,22 @@ static int
 codegen_MEM_LOAD_DOUBLE(codeblock_t *block, uop_t *uop)
 {
     int dest_reg = HOST_REG_GET(uop->dest_reg_a_real);
-    int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
-    int idx_reg;
 
 #    ifdef RECOMPILER_DEBUG
     int dest_size = IREG_GET_SIZE(uop->dest_reg_a_real);
     if (!REG_IS_D(dest_size))
         fatal("MEM_LOAD_DOUBLE - %02x\n", uop->dest_reg_a_real);
 #    endif
-    idx_reg = codegen_mem_load_addr_setup(block, uop, MEM_DOUBLE, dest_reg, addr_reg);
-    codegen_mem_load_tail(block, uop, MEM_DOUBLE, dest_reg, idx_reg, codegen_mem_load_double, 0);
+    if (ir_reg_is_invalid(uop->src_reg_b) && ir_reg_is_invalid(uop->src_reg_a)) {
+        host_x86_MOV32_REG_IMM(block, REG_ECX, uop->imm_data);
+        host_x86_MOV64_REG_ABS(block, REG_RSI, &readlookup2[uop->imm_data >> 12]);
+        codegen_mem_load_tail(block, uop, MEM_DOUBLE, dest_reg, REG_ECX, codegen_mem_load_double, 1);
+    } else {
+        int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
+        int idx_reg  = codegen_mem_load_addr_setup(block, uop, MEM_DOUBLE, dest_reg, addr_reg);
+
+        codegen_mem_load_tail(block, uop, MEM_DOUBLE, dest_reg, idx_reg, codegen_mem_load_double, 0);
+    }
 
     return 0;
 }
@@ -2661,37 +2680,49 @@ codegen_MEM_STORE_REG(codeblock_t *block, uop_t *uop)
 static int
 codegen_MEM_STORE_SINGLE(codeblock_t *block, uop_t *uop)
 {
-    int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
-    int src_reg  = HOST_REG_GET(uop->src_reg_c_real);
-    int idx_reg;
+    int src_reg = HOST_REG_GET(uop->src_reg_c_real);
 
 #    ifdef RECOMPILER_DEBUG
     int src_size = IREG_GET_SIZE(uop->src_reg_c_real);
     if (!REG_IS_D(src_size))
         fatal("MEM_STORE_SINGLE - %02x\n", uop->src_reg_b_real);
 #    endif
-    idx_reg = codegen_mem_store_addr_setup(block, uop, addr_reg, 1);
     codegen_mxcsr_use_new(block);
     host_x86_CVTSD2SS_XREG_XREG(block, REG_XMM_TEMP, src_reg);
     codegen_backend_mxcsr_flush(block);
-    codegen_mem_store_tail(block, uop, MEM_SINGLE, idx_reg, REG_XMM_TEMP, codegen_mem_store_single, 0);
+    if (ir_reg_is_invalid(uop->src_reg_b) && ir_reg_is_invalid(uop->src_reg_a)) {
+        host_x86_MOV32_REG_IMM(block, REG_EDI, uop->imm_data);
+        host_x86_MOV64_REG_ABS(block, REG_RSI, &writelookup2[uop->imm_data >> 12]);
+        codegen_mem_store_tail(block, uop, MEM_SINGLE, REG_EDI, REG_XMM_TEMP, codegen_mem_store_single, 1);
+    } else {
+        int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
+        int idx_reg  = codegen_mem_store_addr_setup(block, uop, addr_reg, 1);
+
+        codegen_mem_store_tail(block, uop, MEM_SINGLE, idx_reg, REG_XMM_TEMP, codegen_mem_store_single, 0);
+    }
 
     return 0;
 }
 static int
 codegen_MEM_STORE_DOUBLE(codeblock_t *block, uop_t *uop)
 {
-    int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
-    int src_reg  = HOST_REG_GET(uop->src_reg_c_real);
-    int idx_reg;
+    int src_reg = HOST_REG_GET(uop->src_reg_c_real);
 
 #    ifdef RECOMPILER_DEBUG
     int src_size = IREG_GET_SIZE(uop->src_reg_c_real);
     if (!REG_IS_D(src_size))
         fatal("MEM_STORE_DOUBLE - %02x\n", uop->src_reg_b_real);
 #    endif
-    idx_reg = codegen_mem_store_addr_setup(block, uop, addr_reg, 1);
-    codegen_mem_store_tail(block, uop, MEM_DOUBLE, idx_reg, src_reg, codegen_mem_store_double, 0);
+    if (ir_reg_is_invalid(uop->src_reg_b) && ir_reg_is_invalid(uop->src_reg_a)) {
+        host_x86_MOV32_REG_IMM(block, REG_EDI, uop->imm_data);
+        host_x86_MOV64_REG_ABS(block, REG_RSI, &writelookup2[uop->imm_data >> 12]);
+        codegen_mem_store_tail(block, uop, MEM_DOUBLE, REG_EDI, src_reg, codegen_mem_store_double, 1);
+    } else {
+        int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
+        int idx_reg  = codegen_mem_store_addr_setup(block, uop, addr_reg, 1);
+
+        codegen_mem_store_tail(block, uop, MEM_DOUBLE, idx_reg, src_reg, codegen_mem_store_double, 0);
+    }
 
     return 0;
 }

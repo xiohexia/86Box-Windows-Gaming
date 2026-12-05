@@ -119,7 +119,7 @@ _Static_assert(sizeof(codegen_ras_entry_t) == 32
                    && offsetof(codegen_ras_entry_t, call_nr) == 20,
                "codegen_ras_entry_t layout mismatch for JIT RAS stubs");
 
-#            define CODEGEN_DIRECT_SEC_WAYS      3
+#            define CODEGEN_DIRECT_SEC_WAYS      5
 #            define CODEGEN_DIRECT_PRIMARY_SITES (BLOCK_SIZE * CODEGEN_LINK_SLOTS)
 #            define CODEGEN_DIRECT_TOTAL_SITES   (BLOCK_SIZE * (CODEGEN_LINK_SLOTS + CODEGEN_DIRECT_SEC_WAYS))
 
@@ -4871,7 +4871,7 @@ codegen_link_exit_slot(codeblock_t *block, int slot_idx, int can_direct)
         const uint32_t         site = src_nr * CODEGEN_LINK_SLOTS + (uint32_t) slot_idx;
         codegen_direct_site_t *s    = &codegen_direct_sites[site];
 
-        codegen_alloc(block, 128);
+        codegen_alloc(block, 160);
         host_x86_MOV32_REG_ABS(block, REG_EAX, &cpu_state._cycles);
         rx_rm(block, 0, 0, 0x3b, REG_RAX, REG_RBP, rx_state(&cpu_state.chain_stop));
         if (direct_exit_valid == 2) {

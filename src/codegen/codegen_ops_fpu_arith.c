@@ -515,173 +515,181 @@ ropFUCOMPP(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
     return op_pc;
 }
 
-#define ropF_arith_mem(name, load_uop, size)                                                   \
-    uint32_t ropFADD##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),          \
-                           uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                  \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        if (!codegen_fpu_rc_ready(ir))                                                         \
-            return 0;                                                                          \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));      \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), IREG_eaaddr);                    \
-        uop_FADD(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                    \
-        uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        fpu_set_tag_valid(ir, 0);                                                              \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFCOM##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),          \
-                           uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                  \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));      \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), IREG_eaaddr);                    \
-        if ((size) == 8)                                                                       \
-            uop_FCOM_X87(ir, IREG_temp1_W, IREG_ST(0), IREG_temp0_D);                          \
-        else                                                                                   \
-            uop_FCOM(ir, IREG_temp1_W, IREG_ST(0), IREG_temp0_D);                              \
-        uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~(FPU_SW_C0 | FPU_SW_C2 | FPU_SW_C3));           \
-        uop_OR(ir, IREG_NPXS, IREG_NPXS, IREG_temp1_W);                                        \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFCOMP##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),         \
-                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                 \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));      \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), IREG_eaaddr);                    \
-        if ((size) == 8)                                                                       \
-            uop_FCOM_X87(ir, IREG_temp1_W, IREG_ST(0), IREG_temp0_D);                          \
-        else                                                                                   \
-            uop_FCOM(ir, IREG_temp1_W, IREG_ST(0), IREG_temp0_D);                              \
-        uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~(FPU_SW_C0 | FPU_SW_C2 | FPU_SW_C3));           \
-        uop_OR(ir, IREG_NPXS, IREG_NPXS, IREG_temp1_W);                                        \
-        fpu_POP(block, ir);                                                                    \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFDIV##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),          \
-                           uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                  \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        if (!codegen_fpu_fdiv_ready(ir))                                                        \
-            return 0;                                                                          \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), IREG_eaaddr);                    \
-        uop_MOV(ir, IREG_x87_operand, IREG_temp0_D);                                           \
-        fdiv_divide(ir, op_pc + 1, FDIV_MEM_DEN | FDIV_KIND((#name[0] == 's') ? 1 : 2));       \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFDIVR##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),         \
-                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                 \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        if (!codegen_fpu_fdiv_ready(ir))                                                        \
-            return 0;                                                                          \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), IREG_eaaddr);                    \
-        uop_MOV(ir, IREG_x87_operand, IREG_temp0_D);                                           \
-        fdiv_divide(ir, op_pc + 1, FDIV_MEM_NUM | FDIV_KIND((#name[0] == 's') ? 1 : 2));       \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFMUL##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),          \
-                           uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                  \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        if (!codegen_fpu_rc_ready(ir))                                                         \
-            return 0;                                                                          \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));      \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), IREG_eaaddr);                    \
-        uop_FMUL(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                    \
-        uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        fpu_set_tag_valid(ir, 0);                                                              \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFSUB##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),          \
-                           uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                  \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        if (!codegen_fpu_rc_ready(ir))                                                         \
-            return 0;                                                                          \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));      \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), IREG_eaaddr);                    \
-        uop_FSUB(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                    \
-        uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        fpu_set_tag_valid(ir, 0);                                                              \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFSUBR##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),         \
-                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                 \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        if (!codegen_fpu_rc_ready(ir))                                                         \
-            return 0;                                                                          \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));      \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), IREG_eaaddr);                    \
-        uop_FSUB(ir, IREG_ST(0), IREG_temp0_D, IREG_ST(0));                                    \
-        uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        fpu_set_tag_valid(ir, 0);                                                              \
-                                                                                               \
-        return op_pc + 1;                                                                      \
+#define ropF_arith_mem(name, load_uop, size)                                                            \
+    uint32_t ropFADD##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                   \
+                           uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                           \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        if (!codegen_fpu_rc_ready(ir))                                                                  \
+            return 0;                                                                                   \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));               \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), ea_reg);                                  \
+        uop_FADD(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                             \
+        uop_FROUND_PC(ir, IREG_ST(0));                                                                  \
+        fpu_set_tag_valid(ir, 0);                                                                       \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFCOM##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                   \
+                           uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                           \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));               \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), ea_reg);                                  \
+        if ((size) == 8)                                                                                \
+            uop_FCOM_X87(ir, IREG_temp1_W, IREG_ST(0), IREG_temp0_D);                                   \
+        else                                                                                            \
+            uop_FCOM(ir, IREG_temp1_W, IREG_ST(0), IREG_temp0_D);                                       \
+        uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~(FPU_SW_C0 | FPU_SW_C2 | FPU_SW_C3));                    \
+        uop_OR(ir, IREG_NPXS, IREG_NPXS, IREG_temp1_W);                                                 \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFCOMP##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                  \
+                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                          \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));               \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), ea_reg);                                  \
+        if ((size) == 8)                                                                                \
+            uop_FCOM_X87(ir, IREG_temp1_W, IREG_ST(0), IREG_temp0_D);                                   \
+        else                                                                                            \
+            uop_FCOM(ir, IREG_temp1_W, IREG_ST(0), IREG_temp0_D);                                       \
+        uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~(FPU_SW_C0 | FPU_SW_C2 | FPU_SW_C3));                    \
+        uop_OR(ir, IREG_NPXS, IREG_NPXS, IREG_temp1_W);                                                 \
+        fpu_POP(block, ir);                                                                             \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFDIV##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                   \
+                           uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                           \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        if (!codegen_fpu_fdiv_ready(ir))                                                                \
+            return 0;                                                                                   \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), ea_reg);                                  \
+        uop_MOV(ir, IREG_x87_operand, IREG_temp0_D);                                                    \
+        fdiv_divide(ir, op_pc + 1, FDIV_MEM_DEN | FDIV_KIND((#name[0] == 's') ? 1 : 2));                \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFDIVR##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                  \
+                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                          \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        if (!codegen_fpu_fdiv_ready(ir))                                                                \
+            return 0;                                                                                   \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), ea_reg);                                  \
+        uop_MOV(ir, IREG_x87_operand, IREG_temp0_D);                                                    \
+        fdiv_divide(ir, op_pc + 1, FDIV_MEM_NUM | FDIV_KIND((#name[0] == 's') ? 1 : 2));                \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFMUL##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                   \
+                           uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                           \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        if (!codegen_fpu_rc_ready(ir))                                                                  \
+            return 0;                                                                                   \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));               \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), ea_reg);                                  \
+        uop_FMUL(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                             \
+        uop_FROUND_PC(ir, IREG_ST(0));                                                                  \
+        fpu_set_tag_valid(ir, 0);                                                                       \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFSUB##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                   \
+                           uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                           \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        if (!codegen_fpu_rc_ready(ir))                                                                  \
+            return 0;                                                                                   \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));               \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), ea_reg);                                  \
+        uop_FSUB(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                             \
+        uop_FROUND_PC(ir, IREG_ST(0));                                                                  \
+        fpu_set_tag_valid(ir, 0);                                                                       \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFSUBR##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                  \
+                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                          \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        if (!codegen_fpu_rc_ready(ir))                                                                  \
+            return 0;                                                                                   \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));               \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), ea_reg);                                  \
+        uop_FSUB(ir, IREG_ST(0), IREG_temp0_D, IREG_ST(0));                                             \
+        uop_FROUND_PC(ir, IREG_ST(0));                                                                  \
+        fpu_set_tag_valid(ir, 0);                                                                       \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
     }
 
 // clang-format off
@@ -689,175 +697,183 @@ ropF_arith_mem(s, uop_MEM_LOAD_SINGLE, 4)
 ropF_arith_mem(d, uop_MEM_LOAD_DOUBLE, 8)
 // clang-format on
 
-#define ropFI_arith_mem(name, temp_reg, size)                                                  \
-    uint32_t ropFIADD##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),         \
-                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                 \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        if (!codegen_fpu_rc_ready(ir))                                                         \
-            return 0;                                                                          \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));      \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), IREG_eaaddr);                \
-        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                        \
-        uop_FADD(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                    \
-        uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        fpu_set_tag_valid(ir, 0);                                                              \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFICOM##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),         \
-                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                 \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));      \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), IREG_eaaddr);                \
-        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                        \
-        uop_FCOM(ir, IREG_temp1_W, IREG_ST(0), IREG_temp0_D);                                  \
-        uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~(FPU_SW_C0 | FPU_SW_C2 | FPU_SW_C3));           \
-        uop_OR(ir, IREG_NPXS, IREG_NPXS, IREG_temp1_W);                                        \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFICOMP##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),        \
-                             uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));      \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), IREG_eaaddr);                \
-        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                        \
-        uop_FCOM(ir, IREG_temp1_W, IREG_ST(0), IREG_temp0_D);                                  \
-        uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~(FPU_SW_C0 | FPU_SW_C2 | FPU_SW_C3));           \
-        uop_OR(ir, IREG_NPXS, IREG_NPXS, IREG_temp1_W);                                        \
-        fpu_POP(block, ir);                                                                    \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFIDIV##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),         \
-                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                 \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        if (!codegen_fpu_fdiv_ready(ir))                                                        \
-            return 0;                                                                          \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), IREG_eaaddr);                \
-        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                        \
-        uop_MOV(ir, IREG_x87_operand, IREG_temp0_D);                                           \
-        fdiv_call(ir, op_pc + 1, FDIV_MEM_DEN);                                                \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFIDIVR##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),        \
-                             uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        if (!codegen_fpu_fdiv_ready(ir))                                                        \
-            return 0;                                                                          \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), IREG_eaaddr);                \
-        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                        \
-        uop_MOV(ir, IREG_x87_operand, IREG_temp0_D);                                           \
-        fdiv_call(ir, op_pc + 1, FDIV_MEM_NUM);                                                \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFIMUL##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),         \
-                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                 \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        if (!codegen_fpu_rc_ready(ir))                                                         \
-            return 0;                                                                          \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));      \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), IREG_eaaddr);                \
-        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                        \
-        uop_FMUL(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                    \
-        uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        fpu_set_tag_valid(ir, 0);                                                              \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFISUB##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),         \
-                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                 \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        if (!codegen_fpu_rc_ready(ir))                                                         \
-            return 0;                                                                          \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));      \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), IREG_eaaddr);                \
-        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                        \
-        uop_FSUB(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                    \
-        uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        fpu_set_tag_valid(ir, 0);                                                              \
-                                                                                               \
-        return op_pc + 1;                                                                      \
-    }                                                                                          \
-    uint32_t ropFISUBR##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),        \
-                             uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                \
-    {                                                                                          \
-        x86seg *target_seg;                                                                    \
-                                                                                               \
-        if (!codegen_fpu_rc_ready(ir))                                                         \
-            return 0;                                                                          \
-        uop_FP_ENTER(ir);                                                                      \
-        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                          \
-        op_pc--;                                                                               \
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0); \
-        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));      \
-        codegen_check_seg_read(block, ir, target_seg);                                         \
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size) - 1);                      \
-        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), IREG_eaaddr);                \
-        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                        \
-        uop_FSUB(ir, IREG_ST(0), IREG_temp0_D, IREG_ST(0));                                    \
-        uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        fpu_set_tag_valid(ir, 0);                                                              \
-                                                                                               \
-        return op_pc + 1;                                                                      \
+#define ropFI_arith_mem(name, temp_reg, size)                                                           \
+    uint32_t ropFIADD##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                  \
+                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                          \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        if (!codegen_fpu_rc_ready(ir))                                                                  \
+            return 0;                                                                                   \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));               \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), ea_reg);                              \
+        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                                 \
+        uop_FADD(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                             \
+        uop_FROUND_PC(ir, IREG_ST(0));                                                                  \
+        fpu_set_tag_valid(ir, 0);                                                                       \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFICOM##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                  \
+                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                          \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));               \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), ea_reg);                              \
+        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                                 \
+        uop_FCOM(ir, IREG_temp1_W, IREG_ST(0), IREG_temp0_D);                                           \
+        uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~(FPU_SW_C0 | FPU_SW_C2 | FPU_SW_C3));                    \
+        uop_OR(ir, IREG_NPXS, IREG_NPXS, IREG_temp1_W);                                                 \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFICOMP##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                 \
+                             uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                         \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));               \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), ea_reg);                              \
+        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                                 \
+        uop_FCOM(ir, IREG_temp1_W, IREG_ST(0), IREG_temp0_D);                                           \
+        uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~(FPU_SW_C0 | FPU_SW_C2 | FPU_SW_C3));                    \
+        uop_OR(ir, IREG_NPXS, IREG_NPXS, IREG_temp1_W);                                                 \
+        fpu_POP(block, ir);                                                                             \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFIDIV##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                  \
+                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                          \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        if (!codegen_fpu_fdiv_ready(ir))                                                                \
+            return 0;                                                                                   \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), ea_reg);                              \
+        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                                 \
+        uop_MOV(ir, IREG_x87_operand, IREG_temp0_D);                                                    \
+        fdiv_call(ir, op_pc + 1, FDIV_MEM_DEN);                                                         \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFIDIVR##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                 \
+                             uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                         \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        if (!codegen_fpu_fdiv_ready(ir))                                                                \
+            return 0;                                                                                   \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), ea_reg);                              \
+        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                                 \
+        uop_MOV(ir, IREG_x87_operand, IREG_temp0_D);                                                    \
+        fdiv_call(ir, op_pc + 1, FDIV_MEM_NUM);                                                         \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFIMUL##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                  \
+                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                          \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        if (!codegen_fpu_rc_ready(ir))                                                                  \
+            return 0;                                                                                   \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));               \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), ea_reg);                              \
+        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                                 \
+        uop_FMUL(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                             \
+        uop_FROUND_PC(ir, IREG_ST(0));                                                                  \
+        fpu_set_tag_valid(ir, 0);                                                                       \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFISUB##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                  \
+                            uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                          \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        if (!codegen_fpu_rc_ready(ir))                                                                  \
+            return 0;                                                                                   \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));               \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), ea_reg);                              \
+        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                                 \
+        uop_FSUB(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                             \
+        uop_FROUND_PC(ir, IREG_ST(0));                                                                  \
+        fpu_set_tag_valid(ir, 0);                                                                       \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
+    }                                                                                                   \
+    uint32_t ropFISUBR##name(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode),                 \
+                             uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)                         \
+    {                                                                                                   \
+        x86seg *target_seg;                                                                             \
+        int     ea_reg;                                                                                 \
+                                                                                                        \
+        if (!codegen_fpu_rc_ready(ir))                                                                  \
+            return 0;                                                                                   \
+        uop_FP_ENTER(ir);                                                                               \
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);                                                   \
+        op_pc--;                                                                                        \
+        target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg); \
+        codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc, target_seg, FPU_GUARD_ST(0));               \
+        codegen_check_seg_read(block, ir, target_seg);                                                  \
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, (size) - 1);                                    \
+        uop_MEM_LOAD_REG(ir, temp_reg, ireg_seg_base(target_seg), ea_reg);                              \
+        uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                                 \
+        uop_FSUB(ir, IREG_ST(0), IREG_temp0_D, IREG_ST(0));                                             \
+        uop_FROUND_PC(ir, IREG_ST(0));                                                                  \
+        fpu_set_tag_valid(ir, 0);                                                                       \
+                                                                                                        \
+        return op_pc + 1;                                                                               \
     }
 
 // clang-format off

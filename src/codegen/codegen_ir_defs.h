@@ -514,6 +514,7 @@ typedef struct uop_t {
     int           jump_list_next;
     void         *jump_dest;
     uint32_t      pc;
+    int32_t       mem_off;
     uint8_t       mem_guard;
 } uop_t;
 
@@ -606,6 +607,7 @@ uop_alloc(ir_data_t *ir, uint32_t uop_type)
 
     uop->is_a16     = 0;
     uop->mem_guard  = MEM_GUARD_NONE;
+    uop->mem_off    = 0;
     if (uop_type_can_fault(uop_type)) {
         uop->imm_data2 = codegen_exit_cycles(EXIT_FAULT_HELD);
         codegen_record_exit(ir->wr_pos - 1, EXIT_FAULT_HELD);
@@ -642,6 +644,7 @@ uop_alloc_unroll(ir_data_t *ir, uint32_t uop_type)
 
     uop->is_a16     = 0;
     uop->mem_guard  = MEM_GUARD_NONE;
+    uop->mem_off    = 0;
 
     uop->dest_reg_a = invalid_ir_reg;
     uop->src_reg_a  = invalid_ir_reg;
@@ -797,7 +800,8 @@ uop_gen_reg_dst_src2_imm(uint32_t uop_type, ir_data_t *ir, int dest_reg, int src
 
     uop->type       = uop_type;
     uop->is_a16     = 0;
-    uop->mem_guard  = MEM_GUARD_NONE;    
+    uop->mem_guard  = MEM_GUARD_NONE;
+    uop->mem_off    = 0;    
     uop->src_reg_a  = codegen_reg_read(src_reg_a);
     if (src_reg_b == IREG_eaa16) {
         uop->src_reg_b  = codegen_reg_read(IREG_eaaddr);
@@ -805,7 +809,8 @@ uop_gen_reg_dst_src2_imm(uint32_t uop_type, ir_data_t *ir, int dest_reg, int src
     } else
         uop->src_reg_b  = codegen_reg_read(src_reg_b);
     uop->is_a16     = 0;
-    uop->mem_guard  = MEM_GUARD_NONE;    
+    uop->mem_guard  = MEM_GUARD_NONE;
+    uop->mem_off    = 0;    
     uop->dest_reg_a = codegen_reg_write(dest_reg, ir->wr_pos - 1);
     uop->imm_data   = imm;
 }
@@ -1294,6 +1299,7 @@ uop_gen_mem_dst_seg_addr_imm(uint32_t uop_type, ir_data_t *ir, int dest_reg, int
         uop->src_reg_b = codegen_reg_read(addr_reg);
     uop->is_a16     = 0;
     uop->mem_guard  = MEM_GUARD_NONE;
+    uop->mem_off    = 0;
     uop->dest_reg_a = codegen_reg_write(dest_reg, ir->wr_pos - 1);
     uop->imm_data   = imm;
 }

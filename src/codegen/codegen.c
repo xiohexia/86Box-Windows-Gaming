@@ -544,11 +544,14 @@ static x86seg *codegen_ea_target_seg;
 static int codegen_fetch_walk_fpu;
 
 static int codegen_fpu_emit_record(ir_data_t *ir, x86seg *seg);
+static int codegen_fpu_ea_reg = IREG_eaaddr;
 
 x86seg *
 codegen_generate_ea(ir_data_t *ir, x86seg *op_ea_seg, uint32_t fetchdat, int op_ssegs, uint32_t *op_pc, uint32_t op_32, int stack_offset)
 {
     const uint32_t modrm = cs + *op_pc;
+
+    codegen_fpu_ea_reg = IREG_eaaddr;
 
     cpu_mod = (fetchdat >> 6) & 3;
     cpu_reg = (fetchdat >> 3) & 7;
@@ -606,6 +609,59 @@ codegen_generate_ea_reg(ir_data_t *ir, x86seg *op_ea_seg, uint32_t fetchdat, int
     else {
         *out_reg              = IREG_ea_tmp;
         codegen_ea_target_seg = codegen_generate_ea_16_long(ir, op_ea_seg, fetchdat, op_ssegs, op_pc, IREG_ea_tmp);
+    }
+
+    return codegen_ea_target_seg;
+}
+
+x86seg *
+codegen_generate_ea_fpu(ir_data_t *ir, x86seg *op_ea_seg, uint32_t fetchdat, int op_ssegs, uint32_t *op_pc, uint32_t op_32, int *out_reg)
+{
+    const uint32_t modrm = cs + *op_pc;
+
+    if (cpu_dyn_accurate_fpu_env) {
+        *out_reg = IREG_eaaddr;
+        return codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, op_pc, op_32, 0);
+    }
+
+    cpu_mod = (fetchdat >> 6) & 3;
+    cpu_reg = (fetchdat >> 3) & 7;
+    cpu_rm  = fetchdat & 7;
+
+    if ((fetchdat & 0xc0) == 0xc0) {
+        *out_reg           = IREG_eaaddr;
+        codegen_fpu_ea_reg = IREG_eaaddr;
+        return NULL;
+    }
+    if (codegen_fetch_walk_fpu) {
+        codegen_fetch_walk_defer    = 1;
+        codegen_fetch_walk_deferred = 0;
+    }
+    if (op_32 & 0x200)
+        codegen_ea_target_seg = codegen_generate_ea_32_long(ir, op_ea_seg, fetchdat, op_ssegs, op_pc, 0, IREG_ea_tmp, out_reg);
+    else {
+        *out_reg              = IREG_ea_tmp;
+        codegen_ea_target_seg = codegen_generate_ea_16_long(ir, op_ea_seg, fetchdat, op_ssegs, op_pc, IREG_ea_tmp);
+    }
+    codegen_fpu_ea_reg = *out_reg;
+    if (codegen_fetch_walk_fpu) {
+        codegen_fetch_walk_defer = 0;
+        if (codegen_fetch_walk_deferred) {
+            const uint32_t part = codegen_ea_disp_part(ir->block, fetchdat, modrm, op_32 & 0x200);
+            int            jump_uop;
+
+            uop_LOAD_FUNC_ARG_IMM(ir, 0, codegen_fetch_walk_deferred & ~0xfff);
+            uop_CALL_FUNC_RESULT(ir, IREG_temp3, dynarec_fetch_walk);
+            jump_uop = uop_CMP_IMM_JZ_DEST(ir, IREG_temp3, 0);
+            uop_SUB_IMM(ir, IREG_eaaddr, *out_reg, part);
+            if (!(op_32 & 0x200))
+                uop_AND_IMM(ir, IREG_eaaddr, IREG_eaaddr, 0xffff);
+            codegen_fpu_emit_record(ir, codegen_ea_target_seg);
+            uop_MOV_IMM(ir, IREG_temp3, 1);
+            codegen_exit_on_one(ir, IREG_temp3);
+            uop_NOP_BARRIER(ir);
+            uop_set_jump_dest(ir, jump_uop);
+        }
     }
 
     return codegen_ea_target_seg;
@@ -936,8 +992,11 @@ codegen_fpu_handover(ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32_t 
     uop_MOV_IMM(ir, IREG_pc, interp_pc);
     uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
     uop_MOV_IMM(ir, IREG_op32, op_32);
-    if (target_seg)
+    if (target_seg) {
+        if (codegen_fpu_ea_reg != IREG_eaaddr)
+            uop_MOV(ir, IREG_eaaddr, codegen_fpu_ea_reg);
         uop_MOV_PTR(ir, IREG_ea_seg, (void *) target_seg);
+    }
     /* The handler's EA made its displacement's walk: none for the
        function's fetch_ea (codegen_skip's hand-overs store theirs) */
     if (((fetchdat >> 6) & 3) != 3)

@@ -165,6 +165,7 @@ ropPOP_W(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
         }
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         /*The interpreter pops before it fetches the displacement, whose #PF
           leaves SP moved on: the read first, then the walk the EA's marks
@@ -180,7 +181,7 @@ ropPOP_W(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
         }
         codegen_fetch_walk_defer    = 1;
         codegen_fetch_walk_deferred = 0;
-        target_seg                  = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 2);
+        target_seg                  = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 2, &ea_reg);
         codegen_fetch_walk_defer    = 0;
         if (codegen_fetch_walk_deferred) {
             ADD_SP(ir, 2);
@@ -188,9 +189,9 @@ ropPOP_W(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
             SUB_SP(ir, 2);
         }
         codegen_check_seg_write(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
 
-        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_temp1_W);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, IREG_temp1_W);
     }
 
     if ((fetchdat & 0xc7) != (0xc0 | REG_SP))
@@ -218,6 +219,7 @@ ropPOP_L(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
         }
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         /*As in ropPOP_W*/
         if (stack32) {
@@ -230,7 +232,7 @@ ropPOP_L(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
         }
         codegen_fetch_walk_defer    = 1;
         codegen_fetch_walk_deferred = 0;
-        target_seg                  = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 4);
+        target_seg                  = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 4, &ea_reg);
         codegen_fetch_walk_defer    = 0;
         if (codegen_fetch_walk_deferred) {
             ADD_SP(ir, 4);
@@ -238,9 +240,9 @@ ropPOP_L(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
             SUB_SP(ir, 4);
         }
         codegen_check_seg_write(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 3);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 3);
 
-        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_temp1);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, IREG_temp1);
     }
 
     if ((fetchdat & 0xc7) != (0xc0 | REG_ESP))

@@ -115,14 +115,15 @@ uint32_t
 ropFSTCW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
 {
     x86seg *target_seg;
+    int     ea_reg;
 
     uop_FP_ENTER_NOWAIT(ir); /* FNSTCW/FNSTSW: no wait, no pending exception taken */
     uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
     op_pc--;
-    target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+    target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg);
     codegen_check_seg_write(block, ir, target_seg);
-    CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
-    uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_NPXC);
+    CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
+    uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, IREG_NPXC);
 
     return op_pc + 1;
 }
@@ -136,6 +137,7 @@ uint32_t
 ropFLDCW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
 {
     x86seg *target_seg;
+    int     ea_reg;
 
 #if !(defined __aarch64__ || defined _M_ARM64 || defined __amd64__ || defined _M_X64)
     /*Only the arm64 and x86-64 backends implement UOP_FP_CONTROL_SET*/
@@ -144,10 +146,10 @@ ropFLDCW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
     uop_FP_ENTER(ir);
     uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
     op_pc--;
-    target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+    target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg);
     codegen_check_seg_read(block, ir, target_seg);
-    CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
-    uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), IREG_eaaddr);
+    CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
+    uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), ea_reg);
     codegen_fpu_guard_cw_unmasks(ir, op_pc + 1, IREG_temp0_W);
     uop_MOV(ir, IREG_NPXC, IREG_temp0_W);
     uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~0x8080); /*ES and B*/
@@ -178,15 +180,16 @@ uint32_t
 ropFSTSW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
 {
     x86seg *target_seg;
+    int     ea_reg;
 
     uop_FP_ENTER_NOWAIT(ir); /* FNSTCW/FNSTSW: no wait, no pending exception taken */
     uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
     op_pc--;
-    target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+    target_seg = codegen_generate_ea_fpu(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, &ea_reg);
     codegen_check_seg_write(block, ir, target_seg);
-    CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
     fpu_status_word(block, ir, IREG_temp0_W);
-    uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_temp0_W);
+    CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
+    uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, IREG_temp0_W);
 
     return op_pc + 1;
 }
