@@ -1008,6 +1008,75 @@ codegen_mem_peephole_pass(ir_data_t *ir)
             a->type = UOP_INVALID;
             continue;
         }
+        if ((rc == 2) && (at == (UOP_MOV_IMM & UOP_MASK))) {
+            /* Fold 2-use constant address into RMW MEM_LOAD_REG + MEM_STORE_REG
+               (e.g. INC/DEC/ADD/SUB/AND/OR/XOR [abs32]). */
+            int d1 = -1;
+            int d2 = -1;
+
+            for (int k = c + 1; (k < ir->wr_pos) && ((k - c) <= 24); k++) {
+                const uop_t   *ku = &ir->uops[k];
+                const uint32_t kt = ku->type & UOP_MASK;
+
+                if (mem_peep_jump_dest[k])
+                    break;
+                if (kt == UOP_INVALID)
+                    continue;
+                if (((!ir_reg_is_invalid(ku->src_reg_a)) && (ku->src_reg_a.reg == a->dest_reg_a.reg) && (ku->src_reg_a.version == a->dest_reg_a.version))
+                    || ((!ir_reg_is_invalid(ku->src_reg_b)) && (ku->src_reg_b.reg == a->dest_reg_a.reg) && (ku->src_reg_b.version == a->dest_reg_a.version))
+                    || ((!ir_reg_is_invalid(ku->src_reg_c)) && (ku->src_reg_c.reg == a->dest_reg_a.reg) && (ku->src_reg_c.version == a->dest_reg_a.version))) {
+                    if (d1 < 0)
+                        d1 = k;
+                    else {
+                        d2 = k;
+                        break;
+                    }
+                    continue;
+                }
+                if (ku->type & (UOP_TYPE_JUMP | UOP_TYPE_BARRIER | UOP_TYPE_COLD))
+                    break;
+                if (!ir_reg_is_invalid(ku->dest_reg_a) && (IREG_GET_REG(ku->dest_reg_a.reg) == IREG_ea_tmp))
+                    break;
+            }
+            if ((d1 >= 0) && (d2 >= 0)) {
+                uop_t         *m1  = &ir->uops[d1];
+                uop_t         *m2  = &ir->uops[d2];
+                const uint32_t mt1 = m1->type & UOP_MASK;
+                const uint32_t mt2 = m2->type & UOP_MASK;
+
+                if ((mt1 == (UOP_MEM_LOAD_REG & UOP_MASK)) && (mt2 == (UOP_MEM_STORE_REG & UOP_MASK))
+                    && ir_reg_is_invalid(m1->src_reg_a) && !m1->is_a16 && (m1->imm_data == 0)
+                    && (m1->src_reg_b.reg == a->dest_reg_a.reg) && (m1->src_reg_b.version == a->dest_reg_a.version)
+                    && (m1->mem_guard != MEM_GUARD_SS_TOP2) && (m1->mem_guard != MEM_GUARD_SS_TOP4)
+                    && ir_reg_is_invalid(m2->src_reg_a) && !m2->is_a16 && (m2->imm_data == 0)
+                    && (m2->src_reg_b.reg == a->dest_reg_a.reg) && (m2->src_reg_b.version == a->dest_reg_a.version)
+                    && (m2->mem_guard != MEM_GUARD_SS_TOP2) && (m2->mem_guard != MEM_GUARD_SS_TOP4)) {
+                    const int sz1 = mem_peep_uop_size(m1, mt1);
+                    const int sz2 = mem_peep_uop_size(m2, mt2);
+
+                    if (((sz1 == 1) || (sz1 == 2) || (sz1 == 4)) && ((sz2 == 1) || (sz2 == 2) || (sz2 == 4))
+                        && ((a->imm_data & (uint32_t) (sz1 - 1)) == 0) && ((a->imm_data & (uint32_t) (sz2 - 1)) == 0)) {
+                        m1->type      = UOP_MEM_LOAD_ABS;
+                        m1->src_reg_b = invalid_ir_reg;
+                        m1->imm_data  = a->imm_data;
+                        if ((m1->mem_guard != MEM_GUARD_NONE) && (m1->imm_data >= MEM_WIDE_GUARD_LIMIT))
+                            m1->mem_guard = MEM_GUARD_NONE;
+
+                        m2->type      = UOP_MEM_STORE_ABS;
+                        m2->src_reg_b = m2->src_reg_c;
+                        m2->src_reg_c = invalid_ir_reg;
+                        m2->imm_data  = a->imm_data;
+                        if ((m2->mem_guard != MEM_GUARD_NONE) && (m2->imm_data >= MEM_WIDE_GUARD_LIMIT))
+                            m2->mem_guard = MEM_GUARD_NONE;
+
+                        flags_dead_unread(a->dest_reg_a);
+                        flags_dead_unread(a->dest_reg_a);
+                        a->type = UOP_INVALID;
+                    }
+                }
+            }
+            continue;
+        }
         if (rc != 1)
             continue;
 

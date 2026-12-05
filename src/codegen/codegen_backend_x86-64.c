@@ -119,7 +119,7 @@ _Static_assert(sizeof(codegen_ras_entry_t) == 32
                    && offsetof(codegen_ras_entry_t, call_nr) == 20,
                "codegen_ras_entry_t layout mismatch for JIT RAS stubs");
 
-#            define CODEGEN_DIRECT_SEC_WAYS      5
+#            define CODEGEN_DIRECT_SEC_WAYS      7
 #            define CODEGEN_DIRECT_PRIMARY_SITES (BLOCK_SIZE * CODEGEN_LINK_SLOTS)
 #            define CODEGEN_DIRECT_TOTAL_SITES   (BLOCK_SIZE * (CODEGEN_LINK_SLOTS + CODEGEN_DIRECT_SEC_WAYS))
 
@@ -1706,19 +1706,21 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
     }
 
     if (a32) {
-        /*Zero-push flat-32 single-page fast path: handles forward, aligned,
-          non-trapped, flat DS/ES single-page copies/fills within the 486+
-          cycle budget using only volatile registers (no 5-reg push/pop, no
-          movabs, no IMUL/DIV, no segment base/limit walks).*/
+        /*Zero-push flat-wide 32-bit single-page fast path: handles forward,
+          aligned, non-trapped, flat wide DS/ES single-page copies/fills within
+          the 486+ cycle budget using only volatile registers (no 5-reg
+          push/pop, no movabs, no IMUL/DIV, no per-op segment base/access/limit
+          walks — mem_wide_guard_pages guarantees lookup2 != -1 => addr >=
+          limit_low, and the single-page check guarantees no 32-bit wrap).*/
         static const uint8_t ret             = 0xc3;
         static const uint8_t movsb[2]        = { 0xf3, 0xa4 };
         static const uint8_t stos[3][3]      = { { 0xf3, 0xaa }, { 0x66, 0xf3, 0xab }, { 0xf3, 0xab } };
-        static const uint8_t lea_r9d_3eax[4] = { 0x44, 0x8d, 0x0c, 0x40 };       /*LEA R9D, [RAX + RAX*2]*/
-        static const uint8_t lea_rdx_es[5]   = { 0x4a, 0x8d, 0x54, 0x17, 0xff }; /*LEA RDX, [RDI + R10 - 1]*/
-        static const uint8_t lea_rdx_ds[5]   = { 0x4a, 0x8d, 0x54, 0x16, 0xff }; /*LEA RDX, [RSI + R10 - 1]*/
+        static const uint8_t lea_r9d_3eax[4] = { 0x44, 0x8d, 0x0c, 0x40 }; /*LEA R9D, [RAX + RAX*2]*/
         const uint32_t       ds_off          = (uint32_t) ((uintptr_t) &cpu_state.seg_ds - (uintptr_t) &cpu_state);
         const uint32_t       expected_arg    = (is_stos ? 0u : ds_off) | (1000u << 12) | ((is_stos ? 4u : 3u) << 24);
         const uint32_t       max_count       = is_stos ? 251u : 334u;
+        const uint32_t       wide_mask       = CPU_STATUS_PMODE | CPU_STATUS_V86 | CPU_STATUS_NOTWIDEES
+                                             | (is_stos ? 0u : CPU_STATUS_NOTWIDEDS);
         int32_t             *fmiss[24];
         int                  nr_fmiss = 0;
 
@@ -1737,77 +1739,41 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
         rx_alu_ri(block, 0, 7, REG_RAX, max_count);
         fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_A);
 
-        /*2. Load EDI/ESI early and immediately hoist writelookup2/readlookup2
-          using (offset + seg.base) >> 12 via RBP-relative SIB+disp32 so L2/L3
-          TLB misses overlap all L1 segment/limit/page checks. Supports
-          arbitrary base, limit_low, and limit_high (Win98 Ring-3 / DPMI / VxD).
+        /*2. Load EDI/ESI early (32-bit loads zero-extend into RDI/RSI) and
+          immediately hoist writelookup2/readlookup2 using raw offset >> 12
+          (zero seg.base dependency) so L2/L3 TLB misses overlap L1 checks.
           Keep results in RCX (write) and R9 (read) — never R11 (lx_abs scratch).*/
         rx_rm(block, 0, 0, 0x8b, REG_RDI, REG_RBP, rx_state(&EDI));
         if (!is_stos)
             rx_rm(block, 0, 0, 0x8b, REG_RSI, REG_RBP, rx_state(&ESI));
         rx_rr(block, 0, 0, 0x89, REG_RDI, REG_RDX);
-        rx_rm(block, 0, 0, 0x03, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_es.base));
         rx_shift_ri(block, 5, REG_RDX, 12);
         lx_abs_index(block, 0, 1, 0x8b, REG_RCX, writelookup2, REG_RDX, 3);
         if (!is_stos) {
             rx_rr(block, 0, 0, 0x89, REG_RSI, REG_RDX);
-            rx_rm(block, 0, 0, 0x03, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_ds.base));
             rx_shift_ri(block, 5, REG_RDX, 12);
             lx_abs_index(block, 0, 1, 0x8b, REG_R9, readlookup2, REG_RDX, 3);
         }
 
-        /*3. Non-null selectors + combined L1 invariant check (zero movabs):
-          DF == 0, seg_es present/writable/non-code, seg_ds present/non-code,
-          trap == 0, cpu_dr_armed == 0.*/
-        rx_alu_mi(block, 7, REG_RBP, rx_state(&cpu_state.seg_es.base), 0xffffffffu);
-        fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_Z);
-        if (!is_stos) {
-            rx_alu_mi(block, 7, REG_RBP, rx_state(&cpu_state.seg_ds.base), 0xffffffffu);
-            fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_Z);
-        }
-        rx_rm(block, 0, 0, 0x0fb7, REG_RDX, REG_RBP, rx_state(&cpu_state.flags));
-        rx_alu_ri(block, 0, 4, REG_RDX, D_FLAG);
-        rx_rm(block, 0, 0, 0x0fb6, REG_R10, REG_RBP, rx_state(&cpu_state.seg_es.access));
-        rx_alu_ri(block, 0, 4, REG_R10, 0x8a);
-        rx_alu_ri(block, 0, 6, REG_R10, 0x82);
+        /*3. Single combined L1 invariant check: PMODE && !V86 && wide ES (&& wide DS),
+          DF == 0, trap == 0, cpu_dr_armed == 0. Wide segments guarantee base == 0,
+          limit_high == 0xffffffff, present writable data access, and all pages
+          containing any byte < limit_low are LOOKUP_INV in lookup2.*/
+        lx_abs(block, 0, 0, 0x0fb7, REG_RDX, &cpu_cur_status);
+        rx_alu_ri(block, 0, 4, REG_RDX, wide_mask);
+        rx_alu_ri(block, 0, 6, REG_RDX, CPU_STATUS_PMODE);
+        rx_rm(block, 0, 0, 0x0fb7, REG_R10, REG_RBP, rx_state(&cpu_state.flags));
+        rx_alu_ri(block, 0, 4, REG_R10, D_FLAG);
         rx_rr(block, 0, 0, 0x09, REG_R10, REG_RDX);
-        if (!is_stos) {
-            rx_rm(block, 0, 0, 0x0fb6, REG_R10, REG_RBP, rx_state(&cpu_state.seg_ds.access));
-            rx_alu_ri(block, 0, 4, REG_R10, 0x88);
-            rx_alu_ri(block, 0, 6, REG_R10, 0x80);
-            rx_rr(block, 0, 0, 0x09, REG_R10, REG_RDX);
-        }
         lx_abs(block, 0, 0, 0x0b, REG_RDX, &trap);
         lx_abs(block, 0, 0, 0x0b, REG_RDX, &cpu_dr_armed);
         fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
 
-        /*4. Byte count, wrap-free 64-bit segment limits, linear addresses,
-          alignment (mem.c charges timing_misaligned), and single-page bounds.*/
+        /*4. Byte count, alignment (mem.c charges timing_misaligned), and
+          single-page bounds (also guarantees no 32-bit wraparound).*/
         rx_rr(block, 0, 0, 0x89, REG_RAX, REG_R10);
         if (shift)
             rx_shift_ri(block, 4, REG_R10, shift);
-
-        /*ES limit check: EDI >= limit_low && (uint64_t) EDI + bytes - 1 <= limit_high*/
-        rx_rm(block, 0, 0, 0x3b, REG_RDI, REG_RBP, rx_state(&cpu_state.seg_es.limit_low));
-        fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_B);
-        rx_bytes(block, lea_rdx_es, 5);
-        rx_rm(block, 0, 0, 0x8b, REG_R11, REG_RBP, rx_state(&cpu_state.seg_es.limit_high));
-        rx_rr(block, 0, 1, 0x39, REG_R11, REG_RDX); /*CMP RDX, R11*/
-        fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_A);
-        if (!is_stos) {
-            /*DS limit check: ESI >= limit_low && (uint64_t) ESI + bytes - 1 <= limit_high*/
-            rx_rm(block, 0, 0, 0x3b, REG_RSI, REG_RBP, rx_state(&cpu_state.seg_ds.limit_low));
-            fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_B);
-            rx_bytes(block, lea_rdx_ds, 5);
-            rx_rm(block, 0, 0, 0x8b, REG_R11, REG_RBP, rx_state(&cpu_state.seg_ds.limit_high));
-            rx_rr(block, 0, 1, 0x39, REG_R11, REG_RDX); /*CMP RDX, R11*/
-            fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_A);
-        }
-
-        /*Linear addresses (32-bit add zero-extends into RDI/RSI)*/
-        rx_rm(block, 0, 0, 0x03, REG_RDI, REG_RBP, rx_state(&cpu_state.seg_es.base));
-        if (!is_stos)
-            rx_rm(block, 0, 0, 0x03, REG_RSI, REG_RBP, rx_state(&cpu_state.seg_ds.base));
 
         if (size > 1) {
             rx_rr(block, 0, 0, 0x89, REG_RDI, REG_RDX);
@@ -1816,14 +1782,14 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
             rx_test_ri(block, REG_RDX, size - 1);
             fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
         }
-        /*(lin_dst & 0xfff) + bytes <= 0x1000*/
+        /*(EDI & 0xfff) + bytes <= 0x1000*/
         rx_rr(block, 0, 0, 0x89, REG_RDI, REG_RDX);
         rx_alu_ri(block, 0, 4, REG_RDX, 0xfff);
         rx_rr(block, 0, 0, 0x01, REG_R10, REG_RDX);
         rx_alu_ri(block, 0, 7, REG_RDX, 0x1000);
         fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_A);
         if (!is_stos) {
-            /*(lin_src & 0xfff) + bytes <= 0x1000*/
+            /*(ESI & 0xfff) + bytes <= 0x1000*/
             rx_rr(block, 0, 0, 0x89, REG_RSI, REG_RDX);
             rx_alu_ri(block, 0, 4, REG_RDX, 0xfff);
             rx_rr(block, 0, 0, 0x01, REG_R10, REG_RDX);
@@ -4871,7 +4837,7 @@ codegen_link_exit_slot(codeblock_t *block, int slot_idx, int can_direct)
         const uint32_t         site = src_nr * CODEGEN_LINK_SLOTS + (uint32_t) slot_idx;
         codegen_direct_site_t *s    = &codegen_direct_sites[site];
 
-        codegen_alloc(block, 160);
+        codegen_alloc(block, 192);
         host_x86_MOV32_REG_ABS(block, REG_EAX, &cpu_state._cycles);
         rx_rm(block, 0, 0, 0x3b, REG_RAX, REG_RBP, rx_state(&cpu_state.chain_stop));
         if (direct_exit_valid == 2) {

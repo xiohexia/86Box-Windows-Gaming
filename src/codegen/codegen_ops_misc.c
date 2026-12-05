@@ -973,15 +973,16 @@ bs_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, 
         }
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_read(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, size32 ? 3 : 1);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, size32 ? 3 : 1);
         if (size32)
-            uop_MEM_LOAD_REG(ir, IREG_temp0, ireg_seg_base(target_seg), IREG_eaaddr);
+            uop_MEM_LOAD_REG(ir, IREG_temp0, ireg_seg_base(target_seg), ea_reg);
         else {
-            uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), IREG_eaaddr);
+            uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), ea_reg);
             uop_MOVZX(ir, IREG_temp0, IREG_temp0_W);
         }
         src = IREG_temp0;
@@ -1050,13 +1051,14 @@ bit_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32,
     int     bit_reg    = (fetchdat >> 3) & 7;
     int     mask       = is32 ? 31 : 15;
     int     is_reg     = (fetchdat & 0xc0) == 0xc0;
+    int     ea_reg     = IREG_eaaddr;
     uint8_t imm        = 0;
 
     codegen_mark_code_present(block, cs + op_pc, 1);
     call_flags_rebuild(ir, jit_flags_rebuild);
     if (!is_reg) {
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
     }
 
     if (is_reg) {
@@ -1074,19 +1076,20 @@ bit_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32,
                 uop_SAR_IMM(ir, IREG_temp1, IREG_temp1, 4);
                 uop_SHL_IMM(ir, IREG_temp1, IREG_temp1, 1);
             }
-            uop_ADD(ir, IREG_eaaddr, IREG_eaaddr, IREG_temp1);
+            uop_ADD(ir, IREG_ea_tmp, ea_reg, IREG_temp1);
             if (!(op_32 & 0x200)) /*16-bit addressing wraps*/
-                uop_AND_IMM(ir, IREG_eaaddr, IREG_eaaddr, 0xffff);
+                uop_AND_IMM(ir, IREG_ea_tmp, IREG_ea_tmp, 0xffff);
+            ea_reg = IREG_ea_tmp;
         }
         if (kind == BIT_TEST)
             codegen_check_seg_read(block, ir, target_seg);
         else
             codegen_check_seg_write(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, is32 ? 3 : 1);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, is32 ? 3 : 1);
         if (is32)
-            uop_MEM_LOAD_REG(ir, IREG_temp0, ireg_seg_base(target_seg), IREG_eaaddr);
+            uop_MEM_LOAD_REG(ir, IREG_temp0, ireg_seg_base(target_seg), ea_reg);
         else {
-            uop_MEM_LOAD_REG(ir, IREG_temp3_W, ireg_seg_base(target_seg), IREG_eaaddr);
+            uop_MEM_LOAD_REG(ir, IREG_temp3_W, ireg_seg_base(target_seg), ea_reg);
             uop_MOVZX(ir, IREG_temp0, IREG_temp3_W);
         }
     }
@@ -1137,9 +1140,9 @@ bit_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32,
                 uop_MOV(ir, IREG_16(fetchdat & 7), IREG_temp0_W);
         } else {
             if (is32)
-                uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_temp0);
+                uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, IREG_temp0);
             else
-                uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_temp0_W);
+                uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, IREG_temp0_W);
         }
     }
 
@@ -1223,21 +1226,22 @@ set_flags_res(ir_data_t *ir, int n, int size)
 /*The destination: r/m into temp0 (zero-extended); target_seg is set for a
   memory operand, NULL for a register*/
 static x86seg *
-xchg_dest_load(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32_t *op_pc, int size)
+xchg_dest_load(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32_t *op_pc, int size, int *ea_reg_out)
 {
     x86seg *target_seg = NULL;
 
+    *ea_reg_out = IREG_eaaddr;
     if ((fetchdat & 0xc0) == 0xc0)
         load_zx(ir, 0, fetchdat & 7, size);
     else {
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, op_pc, op_32, 0, ea_reg_out);
         codegen_check_seg_write(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, (size / 8) - 1);
+        CHECK_SEG_LIMITS(block, ir, target_seg, *ea_reg_out, (size / 8) - 1);
         if (size == 32)
-            uop_MEM_LOAD_REG(ir, IREG_temp0, ireg_seg_base(target_seg), IREG_eaaddr);
+            uop_MEM_LOAD_REG(ir, IREG_temp0, ireg_seg_base(target_seg), *ea_reg_out);
         else {
-            uop_MEM_LOAD_REG(ir, temp_sized(3, size), ireg_seg_base(target_seg), IREG_eaaddr);
+            uop_MEM_LOAD_REG(ir, temp_sized(3, size), ireg_seg_base(target_seg), *ea_reg_out);
             uop_MOVZX(ir, IREG_temp0, temp_sized(3, size));
         }
     }
@@ -1245,12 +1249,12 @@ xchg_dest_load(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op
 }
 /*r/m = temp n*/
 static void
-xchg_dest_store(ir_data_t *ir, uint32_t fetchdat, x86seg *target_seg, int n, int size)
+xchg_dest_store(ir_data_t *ir, uint32_t fetchdat, x86seg *target_seg, int ea_reg, int n, int size)
 {
     if (!target_seg)
         uop_MOV(ir, ireg_sized(fetchdat & 7, size), temp_sized(n, size));
     else
-        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, temp_sized(n, size));
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, temp_sized(n, size));
 }
 
 static uint32_t
@@ -1258,9 +1262,10 @@ xadd_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32
 {
     int     src_reg = (fetchdat >> 3) & 7;
     x86seg *target_seg;
+    int     ea_reg;
 
     codegen_mark_code_present(block, cs + op_pc, 1);
-    target_seg = xchg_dest_load(block, ir, fetchdat, op_32, &op_pc, size);
+    target_seg = xchg_dest_load(block, ir, fetchdat, op_32, &op_pc, size, &ea_reg);
     load_zx(ir, 1, src_reg, size);
     uop_ADD(ir, IREG_temp2, IREG_temp1, IREG_temp0);
 
@@ -1268,9 +1273,9 @@ xadd_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32
       stays. The memory form stores first, so a fault leaves the register*/
     if (!target_seg) {
         uop_MOV(ir, ireg_sized(src_reg, size), temp_sized(0, size));
-        xchg_dest_store(ir, fetchdat, target_seg, 2, size);
+        xchg_dest_store(ir, fetchdat, target_seg, ea_reg, 2, size);
     } else {
-        xchg_dest_store(ir, fetchdat, target_seg, 2, size);
+        xchg_dest_store(ir, fetchdat, target_seg, ea_reg, 2, size);
         uop_MOV(ir, ireg_sized(src_reg, size), temp_sized(0, size));
     }
 
@@ -1291,12 +1296,13 @@ cmpxchg_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op
 {
     int     src_reg = (fetchdat >> 3) & 7;
     x86seg *target_seg;
+    int     ea_reg;
 
 #ifndef CODEGEN_BACKEND_HAS_INT_UOPS
     return 0;
 #endif
     codegen_mark_code_present(block, cs + op_pc, 1);
-    target_seg = xchg_dest_load(block, ir, fetchdat, op_32, &op_pc, size);
+    target_seg = xchg_dest_load(block, ir, fetchdat, op_32, &op_pc, size, &ea_reg);
     load_zx(ir, 1, 0, size);       /*the accumulator*/
     load_zx(ir, 2, src_reg, size); /*the source*/
 
@@ -1311,10 +1317,10 @@ cmpxchg_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op
     if (!target_seg) {
         /*The accumulator first: with r/m the accumulator itself, the source wins*/
         uop_MOV(ir, ireg_sized(0, size), temp_sized(0, size));
-        xchg_dest_store(ir, fetchdat, target_seg, 2, size);
+        xchg_dest_store(ir, fetchdat, target_seg, ea_reg, 2, size);
     } else {
         /*The store first: if it faults the accumulator keeps its value*/
-        xchg_dest_store(ir, fetchdat, target_seg, 2, size);
+        xchg_dest_store(ir, fetchdat, target_seg, ea_reg, 2, size);
         uop_MOV(ir, ireg_sized(0, size), temp_sized(0, size));
     }
 
