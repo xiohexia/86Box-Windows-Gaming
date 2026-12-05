@@ -893,7 +893,7 @@ codegen_exit_on_one(ir_data_t *ir, int reg)
 int
 codegen_exit_cycles(int held)
 {
-    int add = codegen_accumulate_pending(ACCREG_cycles);
+    int add = (held == 2) ? 0 : codegen_accumulate_pending(ACCREG_cycles);
 
     if (held && codegen_timing_jump_cycles)
         add -= codegen_timing_jump_cycles();
@@ -1007,11 +1007,18 @@ codegen_fpu_handover(ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32_t 
        The function changes none of them, nor eaaddr or ea_seg, and cannot
        take #NM here (the handler's FP_ENTER came first). */
     codegen_fpu_emit_record(ir, NULL);
+#ifdef CODEGEN_BACKEND_HAS_COLD_REGION
+    codegen_accumulate_cold_add(ir);
+#endif
     uop_CALL_INSTRUCTION_FUNC(ir, codegen_fpu_handler, fetchdat);
     if (cpu_debug_regs_486)
         uop_CALL_FUNC(ir, dynarec_rf_after_op);
     uop_JMP(ir, codegen_exit_rout);
+#ifdef CODEGEN_BACKEND_HAS_COLD_REGION
+    codegen_exit_stamp(ir, 2);
+#else
     codegen_exit_stamp(ir, 1);
+#endif
 }
 
 /* A store from ST(0) when it is empty, a stack underflow: the interpreter
@@ -1023,9 +1030,9 @@ codegen_fpu_guard_empty(ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32
     const int st0 = (cpu_state.TOP + 0) & 7;
     int       jump_uop;
 
-    /*The cycles are added here whether or not ST(0) is tested: a device the
-      block reaches later (update_tsc) sees the same count either way*/
+#ifndef CODEGEN_BACKEND_HAS_COLD_REGION
     codegen_accumulate_flush(ir);
+#endif
     if (codegen_fpu_tag_valid & (1 << st0))
         return;
     uop_MOVZX(ir, IREG_temp0, IREG_tag_B(0));
@@ -1058,9 +1065,9 @@ codegen_fpu_guard_stack(ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32
     int       have  = 0;
     int       jump_uop;
 
-    /*The cycles are added here whether or not anything is tested: a device
-      the block reaches later (update_tsc) sees the same count either way*/
+#ifndef CODEGEN_BACKEND_HAS_COLD_REGION
     codegen_accumulate_flush(ir);
+#endif
     /*Only what the block's code so far has not proved*/
     for (int i = 0; i < 8; i++) {
         if (!(regs & FPU_GUARD_ST(i)))
@@ -1113,7 +1120,9 @@ codegen_fpu_guard_int_range(ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, ui
 {
     int jump_uop;
 
+#ifndef CODEGEN_BACKEND_HAS_COLD_REGION
     codegen_accumulate_flush(ir);
+#endif
 #if defined __aarch64__ || defined _M_ARM64 || defined __amd64__ || defined _M_X64
     uop_MOV_REG_PTR(ir, IREG_temp1_D, (void *) &bounds[0]);
     uop_MOV_REG_PTR(ir, IREG_temp2_D, (void *) &bounds[1]);
@@ -1157,7 +1166,9 @@ codegen_fpu_guard_int_indefinite(ir_data_t *ir, uint32_t fetchdat, uint32_t op_3
 {
     int jump_uop;
 
+#ifndef CODEGEN_BACKEND_HAS_COLD_REGION
     codegen_accumulate_flush(ir);
+#endif
     if (indefinite == 0x8000) {
         uop_MOVZX(ir, IREG_temp1, src_reg);
 #ifdef CODEGEN_BACKEND_HAS_COLD_REGION

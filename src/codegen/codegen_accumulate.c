@@ -157,8 +157,14 @@ codegen_accumulate_unroll(ir_data_t *ir, int first, int start, int branch)
                     deferred += pending;
                 pending = 0;
                 break;
+            case ACC_COLD_ADD:
+                /*Cold exit path charges pending cycles without clearing them
+                  for the hot path that continues past the cold region.*/
+                if (event->pos >= start)
+                    copy_cycles[event->pos].imm_data = pending + deferred;
+                break;
             case ACC_EXIT:
-                copy_cycles[event->pos].imm_data2 = pending + deferred -
+                copy_cycles[event->pos].imm_data2 = ((event->a == 2) ? 0 : (pending + deferred)) -
                     ((event->a && codegen_timing_jump_cycles) ? codegen_timing_jump_cycles() : 0);
                 break;
             case ACC_ROUTE:
@@ -207,6 +213,13 @@ codegen_accumulate_flush(ir_data_t *ir)
     }
 
     acc_regs[0].count = 0;
+}
+
+void
+codegen_accumulate_cold_add(ir_data_t *ir)
+{
+    codegen_accumulate_record(ACC_COLD_ADD, ir->wr_pos, 0, 0, 0, 0);
+    uop_ADD_CYCLES_COLD(ir, acc_regs[0].count);
 }
 
 void

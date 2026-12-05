@@ -72,6 +72,9 @@
 /*UOP_CALL_FUNC_RESULT_ORDERED - dest_reg = C function at p, with registers written back but left
   loaded. The function must only read guest state*/
 #define UOP_CALL_FUNC_RESULT_ORDERED (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_POINTER | 0x1a | UOP_TYPE_ORDER_BARRIER)
+/*UOP_ADD_CYCLES_COLD - add imm_data directly to cpu_state._cycles in memory
+  without creating an IREG_cycles version (for cold exit paths)*/
+#define UOP_ADD_CYCLES_COLD (UOP_TYPE_PARAMS_IMM | 0x1b | UOP_TYPE_BARRIER)
 
 #ifdef DEBUG_EXTRA
 /*UOP_LOG_INSTR - log non-recompiled instruction in imm_data*/
@@ -1062,6 +1065,7 @@ extern void codegen_fpu_record_pointers(ir_data_t *ir);
 
 #define uop_ADD(ir, dst_reg, src_reg_a, src_reg_b)               uop_gen_reg_dst_src2(UOP_ADD, ir, dst_reg, src_reg_a, src_reg_b)
 #define uop_ADD_IMM(ir, dst_reg, src_reg, imm)                   uop_gen_reg_dst_src_imm(UOP_ADD_IMM, ir, dst_reg, src_reg, imm)
+#define uop_ADD_CYCLES_COLD(ir, imm)                             uop_gen_imm(UOP_ADD_CYCLES_COLD, ir, (uint32_t) (imm))
 #define uop_ADD_LSHIFT(ir, dst_reg, src_reg_a, src_reg_b, shift) uop_gen_reg_dst_src2_imm(UOP_ADD_LSHIFT, ir, dst_reg, src_reg_a, src_reg_b, shift)
 #define uop_AND(ir, dst_reg, src_reg_a, src_reg_b)               uop_gen_reg_dst_src2(UOP_AND, ir, dst_reg, src_reg_a, src_reg_b)
 #define uop_AND_IMM(ir, dst_reg, src_reg, imm)                   uop_gen_reg_dst_src_imm(UOP_AND_IMM, ir, dst_reg, src_reg, imm)

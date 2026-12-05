@@ -11,6 +11,7 @@ void codegen_accumulate(struct ir_data_t *ir, int acc_reg, int delta);
   and leaves the accumulator to the path that goes on*/
 int  codegen_accumulate_pending(int acc_reg);
 void codegen_accumulate_flush(struct ir_data_t *ir);
+void codegen_accumulate_cold_add(struct ir_data_t *ir);
 void codegen_accumulate_reset(void);
 
 enum {
@@ -21,6 +22,7 @@ enum {
     ACC_DELTA,
     ACC_JUMP,
     ACC_FLUSH,
+    ACC_COLD_ADD,
     ACC_EXIT,
     ACC_ROUTE,
     ACC_END

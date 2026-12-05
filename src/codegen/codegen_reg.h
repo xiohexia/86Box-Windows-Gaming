@@ -509,8 +509,8 @@ void codegen_reg_write_imm(codeblock_t *block, ir_reg_t ir_reg, uint32_t imm_dat
 #ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
 /*At most this many immediates wait for their store at once; one more stores
   the oldest*/
-#    define CODEGEN_LAZY_PENDING_MAX 8
-#    define CODEGEN_LAZY_STORES_MAX  (CODEGEN_HOST_REGS + CODEGEN_LAZY_PENDING_MAX)
+#    define CODEGEN_LAZY_PENDING_MAX 12
+#    define CODEGEN_LAZY_STORES_MAX  (CODEGEN_HOST_REGS + CODEGEN_HOST_FP_REGS + CODEGEN_LAZY_PENDING_MAX)
 /*Lazy sites a block may have; past them a site writes back as before*/
 #    define CODEGEN_LAZY_SITES_MAX 256
 /*host_reg for an immediate store*/

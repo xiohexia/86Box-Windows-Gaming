@@ -2064,6 +2064,14 @@ codegen_NOP(codeblock_t *block, uop_t *uop)
 }
 
 static int
+codegen_ADD_CYCLES_COLD(codeblock_t *block, uop_t *uop)
+{
+    if ((int) uop->imm_data)
+        codegen_exit_add(block, (int) uop->imm_data);
+    return 0;
+}
+
+static int
 codegen_OR(codeblock_t *block, uop_t *uop)
 {
     int dest_reg   = HOST_REG_GET(uop->dest_reg_a_real);
@@ -4013,6 +4021,9 @@ const uOpFn uop_handlers[UOP_MAX] = {
     [UOP_STORE_P_IMM_8 &
         UOP_MASK]
     = codegen_STORE_PTR_IMM_8,
+    [UOP_ADD_CYCLES_COLD &
+        UOP_MASK]
+    = codegen_ADD_CYCLES_COLD,
 
     [UOP_MEM_LOAD_ABS &
         UOP_MASK]
