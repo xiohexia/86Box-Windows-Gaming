@@ -125,11 +125,12 @@ enum {
 
     /*Temporary registers are stored on the stack, and are not guaranteed to
       be preserved across uOPs. They will not be written back if they will
-      not be read again.*/
+      not be read again. IREG_ea_tmp is a non-byte temporary for integer EAs.*/
     IREG_temp0,
     IREG_temp1,
     IREG_temp2,
     IREG_temp3,
+    IREG_ea_tmp,
 
     IREG_temp0d,
     IREG_temp1d,
@@ -146,7 +147,8 @@ enum {
 
     IREG_x87_operandx,
 
-    IREG_COUNT,
+    IREG_USED_COUNT,
+    IREG_COUNT = (IREG_USED_COUNT + 7) & ~7,
 
     IREG_INVALID = 255,
 
@@ -196,6 +198,7 @@ enum {
     IREG_temp2_Q = IREG_temp2d + IREG_SIZE_Q,
 
     IREG_eaaddr_W = IREG_eaaddr + IREG_SIZE_W,
+    IREG_ea_tmp_W = IREG_ea_tmp + IREG_SIZE_W,
 
     IREG_CS_seg_W = IREG_CS_seg + IREG_SIZE_W,
     IREG_DS_seg_W = IREG_DS_seg + IREG_SIZE_W,
@@ -429,6 +432,7 @@ int ireg_is_byte_accessed(int ireg);
 extern uint8_t codegen_fpu_tag_valid;
 extern uint8_t codegen_fpu_tag_empty;
 extern uint8_t codegen_fpu_tag_not_i64;
+extern uint8_t codegen_fpu_c1_clear;
 
 static inline ir_reg_t
 codegen_reg_write(int reg, int uop_nr)
@@ -498,6 +502,7 @@ void codegen_reg_alloc_register(ir_reg_t dest_reg_a, ir_reg_t src_reg_a, ir_reg_
 
 #ifdef CODEGEN_BACKEND_HAS_MOV_IMM
 int  codegen_reg_is_loaded(ir_reg_t ir_reg);
+int  codegen_reg_can_write_imm(const codeblock_t *block, ir_reg_t ir_reg);
 void codegen_reg_write_imm(codeblock_t *block, ir_reg_t ir_reg, uint32_t imm_data);
 #endif
 

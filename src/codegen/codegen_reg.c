@@ -242,6 +242,7 @@ struct
     [IREG_temp1] = { REG_DWORD,         (void *) (20 + CODEGEN_TEMP_BASE),  REG_INTEGER, REG_VOLATILE },
     [IREG_temp2] = { REG_DWORD,         (void *) (24 + CODEGEN_TEMP_BASE),  REG_INTEGER, REG_VOLATILE },
     [IREG_temp3] = { REG_DWORD,         (void *) (28 + CODEGEN_TEMP_BASE),  REG_INTEGER, REG_VOLATILE },
+    [IREG_ea_tmp] = { REG_DWORD,        (void *) (36 + CODEGEN_TEMP_BASE),  REG_INTEGER, REG_VOLATILE },
 
     [IREG_temp0d] = { REG_DOUBLE,        (void *) (40 + CODEGEN_TEMP_BASE),  REG_FP,      REG_VOLATILE },
     [IREG_temp1d] = { REG_DOUBLE,        (void *) (48 + CODEGEN_TEMP_BASE),  REG_FP,      REG_VOLATILE },
@@ -252,6 +253,7 @@ static const uint8_t native_requested_sizes[9][8] =
 {
     [REG_BYTE][IREG_SIZE_B >> IREG_SIZE_SHIFT]          = 1,
     [REG_FPU_ST_BYTE][IREG_SIZE_B >> IREG_SIZE_SHIFT]   = 1,
+    [REG_FPU_ST_BYTE][IREG_SIZE_L >> IREG_SIZE_SHIFT]   = 1,
     [REG_WORD][IREG_SIZE_W >> IREG_SIZE_SHIFT]          = 1,
     [REG_DWORD][IREG_SIZE_L >> IREG_SIZE_SHIFT]         = 1,
     [REG_QWORD][IREG_SIZE_D >> IREG_SIZE_SHIFT]         = 1,
@@ -283,7 +285,7 @@ uint64_t ireg_permanent_mask[2];
 static uint8_t ireg_mark_bytes[IREG_COUNT];
 
 _Static_assert(sizeof(reg_last_version[0]) == 1, "codegen_reg_mark_as_required() reads reg_last_version 8 bytes at a time");
-_Static_assert((IREG_COUNT % 8) == 0, "codegen_reg_mark_as_required() reads reg_last_version 8 bytes at a time");
+_Static_assert((IREG_COUNT % 8) == 0 && (IREG_COUNT <= 128), "IREG_COUNT must be a multiple of 8 and fit in 128-bit masks");
 
 void
 codegen_reg_mark_as_required(void)
@@ -361,16 +363,18 @@ codegen_check_regs(void)
     int i = 0;
 
     ireg_permanent_mask[0] = ireg_permanent_mask[1] = 0;
-    for (i = 0; i < IREG_COUNT; i++) {
+    for (i = 0; i < IREG_USED_COUNT; i++) {
         if (ireg_data[i].is_volatile == REG_PERMANENT)
             ireg_permanent_mask[i >> 6] |= 1ull << (i & 0x3f);
         ireg_mark_bytes[i] = ((i >= IREG_ESP) && (ireg_data[i].is_volatile == REG_PERMANENT)) ? 0xff : 0;
     }
+    for (; i < IREG_COUNT; i++)
+        ireg_mark_bytes[i] = 0;
 #ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
     codegen_reg_lazy_init();
 #endif
 
-    for (i = 0; i < IREG_COUNT; i++) {
+    for (i = 0; i < IREG_USED_COUNT; i++) {
         if (ireg_data[i].is_volatile == REG_VOLATILE)
             continue;
 
@@ -690,6 +694,23 @@ codegen_reg_writeback(host_reg_set_t *reg_set, codeblock_t *block, int c, int in
 }
 
 #ifdef CODEGEN_BACKEND_HAS_MOV_IMM
+int
+codegen_reg_can_write_imm(const codeblock_t *block, ir_reg_t ir_reg)
+{
+    switch (ireg_data[IREG_GET_REG(ir_reg.reg)].native_size) {
+        case REG_BYTE:
+        case REG_WORD:
+        case REG_DWORD:
+            return 1;
+
+        case REG_FPU_ST_BYTE:
+            return (block->flags & CODEBLOCK_STATIC_TOP) != 0;
+
+        default:
+            return 0;
+    }
+}
+
 void
 codegen_reg_write_imm(codeblock_t *block, ir_reg_t ir_reg, uint32_t imm_data)
 {
@@ -703,6 +724,14 @@ codegen_reg_write_imm(codeblock_t *block, ir_reg_t ir_reg, uint32_t imm_data)
                 fatal("codegen_reg_write_imm - REG_BYTE %p\n", p);
 #    endif
             codegen_direct_write_8_imm(block, p, imm_data);
+            break;
+
+        case REG_FPU_ST_BYTE:
+#    ifndef RELEASE_BUILD
+            if (!(block->flags & CODEBLOCK_STATIC_TOP))
+                fatal("codegen_reg_write_imm - REG_FPU_ST_BYTE non-static\n");
+#    endif
+            codegen_direct_write_8_imm(block, &cpu_state.tag[reg_idx - IREG_tag0], imm_data);
             break;
 
         case REG_WORD:
@@ -723,7 +752,6 @@ codegen_reg_write_imm(codeblock_t *block, ir_reg_t ir_reg, uint32_t imm_data)
         case REG_POINTER:
         case REG_QWORD:
         case REG_DOUBLE:
-        case REG_FPU_ST_BYTE:
         case REG_FPU_ST_QWORD:
         case REG_FPU_ST_DOUBLE:
         default:
@@ -775,15 +803,19 @@ codegen_reg_lazy_init(void)
             lazy_volatile_slots |= (1 << c);
     }
 
-    for (int i = 0; i < IREG_COUNT; i++) {
+    for (int i = 0; i < IREG_USED_COUNT; i++) {
         ireg_lazy_deferrable[i] = 0;
-        if ((i != IREG_cycles) && !ireg_data[i].is_volatile) {
+        if ((i != IREG_cycles) && !ireg_data[i].is_volatile && ((uintptr_t) ireg_data[i].p >= 256)) {
             switch (ireg_data[i].native_size) {
                 case REG_BYTE:
                 case REG_WORD:
                 case REG_DWORD:
                 case REG_POINTER:
-                    ireg_lazy_deferrable[i] = (uintptr_t) ireg_data[i].p >= 256;
+                    ireg_lazy_deferrable[i] = 1;
+                    break;
+                case REG_FPU_ST_BYTE:
+                    /*Deferrable when CODEBLOCK_STATIC_TOP fixes the physical slot.*/
+                    ireg_lazy_deferrable[i] = 2;
                     break;
                 default:
                     break;
@@ -793,7 +825,7 @@ codegen_reg_lazy_init(void)
         ireg_imm_direct[i] = ireg_data[i].is_volatile || ((uintptr_t) ireg_data[i].p < 256);
 
         ireg_mem_overlap[i][0] = ireg_mem_overlap[i][1] = 0;
-        for (int j = 0; j < IREG_COUNT; j++) {
+        for (int j = 0; j < IREG_USED_COUNT; j++) {
             if (ireg_mem_overlaps(j, i))
                 ireg_mem_overlap[i][j >> 6] |= 1ull << (j & 0x3f);
         }
@@ -885,6 +917,9 @@ lazy_store_host(codeblock_t *block, int ireg, int host_reg)
     switch (ireg_data[ireg].native_size) {
         case REG_BYTE:
             codegen_direct_write_8(block, p, host_reg);
+            break;
+        case REG_FPU_ST_BYTE:
+            codegen_direct_write_8(block, &cpu_state.tag[ireg - IREG_tag0], host_reg);
             break;
         case REG_WORD:
             codegen_direct_write_16(block, p, host_reg);
@@ -1003,6 +1038,29 @@ codegen_reg_alloc_register(ir_reg_t dest_reg_a, ir_reg_t src_reg_a, ir_reg_t src
         alloc_dest_reg(dest_reg_a, dest_reference);
 }
 
+static int
+find_victim_slot(const host_reg_set_t *reg_set, ir_reg_t ir_reg)
+{
+    int c;
+
+    /*1. Unused slot (preserves NO_BYTE-before-byte order)*/
+    for (c = 0; c < reg_set->nr_regs; c++) {
+        if (!(reg_set->locked & (1 << c)) && ir_reg_is_invalid(reg_set->regs[c]) && host_reg_can_hold(reg_set, c, ir_reg))
+            return c;
+    }
+    /*2. Dead slot with no pending reads (preserves NO_BYTE-before-byte order)*/
+    for (c = 0; c < reg_set->nr_regs; c++) {
+        if (!(reg_set->locked & (1 << c)) && IREG_GET_REG(reg_set->regs[c].reg) != IREG_INVALID && !ir_get_refcount(reg_set->regs[c]) && host_reg_can_hold(reg_set, c, ir_reg))
+            return c;
+    }
+    /*3. Any unlocked compatible slot*/
+    for (c = 0; c < reg_set->nr_regs; c++) {
+        if (!(reg_set->locked & (1 << c)) && host_reg_can_hold(reg_set, c, ir_reg))
+            return c;
+    }
+    return reg_set->nr_regs;
+}
+
 ir_host_reg_t
 codegen_reg_alloc_read_reg(codeblock_t *block, ir_reg_t ir_reg, int *host_reg_idx)
 {
@@ -1032,29 +1090,11 @@ codegen_reg_alloc_read_reg(codeblock_t *block, ir_reg_t ir_reg, int *host_reg_id
     }
 
     if (c == reg_set->nr_regs) {
-        /*Search for unused registers*/
-        for (c = 0; c < reg_set->nr_regs; c++) {
-            if (!(reg_set->locked & (1 << c)) && ir_reg_is_invalid(reg_set->regs[c]) && host_reg_can_hold(reg_set, c, ir_reg))
-                break;
-        }
-        if (c == reg_set->nr_regs) {
-            /*No unused registers. Search for an unlocked register with no pending reads*/
-            for (c = 0; c < reg_set->nr_regs; c++) {
-                if (!(reg_set->locked & (1 << c)) && IREG_GET_REG(reg_set->regs[c].reg) != IREG_INVALID && !ir_get_refcount(reg_set->regs[c]) && host_reg_can_hold(reg_set, c, ir_reg))
-                    break;
-            }
-        }
-        if (c == reg_set->nr_regs) {
-            /*Search for any unlocked register*/
-            for (c = 0; c < reg_set->nr_regs; c++) {
-                if (!(reg_set->locked & (1 << c)) && host_reg_can_hold(reg_set, c, ir_reg))
-                    break;
-            }
+        c = find_victim_slot(reg_set, ir_reg);
 #ifndef RELEASE_BUILD
-            if (c == reg_set->nr_regs)
-                fatal("codegen_reg_alloc_read_reg - out of registers\n");
+        if (c == reg_set->nr_regs)
+            fatal("codegen_reg_alloc_read_reg - out of registers\n");
 #endif
-        }
         if (reg_set->dirty[c])
             codegen_reg_writeback(reg_set, block, c, 1);
         codegen_reg_load(reg_set, block, c, ir_reg);
@@ -1117,25 +1157,13 @@ codegen_reg_alloc_write_reg(codeblock_t *block, ir_reg_t ir_reg)
     }
 
     if (c == reg_set->nr_regs) {
-        /*Search for unused registers*/
-        for (c = 0; c < reg_set->nr_regs; c++) {
-            if (!(reg_set->locked & (1 << c)) && ir_reg_is_invalid(reg_set->regs[c]) && host_reg_can_hold(reg_set, c, ir_reg))
-                break;
-        }
-
-        if (c == reg_set->nr_regs) {
-            /*No unused registers. Search for an unlocked register*/
-            for (c = 0; c < reg_set->nr_regs; c++) {
-                if (!(reg_set->locked & (1 << c)) && host_reg_can_hold(reg_set, c, ir_reg))
-                    break;
-            }
+        c = find_victim_slot(reg_set, ir_reg);
 #ifndef RELEASE_BUILD
-            if (c == reg_set->nr_regs)
-                fatal("codegen_reg_alloc_write_reg - out of registers\n");
+        if (c == reg_set->nr_regs)
+            fatal("codegen_reg_alloc_write_reg - out of registers\n");
 #endif
-            if (reg_set->dirty[c])
-                codegen_reg_writeback(reg_set, block, c, 1);
-        }
+        if (reg_set->dirty[c])
+            codegen_reg_writeback(reg_set, block, c, 1);
     }
 
 #ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
@@ -1265,6 +1293,14 @@ codegen_reg_flush(UNUSED(ir_data_t *ir), codeblock_t *block)
 }
 
 #ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
+static inline int
+ireg_can_defer(const codeblock_t *block, int ireg)
+{
+    const uint8_t d = ireg_lazy_deferrable[ireg];
+
+    return (d == 1) || ((d == 2) && (block->flags & CODEBLOCK_STATIC_TOP));
+}
+
 void
 codegen_reg_flush_lazy(ir_data_t *ir, codeblock_t *block)
 {
@@ -1287,7 +1323,7 @@ codegen_reg_flush_lazy(ir_data_t *ir, codeblock_t *block)
     reg_set = &host_reg_set;
     for (c = 0; c < reg_set->nr_regs; c++) {
         if (!ir_reg_is_invalid(reg_set->regs[c]) && reg_set->dirty[c]) {
-            if (!(lazy_volatile_slots & (1 << c)) && ireg_lazy_deferrable[IREG_GET_REG(reg_set->regs[c].reg)])
+            if (!(lazy_volatile_slots & (1 << c)) && ireg_can_defer(block, IREG_GET_REG(reg_set->regs[c].reg)))
                 deferred |= (1 << c);
             else
                 written |= (1 << c);

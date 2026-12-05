@@ -18,6 +18,18 @@
 #include "codegen_ops_fpu_arith.h"
 #include "codegen_ops_helpers.h"
 
+/* Set ST(st_idx)'s tag to TAG_VALID unless it is already known to be TAG_VALID
+   without TAG_UINT64 or TAG_DENORMAL. */
+static inline void
+fpu_set_tag_valid(ir_data_t *ir, int st_idx)
+{
+    const uint8_t bit = (uint8_t) (1u << ((cpu_state.TOP + st_idx) & 7));
+
+    if ((codegen_fpu_tag_valid & codegen_fpu_tag_not_i64) & bit)
+        return;
+    uop_MOV_IMM(ir, IREG_tag(st_idx), TAG_VALID);
+}
+
 /* Precision control 24-bit: the chip rounds every ADD/SUB/MUL/DIV/SQRT
    result to single. This resolves at compile time: the block key
    (CPU_STATUS_FPU_PC24) or codegen_fpu_rc_nearest's check holds npxc's
@@ -75,6 +87,7 @@ fdiv_call(ir_data_t *ir, uint32_t next_pc, uint32_t imm)
     codegen_fpu_tag_valid   &= ~(1 << ((cpu_state.TOP + (imm & 7)) & 7));
     codegen_fpu_tag_not_i64 &= ~(1 << ((cpu_state.TOP + (imm & 7)) & 7));
     codegen_fpu_tag_empty    = 0;
+    codegen_fpu_c1_clear     = 0;
 }
 
 /* The divide itself. On arm64 and x86-64 the common case runs in the block, as
@@ -126,6 +139,7 @@ fdiv_divide(ir_data_t *ir, uint32_t next_pc, uint32_t imm)
     uop_MOV(ir, IREG_ST(dest), IREG_temp0_D);
     uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~FPU_SW_C1);
     uop_OR(ir, IREG_NPXS, IREG_NPXS, IREG_temp1_W);
+    codegen_fpu_c1_clear = 0;
     uop_MOV_IMM(ir, IREG_tag(dest), TAG_VALID);
     codegen_fpu_record_pointers(ir);
     jump_end = uop_JMP_DEST(ir);
@@ -156,7 +170,7 @@ ropFADD(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint3
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(src_reg));
     uop_FADD(ir, IREG_ST(0), IREG_ST(0), IREG_ST(src_reg));
     uop_FROUND_PC(ir, IREG_ST(0));
-    uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);
+    fpu_set_tag_valid(ir, 0);
 
     return op_pc;
 }
@@ -171,7 +185,7 @@ ropFADDr(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(dest_reg));
     uop_FADD(ir, IREG_ST(dest_reg), IREG_ST(dest_reg), IREG_ST(0));
     uop_FROUND_PC(ir, IREG_ST(dest_reg));
-    uop_MOV_IMM(ir, IREG_tag(dest_reg), TAG_VALID);
+    fpu_set_tag_valid(ir, dest_reg);
 
     return op_pc;
 }
@@ -186,7 +200,7 @@ ropFADDP(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(dest_reg));
     uop_FADD(ir, IREG_ST(dest_reg), IREG_ST(dest_reg), IREG_ST(0));
     uop_FROUND_PC(ir, IREG_ST(dest_reg));
-    uop_MOV_IMM(ir, IREG_tag(dest_reg), TAG_VALID);
+    fpu_set_tag_valid(ir, dest_reg);
     fpu_POP(block, ir);
 
     return op_pc;
@@ -332,7 +346,7 @@ ropFMUL(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint3
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(src_reg));
     uop_FMUL(ir, IREG_ST(0), IREG_ST(0), IREG_ST(src_reg));
     uop_FROUND_PC(ir, IREG_ST(0));
-    uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);
+    fpu_set_tag_valid(ir, 0);
 
     return op_pc;
 }
@@ -347,7 +361,7 @@ ropFMULr(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(dest_reg));
     uop_FMUL(ir, IREG_ST(dest_reg), IREG_ST(0), IREG_ST(dest_reg));
     uop_FROUND_PC(ir, IREG_ST(dest_reg));
-    uop_MOV_IMM(ir, IREG_tag(dest_reg), TAG_VALID);
+    fpu_set_tag_valid(ir, dest_reg);
 
     return op_pc;
 }
@@ -362,7 +376,7 @@ ropFMULP(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(dest_reg));
     uop_FMUL(ir, IREG_ST(dest_reg), IREG_ST(0), IREG_ST(dest_reg));
     uop_FROUND_PC(ir, IREG_ST(dest_reg));
-    uop_MOV_IMM(ir, IREG_tag(dest_reg), TAG_VALID);
+    fpu_set_tag_valid(ir, dest_reg);
     fpu_POP(block, ir);
 
     return op_pc;
@@ -379,7 +393,7 @@ ropFSUB(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint3
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(src_reg));
     uop_FSUB(ir, IREG_ST(0), IREG_ST(0), IREG_ST(src_reg));
     uop_FROUND_PC(ir, IREG_ST(0));
-    uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);
+    fpu_set_tag_valid(ir, 0);
 
     return op_pc;
 }
@@ -394,7 +408,7 @@ ropFSUBR(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(src_reg));
     uop_FSUB(ir, IREG_ST(0), IREG_ST(src_reg), IREG_ST(0));
     uop_FROUND_PC(ir, IREG_ST(0));
-    uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);
+    fpu_set_tag_valid(ir, 0);
 
     return op_pc;
 }
@@ -409,7 +423,7 @@ ropFSUBr(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(dest_reg));
     uop_FSUB(ir, IREG_ST(dest_reg), IREG_ST(dest_reg), IREG_ST(0));
     uop_FROUND_PC(ir, IREG_ST(dest_reg));
-    uop_MOV_IMM(ir, IREG_tag(dest_reg), TAG_VALID);
+    fpu_set_tag_valid(ir, dest_reg);
 
     return op_pc;
 }
@@ -424,7 +438,7 @@ ropFSUBRr(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uin
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(dest_reg));
     uop_FSUB(ir, IREG_ST(dest_reg), IREG_ST(0), IREG_ST(dest_reg));
     uop_FROUND_PC(ir, IREG_ST(dest_reg));
-    uop_MOV_IMM(ir, IREG_tag(dest_reg), TAG_VALID);
+    fpu_set_tag_valid(ir, dest_reg);
 
     return op_pc;
 }
@@ -439,7 +453,7 @@ ropFSUBP(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(dest_reg));
     uop_FSUB(ir, IREG_ST(dest_reg), IREG_ST(dest_reg), IREG_ST(0));
     uop_FROUND_PC(ir, IREG_ST(dest_reg));
-    uop_MOV_IMM(ir, IREG_tag(dest_reg), TAG_VALID);
+    fpu_set_tag_valid(ir, dest_reg);
     fpu_POP(block, ir);
 
     return op_pc;
@@ -455,7 +469,7 @@ ropFSUBRP(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fe
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(dest_reg));
     uop_FSUB(ir, IREG_ST(dest_reg), IREG_ST(0), IREG_ST(dest_reg));
     uop_FROUND_PC(ir, IREG_ST(dest_reg));
-    uop_MOV_IMM(ir, IREG_tag(dest_reg), TAG_VALID);
+    fpu_set_tag_valid(ir, dest_reg);
     fpu_POP(block, ir);
 
     return op_pc;
@@ -519,7 +533,7 @@ ropFUCOMPP(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
         load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), IREG_eaaddr);                    \
         uop_FADD(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                    \
         uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);                                               \
+        fpu_set_tag_valid(ir, 0);                                                              \
                                                                                                \
         return op_pc + 1;                                                                      \
     }                                                                                          \
@@ -623,7 +637,7 @@ ropFUCOMPP(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
         load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), IREG_eaaddr);                    \
         uop_FMUL(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                    \
         uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);                                               \
+        fpu_set_tag_valid(ir, 0);                                                              \
                                                                                                \
         return op_pc + 1;                                                                      \
     }                                                                                          \
@@ -644,7 +658,7 @@ ropFUCOMPP(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
         load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), IREG_eaaddr);                    \
         uop_FSUB(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                    \
         uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);                                               \
+        fpu_set_tag_valid(ir, 0);                                                              \
                                                                                                \
         return op_pc + 1;                                                                      \
     }                                                                                          \
@@ -665,7 +679,7 @@ ropFUCOMPP(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
         load_uop(ir, IREG_temp0_D, ireg_seg_base(target_seg), IREG_eaaddr);                    \
         uop_FSUB(ir, IREG_ST(0), IREG_temp0_D, IREG_ST(0));                                    \
         uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);                                               \
+        fpu_set_tag_valid(ir, 0);                                                              \
                                                                                                \
         return op_pc + 1;                                                                      \
     }
@@ -694,7 +708,7 @@ ropF_arith_mem(d, uop_MEM_LOAD_DOUBLE, 8)
         uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                        \
         uop_FADD(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                    \
         uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);                                               \
+        fpu_set_tag_valid(ir, 0);                                                              \
                                                                                                \
         return op_pc + 1;                                                                      \
     }                                                                                          \
@@ -797,7 +811,7 @@ ropF_arith_mem(d, uop_MEM_LOAD_DOUBLE, 8)
         uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                        \
         uop_FMUL(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                    \
         uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);                                               \
+        fpu_set_tag_valid(ir, 0);                                                              \
                                                                                                \
         return op_pc + 1;                                                                      \
     }                                                                                          \
@@ -819,7 +833,7 @@ ropF_arith_mem(d, uop_MEM_LOAD_DOUBLE, 8)
         uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                        \
         uop_FSUB(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);                                    \
         uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);                                               \
+        fpu_set_tag_valid(ir, 0);                                                              \
                                                                                                \
         return op_pc + 1;                                                                      \
     }                                                                                          \
@@ -841,7 +855,7 @@ ropF_arith_mem(d, uop_MEM_LOAD_DOUBLE, 8)
         uop_MOV_DOUBLE_INT(ir, IREG_temp0_D, temp_reg);                                        \
         uop_FSUB(ir, IREG_ST(0), IREG_temp0_D, IREG_ST(0));                                    \
         uop_FROUND_PC(ir, IREG_ST(0));                                                         \
-        uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);                                               \
+        fpu_set_tag_valid(ir, 0);                                                              \
                                                                                                \
         return op_pc + 1;                                                                      \
     }
@@ -857,7 +871,7 @@ ropFABS(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint3
     uop_FP_ENTER(ir);
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0));
     uop_FABS(ir, IREG_ST(0), IREG_ST(0));
-    uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);
+    fpu_set_tag_valid(ir, 0);
 
     return op_pc;
 }
@@ -868,7 +882,7 @@ ropFCHS(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint3
     uop_FP_ENTER(ir);
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0));
     uop_FCHS(ir, IREG_ST(0), IREG_ST(0));
-    uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);
+    fpu_set_tag_valid(ir, 0);
 
     return op_pc;
 }
@@ -881,7 +895,7 @@ ropFSQRT(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint
     codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0));
     uop_FSQRT(ir, IREG_ST(0), IREG_ST(0));
     uop_FROUND_PC(ir, IREG_ST(0));
-    uop_MOV_IMM(ir, IREG_tag(0), TAG_VALID);
+    fpu_set_tag_valid(ir, 0);
 
     return op_pc;
 }

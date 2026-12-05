@@ -63,14 +63,21 @@ ropFST(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint32
 
     uop_FP_ENTER(ir);
     codegen_fpu_guard_empty(ir, fetchdat, op_32, op_pc - 1, NULL); /* an empty ST(0) */
-    p0 = (cpu_state.TOP + 0) & 7;
-    uop_MOV(ir, IREG_ST(dest_reg), IREG_ST(0));
-    uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~FPU_SW_C1); /*no rounding to report*/
-    if (codegen_fpu_tag_not_i64 & (1 << p0)) {
-        uop_MOV_IMM(ir, IREG_tag(dest_reg), TAG_VALID);
-    } else {
-        uop_MOV(ir, IREG_ST_i64(dest_reg), IREG_ST_i64(0));
-        uop_MOV(ir, IREG_tag(dest_reg), IREG_tag(0));
+    if (!codegen_fpu_c1_clear) {
+        uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~FPU_SW_C1); /*no rounding to report*/
+        codegen_fpu_c1_clear = 1;
+    }
+    if (dest_reg != 0) {
+        p0 = (cpu_state.TOP + 0) & 7;
+        uop_MOV(ir, IREG_ST(dest_reg), IREG_ST(0));
+        if (codegen_fpu_tag_not_i64 & (1 << p0)) {
+            const uint8_t dbit = (uint8_t) (1u << ((cpu_state.TOP + dest_reg) & 7));
+            if (!((codegen_fpu_tag_valid & codegen_fpu_tag_not_i64) & dbit))
+                uop_MOV_IMM(ir, IREG_tag(dest_reg), TAG_VALID);
+        } else {
+            uop_MOV(ir, IREG_ST_i64(dest_reg), IREG_ST_i64(0));
+            uop_MOV(ir, IREG_tag(dest_reg), IREG_tag(0));
+        }
     }
 
     return op_pc;
@@ -83,14 +90,21 @@ ropFSTP(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetc
 
     uop_FP_ENTER(ir);
     codegen_fpu_guard_empty(ir, fetchdat, op_32, op_pc - 1, NULL); /* an empty ST(0) */
-    p0 = (cpu_state.TOP + 0) & 7;
-    uop_MOV(ir, IREG_ST(dest_reg), IREG_ST(0));
-    uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~FPU_SW_C1); /*no rounding to report*/
-    if (codegen_fpu_tag_not_i64 & (1 << p0)) {
-        uop_MOV_IMM(ir, IREG_tag(dest_reg), TAG_VALID);
-    } else {
-        uop_MOV(ir, IREG_ST_i64(dest_reg), IREG_ST_i64(0));
-        uop_MOV(ir, IREG_tag(dest_reg), IREG_tag(0));
+    if (!codegen_fpu_c1_clear) {
+        uop_AND_IMM(ir, IREG_NPXS, IREG_NPXS, ~FPU_SW_C1); /*no rounding to report*/
+        codegen_fpu_c1_clear = 1;
+    }
+    if (dest_reg != 0) {
+        p0 = (cpu_state.TOP + 0) & 7;
+        uop_MOV(ir, IREG_ST(dest_reg), IREG_ST(0));
+        if (codegen_fpu_tag_not_i64 & (1 << p0)) {
+            const uint8_t dbit = (uint8_t) (1u << ((cpu_state.TOP + dest_reg) & 7));
+            if (!((codegen_fpu_tag_valid & codegen_fpu_tag_not_i64) & dbit))
+                uop_MOV_IMM(ir, IREG_tag(dest_reg), TAG_VALID);
+        } else {
+            uop_MOV(ir, IREG_ST_i64(dest_reg), IREG_ST_i64(0));
+            uop_MOV(ir, IREG_tag(dest_reg), IREG_tag(0));
+        }
     }
     fpu_POP(block, ir);
 
@@ -145,12 +159,19 @@ ropFLDCW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
 /* The status word as FSTSW gives it: TOP (bits 13-11) is the stack's own,
    which npxs does not keep up to date. */
 static void
-fpu_status_word(ir_data_t *ir, int dest_reg)
+fpu_status_word(const codeblock_t *block, ir_data_t *ir, int dest_reg)
 {
-    uop_AND_IMM(ir, IREG_temp1, IREG_FPU_TOP, 7);
-    uop_SHL_IMM(ir, IREG_temp1, IREG_temp1, 11);
     uop_AND_IMM(ir, dest_reg, IREG_NPXS, 0xc7ff);
-    uop_OR(ir, dest_reg, dest_reg, IREG_temp1_W);
+    if (block->flags & CODEBLOCK_STATIC_TOP) {
+        const uint16_t top_bits = (uint16_t) ((cpu_state.TOP & 7) << 11);
+
+        if (top_bits)
+            uop_OR_IMM(ir, dest_reg, dest_reg, top_bits);
+    } else {
+        uop_AND_IMM(ir, IREG_temp1, IREG_FPU_TOP, 7);
+        uop_SHL_IMM(ir, IREG_temp1, IREG_temp1, 11);
+        uop_OR(ir, dest_reg, dest_reg, IREG_temp1_W);
+    }
 }
 
 uint32_t
@@ -164,16 +185,16 @@ ropFSTSW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
     target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
     codegen_check_seg_write(block, ir, target_seg);
     CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
-    fpu_status_word(ir, IREG_temp0_W);
+    fpu_status_word(block, ir, IREG_temp0_W);
     uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_temp0_W);
 
     return op_pc + 1;
 }
 uint32_t
-ropFSTSW_AX(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED(uint32_t fetchdat), UNUSED(uint32_t op_32), uint32_t op_pc)
+ropFSTSW_AX(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED(uint32_t fetchdat), UNUSED(uint32_t op_32), uint32_t op_pc)
 {
     uop_FP_ENTER_NOWAIT(ir); /* FNSTCW/FNSTSW: no wait, no pending exception taken */
-    fpu_status_word(ir, IREG_AX);
+    fpu_status_word(block, ir, IREG_AX);
 
     return op_pc;
 }

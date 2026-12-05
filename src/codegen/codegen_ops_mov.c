@@ -64,12 +64,13 @@ ropMOV_b_r(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
         uop_MOV(ir, IREG_8(dest_reg), IREG_8(src_reg));
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_write(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 0);
-        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_8(src_reg));
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 0);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, IREG_8(src_reg));
     }
 
     return op_pc + 1;
@@ -85,12 +86,13 @@ ropMOV_w_r(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
         uop_MOV(ir, IREG_16(dest_reg), IREG_16(src_reg));
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_write(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
-        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_16(src_reg));
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, IREG_16(src_reg));
     }
 
     return op_pc + 1;
@@ -106,12 +108,13 @@ ropMOV_l_r(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
         uop_MOV(ir, IREG_32(dest_reg), IREG_32(src_reg));
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_write(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 3);
-        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_32(src_reg));
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 3);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, IREG_32(src_reg));
     }
 
     return op_pc + 1;
@@ -127,12 +130,13 @@ ropMOV_r_b(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
         uop_MOV(ir, IREG_8(dest_reg), IREG_8(src_reg));
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_read(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 0);
-        uop_MEM_LOAD_REG(ir, IREG_8(dest_reg), ireg_seg_base(target_seg), IREG_eaaddr);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 0);
+        uop_MEM_LOAD_REG(ir, IREG_8(dest_reg), ireg_seg_base(target_seg), ea_reg);
     }
 
     return op_pc + 1;
@@ -148,12 +152,13 @@ ropMOV_r_w(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
         uop_MOV(ir, IREG_16(dest_reg), IREG_16(src_reg));
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_read(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
-        uop_MEM_LOAD_REG(ir, IREG_16(dest_reg), ireg_seg_base(target_seg), IREG_eaaddr);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
+        uop_MEM_LOAD_REG(ir, IREG_16(dest_reg), ireg_seg_base(target_seg), ea_reg);
     }
 
     return op_pc + 1;
@@ -169,12 +174,13 @@ ropMOV_r_l(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
         uop_MOV(ir, IREG_32(dest_reg), IREG_32(src_reg));
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_read(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 3);
-        uop_MEM_LOAD_REG(ir, IREG_32(dest_reg), ireg_seg_base(target_seg), IREG_eaaddr);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 3);
+        uop_MEM_LOAD_REG(ir, IREG_32(dest_reg), ireg_seg_base(target_seg), ea_reg);
     }
 
     return op_pc + 1;
@@ -188,9 +194,9 @@ mov_abs_addr(codeblock_t *block, ir_data_t *ir, uint32_t op_32, uint32_t op_pc, 
 {
     if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
         if (op_32 & 0x200)
-            LOAD_IMMEDIATE_FROM_RAM_32(block, ir, IREG_eaaddr, cs + op_pc);
+            LOAD_IMMEDIATE_FROM_RAM_32(block, ir, IREG_ea_tmp, cs + op_pc);
         else
-            LOAD_IMMEDIATE_FROM_RAM_16(block, ir, IREG_eaaddr, cs + op_pc);
+            LOAD_IMMEDIATE_FROM_RAM_16(block, ir, IREG_ea_tmp, cs + op_pc);
         return 1;
     }
     *addr = (op_32 & 0x200) ? fastreadl(cs + op_pc) : fastreadw(cs + op_pc);
@@ -207,10 +213,10 @@ ropMOV_AL_abs(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED(
     uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
     codegen_check_seg_read(block, ir, op_ea_seg);
     if (!dyn)
-        uop_MOV_IMM(ir, IREG_eaaddr, addr);
-    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_eaaddr, 0);
+        uop_MOV_IMM(ir, IREG_ea_tmp, addr);
+    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_ea_tmp, 0);
     if (dyn)
-        uop_MEM_LOAD_REG(ir, IREG_AL, ireg_seg_base(op_ea_seg), IREG_eaaddr);
+        uop_MEM_LOAD_REG(ir, IREG_AL, ireg_seg_base(op_ea_seg), IREG_ea_tmp);
     else
         uop_MEM_LOAD_ABS(ir, IREG_AL, ireg_seg_base(op_ea_seg), addr);
 
@@ -225,10 +231,10 @@ ropMOV_AX_abs(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED(
     uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
     codegen_check_seg_read(block, ir, op_ea_seg);
     if (!dyn)
-        uop_MOV_IMM(ir, IREG_eaaddr, addr);
-    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_eaaddr, 1);
+        uop_MOV_IMM(ir, IREG_ea_tmp, addr);
+    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_ea_tmp, 1);
     if (dyn)
-        uop_MEM_LOAD_REG(ir, IREG_AX, ireg_seg_base(op_ea_seg), IREG_eaaddr);
+        uop_MEM_LOAD_REG(ir, IREG_AX, ireg_seg_base(op_ea_seg), IREG_ea_tmp);
     else
         uop_MEM_LOAD_ABS(ir, IREG_AX, ireg_seg_base(op_ea_seg), addr);
 
@@ -243,10 +249,10 @@ ropMOV_EAX_abs(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED
     uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
     codegen_check_seg_read(block, ir, op_ea_seg);
     if (!dyn)
-        uop_MOV_IMM(ir, IREG_eaaddr, addr);
-    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_eaaddr, 3);
+        uop_MOV_IMM(ir, IREG_ea_tmp, addr);
+    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_ea_tmp, 3);
     if (dyn)
-        uop_MEM_LOAD_REG(ir, IREG_EAX, ireg_seg_base(op_ea_seg), IREG_eaaddr);
+        uop_MEM_LOAD_REG(ir, IREG_EAX, ireg_seg_base(op_ea_seg), IREG_ea_tmp);
     else
         uop_MEM_LOAD_ABS(ir, IREG_EAX, ireg_seg_base(op_ea_seg), addr);
 
@@ -262,10 +268,10 @@ ropMOV_abs_AL(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED(
     uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
     codegen_check_seg_write(block, ir, op_ea_seg);
     if (!dyn)
-        uop_MOV_IMM(ir, IREG_eaaddr, addr);
-    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_eaaddr, 0);
+        uop_MOV_IMM(ir, IREG_ea_tmp, addr);
+    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_ea_tmp, 0);
     if (dyn)
-        uop_MEM_STORE_REG(ir, ireg_seg_base(op_ea_seg), IREG_eaaddr, IREG_AL);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(op_ea_seg), IREG_ea_tmp, IREG_AL);
     else
         uop_MEM_STORE_ABS(ir, ireg_seg_base(op_ea_seg), addr, IREG_AL);
 
@@ -280,10 +286,10 @@ ropMOV_abs_AX(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED(
     uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
     codegen_check_seg_write(block, ir, op_ea_seg);
     if (!dyn)
-        uop_MOV_IMM(ir, IREG_eaaddr, addr);
-    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_eaaddr, 1);
+        uop_MOV_IMM(ir, IREG_ea_tmp, addr);
+    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_ea_tmp, 1);
     if (dyn)
-        uop_MEM_STORE_REG(ir, ireg_seg_base(op_ea_seg), IREG_eaaddr, IREG_AX);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(op_ea_seg), IREG_ea_tmp, IREG_AX);
     else
         uop_MEM_STORE_ABS(ir, ireg_seg_base(op_ea_seg), addr, IREG_AX);
 
@@ -298,10 +304,10 @@ ropMOV_abs_EAX(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED
     uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
     codegen_check_seg_write(block, ir, op_ea_seg);
     if (!dyn)
-        uop_MOV_IMM(ir, IREG_eaaddr, addr);
-    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_eaaddr, 3);
+        uop_MOV_IMM(ir, IREG_ea_tmp, addr);
+    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_ea_tmp, 3);
     if (dyn)
-        uop_MEM_STORE_REG(ir, ireg_seg_base(op_ea_seg), IREG_eaaddr, IREG_EAX);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(op_ea_seg), IREG_ea_tmp, IREG_EAX);
     else
         uop_MEM_STORE_ABS(ir, ireg_seg_base(op_ea_seg), addr, IREG_EAX);
 
@@ -312,6 +318,7 @@ uint32_t
 ropMOV_b_imm(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
 {
     x86seg *target_seg;
+    int     ea_reg;
     uint8_t imm;
 
     if (fetchdat & 0x38) /*C6/C7 /1-/7 are #UD*/
@@ -330,16 +337,16 @@ ropMOV_b_imm(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t
         }
     } else {
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_write(block, ir, target_seg);
         codegen_fetch_walk_mark(block, cs + op_pc + 1, 1);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 0);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 0);
         if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
             LOAD_IMMEDIATE_FROM_RAM_8(block, ir, IREG_temp0, cs + op_pc + 1);
-            uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_temp0_B);
+            uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, IREG_temp0_B);
         } else {
             imm = fastreadb(cs + op_pc + 1);
-            uop_MEM_STORE_IMM_8(ir, ireg_seg_base(target_seg), IREG_eaaddr, imm);
+            uop_MEM_STORE_IMM_8(ir, ireg_seg_base(target_seg), ea_reg, imm);
         }
     }
 
@@ -351,6 +358,7 @@ uint32_t
 ropMOV_w_imm(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
 {
     x86seg  *target_seg;
+    int     ea_reg;
     uint16_t imm;
 
     if (fetchdat & 0x38) /*C6/C7 /1-/7 are #UD*/
@@ -369,16 +377,16 @@ ropMOV_w_imm(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t
         }
     } else {
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_write(block, ir, target_seg);
         codegen_fetch_walk_mark(block, cs + op_pc + 1, 2);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
         if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
             LOAD_IMMEDIATE_FROM_RAM_16(block, ir, IREG_temp0, cs + op_pc + 1);
-            uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_temp0_W);
+            uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, IREG_temp0_W);
         } else {
             imm = fastreadw(cs + op_pc + 1);
-            uop_MEM_STORE_IMM_16(ir, ireg_seg_base(target_seg), IREG_eaaddr, imm);
+            uop_MEM_STORE_IMM_16(ir, ireg_seg_base(target_seg), ea_reg, imm);
         }
     }
 
@@ -390,6 +398,7 @@ uint32_t
 ropMOV_l_imm(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
 {
     x86seg  *target_seg;
+    int     ea_reg;
     uint32_t imm;
 
     if (fetchdat & 0x38) /*C6/C7 /1-/7 are #UD*/
@@ -409,16 +418,16 @@ ropMOV_l_imm(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t
         }
     } else {
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_write(block, ir, target_seg);
         codegen_fetch_walk_mark(block, cs + op_pc + 1, 4);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 3);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 3);
         if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
             LOAD_IMMEDIATE_FROM_RAM_32(block, ir, IREG_temp0, cs + op_pc + 1);
-            uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_temp0);
+            uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, IREG_temp0);
         } else {
             imm = fastreadl(cs + op_pc + 1);
-            uop_MEM_STORE_IMM_32(ir, ireg_seg_base(target_seg), IREG_eaaddr, imm);
+            uop_MEM_STORE_IMM_32(ir, ireg_seg_base(target_seg), ea_reg, imm);
         }
     }
 
@@ -461,12 +470,13 @@ ropMOV_w_seg(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t
         uop_MOV(ir, IREG_16(dest_reg), src_reg);
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_write(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
-        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, src_reg);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, src_reg);
     }
 
     return op_pc + 1;
@@ -505,12 +515,13 @@ ropMOV_l_seg(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t
         uop_MOVZX(ir, IREG_32(dest_reg), src_reg);
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_write(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
-        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, src_reg);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, src_reg);
     }
 
     return op_pc + 1;
@@ -644,7 +655,7 @@ mov_ss(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uin
     /*The versions this instruction writes (at most 5 of temp0, 6 of eaaddr,
       3 of temp3, 1 of the cycles and of oldpc) stay at or below
       REG_VERSION_MAX, where the next instruction expects them*/
-    if ((reg_last_version[IREG_GET_REG(IREG_temp0)] + 6 > REG_VERSION_MAX) || (reg_last_version[IREG_GET_REG(IREG_eaaddr)] + 8 > REG_VERSION_MAX) ||
+    if ((reg_last_version[IREG_GET_REG(IREG_temp0)] + 6 > REG_VERSION_MAX) || (reg_last_version[IREG_GET_REG(IREG_ea_tmp)] + 8 > REG_VERSION_MAX) ||
         (reg_last_version[IREG_GET_REG(IREG_temp3)] + 4 > REG_VERSION_MAX) || (reg_last_version[IREG_GET_REG(IREG_cycles)] + 2 > REG_VERSION_MAX) ||
         (reg_last_version[IREG_GET_REG(IREG_oldpc)] + 2 > REG_VERSION_MAX))
         return 0;
@@ -659,12 +670,13 @@ mov_ss(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uin
         uop_MOV(ir, IREG_temp0_W, IREG_16(fetchdat & 7));
     else {
         x86seg *target_seg;
+        int     ea_reg;
 
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         if (target_seg != &cpu_state.seg_cs) /*the op tests for the null selector only: an execute-only CS is read*/
             codegen_check_seg_read(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
-        uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), IREG_eaaddr);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), ea_reg);
     }
     uop_LOAD_SEG(ir, &cpu_state.seg_ss, IREG_temp0_W);
 
@@ -712,12 +724,13 @@ ropMOV_seg_w(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t
         src_reg = IREG_temp0_W;
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         if (target_seg != &cpu_state.seg_cs) /*the op tests for the null selector only: an execute-only CS is read*/
             codegen_check_seg_read(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
-        uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), IREG_eaaddr);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), ea_reg);
         src_reg = IREG_temp0_W;
     }
 
@@ -737,12 +750,13 @@ ropMOVSX_16_8(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_
         uop_MOVSX(ir, IREG_16(dest_reg), IREG_8(src_reg));
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_read(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 0);
-        uop_MEM_LOAD_REG(ir, IREG_temp0_B, ireg_seg_base(target_seg), IREG_eaaddr);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 0);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_B, ireg_seg_base(target_seg), ea_reg);
         uop_MOVSX(ir, IREG_16(dest_reg), IREG_temp0_B);
     }
 
@@ -759,12 +773,13 @@ ropMOVSX_32_8(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_
         uop_MOVSX(ir, IREG_32(dest_reg), IREG_8(src_reg));
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_read(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 0);
-        uop_MEM_LOAD_REG(ir, IREG_temp0_B, ireg_seg_base(target_seg), IREG_eaaddr);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 0);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_B, ireg_seg_base(target_seg), ea_reg);
         uop_MOVSX(ir, IREG_32(dest_reg), IREG_temp0_B);
     }
 
@@ -781,12 +796,13 @@ ropMOVSX_32_16(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32
         uop_MOVSX(ir, IREG_32(dest_reg), IREG_16(src_reg));
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_read(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
-        uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), IREG_eaaddr);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), ea_reg);
         uop_MOVSX(ir, IREG_32(dest_reg), IREG_temp0_W);
     }
 
@@ -804,12 +820,13 @@ ropMOVZX_16_8(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_
         uop_MOVZX(ir, IREG_16(dest_reg), IREG_8(src_reg));
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_read(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 0);
-        uop_MEM_LOAD_REG(ir, IREG_temp0_B, ireg_seg_base(target_seg), IREG_eaaddr);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 0);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_B, ireg_seg_base(target_seg), ea_reg);
         uop_MOVZX(ir, IREG_16(dest_reg), IREG_temp0_B);
     }
 
@@ -826,12 +843,13 @@ ropMOVZX_32_8(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_
         uop_MOVZX(ir, IREG_32(dest_reg), IREG_8(src_reg));
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_read(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 0);
-        uop_MEM_LOAD_REG(ir, IREG_temp0_B, ireg_seg_base(target_seg), IREG_eaaddr);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 0);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_B, ireg_seg_base(target_seg), ea_reg);
         uop_MOVZX(ir, IREG_32(dest_reg), IREG_temp0_B);
     }
 
@@ -848,12 +866,13 @@ ropMOVZX_32_16(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32
         uop_MOVZX(ir, IREG_32(dest_reg), IREG_16(src_reg));
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_read(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
-        uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), IREG_eaaddr);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), ea_reg);
         uop_MOVZX(ir, IREG_32(dest_reg), IREG_temp0_W);
     }
 
@@ -897,14 +916,15 @@ ropXCHG_8(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fe
         uop_MOV(ir, reg2, IREG_temp0_B);
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_write(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 0);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 0);
 
-        uop_MEM_LOAD_REG(ir, IREG_temp0_B, ireg_seg_base(target_seg), IREG_eaaddr);
-        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, reg1);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_B, ireg_seg_base(target_seg), ea_reg);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, reg1);
         uop_MOV(ir, reg1, IREG_temp0_B);
     }
 
@@ -924,14 +944,15 @@ ropXCHG_16(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
         uop_MOV(ir, reg2, IREG_temp0_W);
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_write(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 1);
 
-        uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), IREG_eaaddr);
-        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, reg1);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), ea_reg);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, reg1);
         uop_MOV(ir, reg1, IREG_temp0_W);
     }
 
@@ -951,14 +972,15 @@ ropXCHG_32(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
         uop_MOV(ir, reg2, IREG_temp0);
     } else {
         x86seg *target_seg;
+        int     ea_reg;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        target_seg = codegen_generate_ea_reg(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0, &ea_reg);
         codegen_check_seg_write(block, ir, target_seg);
-        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 3);
+        CHECK_SEG_LIMITS(block, ir, target_seg, ea_reg, 3);
 
-        uop_MEM_LOAD_REG(ir, IREG_temp0, ireg_seg_base(target_seg), IREG_eaaddr);
-        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, reg1);
+        uop_MEM_LOAD_REG(ir, IREG_temp0, ireg_seg_base(target_seg), ea_reg);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), ea_reg, reg1);
         uop_MOV(ir, reg1, IREG_temp0);
     }
 
@@ -971,14 +993,14 @@ ropXLAT(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED(uint32
     uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
     codegen_check_seg_read(block, ir, op_ea_seg);
 
-    uop_MOVZX(ir, IREG_eaaddr, IREG_AL);
-    uop_ADD(ir, IREG_eaaddr, IREG_eaaddr, IREG_EBX);
+    uop_MOVZX(ir, IREG_ea_tmp, IREG_AL);
+    uop_ADD(ir, IREG_ea_tmp, IREG_ea_tmp, IREG_EBX);
     if (!(op_32 & 0x200))
-        uop_AND_IMM(ir, IREG_eaaddr, IREG_eaaddr, 0xffff);
+        uop_AND_IMM(ir, IREG_ea_tmp, IREG_ea_tmp, 0xffff);
     /*The limit check, on the address just made*/
-    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_eaaddr, 0);
+    CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_ea_tmp, 0);
 
-    uop_MEM_LOAD_REG(ir, IREG_AL, ireg_seg_base(op_ea_seg), IREG_eaaddr);
+    uop_MEM_LOAD_REG(ir, IREG_AL, ireg_seg_base(op_ea_seg), IREG_ea_tmp);
 
     return op_pc;
 }
@@ -1007,11 +1029,11 @@ string_common(codeblock_t *block, ir_data_t *ir, uint8_t opcode, uint32_t op_32,
     /*The source, op_ea_seg:[E]SI*/
     if (kind != STR_STOS) {
         if (a32)
-            uop_MOV(ir, IREG_eaaddr, IREG_ESI);
+            uop_MOV(ir, IREG_ea_tmp, IREG_ESI);
         else
-            uop_MOVZX(ir, IREG_eaaddr, IREG_SI);
+            uop_MOVZX(ir, IREG_ea_tmp, IREG_SI);
         codegen_check_seg_read(block, ir, op_ea_seg);
-        CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_eaaddr, size - 1);
+        CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_ea_tmp, size - 1);
     }
     /*The destination, ES:[E]DI, in temp1*/
     if (kind != STR_LODS) {
@@ -1024,11 +1046,11 @@ string_common(codeblock_t *block, ir_data_t *ir, uint8_t opcode, uint32_t op_32,
     }
 
     if (kind == STR_LODS)
-        uop_MEM_LOAD_REG(ir, acc, ireg_seg_base(op_ea_seg), IREG_eaaddr);
+        uop_MEM_LOAD_REG(ir, acc, ireg_seg_base(op_ea_seg), IREG_ea_tmp);
     else if (kind == STR_STOS)
         uop_MEM_STORE_REG(ir, IREG_ES_base, IREG_temp1, acc);
     else {
-        uop_MEM_LOAD_REG(ir, t0, ireg_seg_base(op_ea_seg), IREG_eaaddr);
+        uop_MEM_LOAD_REG(ir, t0, ireg_seg_base(op_ea_seg), IREG_ea_tmp);
         uop_MEM_STORE_REG(ir, IREG_ES_base, IREG_temp1, t0);
     }
 
@@ -1101,15 +1123,15 @@ string_compare(codeblock_t *block, ir_data_t *ir, uint8_t opcode, uint32_t op_32
     /*The other operand into temp0: op_ea_seg:[E]SI, or the accumulator*/
     if (is_cmps) {
         if (a32)
-            uop_MOV(ir, IREG_eaaddr, IREG_ESI);
+            uop_MOV(ir, IREG_ea_tmp, IREG_ESI);
         else
-            uop_MOVZX(ir, IREG_eaaddr, IREG_SI);
+            uop_MOVZX(ir, IREG_ea_tmp, IREG_SI);
         codegen_check_seg_read(block, ir, op_ea_seg);
-        CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_eaaddr, size - 1);
+        CHECK_SEG_LIMITS(block, ir, op_ea_seg, IREG_ea_tmp, size - 1);
         if (size == 4)
-            uop_MEM_LOAD_REG(ir, IREG_temp0, ireg_seg_base(op_ea_seg), IREG_eaaddr);
+            uop_MEM_LOAD_REG(ir, IREG_temp0, ireg_seg_base(op_ea_seg), IREG_ea_tmp);
         else {
-            uop_MEM_LOAD_REG(ir, t3, ireg_seg_base(op_ea_seg), IREG_eaaddr);
+            uop_MEM_LOAD_REG(ir, t3, ireg_seg_base(op_ea_seg), IREG_ea_tmp);
             uop_MOVZX(ir, IREG_temp0, t3);
         }
     } else {

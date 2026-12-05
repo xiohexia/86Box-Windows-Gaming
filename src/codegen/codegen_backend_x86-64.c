@@ -218,12 +218,12 @@ static void emit_disarm_if_events(codeblock_t *block);
 
 host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS] = {
   /*R12-R15 are callee-saved and already saved by the block prologue (R12 is
-  reserved only on rare CODEBLOCK_NO_IMMEDIATES blocks). They come first so
-  that registers never accessed by byte settle there, leaving the three with
-  byte forms to the rest*/
-    {REG_R13,  HOST_REG_FLAG_NO_BYTE},
+  reserved only on rare CODEBLOCK_NO_IMMEDIATES blocks). Put R14/R15 ahead of
+  R13/R12 so the hottest non-byte registers avoid R13's forced disp8=0 and
+  R12's forced SIB byte when used as a memory base.*/
     { REG_R14, HOST_REG_FLAG_NO_BYTE},
     { REG_R15, HOST_REG_FLAG_NO_BYTE},
+    { REG_R13, HOST_REG_FLAG_NO_BYTE},
     { REG_R12, HOST_REG_FLAG_NO_BYTE},
   /*Note: while EAX and EDX are normally volatile registers under x86
   calling conventions, the recompiler will explicitly save and restore

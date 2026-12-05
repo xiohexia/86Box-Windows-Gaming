@@ -1202,6 +1202,7 @@ codegen_can_unroll_full(codeblock_t *block, ir_data_t *ir, UNUSED(uint32_t next_
     uint8_t head_tag_valid;
     uint8_t head_tag_empty;
     uint8_t head_tag_not_i64;
+    uint8_t head_fpu_c1_clear;
 
     /*Check that dest instruction was actually compiled into block*/
     start = codegen_get_instruction_uop(block, dest_addr, &first_instruction, &TOP);
@@ -1239,8 +1240,9 @@ codegen_can_unroll_full(codeblock_t *block, ir_data_t *ir, UNUSED(uint32_t next_
     /*A stack check left out because a tag was known valid or empty when the
       loop's first instruction was compiled is left out of the copies too:
       what was known there must still be known at the branch*/
-    codegen_get_instruction_tags(first_instruction, &head_tag_valid, &head_tag_empty, &head_tag_not_i64);
-    if ((head_tag_valid & ~codegen_fpu_tag_valid) || (head_tag_empty & ~codegen_fpu_tag_empty) || (head_tag_not_i64 & ~codegen_fpu_tag_not_i64))
+    codegen_get_instruction_tags(first_instruction, &head_tag_valid, &head_tag_empty, &head_tag_not_i64, &head_fpu_c1_clear);
+    if ((head_tag_valid & ~codegen_fpu_tag_valid) || (head_tag_empty & ~codegen_fpu_tag_empty) || (head_tag_not_i64 & ~codegen_fpu_tag_not_i64) ||
+        (head_fpu_c1_clear && !codegen_fpu_c1_clear))
         return 0;
 
     /*Not across a flags rebuild or flag reader worked out from a flags op

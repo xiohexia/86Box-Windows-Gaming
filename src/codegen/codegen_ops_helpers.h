@@ -6,18 +6,18 @@ LOAD_SP_WITH_OFFSET(ir_data_t *ir, int offset)
 {
     if (stack32) {
         if (offset) {
-            uop_ADD_IMM(ir, IREG_eaaddr, IREG_ESP, offset);
-            return IREG_eaaddr;
+            uop_ADD_IMM(ir, IREG_ea_tmp, IREG_ESP, offset);
+            return IREG_ea_tmp;
         } else
             return IREG_ESP;
     } else {
         if (offset) {
             uop_ADD_IMM(ir, IREG_eaaddr_W, IREG_SP, offset);
-            uop_MOVZX(ir, IREG_eaaddr, IREG_eaaddr_W);
-            return IREG_eaaddr;
+            uop_MOVZX(ir, IREG_ea_tmp, IREG_eaaddr_W);
+            return IREG_ea_tmp;
         } else {
-            uop_MOVZX(ir, IREG_eaaddr, IREG_SP);
-            return IREG_eaaddr;
+            uop_MOVZX(ir, IREG_ea_tmp, IREG_SP);
+            return IREG_ea_tmp;
         }
     }
 }

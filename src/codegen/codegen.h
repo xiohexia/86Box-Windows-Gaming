@@ -425,6 +425,7 @@ extern void codegen_ras_flush(void);
 extern void codegen_check_flush(struct page_t *page, uint64_t mask, uint32_t phys_addr);
 struct ir_data_t;
 x86seg     *codegen_generate_ea(struct ir_data_t *ir, x86seg *op_ea_seg, uint32_t fetchdat, int op_ssegs, uint32_t *op_pc, uint32_t op_32, int stack_offset);
+x86seg     *codegen_generate_ea_reg(struct ir_data_t *ir, x86seg *op_ea_seg, uint32_t fetchdat, int op_ssegs, uint32_t *op_pc, uint32_t op_32, int stack_offset, int *out_reg);
 extern void codegen_check_seg_read(codeblock_t *block, struct ir_data_t *ir, x86seg *seg);
 extern void codegen_check_seg_write(codeblock_t *block, struct ir_data_t *ir, x86seg *seg);
 extern void codegen_check_regs(void);
@@ -565,7 +566,7 @@ void codegen_generate_reset(void);
 
 int  codegen_get_instruction_uop(codeblock_t *block, uint32_t pc, int *first_instruction, int *TOP);
 void codegen_get_instruction_entered(int ins, int *fpu_entered, int *fpu_es_check, int *mmx_entered);
-void codegen_get_instruction_tags(int ins, uint8_t *tag_valid, uint8_t *tag_empty, uint8_t *tag_not_i64);
+void codegen_get_instruction_tags(int ins, uint8_t *tag_valid, uint8_t *tag_empty, uint8_t *tag_not_i64, uint8_t *fpu_c1_clear);
 void codegen_set_loop_start(struct ir_data_t *ir, int first_instruction);
 
 #ifdef DEBUG_EXTRA
