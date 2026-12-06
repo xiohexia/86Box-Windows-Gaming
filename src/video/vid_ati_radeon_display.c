@@ -134,67 +134,61 @@ radeon_update_hwcursor(radeon_t *dev)
 void
 radeon_hwcursor_draw(svga_t *svga, int displine)
 {
-    radeon_t *dev  = (radeon_t *) svga->priv;
-    int       mode = (dev->crtc_gen_cntl & RADEON_CRTC_CUR_MODE_MASK) >> RADEON_CRTC_CUR_MODE_SHIFT;
-    int       cy   = displine - svga->hwcursor_latch.y + svga->hwcursor_latch.yoff;
-    uint32_t *p;
-
-    if (cy < 0 || cy >= 64)
-        return;
-
-    p = &svga->monitor->target_buffer->line[displine][svga->x_add];
+    radeon_t *dev    = (radeon_t *) svga->priv;
+    int       mode   = (int) ((dev->crtc_gen_cntl & RADEON_CRTC_CUR_MODE_MASK) >> RADEON_CRTC_CUR_MODE_SHIFT);
+    uint32_t *line   = buffer32->line[displine] + svga->x_add;
+    int       offset = svga->hwcursor_latch.x - svga->hwcursor_latch.xoff;
+    uint32_t  base   = svga->hwcursor_latch.addr;
 
     if (mode == 2) {
         /* 64x64 ARGB32 cursor (4 bytes/pixel, 256 bytes/row). */
-        uint32_t row_off = (svga->hwcursor_latch.addr + (uint32_t) cy * 256u) & dev->vram_mask;
-        for (int cx = svga->hwcursor_latch.xoff; cx < 64; cx++) {
-            int sx = svga->hwcursor_latch.x + (cx - svga->hwcursor_latch.xoff);
-            if (sx < 0 || sx >= svga->hdisp)
-                continue;
-            uint32_t off = (row_off + (uint32_t) cx * 4u) & dev->vram_mask;
-            uint32_t px  = *(uint32_t *) &svga->vram[off];
-            uint32_t a   = (px >> 24) & 0xffu;
-            if (a == 0)
-                continue;
-            if (a == 255) {
-                p[sx] = makecol32((px >> 16) & 0xffu, (px >> 8) & 0xffu, px & 0xffu);
-            } else {
-                uint32_t dst = p[sx];
-                uint32_t sr  = (px >> 16) & 0xffu;
-                uint32_t sg  = (px >> 8) & 0xffu;
-                uint32_t sb  = px & 0xffu;
-                uint32_t dr  = getcolr(dst);
-                uint32_t dg  = getcolg(dst);
-                uint32_t db  = getcolb(dst);
-                uint32_t ia  = 255u - a;
-                p[sx]        = makecol32((sr * a + dr * ia) >> 8,
-                                         (sg * a + dg * ia) >> 8,
-                                         (sb * a + db * ia) >> 8);
+        for (int xx = 0; xx < 64; xx++) {
+            if (offset >= svga->hwcursor_latch.x && offset < svga->hdisp) {
+                uint32_t off = (base + (uint32_t) xx * 4u) & dev->vram_mask;
+                uint32_t px  = *(const uint32_t *) &svga->vram[off];
+                uint32_t a   = (px >> 24) & 0xffu;
+                if (a == 255u) {
+                    line[offset] = makecol32((px >> 16) & 0xffu, (px >> 8) & 0xffu, px & 0xffu);
+                } else if (a > 0) {
+                    uint32_t dst = line[offset];
+                    uint32_t sr  = (px >> 16) & 0xffu;
+                    uint32_t sg  = (px >> 8) & 0xffu;
+                    uint32_t sb  = px & 0xffu;
+                    uint32_t dr  = getcolr(dst);
+                    uint32_t dg  = getcolg(dst);
+                    uint32_t db  = getcolb(dst);
+                    uint32_t ia  = 255u - a;
+                    line[offset] = makecol32((sr * a + dr * ia) >> 8,
+                                             (sg * a + dg * ia) >> 8,
+                                             (sb * a + db * ia) >> 8);
+                }
             }
+            offset++;
         }
+        svga->hwcursor_latch.addr += 256u;
         return;
     }
 
-    /* Mode 0: 64x64 2-color monochrome cursor (AND mask 8 bytes + XOR mask 8 bytes per row). */
-    uint32_t row_off = (svga->hwcursor_latch.addr + (uint32_t) cy * 16u) & dev->vram_mask;
-    uint32_t clr0    = makecol32((dev->cur_clr0 >> 16) & 0xffu, (dev->cur_clr0 >> 8) & 0xffu, dev->cur_clr0 & 0xffu);
-    uint32_t clr1    = makecol32((dev->cur_clr1 >> 16) & 0xffu, (dev->cur_clr1 >> 8) & 0xffu, dev->cur_clr1 & 0xffu);
+    /* Mode 0: 64x64 2-color monochrome cursor (8 bytes AND mask + 8 bytes XOR mask per row). */
+    uint32_t clr0 = makecol32((dev->cur_clr0 >> 16) & 0xffu, (dev->cur_clr0 >> 8) & 0xffu, dev->cur_clr0 & 0xffu);
+    uint32_t clr1 = makecol32((dev->cur_clr1 >> 16) & 0xffu, (dev->cur_clr1 >> 8) & 0xffu, dev->cur_clr1 & 0xffu);
 
-    for (int cx = svga->hwcursor_latch.xoff; cx < 64; cx++) {
-        int sx = svga->hwcursor_latch.x + (cx - svga->hwcursor_latch.xoff);
-        if (sx < 0 || sx >= svga->hdisp)
-            continue;
-        int     byte_idx = cx >> 3;
-        int     bit      = 7 - (cx & 7);
-        uint8_t and_b    = svga->vram[(row_off + (uint32_t) byte_idx) & dev->vram_mask];
-        uint8_t xor_b    = svga->vram[(row_off + 8u + (uint32_t) byte_idx) & dev->vram_mask];
-        int     a_bit    = (and_b >> bit) & 1;
-        int     x_bit    = (xor_b >> bit) & 1;
-        if (!a_bit)
-            p[sx] = x_bit ? clr1 : clr0;
-        else if (x_bit)
-            p[sx] ^= 0x00ffffffu;
+    for (int xx = 0; xx < 64; xx++) {
+        if (offset >= svga->hwcursor_latch.x && offset < svga->hdisp) {
+            int     byte_idx = xx >> 3;
+            int     bit      = 7 - (xx & 7);
+            uint8_t and_b    = svga->vram[(base + (uint32_t) byte_idx) & dev->vram_mask];
+            uint8_t xor_b    = svga->vram[(base + 8u + (uint32_t) byte_idx) & dev->vram_mask];
+            int     a_bit    = (and_b >> bit) & 1;
+            int     x_bit    = (xor_b >> bit) & 1;
+            if (!a_bit)
+                line[offset] = x_bit ? clr1 : clr0;
+            else if (x_bit)
+                line[offset] ^= 0x00ffffffu;
+        }
+        offset++;
     }
+    svga->hwcursor_latch.addr += 16u;
 }
 
 uint32_t
@@ -385,7 +379,7 @@ radeon_recalctimings(svga_t *svga)
             svga->map8      = svga->pallook;
             break;
         case 2: /* 8 bpp */
-            svga->render    = svga_render_8bpp_highres;
+            svga->render    = svga_render_8bpp_clone_highres;
             svga->bpp       = 8;
             svga->rowoffset = (int) pitch8;
             svga->map8      = svga->pallook;
@@ -412,6 +406,8 @@ radeon_recalctimings(svga_t *svga)
             svga->rowoffset = (int) (pitch8 * 4u);
             break;
     }
+    svga->hdisp *= 8;
+    svga->vram_display_mask = dev->vram_mask;
 
     if ((dev->crtc_ext_cntl & RADEON_CRTC_DISPLAY_DIS) || (dev->dac_cntl & RADEON_DAC_PDWN)
         || !(dev->crtc_gen_cntl & RADEON_CRTC_EN) || (dev->crtc_gen_cntl & RADEON_CRTC_DISP_REQ_EN_B)) {
@@ -474,6 +470,7 @@ radeon_display_reset(radeon_t *dev)
     dev->mem_vga_rp_sel = 0;
     radeon_update_banking(dev);
     radeon_dac_mask_apply(dev);
+    svga_set_ramdac_type(&dev->svga, (dev->dac_cntl & RADEON_DAC_8BIT_EN) ? RAMDAC_8BIT : RAMDAC_6BIT);
 }
 
 uint32_t
@@ -620,6 +617,7 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_DAC_CNTL:
             dev->dac_cntl      = val;
             dev->dac_mask_prog = (uint8_t) (val >> RADEON_DAC_MASK_SHIFT);
+            svga_set_ramdac_type(svga, (val & RADEON_DAC_8BIT_EN) ? RAMDAC_8BIT : RAMDAC_6BIT);
             radeon_dac_mask_apply(dev);
             svga->fullchange = svga->monitor->mon_changeframecount;
             svga_recalctimings(svga);
