@@ -87,6 +87,7 @@
 #define RADEON_SW_INT_ENABLE        (1u << 25)
 #define RADEON_SW_INT_TEST          (1u << 25)
 #define RADEON_SW_INT_TEST_ACK      (1u << 25)
+#define RADEON_SW_INT_FIRE          (1u << 26)
 #define RADEON_GUI_IDLE_MASK        (1u << 19)
 
 #define RADEON_CRTC_GEN_CNTL        0x0050
@@ -267,6 +268,8 @@
 #define RADEON_CP_CSQ_MODE          0x0744
 #define RADEON_SCRATCH_UMSK         0x0770
 #define RADEON_SCRATCH_ADDR         0x0774
+#define RADEON_DMA_GUI_STAT         0x0790
+#define RADEON_DMA_VID_STAT         0x07b0
 #define RADEON_CP_STAT              0x07c0
 #define RADEON_CP_ME_CNTL           0x07d0
 #define RADEON_CP_ME_RAM_ADDR       0x07d4

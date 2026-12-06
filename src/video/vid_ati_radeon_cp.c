@@ -297,7 +297,8 @@ static void
 radeon_cp_ring_drain(radeon_t *dev)
 {
     uint32_t csq_mode = (dev->cp_csq_cntl >> RADEON_CSQ_MODE_SHIFT) & 0x0fu;
-    if (csq_mode != RADEON_CSQ_PRIBM_INDDIS && csq_mode != RADEON_CSQ_PRIBM_INDBM)
+    if (csq_mode == RADEON_CSQ_PRIDIS_INDDIS || csq_mode == RADEON_CSQ_PRIPIO_INDDIS
+        || csq_mode == RADEON_CSQ_PRIPIO_INDBM || csq_mode == RADEON_CSQ_PRIPIO_INDPIO)
         return;
     if (!dev->cp_rb_base)
         return;
@@ -400,6 +401,10 @@ radeon_cp_read(radeon_t *dev, uint32_t addr, int *handled)
             return dev->scratch_umsk;
         case RADEON_SCRATCH_ADDR:
             return dev->scratch_addr;
+        case RADEON_DMA_GUI_STAT:
+            return 0x00000002u; /* 2 GUI DMA slots free (idle) */
+        case RADEON_DMA_VID_STAT:
+            return 0x00000008u; /* 8 VID/CP DMA slots free (idle) */
         case RADEON_CP_STAT:
             return 0; /* idle */
         case RADEON_CP_ME_CNTL:
@@ -481,7 +486,8 @@ radeon_cp_write(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->cp_csq_cntl  = val;
             if (old_mode != new_mode) {
                 radeon_log("RADEON CP: CSQ_CNTL=0x%08x (mode %u -> %u)\n", val, old_mode, new_mode);
-                if (new_mode == RADEON_CSQ_PRIBM_INDDIS || new_mode == RADEON_CSQ_PRIBM_INDBM)
+                if (new_mode != RADEON_CSQ_PRIDIS_INDDIS && new_mode != RADEON_CSQ_PRIPIO_INDDIS
+                    && new_mode != RADEON_CSQ_PRIPIO_INDBM && new_mode != RADEON_CSQ_PRIPIO_INDPIO)
                     radeon_cp_ring_drain(dev);
             }
             return 1;

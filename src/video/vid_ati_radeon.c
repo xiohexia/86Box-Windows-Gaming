@@ -189,8 +189,26 @@ static uint8_t radeon_pci_read(int func, int addr, int len, void *priv);
 /* ------------------------------------------------------------------ */
 /* Unified 32-bit MMIO register read / write.                          */
 /* ------------------------------------------------------------------ */
+static uint32_t radeon_reg_readl_inner(radeon_t *dev, uint32_t addr);
+
 uint32_t
 radeon_reg_readl(radeon_t *dev, uint32_t addr)
+{
+    uint32_t reg = addr & 0xfffcu;
+    uint32_t val = radeon_reg_readl_inner(dev, reg);
+
+    if (radeon_do_log) {
+        static uint32_t rd_cnt[16384];
+        uint32_t        slot = (reg >> 2) & 16383u;
+        uint32_t        c    = ++rd_cnt[slot];
+        if (c == 50000u || c == 500000u || c == 5000000u)
+            radeon_log("RADEON POLL: RD [0x%04x] x%u -> 0x%08x\n", reg, c, val);
+    }
+    return val;
+}
+
+static uint32_t
+radeon_reg_readl_inner(radeon_t *dev, uint32_t addr)
 {
     int handled = 0;
 
@@ -372,6 +390,20 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
 {
     addr &= 0xfffcu;
 
+    if (radeon_do_log) {
+        static uint32_t trace_wr = 0;
+        if (trace_wr < 150u && (addr == RADEON_MC_FB_LOCATION || addr == RADEON_MC_AGP_LOCATION
+                                || addr == RADEON_AIC_CNTL || addr == RADEON_AIC_PT_BASE
+                                || addr == RADEON_AIC_LO_ADDR || addr == RADEON_AIC_HI_ADDR
+                                || addr == RADEON_GEN_INT_CNTL || addr == RADEON_GEN_INT_STATUS
+                                || addr == RADEON_DISPLAY_BASE_ADDR
+                                || addr == RADEON_RBBM_SOFT_RESET || addr == RADEON_BUS_CNTL
+                                || (addr >= 0x0700u && addr <= 0x07fcu))) {
+            trace_wr++;
+            radeon_log("RADEON WR: [0x%04x] = 0x%08x\n", addr, val);
+        }
+    }
+
     switch (addr) {
         case RADEON_MM_INDEX:
             dev->mm_index = val & (RADEON_MM_INDEX_MM_APER | RADEON_MM_INDEX_MM_ADDR);
@@ -421,9 +453,9 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
             radeon_gen_int_update(dev);
             return;
         case RADEON_GEN_INT_STATUS:
-            dev->gen_int_status &= ~val;
-            if (val & RADEON_SW_INT_TEST)
-                dev->gen_int_status &= ~RADEON_SW_INT_TEST;
+            dev->gen_int_status &= ~(val & ~RADEON_SW_INT_FIRE);
+            if (val & RADEON_SW_INT_FIRE)
+                dev->gen_int_status |= RADEON_SW_INT_TEST;
             radeon_gen_int_update(dev);
             return;
 
