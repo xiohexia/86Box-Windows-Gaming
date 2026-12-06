@@ -187,7 +187,7 @@ static uint8_t radeon_pci_read(int func, int addr, int len, void *priv);
 /* ------------------------------------------------------------------ */
 /* Unified 32-bit MMIO register read / write.                          */
 /* ------------------------------------------------------------------ */
-static uint32_t
+uint32_t
 radeon_reg_readl(radeon_t *dev, uint32_t addr)
 {
     int handled = 0;
@@ -326,40 +326,6 @@ radeon_reg_readl(radeon_t *dev, uint32_t addr)
         case RADEON_RBBM_STATUS:
             return RADEON_RBBM_FIFOCNT_IDLE;
 
-        /* CP registers (Phase 1 idle stubs) */
-        case RADEON_CP_RB_BASE:
-            return dev->cp_rb_base;
-        case RADEON_CP_RB_CNTL:
-            return dev->cp_rb_cntl;
-        case RADEON_CP_RB_RPTR_ADDR:
-            return dev->cp_rb_rptr_addr;
-        case RADEON_CP_RB_RPTR:
-            return dev->cp_rb_rptr;
-        case RADEON_CP_RB_WPTR:
-            return dev->cp_rb_wptr;
-        case RADEON_CP_RB_WPTR_DELAY:
-            return dev->cp_rb_wptr_delay;
-        case RADEON_CP_IB_BASE:
-            return dev->cp_ib_base;
-        case RADEON_CP_IB_BUFSZ:
-            return dev->cp_ib_bufsz;
-        case RADEON_CP_CSQ_CNTL:
-            return dev->cp_csq_cntl;
-        case RADEON_CP_ME_CNTL:
-            return dev->cp_me_cntl;
-        case RADEON_CP_ME_RAM_ADDR:
-            return dev->cp_me_ram_addr;
-        case RADEON_CP_ME_RAM_RADDR:
-            return dev->cp_me_ram_raddr;
-        case RADEON_CP_STAT:
-            return 0; /* all CP pipelines idle */
-        case RADEON_CP_CSQ_STAT:
-            return 0;
-        case RADEON_SCRATCH_UMSK:
-            return dev->scratch_umsk;
-        case RADEON_SCRATCH_ADDR:
-            return dev->scratch_addr;
-
         default:
             break;
     }
@@ -376,10 +342,11 @@ radeon_reg_readl(radeon_t *dev, uint32_t addr)
         return 0;
     }
 
-    if (addr >= RADEON_SCRATCH_REG0 && addr <= RADEON_SCRATCH_REG7)
-        return dev->scratch_reg[(addr - RADEON_SCRATCH_REG0) >> 2];
+    uint32_t val = radeon_cp_read(dev, addr, &handled);
+    if (handled)
+        return val;
 
-    uint32_t val = radeon_display_read(dev, addr, &handled);
+    val = radeon_display_read(dev, addr, &handled);
     if (handled)
         return val;
 
@@ -398,7 +365,7 @@ radeon_reg_readl(radeon_t *dev, uint32_t addr)
     return 0;
 }
 
-static void
+void
 radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
 {
     addr &= 0xfffcu;
@@ -500,6 +467,8 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
             return;
         case RADEON_RBBM_SOFT_RESET:
             dev->rbbm_soft_reset = val;
+            if (val & RADEON_SOFT_RESET_CP)
+                radeon_cp_reset(dev);
             if (val & RADEON_SOFT_RESET_E2)
                 radeon_2d_reset(dev);
             return;
@@ -563,57 +532,6 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->surface_cntl = val;
             return;
 
-        /* CP registers (Phase 1 storage; Phase 2 executes ring/IB) */
-        case RADEON_CP_RB_BASE:
-            dev->cp_rb_base = val;
-            return;
-        case RADEON_CP_RB_CNTL:
-            dev->cp_rb_cntl = val;
-            return;
-        case RADEON_CP_RB_RPTR_ADDR:
-            dev->cp_rb_rptr_addr = val;
-            return;
-        case RADEON_CP_RB_RPTR_WR:
-            dev->cp_rb_rptr = val;
-            return;
-        case RADEON_CP_RB_WPTR:
-            dev->cp_rb_wptr = val;
-            /* Phase 1 stub: keep RPTR caught up so drivers don't spin waiting on CP drain. */
-            dev->cp_rb_rptr = val;
-            return;
-        case RADEON_CP_RB_WPTR_DELAY:
-            dev->cp_rb_wptr_delay = val;
-            return;
-        case RADEON_CP_IB_BASE:
-            dev->cp_ib_base = val;
-            return;
-        case RADEON_CP_IB_BUFSZ:
-            dev->cp_ib_bufsz = val;
-            return;
-        case RADEON_CP_CSQ_CNTL:
-            dev->cp_csq_cntl = val;
-            return;
-        case RADEON_CP_ME_CNTL:
-            dev->cp_me_cntl = val;
-            return;
-        case RADEON_CP_ME_RAM_ADDR:
-            dev->cp_me_ram_addr = val & 0xffu;
-            return;
-        case RADEON_CP_ME_RAM_RADDR:
-            dev->cp_me_ram_raddr = val & 0xffu;
-            return;
-        case RADEON_CP_ME_RAM_DATAH:
-            return;
-        case RADEON_CP_ME_RAM_DATAL:
-            dev->cp_me_ram_addr = (dev->cp_me_ram_addr + 1u) & 0xffu;
-            return;
-        case RADEON_SCRATCH_UMSK:
-            dev->scratch_umsk = val;
-            return;
-        case RADEON_SCRATCH_ADDR:
-            dev->scratch_addr = val;
-            return;
-
         default:
             break;
     }
@@ -630,10 +548,8 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
         return;
     }
 
-    if (addr >= RADEON_SCRATCH_REG0 && addr <= RADEON_SCRATCH_REG7) {
-        dev->scratch_reg[(addr - RADEON_SCRATCH_REG0) >> 2] = val;
+    if (radeon_cp_write(dev, addr, val))
         return;
-    }
 
     if (radeon_display_write(dev, addr, val))
         return;
@@ -781,6 +697,7 @@ radeon_io_remove(radeon_t *dev)
 static void
 radeon_io_set(radeon_t *dev)
 {
+    radeon_cp_close(dev);
     radeon_io_remove(dev);
     if ((dev->pci_regs[PCI_REG_COMMAND] & PCI_COMMAND_IO) && dev->io_base) {
         dev->io_mapped_base = dev->io_base & 0xff00u;
@@ -1120,22 +1037,7 @@ radeon_reset(void *priv)
     dev->i2c_cntl_0 = 0;
     dev->i2c_cntl_1 = 0;
 
-    dev->cp_rb_base       = 0;
-    dev->cp_rb_cntl       = 0;
-    dev->cp_rb_rptr_addr  = 0;
-    dev->cp_rb_rptr       = 0;
-    dev->cp_rb_wptr       = 0;
-    dev->cp_rb_wptr_delay = 0;
-    dev->cp_ib_base       = 0;
-    dev->cp_ib_bufsz      = 0;
-    dev->cp_csq_cntl      = 0;
-    dev->cp_me_cntl       = 0;
-    dev->cp_me_ram_addr   = 0;
-    dev->cp_me_ram_raddr  = 0;
-    dev->scratch_umsk     = 0;
-    dev->scratch_addr     = 0;
-    memset(dev->scratch_reg, 0, sizeof(dev->scratch_reg));
-
+    radeon_cp_reset(dev);
     radeon_display_reset(dev);
     radeon_2d_reset(dev);
     radeon_vga_decode_update(dev);
@@ -1196,6 +1098,7 @@ radeon_init(const device_t *info)
              0xc0000, RADEON_ROM_SIZE, RADEON_ROM_SIZE - 1u, 0, MEM_MAPPING_EXTERNAL);
     mem_mapping_disable(&dev->bios_rom.mapping);
 
+    radeon_cp_init(dev);
     radeon_reset(dev);
 
     pci_add_card(dev->is_agp ? PCI_ADD_AGP : PCI_ADD_NORMAL,
@@ -1214,6 +1117,7 @@ radeon_close(void *priv)
 {
     radeon_t *dev = (radeon_t *) priv;
 
+    radeon_cp_close(dev);
     radeon_io_remove(dev);
     io_removehandler(0x03a0, 0x0040,
                      radeon_vga_in, NULL, NULL,

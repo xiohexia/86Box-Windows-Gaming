@@ -246,6 +246,9 @@
 /* ------------------------------------------------------------------ */
 #define RADEON_CP_RB_BASE           0x0700
 #define RADEON_CP_RB_CNTL           0x0704
+#define RADEON_RB_BUFSZ_MASK        0x3fu
+#define RADEON_RB_NO_UPDATE         (1u << 27)
+#define RADEON_RB_RPTR_WR_ENA       (1u << 31)
 #define RADEON_CP_RB_RPTR_ADDR      0x070c
 #define RADEON_CP_RB_RPTR           0x0710
 #define RADEON_CP_RB_WPTR           0x0714
@@ -254,6 +257,13 @@
 #define RADEON_CP_IB_BASE           0x0738
 #define RADEON_CP_IB_BUFSZ          0x073c
 #define RADEON_CP_CSQ_CNTL          0x0740
+#define RADEON_CSQ_MODE_SHIFT       28
+#define RADEON_CSQ_PRIDIS_INDDIS    0u
+#define RADEON_CSQ_PRIPIO_INDDIS    1u
+#define RADEON_CSQ_PRIBM_INDDIS     2u
+#define RADEON_CSQ_PRIPIO_INDBM     3u
+#define RADEON_CSQ_PRIBM_INDBM      4u
+#define RADEON_CSQ_PRIPIO_INDPIO    15u
 #define RADEON_CP_CSQ_MODE          0x0744
 #define RADEON_SCRATCH_UMSK         0x0770
 #define RADEON_SCRATCH_ADDR         0x0774
@@ -263,7 +273,47 @@
 #define RADEON_CP_ME_RAM_RADDR      0x07d8
 #define RADEON_CP_ME_RAM_DATAH      0x07dc
 #define RADEON_CP_ME_RAM_DATAL      0x07e0
+#define RADEON_CP_CSQ_ADDR          0x07f0
+#define RADEON_CP_CSQ_DATA          0x07f4
 #define RADEON_CP_CSQ_STAT          0x07f8
+#define RADEON_CP_CSQ2_STAT         0x07fc
+#define RADEON_CP_CSQ_APER_PRIMARY  0x1000
+#define RADEON_CP_CSQ_APER_PRI_END  0x12fc
+#define RADEON_CP_CSQ_APER_INDIRECT 0x1300
+#define RADEON_CP_CSQ_APER_IND_END  0x13fc
+
+/* PM4 Type-3 Opcodes */
+#define RADEON_PKT3_NOP                   0x10
+#define RADEON_PKT3_PAINT_NC              0x11
+#define RADEON_PKT3_NEXT_CHAR             0x19
+#define RADEON_PKT3_BITBLT_NC             0x1b
+#define RADEON_PKT3_PLY_NEXTSCAN          0x1d
+#define RADEON_PKT3_SET_SCISSORS          0x1e
+#define RADEON_PKT3_3D_RNDR_GEN_INDX_PRIM 0x23
+#define RADEON_PKT3_LOAD_MICROCODE        0x24
+#define RADEON_PKT3_WAIT_FOR_IDLE         0x26
+#define RADEON_PKT3_3D_DRAW_VBUF          0x28
+#define RADEON_PKT3_3D_DRAW_IMMD          0x29
+#define RADEON_PKT3_3D_DRAW_INDX          0x2a
+#define RADEON_PKT3_LOAD_PALETTE          0x2c
+#define RADEON_PKT3_3D_LOAD_VBPNTR        0x2f
+#define RADEON_PKT3_3D_CLEAR_ZMASK        0x32
+#define RADEON_PKT3_INDX_BUFFER           0x33
+#define RADEON_PKT3_3D_DRAW_VBUF_2        0x34
+#define RADEON_PKT3_3D_DRAW_IMMD_2        0x35
+#define RADEON_PKT3_3D_DRAW_INDX_2        0x36
+#define RADEON_PKT3_3D_CLEAR_HIZ          0x37
+#define RADEON_PKT3_CNTL_PAINT            0x91
+#define RADEON_PKT3_CNTL_BITBLT           0x92
+#define RADEON_PKT3_CNTL_SMALLTEXT        0x93
+#define RADEON_PKT3_CNTL_HOSTDATA_BLT     0x94
+#define RADEON_PKT3_CNTL_POLYLINE         0x95
+#define RADEON_PKT3_CNTL_POLYSCANLINES    0x98
+#define RADEON_PKT3_CNTL_PAINT_MULTI      0x9a
+#define RADEON_PKT3_CNTL_BITBLT_MULTI     0x9b
+#define RADEON_PKT3_CNTL_TRANS_BITBLT     0x9c
+
+#define RADEON_GMC_LD_BRUSH_Y_X           (1u << 31)
 
 /* ------------------------------------------------------------------ */
 /* Surface aperture translation (0x0b00 - 0x0b80).                    */

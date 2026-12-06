@@ -964,3 +964,442 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             return 0;
     }
 }
+
+/* ------------------------------------------------------------------ */
+/* PM4 Type-3 2D Packet Dispatcher (called from vid_ati_radeon_cp.c). */
+/* ------------------------------------------------------------------ */
+static inline int
+r100_sx14(uint32_t v)
+{
+    int32_t s = (int32_t) ((v & 0x3fffu) << 18) >> 18;
+    return (int) s;
+}
+
+static void
+r100_2d_set_pitch_offset(radeon_t *dev, int is_dst, uint32_t val)
+{
+    uint32_t off   = (val & 0x3fffffu) << 10;
+    uint32_t pitch = (val & 0x3fc00000u) >> 16;
+    uint32_t tile  = (val >> 30) & 3u;
+    if (is_dst) {
+        dev->dst_offset = off;
+        dev->dst_pitch  = pitch;
+        dev->dst_tile   = tile;
+    } else {
+        dev->src_offset = off;
+        dev->src_pitch  = pitch;
+        dev->src_tile   = tile;
+    }
+}
+
+static int
+r100_2d_parse_brush(radeon_t *dev, uint32_t g, const uint32_t *pl, uint32_t count, uint32_t *pp)
+{
+    uint32_t p  = *pp;
+    uint32_t bt = (g >> RADEON_GMC_BRUSH_SHIFT) & 0x0fu;
+
+    switch (bt) {
+        case RADEON_BRUSH_NONE:
+            break;
+        case RADEON_BRUSH_SOLID_COLOR:
+            if (p >= count)
+                return 0;
+            dev->dp_brush_frgd_clr = pl[p++];
+            break;
+        case RADEON_BRUSH_8X8_MONO_FG_BG:
+            if (p + 4u > count)
+                return 0;
+            dev->dp_brush_bkgd_clr = pl[p++];
+            dev->dp_brush_frgd_clr = pl[p++];
+            dev->brush_data[0]     = pl[p++];
+            dev->brush_data[1]     = pl[p++];
+            break;
+        case RADEON_BRUSH_8X8_MONO_FG_LA:
+            if (p + 3u > count)
+                return 0;
+            dev->dp_brush_frgd_clr = pl[p++];
+            dev->brush_data[0]     = pl[p++];
+            dev->brush_data[1]     = pl[p++];
+            break;
+        case 2:
+        case 3:
+        case 4:
+        case 5: {
+            uint32_t need = (bt & 1u) ? 2u : 3u;
+            if (p + need > count)
+                return 0;
+            if (!(bt & 1u))
+                dev->dp_brush_bkgd_clr = pl[p++];
+            dev->dp_brush_frgd_clr = pl[p++];
+            uint32_t m             = pl[p++] & 0xffu;
+            uint8_t  rows[8];
+            for (int r = 0; r < 8; r++) {
+                int sh = r100_lsb_first(dev) ? r : (7 - r);
+                rows[r] = (bt <= 3u) ? (uint8_t) m : (uint8_t) (((m >> sh) & 1u) ? 0xffu : 0x00u);
+            }
+            memcpy(dev->brush_data, rows, 8);
+            /* Treat expanded 8x1 / 1x8 as 8x8 mono in dp_datatype. */
+            dev->dp_datatype = (dev->dp_datatype & ~(0x0fu << 8)) | ((bt & 1u) ? (1u << 8) : 0u);
+            break;
+        }
+        case RADEON_BRUSH_32X1_MONO_FG_BG:
+            if (p + 3u > count)
+                return 0;
+            dev->dp_brush_bkgd_clr = pl[p++];
+            dev->dp_brush_frgd_clr = pl[p++];
+            dev->brush_data[0]     = pl[p++];
+            break;
+        case RADEON_BRUSH_32X1_MONO_FG_LA:
+            if (p + 2u > count)
+                return 0;
+            dev->dp_brush_frgd_clr = pl[p++];
+            dev->brush_data[0]     = pl[p++];
+            break;
+        case RADEON_BRUSH_32X32_MONO_FG_BG:
+        case RADEON_BRUSH_32X32_MONO_FG_LA: {
+            uint32_t need = (bt & 1u) ? 33u : 34u;
+            if (p + need > count)
+                return 0;
+            if (!(bt & 1u))
+                dev->dp_brush_bkgd_clr = pl[p++];
+            dev->dp_brush_frgd_clr = pl[p++];
+            for (int i = 0; i < 32; i++)
+                dev->brush_data[i] = pl[p++];
+            break;
+        }
+        case RADEON_BRUSH_8X8_COLOR: {
+            int      bpp = r100_dst_bpp(dev);
+            uint32_t nb  = (bpp == 3) ? 64u : (uint32_t) ((64 * bpp + 3) / 4);
+            if (nb == 0 || p + nb > count)
+                return 0;
+            if (nb > 64u)
+                nb = 64u;
+            for (uint32_t i = 0; i < nb; i++)
+                dev->brush_data[i] = pl[p++];
+            break;
+        }
+        case 11:
+        case 12: {
+            int      bpp = r100_dst_bpp(dev);
+            uint32_t nb  = (uint32_t) (2 * bpp);
+            if (nb == 0 || p + nb > count)
+                return 0;
+            p += nb;
+            break;
+        }
+        default:
+            return 0;
+    }
+
+    if (g & RADEON_GMC_LD_BRUSH_Y_X) {
+        if (p >= count)
+            return 0;
+        dev->brush_yx = pl[p++];
+    }
+
+    *pp = p;
+    return 1;
+}
+
+static void
+r100_2d_do_rect(radeon_t *dev, int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    dev->dp_cntl   |= RADEON_DST_X_LEFT_TO_RIGHT | RADEON_DST_Y_TOP_TO_BOTTOM;
+    dev->dst_x      = x;
+    dev->dst_y      = y;
+    dev->dst_width  = w;
+    dev->dst_height = h;
+    r100_2d_blt(dev);
+}
+
+static void
+r100_2d_do_blit(radeon_t *dev, int sx, int sy, int dx, int dy, int w, int h)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    int xdir = 1;
+    int ydir = 1;
+    /* Handle overlapping same-surface copies safely. */
+    if (dev->src_offset == dev->dst_offset && dev->src_pitch == dev->dst_pitch) {
+        if (dy > sy && dy < sy + h)
+            ydir = -1;
+        if (dy == sy && dx > sx && dx < sx + w)
+            xdir = -1;
+    }
+    dev->dp_cntl = (dev->dp_cntl & ~3u)
+        | (xdir > 0 ? RADEON_DST_X_LEFT_TO_RIGHT : 0u)
+        | (ydir > 0 ? RADEON_DST_Y_TOP_TO_BOTTOM : 0u);
+    dev->src_x      = (xdir > 0) ? sx : (sx + w - 1);
+    dev->src_y      = (ydir > 0) ? sy : (sy + h - 1);
+    dev->dst_x      = (xdir > 0) ? dx : (dx + w - 1);
+    dev->dst_y      = (ydir > 0) ? dy : (dy + h - 1);
+    dev->dst_width  = w;
+    dev->dst_height = h;
+    r100_2d_blt(dev);
+}
+
+int
+radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
+{
+    if (count == 0)
+        return 1;
+
+    switch (op) {
+        case RADEON_PKT3_PAINT_NC: {
+            for (uint32_t p = 0; p + 1u < count; p += 2u) {
+                int x = (int16_t) (pl[p] & 0xffffu);
+                int y = (int16_t) (pl[p] >> 16);
+                int w = (int16_t) (pl[p + 1u] & 0xffffu) - x;
+                int h = (int16_t) (pl[p + 1u] >> 16) - y;
+                r100_2d_do_rect(dev, x, y, w, h);
+            }
+            return 1;
+        }
+
+        case RADEON_PKT3_BITBLT_NC: {
+            for (uint32_t p = 0; p + 2u < count; p += 3u) {
+                int sx = r100_sx14(pl[p] >> 16);
+                int sy = r100_sx14(pl[p]);
+                int dx = r100_sx14(pl[p + 1u] >> 16);
+                int dy = r100_sx14(pl[p + 1u]);
+                int w  = (int) ((pl[p + 2u] >> 16) & 0x3fffu);
+                int h  = (int) (pl[p + 2u] & 0x3fffu);
+                r100_2d_do_blit(dev, sx, sy, dx, dy, w, h);
+            }
+            return 1;
+        }
+
+        case RADEON_PKT3_PLY_NEXTSCAN: {
+            for (uint32_t p = 0; p + 1u < count; p += 2u) {
+                int y  = r100_sx14(pl[p]);
+                int h  = (int) ((pl[p] >> 16) & 0x3fffu);
+                int xl = r100_sx14(pl[p + 1u]);
+                int xr = r100_sx14(pl[p + 1u] >> 16);
+                r100_2d_do_rect(dev, xl, y, xr - xl, h);
+            }
+            return 1;
+        }
+
+        case RADEON_PKT3_CNTL_PAINT:
+        case RADEON_PKT3_CNTL_PAINT_MULTI:
+        case RADEON_PKT3_CNTL_POLYLINE:
+        case RADEON_PKT3_CNTL_POLYSCANLINES: {
+            uint32_t g = pl[0];
+            uint32_t p = 1;
+            r100_apply_gmc(dev, g);
+            if (g & RADEON_GMC_DST_PITCH_OFFSET_CNTL) {
+                if (p >= count)
+                    return 0;
+                r100_2d_set_pitch_offset(dev, 1, pl[p++]);
+            }
+            if (g & RADEON_GMC_DST_CLIPPING) {
+                if (p + 2u > count)
+                    return 0;
+                dev->sc_left   = (int32_t) (pl[p] & 0x3fffu);
+                dev->sc_top    = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                p++;
+                dev->sc_right  = (int32_t) (pl[p] & 0x3fffu);
+                dev->sc_bottom = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                p++;
+            }
+            if (!r100_2d_parse_brush(dev, g, pl, count, &p))
+                return 0;
+
+            if (op == RADEON_PKT3_CNTL_POLYLINE) {
+                for (; p + 1u < count; p++) {
+                    dev->dst_line_start = pl[p];
+                    dev->dst_line_end   = pl[p + 1u];
+                    r100_2d_line(dev);
+                }
+                return 1;
+            }
+            if (op == RADEON_PKT3_CNTL_POLYSCANLINES) {
+                if (p >= count)
+                    return 1;
+                uint32_t nent = pl[p++];
+                for (uint32_t e = 0; e < nent && p + 1u < count; e++) {
+                    uint32_t nspan = pl[p++];
+                    int      yy    = r100_sx14(pl[p]);
+                    int      hh    = (int) ((pl[p] >> 16) & 0x3fffu);
+                    p++;
+                    for (uint32_t s = 0; s < nspan && p < count; s++, p++) {
+                        int xl = r100_sx14(pl[p]);
+                        int xr = r100_sx14(pl[p] >> 16);
+                        r100_2d_do_rect(dev, xl, yy, xr - xl, hh);
+                    }
+                }
+                return 1;
+            }
+            for (; p + 1u < count; p += 2u) {
+                int x, y, w, h;
+                if (op == RADEON_PKT3_CNTL_PAINT) {
+                    x = (int16_t) (pl[p] & 0xffffu);
+                    y = (int16_t) (pl[p] >> 16);
+                    w = (int16_t) (pl[p + 1u] & 0xffffu) - x;
+                    h = (int16_t) (pl[p + 1u] >> 16) - y;
+                } else {
+                    x = r100_sx14(pl[p] >> 16);
+                    y = r100_sx14(pl[p]);
+                    w = (int) ((pl[p + 1u] >> 16) & 0x3fffu);
+                    h = (int) (pl[p + 1u] & 0x3fffu);
+                }
+                r100_2d_do_rect(dev, x, y, w, h);
+            }
+            return 1;
+        }
+
+        case RADEON_PKT3_CNTL_BITBLT:
+        case RADEON_PKT3_CNTL_BITBLT_MULTI:
+        case RADEON_PKT3_CNTL_TRANS_BITBLT: {
+            uint32_t g = pl[0];
+            uint32_t p = 1;
+            r100_apply_gmc(dev, g);
+            if (g & RADEON_GMC_SRC_PITCH_OFFSET_CNTL) {
+                if (p >= count)
+                    return 0;
+                r100_2d_set_pitch_offset(dev, 0, pl[p++]);
+            }
+            if (g & RADEON_GMC_DST_PITCH_OFFSET_CNTL) {
+                if (p >= count)
+                    return 0;
+                r100_2d_set_pitch_offset(dev, 1, pl[p++]);
+            }
+            if (g & RADEON_GMC_SRC_CLIPPING) {
+                if (p >= count)
+                    return 0;
+                dev->src_sc_right  = (int32_t) (pl[p] & 0x3fffu);
+                dev->src_sc_bottom = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                p++;
+            }
+            if (g & RADEON_GMC_DST_CLIPPING) {
+                if (p + 2u > count)
+                    return 0;
+                dev->sc_left   = (int32_t) (pl[p] & 0x3fffu);
+                dev->sc_top    = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                p++;
+                dev->sc_right  = (int32_t) (pl[p] & 0x3fffu);
+                dev->sc_bottom = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                p++;
+            }
+            if (!r100_2d_parse_brush(dev, g, pl, count, &p))
+                return 0;
+
+            if (op == RADEON_PKT3_CNTL_TRANS_BITBLT) {
+                if (p + 6u > count)
+                    return 0;
+                dev->clr_cmp_cntl    = pl[p++];
+                dev->clr_cmp_clr_src = pl[p++];
+                dev->clr_cmp_clr_dst = pl[p++];
+                /* Enable color compare even if GMC had CLR_CMP_CNTL_DIS set. */
+                dev->dp_gui_master_cntl &= ~RADEON_GMC_CLR_CMP_CNTL_DIS;
+                int sx = r100_sx14(pl[p] >> 16);
+                int sy = r100_sx14(pl[p]);
+                p++;
+                int dx = r100_sx14(pl[p] >> 16);
+                int dy = r100_sx14(pl[p]);
+                p++;
+                int w = (int) ((pl[p] >> 16) & 0x3fffu);
+                int h = (int) (pl[p] & 0x3fffu);
+                r100_2d_do_blit(dev, sx, sy, dx, dy, w, h);
+                return 1;
+            }
+
+            for (; p + 2u < count; p += 3u) {
+                int sx = r100_sx14(pl[p] >> 16);
+                int sy = r100_sx14(pl[p]);
+                int dx = r100_sx14(pl[p + 1u] >> 16);
+                int dy = r100_sx14(pl[p + 1u]);
+                int w  = (int) ((pl[p + 2u] >> 16) & 0x3fffu);
+                int h  = (int) (pl[p + 2u] & 0x3fffu);
+                r100_2d_do_blit(dev, sx, sy, dx, dy, w, h);
+            }
+            return 1;
+        }
+
+        case RADEON_PKT3_CNTL_HOSTDATA_BLT: {
+            uint32_t g = pl[0];
+            uint32_t p = 1;
+            r100_apply_gmc(dev, g);
+            if (g & RADEON_GMC_DST_PITCH_OFFSET_CNTL) {
+                if (p >= count)
+                    return 0;
+                r100_2d_set_pitch_offset(dev, 1, pl[p++]);
+            }
+            if (g & RADEON_GMC_SRC_CLIPPING) {
+                if (p >= count)
+                    return 0;
+                dev->src_sc_right  = (int32_t) (pl[p] & 0x3fffu);
+                dev->src_sc_bottom = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                p++;
+            }
+            if (g & RADEON_GMC_DST_CLIPPING) {
+                if (p + 2u > count)
+                    return 0;
+                dev->sc_left   = (int32_t) (pl[p] & 0x3fffu);
+                dev->sc_top    = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                p++;
+                dev->sc_right  = (int32_t) (pl[p] & 0x3fffu);
+                dev->sc_bottom = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                p++;
+            }
+
+            uint32_t src_src = (g >> RADEON_GMC_SRC_SOURCE_SHIFT) & 7u;
+            uint32_t src_dt  = (g >> RADEON_GMC_SRC_DT_SHIFT) & 3u;
+            if (src_src == RADEON_SRC_SOURCE_HOST_DATA && src_dt == RADEON_SRC_DATATYPE_MONO_FG_LA) {
+                if (p + 2u > count)
+                    return 0;
+                dev->dp_src_frgd_clr = pl[p++];
+                p++; /* unused bg */
+                while (p + 3u <= count) {
+                    int      x  = r100_sx14(pl[p]);
+                    int      y  = r100_sx14(pl[p] >> 16);
+                    int      w  = (int) (pl[p + 1u] & 0x3fffu);
+                    int      h  = (int) ((pl[p + 1u] >> 16) & 0x3fffu);
+                    uint32_t nd = pl[p + 2u];
+                    p += 3u;
+                    if (p + nd > count)
+                        return 0;
+                    dev->dp_cntl |= RADEON_DST_X_LEFT_TO_RIGHT | RADEON_DST_Y_TOP_TO_BOTTOM;
+                    dev->dst_x      = x;
+                    dev->dst_y      = y;
+                    dev->dst_width  = w;
+                    dev->dst_height = h;
+                    r100_2d_blt(dev);
+                    for (uint32_t i = 0; i < nd; i++)
+                        r100_2d_hostdata_dword(dev, pl[p++], (i + 1u == nd));
+                }
+                return 1;
+            }
+
+            if (!r100_2d_parse_brush(dev, g, pl, count, &p))
+                return 0;
+            if (p + 5u > count)
+                return 0;
+            dev->dp_src_frgd_clr = pl[p++];
+            dev->dp_src_bkgd_clr = pl[p++];
+            int      x           = r100_sx14(pl[p]);
+            int      y           = r100_sx14(pl[p] >> 16);
+            p++;
+            int      w           = (int) (pl[p] & 0x3fffu);
+            int      h           = (int) ((pl[p] >> 16) & 0x3fffu);
+            p++;
+            uint32_t nd          = pl[p++];
+            if (p + nd > count)
+                nd = count - p;
+            dev->dp_cntl |= RADEON_DST_X_LEFT_TO_RIGHT | RADEON_DST_Y_TOP_TO_BOTTOM;
+            dev->dst_x      = x;
+            dev->dst_y      = y;
+            dev->dst_width  = w;
+            dev->dst_height = h;
+            r100_2d_blt(dev);
+            for (uint32_t i = 0; i < nd; i++)
+                r100_2d_hostdata_dword(dev, pl[p++], (i + 1u == nd));
+            return 1;
+        }
+
+        default:
+            return 0;
+    }
+}

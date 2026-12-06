@@ -1,0 +1,520 @@
+/*
+ * 86Box    A hypervisor and IBM PC system emulator that specializes in
+ *          running old operating systems and software designed for IBM
+ *          PC systems and compatibles from 1981 through fairly recent
+ *          system designs based on the PCI bus.
+ *
+ *          This file is part of the 86Box distribution.
+ *
+ *          ATI Radeon R100 (Radeon 7200) -- Command Processor (CP), PM4
+ *          packet parser (Type-0/1/2/3), Ring Buffer, CSQ PIO apertures,
+ *          Indirect Buffers, SCRATCH writeback, and PCI GART (AIC).
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <86box/86box.h>
+#include <86box/device.h>
+#include <86box/dma.h>
+#include <86box/mem.h>
+#include <86box/pci.h>
+#include <86box/timer.h>
+#include <86box/video.h>
+#include <86box/vid_svga.h>
+#include <86box/vid_ati_radeon.h>
+
+/* ------------------------------------------------------------------ */
+/* Memory Controller + PCI GART (AIC) host/VRAM access.                */
+/* ------------------------------------------------------------------ */
+static int
+radeon_mc_resolve_host_phys(const radeon_t *dev, uint32_t mc_addr, uint32_t *out_phys)
+{
+    /* PCI GART (AIC): 4 KB pages indexed from AIC_LO_ADDR..AIC_HI_ADDR. */
+    if ((dev->aic_cntl & RADEON_PCIGART_TRANSLATE_EN) && dev->aic_pt_base
+        && mc_addr >= dev->aic_lo_addr && mc_addr <= dev->aic_hi_addr) {
+        uint32_t page_idx = (mc_addr - dev->aic_lo_addr) >> 12;
+        uint32_t pte_addr = (dev->aic_pt_base & 0xfffff000u) + (page_idx << 2);
+        uint32_t pte      = 0;
+
+        dma_bm_read(pte_addr, (uint8_t *) &pte, 4, 4);
+        *out_phys = (pte & 0xfffff000u) | (mc_addr & 0x0fffu);
+        return 1;
+    }
+
+    /* Direct host physical address (bus-master ring / writeback / PCI DMA). */
+    *out_phys = mc_addr;
+    return 1;
+}
+
+uint32_t
+radeon_mc_readl(radeon_t *dev, uint32_t mc_addr)
+{
+    uint32_t fb_start = radeon_mc_fb_start(dev);
+    uint32_t fb_end   = radeon_mc_fb_end(dev);
+
+    if (mc_addr >= fb_start && mc_addr <= fb_end) {
+        uint32_t off = (mc_addr - fb_start) & dev->vram_mask;
+        if (off + 3u < dev->vram_size)
+            return *(const uint32_t *) &dev->svga.vram[off];
+        return 0;
+    }
+
+    uint32_t phys = 0;
+    uint32_t val  = 0;
+    if (radeon_mc_resolve_host_phys(dev, mc_addr, &phys))
+        dma_bm_read(phys, (uint8_t *) &val, 4, 4);
+    return val;
+}
+
+void
+radeon_mc_writel(radeon_t *dev, uint32_t mc_addr, uint32_t val)
+{
+    uint32_t fb_start = radeon_mc_fb_start(dev);
+    uint32_t fb_end   = radeon_mc_fb_end(dev);
+
+    if (mc_addr >= fb_start && mc_addr <= fb_end) {
+        uint32_t off = (mc_addr - fb_start) & dev->vram_mask;
+        if (off + 3u < dev->vram_size) {
+            *(uint32_t *) &dev->svga.vram[off] = val;
+            dev->svga.changedvram[off >> 12]   = changeframecount;
+        }
+        return;
+    }
+
+    uint32_t phys = 0;
+    if (radeon_mc_resolve_host_phys(dev, mc_addr, &phys))
+        dma_bm_write(phys, (uint8_t *) &val, 4, 4);
+}
+
+void
+radeon_mc_read_bytes(radeon_t *dev, uint32_t mc_addr, uint8_t *dst, uint32_t len)
+{
+    uint32_t fb_start = radeon_mc_fb_start(dev);
+    uint32_t fb_end   = radeon_mc_fb_end(dev);
+
+    while (len > 0) {
+        if (mc_addr >= fb_start && mc_addr <= fb_end) {
+            uint32_t off   = (mc_addr - fb_start) & dev->vram_mask;
+            uint32_t avail = dev->vram_size - off;
+            uint32_t chunk = (len < avail) ? len : avail;
+            memcpy(dst, &dev->svga.vram[off], chunk);
+            dst += chunk;
+            mc_addr += chunk;
+            len -= chunk;
+        } else {
+            /* Respect 4 KB page boundaries for PCI GART translation. */
+            uint32_t page_rem = 0x1000u - (mc_addr & 0x0fffu);
+            uint32_t chunk    = (len < page_rem) ? len : page_rem;
+            uint32_t phys     = 0;
+            if (radeon_mc_resolve_host_phys(dev, mc_addr, &phys))
+                dma_bm_read(phys, dst, (int) chunk, 4);
+            else
+                memset(dst, 0, chunk);
+            dst += chunk;
+            mc_addr += chunk;
+            len -= chunk;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* SCRATCH register writeback.                                         */
+/* ------------------------------------------------------------------ */
+void
+radeon_scratch_write(radeon_t *dev, int idx, uint32_t val)
+{
+    if (idx < 0 || idx >= 8)
+        return;
+    dev->scratch_reg[idx] = val;
+    if ((dev->scratch_umsk & (1u << idx)) && dev->scratch_addr)
+        radeon_mc_writel(dev, (dev->scratch_addr & ~3u) + ((uint32_t) idx << 2), val);
+}
+
+/* ------------------------------------------------------------------ */
+/* PM4 Packet Stream Parser.                                           */
+/* ------------------------------------------------------------------ */
+static void radeon_pm4_push(radeon_t *dev, radeon_pm4_stream_t *st, uint32_t dw);
+
+static void
+radeon_cp_ib_exec(radeon_t *dev, uint32_t ib_base, uint32_t count_dw)
+{
+    if (count_dw == 0 || count_dw > (1u << 20))
+        return;
+    if (dev->cp_ib_depth >= 4) {
+        radeon_log("RADEON CP: IB nesting limit reached (base=0x%08x cnt=%u)\n", ib_base, count_dw);
+        return;
+    }
+
+    radeon_pm4_stream_t st;
+    memset(&st, 0, sizeof(st));
+    st.buf = malloc(RADEON_PM4_MAX_PAYLOAD * sizeof(uint32_t));
+    if (!st.buf)
+        return;
+
+    dev->cp_ib_depth++;
+    uint32_t addr = ib_base & ~3u;
+    for (uint32_t i = 0; i < count_dw; i++) {
+        uint32_t dw = radeon_mc_readl(dev, addr);
+        addr += 4u;
+        radeon_pm4_push(dev, &st, dw);
+    }
+    dev->cp_ib_depth--;
+    free(st.buf);
+}
+
+static void
+radeon_pm4_dispatch_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
+{
+    switch (op) {
+        case RADEON_PKT3_NOP:
+        case RADEON_PKT3_LOAD_MICROCODE:
+        case RADEON_PKT3_WAIT_FOR_IDLE:
+            return;
+
+        case RADEON_PKT3_SET_SCISSORS:
+            if (count >= 2) {
+                radeon_reg_writel(dev, RADEON_SC_TOP_LEFT, pl[0]);
+                radeon_reg_writel(dev, RADEON_SC_BOTTOM_RIGHT, pl[1]);
+            }
+            return;
+
+        case RADEON_PKT3_LOAD_PALETTE:
+            if (count >= 2) {
+                radeon_reg_writel(dev, RADEON_PALETTE_INDEX, pl[0] & 0xffu);
+                for (uint32_t i = 1; i < count; i++)
+                    radeon_reg_writel(dev, RADEON_PALETTE_DATA, pl[i]);
+            }
+            return;
+
+        default:
+            if (radeon_2d_pkt3(dev, op, pl, count))
+                return;
+            if (radeon_do_log) {
+                static uint8_t logged_op[256];
+                if (!logged_op[op & 0xffu]) {
+                    logged_op[op & 0xffu] = 1;
+                    radeon_log("RADEON CP: unhandled PKT3 op=0x%02x count=%u pl0=0x%08x\n",
+                               op, count, count ? pl[0] : 0u);
+                }
+            }
+            return;
+    }
+}
+
+static void
+radeon_pm4_stream_reset(radeon_pm4_stream_t *st)
+{
+    st->state   = 0;
+    st->reg     = 0;
+    st->reg1    = 0;
+    st->one_reg = 0;
+    st->opcode  = 0;
+    st->remain  = 0;
+    st->count   = 0;
+    st->idx     = 0;
+}
+
+static void
+radeon_pm4_push(radeon_t *dev, radeon_pm4_stream_t *st, uint32_t dw)
+{
+    if (st->state == 0) {
+        uint32_t type = (dw >> 30) & 3u;
+        if (type == 2u) {
+            /* Type-2: 1-dword filler NOP. */
+            return;
+        }
+        if (type == 0u) {
+            /* Type-0: N consecutive (or single) register writes. */
+            st->state   = 1;
+            st->reg     = (dw & 0x1fffu) << 2;
+            st->one_reg = (int) ((dw >> 15) & 1u);
+            st->remain  = ((dw >> 16) & 0x3fffu) + 1u;
+            return;
+        }
+        if (type == 1u) {
+            /* Type-1: 2 independent register writes. */
+            st->state  = 2;
+            st->reg    = (dw & 0x7ffu) << 2;
+            st->reg1   = ((dw >> 11) & 0x7ffu) << 2;
+            st->remain = 2u;
+            return;
+        }
+        /* Type-3: opcode + (count + 1) payload dwords. */
+        st->state  = 3;
+        st->opcode = (dw >> 8) & 0xffu;
+        st->count  = ((dw >> 16) & 0x3fffu) + 1u;
+        st->remain = st->count;
+        st->idx    = 0;
+        return;
+    }
+
+    if (st->state == 1) {
+        uint32_t reg = st->reg;
+        if (!st->one_reg)
+            st->reg = (st->reg + 4u) & 0xfffcu;
+        st->remain--;
+        if (st->remain == 0)
+            st->state = 0;
+        radeon_reg_writel(dev, reg, dw);
+        return;
+    }
+
+    if (st->state == 2) {
+        uint32_t reg = (st->remain == 2u) ? st->reg : st->reg1;
+        st->remain--;
+        if (st->remain == 0)
+            st->state = 0;
+        radeon_reg_writel(dev, reg, dw);
+        return;
+    }
+
+    /* Type-3 payload collection */
+    if (st->buf && st->idx < RADEON_PM4_MAX_PAYLOAD)
+        st->buf[st->idx] = dw;
+    st->idx++;
+    st->remain--;
+    if (st->remain == 0) {
+        uint32_t op  = st->opcode;
+        uint32_t cnt = (st->count <= RADEON_PM4_MAX_PAYLOAD) ? st->count : RADEON_PM4_MAX_PAYLOAD;
+        st->state    = 0;
+        if (st->buf)
+            radeon_pm4_dispatch_pkt3(dev, op, st->buf, cnt);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Ring Buffer Drain.                                                  */
+/* ------------------------------------------------------------------ */
+static void
+radeon_cp_rptr_writeback(radeon_t *dev)
+{
+    if (!(dev->cp_rb_cntl & RADEON_RB_NO_UPDATE) && dev->cp_rb_rptr_addr)
+        radeon_mc_writel(dev, dev->cp_rb_rptr_addr & ~3u, dev->cp_rb_rptr);
+}
+
+static void
+radeon_cp_ring_drain(radeon_t *dev)
+{
+    uint32_t csq_mode = (dev->cp_csq_cntl >> RADEON_CSQ_MODE_SHIFT) & 0x0fu;
+    if (csq_mode != RADEON_CSQ_PRIBM_INDDIS && csq_mode != RADEON_CSQ_PRIBM_INDBM)
+        return;
+    if (!dev->cp_rb_base)
+        return;
+
+    uint32_t bufsz_log = dev->cp_rb_cntl & RADEON_RB_BUFSZ_MASK;
+    if (bufsz_log > 20u)
+        bufsz_log = 20u;
+    uint32_t ring_dwords = 1u << (bufsz_log + 1u);
+    uint32_t ring_mask   = ring_dwords - 1u;
+
+    uint32_t rptr = dev->cp_rb_rptr & ring_mask;
+    uint32_t wptr = dev->cp_rb_wptr & ring_mask;
+    uint32_t guard = 0;
+
+    while (rptr != wptr && guard < ring_dwords) {
+        uint32_t dw = radeon_mc_readl(dev, (dev->cp_rb_base & ~3u) + (rptr << 2));
+        rptr        = (rptr + 1u) & ring_mask;
+        dev->cp_rb_rptr = rptr;
+        guard++;
+        radeon_pm4_push(dev, &dev->cp_ring_stream, dw);
+    }
+
+    radeon_cp_rptr_writeback(dev);
+}
+
+/* ------------------------------------------------------------------ */
+/* CP Lifecycle & MMIO Register Handlers.                              */
+/* ------------------------------------------------------------------ */
+void
+radeon_cp_init(radeon_t *dev)
+{
+    dev->cp_ring_stream.buf = calloc(RADEON_PM4_MAX_PAYLOAD, sizeof(uint32_t));
+    dev->cp_pri_stream.buf  = calloc(RADEON_PM4_MAX_PAYLOAD, sizeof(uint32_t));
+    dev->cp_ind_stream.buf  = calloc(RADEON_PM4_MAX_PAYLOAD, sizeof(uint32_t));
+}
+
+void
+radeon_cp_close(radeon_t *dev)
+{
+    free(dev->cp_ring_stream.buf);
+    free(dev->cp_pri_stream.buf);
+    free(dev->cp_ind_stream.buf);
+    dev->cp_ring_stream.buf = NULL;
+    dev->cp_pri_stream.buf  = NULL;
+    dev->cp_ind_stream.buf  = NULL;
+}
+
+void
+radeon_cp_reset(radeon_t *dev)
+{
+    dev->cp_rb_base       = 0;
+    dev->cp_rb_cntl       = 0;
+    dev->cp_rb_rptr_addr  = 0;
+    dev->cp_rb_rptr       = 0;
+    dev->cp_rb_wptr       = 0;
+    dev->cp_rb_wptr_delay = 0;
+    dev->cp_ib_base       = 0;
+    dev->cp_ib_bufsz      = 0;
+    dev->cp_csq_cntl      = 0;
+    dev->cp_csq_mode      = 0;
+    dev->cp_csq_addr      = 0;
+    dev->cp_me_cntl       = 0;
+    dev->cp_me_ram_addr   = 0;
+    dev->cp_me_ram_raddr  = 0;
+    dev->scratch_umsk     = 0;
+    dev->scratch_addr     = 0;
+    dev->cp_ib_depth      = 0;
+    memset(dev->scratch_reg, 0, sizeof(dev->scratch_reg));
+    radeon_pm4_stream_reset(&dev->cp_ring_stream);
+    radeon_pm4_stream_reset(&dev->cp_pri_stream);
+    radeon_pm4_stream_reset(&dev->cp_ind_stream);
+}
+
+uint32_t
+radeon_cp_read(radeon_t *dev, uint32_t addr, int *handled)
+{
+    *handled = 1;
+    switch (addr) {
+        case RADEON_CP_RB_BASE:
+            return dev->cp_rb_base;
+        case RADEON_CP_RB_CNTL:
+            return dev->cp_rb_cntl;
+        case RADEON_CP_RB_RPTR_ADDR:
+            return dev->cp_rb_rptr_addr;
+        case RADEON_CP_RB_RPTR:
+            return dev->cp_rb_rptr;
+        case RADEON_CP_RB_WPTR:
+            return dev->cp_rb_wptr;
+        case RADEON_CP_RB_WPTR_DELAY:
+            return dev->cp_rb_wptr_delay;
+        case RADEON_CP_IB_BASE:
+            return dev->cp_ib_base;
+        case RADEON_CP_IB_BUFSZ:
+            return dev->cp_ib_bufsz;
+        case RADEON_CP_CSQ_CNTL:
+            return dev->cp_csq_cntl;
+        case RADEON_CP_CSQ_MODE:
+            return dev->cp_csq_mode;
+        case RADEON_SCRATCH_UMSK:
+            return dev->scratch_umsk;
+        case RADEON_SCRATCH_ADDR:
+            return dev->scratch_addr;
+        case RADEON_CP_STAT:
+            return 0; /* idle */
+        case RADEON_CP_ME_CNTL:
+            return dev->cp_me_cntl;
+        case RADEON_CP_ME_RAM_ADDR:
+            return dev->cp_me_ram_addr;
+        case RADEON_CP_ME_RAM_RADDR:
+            return dev->cp_me_ram_raddr;
+        case RADEON_CP_CSQ_ADDR:
+            return dev->cp_csq_addr;
+        case RADEON_CP_CSQ_DATA:
+            return 0;
+        case RADEON_CP_CSQ_STAT:
+        case RADEON_CP_CSQ2_STAT:
+            /* RPTR == WPTR == 0: CSQ FIFO completely empty (maximum free slots). */
+            return 0;
+        default:
+            if (addr >= RADEON_SCRATCH_REG0 && addr <= RADEON_SCRATCH_REG7)
+                return dev->scratch_reg[(addr - RADEON_SCRATCH_REG0) >> 2];
+            *handled = 0;
+            return 0;
+    }
+}
+
+int
+radeon_cp_write(radeon_t *dev, uint32_t addr, uint32_t val)
+{
+    /* CSQ Primary PIO aperture (0x1000 - 0x12fc) */
+    if (addr >= RADEON_CP_CSQ_APER_PRIMARY && addr <= RADEON_CP_CSQ_APER_PRI_END) {
+        radeon_pm4_push(dev, &dev->cp_pri_stream, val);
+        return 1;
+    }
+    /* CSQ Indirect PIO aperture (0x1300 - 0x13fc) */
+    if (addr >= RADEON_CP_CSQ_APER_INDIRECT && addr <= RADEON_CP_CSQ_APER_IND_END) {
+        radeon_pm4_push(dev, &dev->cp_ind_stream, val);
+        return 1;
+    }
+
+    if (addr >= RADEON_SCRATCH_REG0 && addr <= RADEON_SCRATCH_REG7) {
+        radeon_scratch_write(dev, (int) ((addr - RADEON_SCRATCH_REG0) >> 2), val);
+        return 1;
+    }
+
+    switch (addr) {
+        case RADEON_CP_RB_BASE:
+            dev->cp_rb_base = val;
+            radeon_log("RADEON CP: RB_BASE=0x%08x\n", val);
+            return 1;
+        case RADEON_CP_RB_CNTL:
+            dev->cp_rb_cntl = val;
+            return 1;
+        case RADEON_CP_RB_RPTR_ADDR:
+            dev->cp_rb_rptr_addr = val;
+            return 1;
+        case RADEON_CP_RB_RPTR_WR:
+            if (dev->cp_rb_cntl & RADEON_RB_RPTR_WR_ENA) {
+                dev->cp_rb_rptr = val;
+                radeon_pm4_stream_reset(&dev->cp_ring_stream);
+            }
+            return 1;
+        case RADEON_CP_RB_WPTR:
+            dev->cp_rb_wptr = val;
+            radeon_cp_ring_drain(dev);
+            return 1;
+        case RADEON_CP_RB_WPTR_DELAY:
+            dev->cp_rb_wptr_delay = val;
+            return 1;
+        case RADEON_CP_IB_BASE:
+            dev->cp_ib_base = val;
+            return 1;
+        case RADEON_CP_IB_BUFSZ:
+            dev->cp_ib_bufsz = val;
+            if (val & 0x000fffffu)
+                radeon_cp_ib_exec(dev, dev->cp_ib_base, val & 0x000fffffu);
+            return 1;
+        case RADEON_CP_CSQ_CNTL: {
+            uint32_t old_mode = (dev->cp_csq_cntl >> RADEON_CSQ_MODE_SHIFT) & 0x0fu;
+            uint32_t new_mode = (val >> RADEON_CSQ_MODE_SHIFT) & 0x0fu;
+            dev->cp_csq_cntl  = val;
+            if (old_mode != new_mode) {
+                radeon_log("RADEON CP: CSQ_CNTL=0x%08x (mode %u -> %u)\n", val, old_mode, new_mode);
+                if (new_mode == RADEON_CSQ_PRIBM_INDDIS || new_mode == RADEON_CSQ_PRIBM_INDBM)
+                    radeon_cp_ring_drain(dev);
+            }
+            return 1;
+        }
+        case RADEON_CP_CSQ_MODE:
+            dev->cp_csq_mode = val;
+            return 1;
+        case RADEON_SCRATCH_UMSK:
+            dev->scratch_umsk = val;
+            return 1;
+        case RADEON_SCRATCH_ADDR:
+            dev->scratch_addr = val;
+            return 1;
+        case RADEON_CP_ME_CNTL:
+            dev->cp_me_cntl = val;
+            return 1;
+        case RADEON_CP_ME_RAM_ADDR:
+            dev->cp_me_ram_addr = val & 0xffu;
+            return 1;
+        case RADEON_CP_ME_RAM_RADDR:
+            dev->cp_me_ram_raddr = val & 0xffu;
+            return 1;
+        case RADEON_CP_ME_RAM_DATAH:
+            return 1;
+        case RADEON_CP_ME_RAM_DATAL:
+            dev->cp_me_ram_addr = (dev->cp_me_ram_addr + 1u) & 0xffu;
+            return 1;
+        case RADEON_CP_CSQ_ADDR:
+            dev->cp_csq_addr = val;
+            return 1;
+        case RADEON_CP_CSQ_DATA:
+            return 1;
+        default:
+            return 0;
+    }
+}

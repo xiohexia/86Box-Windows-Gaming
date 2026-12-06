@@ -19,6 +19,20 @@
 #include <86box/vid_svga.h>
 #include <86box/vid_ati_radeon_regs.h>
 
+#define RADEON_PM4_MAX_PAYLOAD 16384u
+
+typedef struct radeon_pm4_stream_t {
+    int      state; /* 0 = idle (expect header), 1 = pkt0, 2 = pkt1, 3 = pkt3 */
+    uint32_t reg;
+    uint32_t reg1;
+    int      one_reg;
+    uint32_t opcode;
+    uint32_t remain;
+    uint32_t count;
+    uint32_t idx;
+    uint32_t *buf; /* dynamically allocated payload buffer */
+} radeon_pm4_stream_t;
+
 typedef struct radeon_2d_host_t {
     int      active;
     int      cur_x;
@@ -160,7 +174,7 @@ typedef struct radeon_t {
 
     pc_timer_t vline_timer;
 
-    /* Command Processor & Scratch (Phase 2 stubs ready in Phase 1) */
+    /* Command Processor & Scratch */
     uint32_t cp_rb_base;
     uint32_t cp_rb_cntl;
     uint32_t cp_rb_rptr_addr;
@@ -170,12 +184,18 @@ typedef struct radeon_t {
     uint32_t cp_ib_base;
     uint32_t cp_ib_bufsz;
     uint32_t cp_csq_cntl;
+    uint32_t cp_csq_mode;
+    uint32_t cp_csq_addr;
     uint32_t cp_me_cntl;
     uint32_t cp_me_ram_addr;
     uint32_t cp_me_ram_raddr;
     uint32_t scratch_umsk;
     uint32_t scratch_addr;
     uint32_t scratch_reg[8];
+    int      cp_ib_depth;
+    radeon_pm4_stream_t cp_ring_stream;
+    radeon_pm4_stream_t cp_pri_stream;
+    radeon_pm4_stream_t cp_ind_stream;
 
     /* 2D GUI engine state */
     uint32_t default_offset; /* MC byte offset */
@@ -288,9 +308,25 @@ void     radeon_vline_timer(void *priv);
 uint32_t radeon_display_read(radeon_t *dev, uint32_t addr, int *handled);
 int      radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val);
 
+/* Core MMIO entry points (shared with CP Packet0) */
+uint32_t radeon_reg_readl(radeon_t *dev, uint32_t addr);
+void     radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val);
+
+/* Command Processor & PCI GART module (vid_ati_radeon_cp.c) */
+void     radeon_cp_init(radeon_t *dev);
+void     radeon_cp_close(radeon_t *dev);
+void     radeon_cp_reset(radeon_t *dev);
+uint32_t radeon_mc_readl(radeon_t *dev, uint32_t mc_addr);
+void     radeon_mc_writel(radeon_t *dev, uint32_t mc_addr, uint32_t val);
+void     radeon_mc_read_bytes(radeon_t *dev, uint32_t mc_addr, uint8_t *dst, uint32_t len);
+void     radeon_scratch_write(radeon_t *dev, int idx, uint32_t val);
+uint32_t radeon_cp_read(radeon_t *dev, uint32_t addr, int *handled);
+int      radeon_cp_write(radeon_t *dev, uint32_t addr, uint32_t val);
+
 /* 2D GUI engine module (vid_ati_radeon_2d.c) */
 void     radeon_2d_reset(radeon_t *dev);
 uint32_t radeon_2d_read(radeon_t *dev, uint32_t addr, int *handled);
 int      radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val);
+int      radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count);
 
 #endif /* VIDEO_ATI_RADEON_H */

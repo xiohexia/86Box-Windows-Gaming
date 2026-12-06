@@ -151,6 +151,7 @@ add_library(vid OBJECT
     vid_ati_radeon_vga.c
     vid_ati_radeon_display.c
     vid_ati_radeon_2d.c
+    vid_ati_radeon_cp.c
 
     # Chips & Technologies
     vid_chips_45x.c
