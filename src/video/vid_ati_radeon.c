@@ -63,10 +63,12 @@ static video_timings_t timing_radeon_agp = { .type = VIDEO_AGP, .write_b = 2, .w
 void
 radeon_gen_int_update(radeon_t *dev)
 {
+    if (dev->pci_slot == 0xff)
+        return;
     if (dev->gen_int_cntl & dev->gen_int_status)
-        pci_set_irq(dev->pci_slot, PCI_INTA, NULL);
+        pci_set_irq(dev->pci_slot, PCI_INTA, &dev->irq_state);
     else
-        pci_clear_irq(dev->pci_slot, PCI_INTA, NULL);
+        pci_clear_irq(dev->pci_slot, PCI_INTA, &dev->irq_state);
 }
 
 void
@@ -1053,6 +1055,7 @@ radeon_init(const device_t *info)
     if (log && log[0])
         radeon_do_log = strcmp(log, "0") != 0;
 
+    dev->pci_slot      = 0xff;
     dev->is_agp        = !!(info->flags & DEVICE_AGP);
     dev->pci_device_id = RADEON_PCI_DEVICE_R100_QD;
     dev->ref_freq_hz   = RADEON_REF_FREQ_HZ;

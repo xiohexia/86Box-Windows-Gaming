@@ -92,6 +92,7 @@ typedef struct radeon_t {
     /* Interrupts */
     uint32_t gen_int_cntl;
     uint32_t gen_int_status;
+    uint8_t  irq_state;
 
     /* Memory Controller & PCI GART (AIC) */
     uint32_t mem_cntl;
