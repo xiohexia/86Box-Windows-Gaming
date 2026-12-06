@@ -11,3 +11,6 @@ void codegen_ir_set_uncounted(int c);
 /*How many of the uops from start on are*/
 int codegen_ir_uncounted_since(ir_data_t *ir, int start);
 #endif
+#ifdef CODEGEN_BACKEND_HAS_OOL_COLD
+void codegen_ir_emit_cold_regions(codeblock_t *block);
+#endif

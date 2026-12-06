@@ -373,6 +373,96 @@ codegen_lazy_stubs_emit(codeblock_t *block)
     nr_lazy_stubs = 0;
 }
 
+/*Out-of-line cold regions (UOP_TYPE_COLD): emit the inverted branch
+  (99.999% not-taken) to jump behind the block epilogue, keeping hot x87
+  and guard code straight-line and compact.*/
+void
+codegen_cold_branch_emit(codeblock_t *block, const uop_t *uop, uint32_t **patch1, uint32_t **patch2)
+{
+    const uint32_t t        = uop->type & UOP_MASK;
+    int            src_reg  = HOST_REG_GET(uop->src_reg_a_real);
+    int            src_size = IREG_GET_SIZE(uop->src_reg_a_real);
+
+    *patch1 = NULL;
+    *patch2 = NULL;
+
+    switch (t) {
+        case UOP_CMP_IMM_JZ_DEST_COLD & UOP_MASK:
+        case UOP_CMP_IMM_JNZ_DEST_COLD & UOP_MASK:
+            if (REG_IS_L(src_size)) {
+                if (uop->imm_data == 0)
+                    host_x86_TEST32_REG(block, src_reg, src_reg);
+                else
+                    host_x86_CMP32_REG_IMM(block, src_reg, uop->imm_data);
+            } else if (REG_IS_W(src_size)) {
+                if ((uop->imm_data & 0xffffu) == 0)
+                    host_x86_TEST16_REG(block, src_reg, src_reg);
+                else
+                    host_x86_CMP16_REG_IMM(block, src_reg, uop->imm_data);
+            }
+#    ifdef RECOMPILER_DEBUG
+            else
+                fatal("codegen_cold_branch_emit CMP_IMM %02x\n", uop->src_reg_a_real);
+#    endif
+            *patch1 = (t == (UOP_CMP_IMM_JZ_DEST_COLD & UOP_MASK))
+                ? host_x86_JNZ_long(block)
+                : host_x86_JZ_long(block);
+            break;
+
+        case UOP_TEST_IMM_JZ_DEST_COLD & UOP_MASK:
+            if (REG_IS_L(src_size))
+                host_x86_TEST32_REG_IMM(block, src_reg, uop->imm_data);
+            else if (REG_IS_W(src_size))
+                host_x86_TEST32_REG_IMM(block, src_reg, uop->imm_data & 0xffffu);
+            else
+                fatal("codegen_cold_branch_emit TEST_IMM %02x\n", uop->src_reg_a_real);
+            *patch1 = host_x86_JNZ_long(block);
+            break;
+
+        case UOP_FCMP_JWITHIN_DEST_COLD & UOP_MASK: {
+            int lo_reg  = HOST_REG_GET(uop->src_reg_b_real);
+            int hi_reg  = HOST_REG_GET(uop->src_reg_c_real);
+            int lo_size = IREG_GET_SIZE(uop->src_reg_b_real);
+            int hi_size = IREG_GET_SIZE(uop->src_reg_c_real);
+
+            if (REG_IS_D(src_size) && REG_IS_D(lo_size) && REG_IS_D(hi_size)) {
+                host_x86_COMISD_XREG_XREG(block, hi_reg, src_reg);
+                *patch1 = host_x86_JBE_long(block);
+                host_x86_COMISD_XREG_XREG(block, src_reg, lo_reg);
+                *patch2 = host_x86_JBE_long(block);
+            }
+#    ifdef RECOMPILER_DEBUG
+            else
+                fatal("codegen_cold_branch_emit FCMP_JWITHIN %02x %02x %02x\n",
+                      uop->src_reg_a_real, uop->src_reg_b_real, uop->src_reg_c_real);
+#    endif
+            break;
+        }
+
+        default:
+            fatal("codegen_cold_branch_emit unexpected uop %08x\n", uop->type);
+    }
+}
+
+void *
+codegen_cold_cur_addr(void)
+{
+    return &block_write_data[block_pos];
+}
+
+void
+codegen_cold_patch(codeblock_t *block, uint32_t *patch)
+{
+    codegen_alloc(block, 16);
+    *patch = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) patch + 4));
+}
+
+void
+codegen_cold_emit_jmp(codeblock_t *block, void *target)
+{
+    host_x86_JMP(block, target);
+}
+
 /*A conditional branch to route from branch (host_x86_JNZ_long and the like),
   charging what add adds on the way. Without an entry the branch with the
   opposite condition, inverse, jumps over the arm. Returns where the exit
@@ -581,9 +671,15 @@ codegen_CMP_IMM_JNZ_DEST(codeblock_t *block, uop_t *uop)
     int src_size = IREG_GET_SIZE(uop->src_reg_a_real);
 
     if (REG_IS_L(src_size)) {
-        host_x86_CMP32_REG_IMM(block, src_reg, uop->imm_data);
+        if (uop->imm_data == 0)
+            host_x86_TEST32_REG(block, src_reg, src_reg);
+        else
+            host_x86_CMP32_REG_IMM(block, src_reg, uop->imm_data);
     } else if (REG_IS_W(src_size)) {
-        host_x86_CMP16_REG_IMM(block, src_reg, uop->imm_data);
+        if ((uop->imm_data & 0xffffu) == 0)
+            host_x86_TEST16_REG(block, src_reg, src_reg);
+        else
+            host_x86_CMP16_REG_IMM(block, src_reg, uop->imm_data);
     }
 #    ifdef RECOMPILER_DEBUG
     else
@@ -600,9 +696,15 @@ codegen_CMP_IMM_JZ_DEST(codeblock_t *block, uop_t *uop)
     int src_size = IREG_GET_SIZE(uop->src_reg_a_real);
 
     if (REG_IS_L(src_size)) {
-        host_x86_CMP32_REG_IMM(block, src_reg, uop->imm_data);
+        if (uop->imm_data == 0)
+            host_x86_TEST32_REG(block, src_reg, src_reg);
+        else
+            host_x86_CMP32_REG_IMM(block, src_reg, uop->imm_data);
     } else if (REG_IS_W(src_size)) {
-        host_x86_CMP16_REG_IMM(block, src_reg, uop->imm_data);
+        if ((uop->imm_data & 0xffffu) == 0)
+            host_x86_TEST16_REG(block, src_reg, src_reg);
+        else
+            host_x86_CMP16_REG_IMM(block, src_reg, uop->imm_data);
     }
 #    ifdef RECOMPILER_DEBUG
     else

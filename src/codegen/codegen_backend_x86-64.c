@@ -4968,6 +4968,7 @@ codegen_backend_epilogue(codeblock_t *block)
             ras_ret_valid     = 0;
             host_x86_MOV64_REG_ADDR(block, REG_RAX, slot);
             host_x86_JMP(block, codegen_ras_ret_rout);
+            codegen_ir_emit_cold_regions(block);
             codegen_mem_slow_emit(block);
             codegen_lazy_stubs_emit(block);
             codegen_direct_emit_entry(block);
@@ -4977,6 +4978,7 @@ codegen_backend_epilogue(codeblock_t *block)
         ras_ret_valid  = 0;
 #        endif
         codegen_link_exit_slot(block, 0, 1);
+        codegen_ir_emit_cold_regions(block);
         codegen_mem_slow_emit(block);
         codegen_lazy_stubs_emit(block);
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
@@ -5009,6 +5011,7 @@ codegen_backend_epilogue(codeblock_t *block)
     host_x86_POP(block, REG_RBP);
     host_x86_POP(block, REG_RBX);
     host_x86_RET(block);
+    codegen_ir_emit_cold_regions(block);
     codegen_mem_slow_emit(block);
     codegen_lazy_stubs_emit(block);
 }

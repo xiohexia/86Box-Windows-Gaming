@@ -121,13 +121,13 @@ fdiv_divide(ir_data_t *ir, uint32_t next_pc, uint32_t imm)
         jump_pc = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp2, 0x200);
     }
     /* An empty register or an extended denormal (TAG_DENORMAL, DE) goes to
-       the call */
-    if (!(imm & FDIV_MEM_NUM)) {
+       the call, unless the block already proved the slot valid. */
+    if (!(imm & FDIV_MEM_NUM) && !(codegen_fpu_tag_valid & (1 << ((cpu_state.TOP + ((imm >> 3) & 7)) & 7)))) {
         uop_MOVZX(ir, IREG_temp2, IREG_tag_B((imm >> 3) & 7));
         uop_AND_IMM(ir, IREG_temp2, IREG_temp2, TAG_VALID | TAG_DENORMAL);
         jump_num = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp2, TAG_VALID);
     }
-    if (!(imm & FDIV_MEM_DEN)) {
+    if (!(imm & FDIV_MEM_DEN) && !(codegen_fpu_tag_valid & (1 << ((cpu_state.TOP + ((imm >> 6) & 7)) & 7)))) {
         uop_MOVZX(ir, IREG_temp2, IREG_tag_B((imm >> 6) & 7));
         uop_AND_IMM(ir, IREG_temp2, IREG_temp2, TAG_VALID | TAG_DENORMAL);
         jump_den = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp2, TAG_VALID);
@@ -300,9 +300,13 @@ ropFDIVRr(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uin
 static void
 fdiv_pop(codeblock_t *block, ir_data_t *ir)
 {
-    uop_MOV(ir, IREG_temp0, IREG_tag(0));
-    uop_AND_IMM(ir, IREG_temp0, IREG_temp0, TAG_DENORMAL);
-    uop_MOV(ir, IREG_tag(0), IREG_temp0);
+    if (codegen_fpu_tag_valid & (1 << (cpu_state.TOP & 7))) {
+        uop_MOV_IMM(ir, IREG_tag(0), 0);
+    } else {
+        uop_MOV(ir, IREG_temp0, IREG_tag(0));
+        uop_AND_IMM(ir, IREG_temp0, IREG_temp0, TAG_DENORMAL);
+        uop_MOV(ir, IREG_tag(0), IREG_temp0);
+    }
     if (block->flags & CODEBLOCK_STATIC_TOP)
         uop_MOV_IMM(ir, IREG_FPU_TOP, cpu_state.TOP + 1);
     else

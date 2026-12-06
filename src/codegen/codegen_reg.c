@@ -796,6 +796,11 @@ ireg_mem_overlaps(int ireg_a, int ireg_b)
 
     if (a < 256 || b < 256)
         return 0;
+    /*IREG_tag0..7 can only be deferred in CODEBLOCK_STATIC_TOP blocks, where
+      each maps to a distinct byte cpu_state.tag[i].*/
+    if ((ireg_data[ireg_a].native_size == REG_FPU_ST_BYTE)
+        && (ireg_data[ireg_b].native_size == REG_FPU_ST_BYTE))
+        return ireg_a == ireg_b;
     return (a < (b + ireg_mem_size(ireg_b))) && (b < (a + ireg_mem_size(ireg_a)));
 }
 
@@ -1407,41 +1412,53 @@ codegen_reg_flush_lazy(ir_data_t *ir, codeblock_t *block)
   yet. Regions do not nest, so there is one copy. The versions' read counts
   are not in it: after the region they count the reads the uops past it
   make, which is what the path that skips the region still has to make.*/
-static struct {
-    ir_reg_t regs[CODEGEN_HOST_REGS];
-    uint8_t  dirty[CODEGEN_HOST_REGS];
-    uint16_t slots[IREG_COUNT];
-    ir_reg_t fp_regs[CODEGEN_HOST_FP_REGS];
-    uint8_t  fp_dirty[CODEGEN_HOST_FP_REGS];
-    uint16_t fp_slots[IREG_COUNT];
-#    ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
-    struct {
-        uint32_t imm;
-        uint8_t  ireg;
-    } lazy_pending[CODEGEN_LAZY_PENDING_MAX];
-    int      nr_lazy_pending;
-    uint64_t lazy_pending_mask[2];
-#    endif
-} cold_state;
+static codegen_reg_cold_state_t cold_state;
 #    ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
 _Static_assert(sizeof(cold_state.lazy_pending) == sizeof(lazy_pending), "cold_state.lazy_pending is a copy of lazy_pending");
 #    endif
 
 void
+codegen_reg_cold_save(codegen_reg_cold_state_t *out)
+{
+    memcpy(out->regs, host_reg_set.regs, sizeof(out->regs));
+    memcpy(out->dirty, host_reg_set.dirty, sizeof(out->dirty));
+    memcpy(out->slots, host_reg_set.slots, sizeof(out->slots));
+    memcpy(out->fp_regs, host_fp_reg_set.regs, sizeof(out->fp_regs));
+    memcpy(out->fp_dirty, host_fp_reg_set.dirty, sizeof(out->fp_dirty));
+    memcpy(out->fp_slots, host_fp_reg_set.slots, sizeof(out->fp_slots));
+#    ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
+    memcpy(out->lazy_pending, lazy_pending, sizeof(out->lazy_pending));
+    out->nr_lazy_pending      = nr_lazy_pending;
+    out->lazy_pending_mask[0] = lazy_pending_mask[0];
+    out->lazy_pending_mask[1] = lazy_pending_mask[1];
+#    endif
+}
+
+void
+codegen_reg_cold_load(const codegen_reg_cold_state_t *in)
+{
+    cold_state = *in;
+    memcpy(host_reg_set.regs, in->regs, sizeof(in->regs));
+    memcpy(host_reg_set.dirty, in->dirty, sizeof(in->dirty));
+    memcpy(host_reg_set.slots, in->slots, sizeof(in->slots));
+    memcpy(host_fp_reg_set.regs, in->fp_regs, sizeof(in->fp_regs));
+    memcpy(host_fp_reg_set.dirty, in->fp_dirty, sizeof(in->fp_dirty));
+    memcpy(host_fp_reg_set.slots, in->fp_slots, sizeof(in->fp_slots));
+    host_reg_set.locked    = host_reg_set.reserved;
+    host_fp_reg_set.locked = host_fp_reg_set.reserved;
+#    ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
+    memcpy(lazy_pending, in->lazy_pending, sizeof(in->lazy_pending));
+    nr_lazy_pending      = in->nr_lazy_pending;
+    lazy_pending_mask[0] = in->lazy_pending_mask[0];
+    lazy_pending_mask[1] = in->lazy_pending_mask[1];
+    codegen_lazy_site    = NULL;
+#    endif
+}
+
+void
 codegen_reg_cold_snapshot(void)
 {
-    memcpy(cold_state.regs, host_reg_set.regs, sizeof(cold_state.regs));
-    memcpy(cold_state.dirty, host_reg_set.dirty, sizeof(cold_state.dirty));
-    memcpy(cold_state.slots, host_reg_set.slots, sizeof(cold_state.slots));
-    memcpy(cold_state.fp_regs, host_fp_reg_set.regs, sizeof(cold_state.fp_regs));
-    memcpy(cold_state.fp_dirty, host_fp_reg_set.dirty, sizeof(cold_state.fp_dirty));
-    memcpy(cold_state.fp_slots, host_fp_reg_set.slots, sizeof(cold_state.fp_slots));
-#    ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
-    memcpy(cold_state.lazy_pending, lazy_pending, sizeof(cold_state.lazy_pending));
-    cold_state.nr_lazy_pending      = nr_lazy_pending;
-    cold_state.lazy_pending_mask[0] = lazy_pending_mask[0];
-    cold_state.lazy_pending_mask[1] = lazy_pending_mask[1];
-#    endif
+    codegen_reg_cold_save(&cold_state);
 }
 
 /*At the region's destination, which only the branch reaches: the host
@@ -1450,21 +1467,7 @@ codegen_reg_cold_snapshot(void)
 void
 codegen_reg_cold_restore(void)
 {
-    memcpy(host_reg_set.regs, cold_state.regs, sizeof(cold_state.regs));
-    memcpy(host_reg_set.dirty, cold_state.dirty, sizeof(cold_state.dirty));
-    memcpy(host_reg_set.slots, cold_state.slots, sizeof(cold_state.slots));
-    memcpy(host_fp_reg_set.regs, cold_state.fp_regs, sizeof(cold_state.fp_regs));
-    memcpy(host_fp_reg_set.dirty, cold_state.fp_dirty, sizeof(cold_state.fp_dirty));
-    memcpy(host_fp_reg_set.slots, cold_state.fp_slots, sizeof(cold_state.fp_slots));
-    host_reg_set.locked    = host_reg_set.reserved;
-    host_fp_reg_set.locked = host_fp_reg_set.reserved;
-#    ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
-    memcpy(lazy_pending, cold_state.lazy_pending, sizeof(cold_state.lazy_pending));
-    nr_lazy_pending      = cold_state.nr_lazy_pending;
-    lazy_pending_mask[0] = cold_state.lazy_pending_mask[0];
-    lazy_pending_mask[1] = cold_state.lazy_pending_mask[1];
-    codegen_lazy_site    = NULL;
-#    endif
+    codegen_reg_cold_load(&cold_state);
 }
 
 /*Before the branch over a region that goes on at its destination, for each

@@ -71,6 +71,15 @@ void codegen_lazy_stubs_emit(codeblock_t *block);
    back before those branches (CMP_IMM_JZ_DEST, FCMP_JWITHIN_DEST), and makes
    the no-wait FERR# call unconditionally. */
 #define CODEGEN_BACKEND_HAS_COLD_REGION
+/* Out-of-line cold regions: invert UOP_TYPE_COLD branches to jump past the
+   block epilogue, keeping the hot path straight-line and compact. */
+#define CODEGEN_BACKEND_HAS_OOL_COLD
+struct uop_t;
+void  codegen_cold_branch_emit(codeblock_t *block, const struct uop_t *uop, uint32_t **patch1, uint32_t **patch2);
+void *codegen_cold_cur_addr(void);
+void  codegen_cold_patch(codeblock_t *block, uint32_t *patch);
+void  codegen_cold_emit_jmp(codeblock_t *block, void *target);
+void  codegen_ir_emit_cold_regions(codeblock_t *block);
 
 /* Blocks jump straight to their successor when nothing between them needs
    the C loop (codegen_link.h). The option below adds work to every loop

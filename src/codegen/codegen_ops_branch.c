@@ -1011,6 +1011,29 @@ ropJLE_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t ne
     if (codegen_flags_changed && (cpu_state.flags_op != FLAGS_UNKNOWN))
         codegen_flags_known_use(ir, 0);
     switch (codegen_flags_changed ? cpu_state.flags_op : FLAGS_UNKNOWN) {
+        case FLAGS_ZN8:
+            /*V flag is always clear: JLE iff (int8_t)res <= 0*/
+            uop_MOV_IMM(ir, IREG_temp0, 0);
+            if (do_unroll)
+                jump_uop = uop_CMP_JLE_DEST(ir, IREG_flags_res_B, IREG_temp0_B);
+            else
+                jump_uop = uop_CMP_JNLE_DEST(ir, IREG_flags_res_B, IREG_temp0_B);
+            break;
+        case FLAGS_ZN16:
+            uop_MOV_IMM(ir, IREG_temp0, 0);
+            if (do_unroll)
+                jump_uop = uop_CMP_JLE_DEST(ir, IREG_flags_res_W, IREG_temp0_W);
+            else
+                jump_uop = uop_CMP_JNLE_DEST(ir, IREG_flags_res_W, IREG_temp0_W);
+            break;
+        case FLAGS_ZN32:
+            uop_MOV_IMM(ir, IREG_temp0, 0);
+            if (do_unroll)
+                jump_uop = uop_CMP_JLE_DEST(ir, IREG_flags_res, IREG_temp0);
+            else
+                jump_uop = uop_CMP_JNLE_DEST(ir, IREG_flags_res, IREG_temp0);
+            break;
+
         case FLAGS_SUB8:
         case FLAGS_DEC8:
             if (do_unroll)
@@ -1081,6 +1104,29 @@ ropJNLE_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t n
     if (codegen_flags_changed && (cpu_state.flags_op != FLAGS_UNKNOWN))
         codegen_flags_known_use(ir, 0);
     switch (codegen_flags_changed ? cpu_state.flags_op : FLAGS_UNKNOWN) {
+        case FLAGS_ZN8:
+            /*V flag is always clear: JNLE iff (int8_t)res > 0*/
+            uop_MOV_IMM(ir, IREG_temp0, 0);
+            if (do_unroll)
+                jump_uop = uop_CMP_JNLE_DEST(ir, IREG_flags_res_B, IREG_temp0_B);
+            else
+                jump_uop = uop_CMP_JLE_DEST(ir, IREG_flags_res_B, IREG_temp0_B);
+            break;
+        case FLAGS_ZN16:
+            uop_MOV_IMM(ir, IREG_temp0, 0);
+            if (do_unroll)
+                jump_uop = uop_CMP_JNLE_DEST(ir, IREG_flags_res_W, IREG_temp0_W);
+            else
+                jump_uop = uop_CMP_JLE_DEST(ir, IREG_flags_res_W, IREG_temp0_W);
+            break;
+        case FLAGS_ZN32:
+            uop_MOV_IMM(ir, IREG_temp0, 0);
+            if (do_unroll)
+                jump_uop = uop_CMP_JNLE_DEST(ir, IREG_flags_res, IREG_temp0);
+            else
+                jump_uop = uop_CMP_JLE_DEST(ir, IREG_flags_res, IREG_temp0);
+            break;
+
         case FLAGS_SUB8:
         case FLAGS_DEC8:
             if (do_unroll)

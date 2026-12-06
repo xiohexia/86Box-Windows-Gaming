@@ -544,10 +544,30 @@ void codegen_reg_lazy_stores(codeblock_t *block, const codegen_lazy_list_t *list
 #endif
 
 #ifdef CODEGEN_BACKEND_HAS_COLD_REGION
+typedef struct codegen_reg_cold_state_t {
+    ir_reg_t regs[CODEGEN_HOST_REGS];
+    uint8_t  dirty[CODEGEN_HOST_REGS];
+    uint16_t slots[IREG_COUNT];
+    ir_reg_t fp_regs[CODEGEN_HOST_FP_REGS];
+    uint8_t  fp_dirty[CODEGEN_HOST_FP_REGS];
+    uint16_t fp_slots[IREG_COUNT];
+#    ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
+    struct {
+        uint32_t imm;
+        uint8_t  ireg;
+    } lazy_pending[CODEGEN_LAZY_PENDING_MAX];
+    int      nr_lazy_pending;
+    uint64_t lazy_pending_mask[2];
+#    endif
+} codegen_reg_cold_state_t;
+
 /*Keep the allocator's state at a branch over a cold region*/
 void codegen_reg_cold_snapshot(void);
 /*Take it back at the region's destination*/
 void codegen_reg_cold_restore(void);
+/*Save/load allocator state for out-of-line deferred cold regions*/
+void codegen_reg_cold_save(codegen_reg_cold_state_t *out);
+void codegen_reg_cold_load(const codegen_reg_cold_state_t *in);
 /*Before the branch over a region that goes on: ireg, which it writes, out of
   the host registers and the held immediates*/
 void codegen_reg_cold_drop(codeblock_t *block, int ireg);
