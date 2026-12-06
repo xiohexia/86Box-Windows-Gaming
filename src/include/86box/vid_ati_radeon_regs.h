@@ -119,7 +119,7 @@
 #define RADEON_DAC_VGA_ADR_EN       (1u << 13)
 #define RADEON_DAC_PDWN             (1u << 15)
 #define RADEON_DAC_MASK_SHIFT       24
-#define RADEON_DAC_CNTL_DEFAULT     0xff002102u
+#define RADEON_DAC_CNTL_DEFAULT     0xff002002u /* 6-bit VGA DAC at reset (DAC_8BIT_EN=0) */
 
 #define RADEON_CRTC_VBLANK_CUR      (1u << 0)
 #define RADEON_CRTC_VBLANK_SAVE     (1u << 1)

@@ -140,8 +140,30 @@ radeon_hwcursor_draw(svga_t *svga, int displine)
     int       offset = svga->hwcursor_latch.x - svga->hwcursor_latch.xoff;
     uint32_t  base   = svga->hwcursor_latch.addr;
 
-    if (mode == 2) {
-        /* 64x64 ARGB32 cursor (4 bytes/pixel, 256 bytes/row). */
+    if (mode == 1) {
+        /* Mode 1: 64x64 24-bit RGB + AND/XOR mask (4 bytes/pixel, 256 bytes/row).
+           Top byte non-zero = AND=1 (transparent if RGB==0, XOR invert if RGB!=0);
+           top byte 0 = AND=0 (opaque 24-bit RGB). */
+        for (int xx = 0; xx < 64; xx++) {
+            if (offset >= svga->hwcursor_latch.x && offset < svga->hdisp) {
+                uint32_t off = (base + (uint32_t) xx * 4u) & dev->vram_mask;
+                uint32_t px  = *(const uint32_t *) &svga->vram[off];
+                uint32_t msk = (px >> 24) & 0xffu;
+                uint32_t rgb = px & 0x00ffffffu;
+                if (msk == 0) {
+                    line[offset] = makecol32((rgb >> 16) & 0xffu, (rgb >> 8) & 0xffu, rgb & 0xffu);
+                } else if (rgb != 0) {
+                    line[offset] ^= makecol32((rgb >> 16) & 0xffu, (rgb >> 8) & 0xffu, rgb & 0xffu) & 0x00ffffffu;
+                }
+            }
+            offset++;
+        }
+        svga->hwcursor_latch.addr += 256u;
+        return;
+    }
+
+    if (mode == 2 || mode == 3) {
+        /* Mode 2 (premultiplied) / Mode 3 (unpremultiplied) 64x64 ARGB32 cursor. */
         for (int xx = 0; xx < 64; xx++) {
             if (offset >= svga->hwcursor_latch.x && offset < svga->hdisp) {
                 uint32_t off = (base + (uint32_t) xx * 4u) & dev->vram_mask;
@@ -158,9 +180,18 @@ radeon_hwcursor_draw(svga_t *svga, int displine)
                     uint32_t dg  = getcolg(dst);
                     uint32_t db  = getcolb(dst);
                     uint32_t ia  = 255u - a;
-                    line[offset] = makecol32((sr * a + dr * ia) >> 8,
-                                             (sg * a + dg * ia) >> 8,
-                                             (sb * a + db * ia) >> 8);
+                    if (mode == 2) {
+                        uint32_t or_ = sr + ((dr * ia) >> 8);
+                        uint32_t og_ = sg + ((dg * ia) >> 8);
+                        uint32_t ob_ = sb + ((db * ia) >> 8);
+                        line[offset] = makecol32(or_ > 255u ? 255u : or_,
+                                                 og_ > 255u ? 255u : og_,
+                                                 ob_ > 255u ? 255u : ob_);
+                    } else {
+                        line[offset] = makecol32((sr * a + dr * ia) >> 8,
+                                                 (sg * a + dg * ia) >> 8,
+                                                 (sb * a + db * ia) >> 8);
+                    }
                 }
             }
             offset++;
@@ -428,7 +459,7 @@ radeon_display_reset(radeon_t *dev)
     dev->pll_regs[RADEON_PLL_PPLL_DIV_1]      = 0x00030180u;
     dev->pll_regs[RADEON_PLL_PPLL_DIV_2]      = 0x00030180u;
     dev->pll_regs[RADEON_PLL_PPLL_DIV_3]      = 0x00030180u;
-    dev->pll_regs[RADEON_PLL_VCLK_ECP_CNTL]   = 0x00000000u;
+    dev->pll_regs[RADEON_PLL_VCLK_ECP_CNTL]   = RADEON_VCLK_SRC_PPLL;
     dev->pll_regs[RADEON_PLL_CLK_PWRMGT_CNTL] = RADEON_PLL_DLL_READY;
     radeon_ppll_commit(dev);
 
@@ -576,13 +607,9 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
                 return 1;
             uint32_t idx = dev->clock_cntl_index & RADEON_PLL_ADDR_MASK;
             dev->pll_regs[idx] = val;
-            if (idx >= RADEON_PLL_PPLL_REF_DIV && idx <= RADEON_PLL_PPLL_DIV_3) {
-                int atomic_en = !!(dev->pll_regs[RADEON_PLL_PPLL_CNTL] & RADEON_PPLL_ATOMIC_UPDATE_EN);
-                if (!atomic_en || (idx == RADEON_PLL_PPLL_REF_DIV && (val & RADEON_PPLL_ATOMIC_UPDATE_W))) {
-                    radeon_ppll_commit(dev);
-                    svga_recalctimings(svga);
-                }
-            } else if (idx == RADEON_PLL_VCLK_ECP_CNTL || idx == RADEON_PLL_PPLL_CNTL) {
+            if ((idx >= RADEON_PLL_PPLL_REF_DIV && idx <= RADEON_PLL_PPLL_DIV_3)
+                || idx == RADEON_PLL_PPLL_CNTL || idx == RADEON_PLL_VCLK_ECP_CNTL) {
+                radeon_ppll_commit(dev);
                 svga_recalctimings(svga);
             }
             return 1;
@@ -591,12 +618,15 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             uint32_t old = dev->crtc_gen_cntl;
             dev->crtc_gen_cntl = val;
             if ((old ^ val) & (RADEON_CRTC_EXT_DISP_EN | (7u << RADEON_CRTC_PIX_WIDTH_SHIFT))) {
-                radeon_log("RADEON R100: mode CRTC_GEN_CNTL=0x%08x ext=%d pixw=%u hdisp=%u vdisp=%u pitch8=%u fb=0x%08x dispbase=0x%08x\n",
+                radeon_log("RADEON R100: mode CRTC_GEN_CNTL=0x%08x ext=%d pixw=%u hdisp=%u vdisp=%u pitch8=%u dot=%.2fMHz sel=%u vclk=0x%x fb=0x%08x dispbase=0x%08x\n",
                            val, !!(val & RADEON_CRTC_EXT_DISP_EN),
                            (val >> RADEON_CRTC_PIX_WIDTH_SHIFT) & 7u,
                            (((dev->crtc_h_total_disp >> 16) & 0x1ffu) + 1u) * 8u,
                            (dev->crtc_v_disp_active & 0x7ffu) + 1u,
                            dev->crtc_pitch & 0x7ffu,
+                           radeon_dot_clock_hz(dev) / 1e6,
+                           (dev->clock_cntl_index >> RADEON_PPLL_DIV_SEL_SHIFT) & 3u,
+                           dev->pll_regs[RADEON_PLL_VCLK_ECP_CNTL] & 3u,
                            dev->mc_fb_location, dev->display_base_addr);
             }
             if ((old ^ val) & RADEON_CRTC_EXT_DISP_EN)
