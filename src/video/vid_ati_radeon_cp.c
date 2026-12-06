@@ -321,6 +321,15 @@ radeon_cp_ring_drain(radeon_t *dev)
         radeon_pm4_push(dev, &dev->cp_ring_stream, dw);
     }
 
+    if (radeon_do_log && guard > 0) {
+        static uint32_t drain_logs = 0;
+        if (drain_logs < 25u) {
+            drain_logs++;
+            radeon_log("RADEON CP: drained %u dw (base=0x%08x rptr=%u rptr_addr=0x%08x scr_addr=0x%08x)\n",
+                       guard, dev->cp_rb_base, dev->cp_rb_rptr, dev->cp_rb_rptr_addr, dev->scratch_addr);
+        }
+    }
+
     radeon_cp_rptr_writeback(dev);
 }
 
@@ -344,6 +353,19 @@ radeon_cp_close(radeon_t *dev)
     dev->cp_ring_stream.buf = NULL;
     dev->cp_pri_stream.buf  = NULL;
     dev->cp_ind_stream.buf  = NULL;
+}
+
+void
+radeon_cp_soft_reset(radeon_t *dev)
+{
+    /* RBBM_SOFT_RESET.SOFT_RESET_CP resets the CP execution engine and FIFO
+       pointers without wiping RB_BASE, RB_CNTL, RPTR_ADDR, or SCRATCH_ADDR. */
+    dev->cp_rb_rptr  = 0;
+    dev->cp_rb_wptr  = 0;
+    dev->cp_ib_depth = 0;
+    radeon_pm4_stream_reset(&dev->cp_ring_stream);
+    radeon_pm4_stream_reset(&dev->cp_pri_stream);
+    radeon_pm4_stream_reset(&dev->cp_ind_stream);
 }
 
 void

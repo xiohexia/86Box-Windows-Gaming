@@ -392,13 +392,14 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
 
     if (radeon_do_log) {
         static uint32_t trace_wr = 0;
-        if (trace_wr < 150u && (addr == RADEON_MC_FB_LOCATION || addr == RADEON_MC_AGP_LOCATION
-                                || addr == RADEON_AIC_CNTL || addr == RADEON_AIC_PT_BASE
-                                || addr == RADEON_AIC_LO_ADDR || addr == RADEON_AIC_HI_ADDR
-                                || addr == RADEON_GEN_INT_CNTL || addr == RADEON_GEN_INT_STATUS
-                                || addr == RADEON_DISPLAY_BASE_ADDR
-                                || addr == RADEON_RBBM_SOFT_RESET || addr == RADEON_BUS_CNTL
-                                || (addr >= 0x0700u && addr <= 0x07fcu))) {
+        if (trace_wr < 120u && addr != RADEON_CP_ME_RAM_DATAH && addr != RADEON_CP_ME_RAM_DATAL
+            && (addr == RADEON_MC_FB_LOCATION || addr == RADEON_MC_AGP_LOCATION
+                || addr == RADEON_AIC_CNTL || addr == RADEON_AIC_PT_BASE
+                || addr == RADEON_AIC_LO_ADDR || addr == RADEON_AIC_HI_ADDR
+                || addr == RADEON_GEN_INT_CNTL || addr == RADEON_GEN_INT_STATUS
+                || addr == RADEON_DISPLAY_BASE_ADDR
+                || addr == RADEON_RBBM_SOFT_RESET || addr == RADEON_BUS_CNTL
+                || (addr >= 0x0700u && addr <= 0x07fcu))) {
             trace_wr++;
             radeon_log("RADEON WR: [0x%04x] = 0x%08x\n", addr, val);
         }
@@ -502,7 +503,7 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_RBBM_SOFT_RESET:
             dev->rbbm_soft_reset = val;
             if (val & RADEON_SOFT_RESET_CP)
-                radeon_cp_reset(dev);
+                radeon_cp_soft_reset(dev);
             if (val & RADEON_SOFT_RESET_E2)
                 radeon_2d_reset(dev);
             return;

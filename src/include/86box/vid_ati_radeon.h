@@ -317,6 +317,7 @@ void     radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val);
 void     radeon_cp_init(radeon_t *dev);
 void     radeon_cp_close(radeon_t *dev);
 void     radeon_cp_reset(radeon_t *dev);
+void     radeon_cp_soft_reset(radeon_t *dev);
 uint32_t radeon_mc_readl(radeon_t *dev, uint32_t mc_addr);
 void     radeon_mc_writel(radeon_t *dev, uint32_t mc_addr, uint32_t val);
 void     radeon_mc_read_bytes(radeon_t *dev, uint32_t mc_addr, uint8_t *dst, uint32_t len);

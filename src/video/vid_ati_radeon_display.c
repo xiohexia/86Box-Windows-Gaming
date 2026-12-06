@@ -610,6 +610,15 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             if ((idx >= RADEON_PLL_PPLL_REF_DIV && idx <= RADEON_PLL_PPLL_DIV_3)
                 || idx == RADEON_PLL_PPLL_CNTL || idx == RADEON_PLL_VCLK_ECP_CNTL) {
                 radeon_ppll_commit(dev);
+                if (radeon_do_log) {
+                    static uint32_t pll_logs = 0;
+                    if (pll_logs < 40u) {
+                        pll_logs++;
+                        radeon_log("RADEON PLL: idx=0x%02x val=0x%08x ref=0x%08x div3=0x%08x vclk=0x%08x dot=%.2fMHz\n",
+                                   idx, val, dev->ppll_work[0], dev->ppll_work[4],
+                                   dev->pll_regs[RADEON_PLL_VCLK_ECP_CNTL], radeon_dot_clock_hz(dev) / 1e6);
+                    }
+                }
                 svga_recalctimings(svga);
             }
             return 1;
