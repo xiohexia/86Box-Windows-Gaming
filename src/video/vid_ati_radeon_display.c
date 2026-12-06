@@ -27,6 +27,24 @@
 
 static const int radeon_ppll_post_div[8] = { 1, 2, 4, 8, 3, 1, 6, 12 };
 
+#define RADEON_PLL_TEST_ACCESS_S (16.0 / 27000000.0)
+
+static uint8_t
+radeon_pll_test_count(const radeon_t *dev)
+{
+    double   hz;
+    double   elapsed_us;
+    uint64_t ticks;
+
+    if (dev->pll_regs[RADEON_PLL_TEST_CNTL] & (1u << 9))
+        return dev->pll_test_count_base;
+
+    hz         = dev->ref_freq_hz;
+    elapsed_us = (double) ((unsigned __int128) (tsc - dev->pll_test_zero_tsc) << 32) / (double) TIMER_USEC;
+    ticks      = (uint64_t) (elapsed_us * hz / 1000000.0 + dev->pll_test_acc);
+    return (uint8_t) (dev->pll_test_count_base + ticks);
+}
+
 static void
 radeon_ppll_commit(radeon_t *dev)
 {
@@ -459,13 +477,23 @@ radeon_display_reset(radeon_t *dev)
     dev->pll_regs[RADEON_PLL_PPLL_DIV_1]      = 0x00030180u;
     dev->pll_regs[RADEON_PLL_PPLL_DIV_2]      = 0x00030180u;
     dev->pll_regs[RADEON_PLL_PPLL_DIV_3]      = 0x00030180u;
-    dev->pll_regs[RADEON_PLL_VCLK_ECP_CNTL]   = RADEON_VCLK_SRC_PPLL;
-    dev->pll_regs[RADEON_PLL_CLK_PWRMGT_CNTL] = RADEON_PLL_DLL_READY;
+    dev->pll_regs[RADEON_PLL_VCLK_ECP_CNTL]     = RADEON_VCLK_SRC_PPLL;
+    dev->pll_regs[RADEON_PLL_M_SPLL_REF_FB_DIV] = 0x0046460cu; /* 157.5 MHz SCLK/MCLK */
+    dev->pll_regs[RADEON_PLL_SPLL_CNTL]         = 0x0000cc00u;
+    dev->pll_regs[RADEON_PLL_SCLK_CNTL]         = 0xffff8001u;
+    dev->pll_regs[RADEON_PLL_MPLL_CNTL]         = 0x0000cc00u;
+    dev->pll_regs[RADEON_PLL_MCLK_CNTL]         = 0x000f0001u;
+    dev->pll_regs[RADEON_PLL_TEST_CNTL]         = 0x00000200u;
+    dev->pll_regs[RADEON_PLL_CLK_PWRMGT_CNTL]   = RADEON_PLL_DLL_READY;
+    dev->pll_test_count_base                    = 0;
+    dev->pll_test_zero_tsc                      = tsc;
+    dev->pll_test_acc                           = 0.0;
     radeon_ppll_commit(dev);
 
     dev->crtc_gen_cntl         = RADEON_CRTC_GEN_CNTL_DEFAULT;
     dev->crtc_ext_cntl         = RADEON_CRTC_EXT_CNTL_DEFAULT;
     dev->dac_cntl              = RADEON_DAC_CNTL_DEFAULT;
+    dev->dac_cntl2             = 0;
     dev->dac_ext_cntl          = 0;
     dev->dac_mask_prog         = 0xff;
     dev->crtc_status           = 0;
@@ -486,9 +514,14 @@ radeon_display_reset(radeon_t *dev)
     dev->ovr_wid_left_right    = 0;
     dev->ovr_wid_top_bottom    = 0;
     dev->fp_gen_cntl           = 0;
+    dev->fp_horz_stretch       = 0;
+    dev->fp_vert_stretch       = 0;
     dev->lvds_gen_cntl         = 0;
+    dev->grph_buffer_cntl      = 0;
     dev->tmds_transmitter_cntl = 0;
     dev->disp_misc_cntl        = 0;
+    dev->disp_pwr_man          = 0;
+    dev->disp_output_cntl      = 0;
 
     dev->palette_index      = 0;
     dev->cur_offset         = 0;
@@ -514,10 +547,22 @@ radeon_display_read(radeon_t *dev, uint32_t addr, int *handled)
         case RADEON_CLOCK_CNTL_DATA: {
             uint32_t idx = dev->clock_cntl_index & RADEON_PLL_ADDR_MASK;
             uint32_t val = dev->pll_regs[idx];
-            if (idx == RADEON_PLL_PPLL_REF_DIV)
+            if (idx >= RADEON_PLL_PPLL_REF_DIV && idx <= RADEON_PLL_PPLL_DIV_3)
                 val &= ~RADEON_PPLL_ATOMIC_UPDATE_R; /* atomic update done immediately */
-            else if (idx == RADEON_PLL_CLK_PWRMGT_CNTL)
+            else if (idx == RADEON_PLL_TEST_CNTL) {
+                if (!(dev->pll_regs[RADEON_PLL_TEST_CNTL] & (1u << 9)))
+                    dev->pll_test_acc += RADEON_PLL_TEST_ACCESS_S * dev->ref_freq_hz;
+                val = (val & 0x00ffffffu) | ((uint32_t) radeon_pll_test_count(dev) << 24);
+            } else if (idx == RADEON_PLL_CLK_PWRMGT_CNTL)
                 val |= RADEON_PLL_DLL_READY;
+            if (radeon_do_log) {
+                static uint32_t pll_rd_logs = 0;
+                if (pll_rd_logs < 60u) {
+                    pll_rd_logs++;
+                    radeon_log("RADEON PLL RD: idx=0x%02x (cci=0x%03x) -> 0x%08x\n",
+                               idx, dev->clock_cntl_index, val);
+                }
+            }
             return val;
         }
         case RADEON_CRTC_GEN_CNTL:
@@ -526,6 +571,8 @@ radeon_display_read(radeon_t *dev, uint32_t addr, int *handled)
             return dev->crtc_ext_cntl;
         case RADEON_DAC_CNTL:
             return (dev->dac_cntl & 0x00ffffffu) | ((uint32_t) dev->dac_mask_prog << RADEON_DAC_MASK_SHIFT);
+        case RADEON_DAC_CNTL2:
+            return dev->dac_cntl2;
         case RADEON_DAC_EXT_CNTL:
             return dev->dac_ext_cntl;
         case RADEON_CRTC_STATUS: {
@@ -580,12 +627,22 @@ radeon_display_read(radeon_t *dev, uint32_t addr, int *handled)
             return dev->cur_clr1;
         case RADEON_FP_GEN_CNTL:
             return dev->fp_gen_cntl;
+        case RADEON_FP_HORZ_STRETCH:
+            return dev->fp_horz_stretch;
+        case RADEON_FP_VERT_STRETCH:
+            return dev->fp_vert_stretch;
         case RADEON_LVDS_GEN_CNTL:
             return dev->lvds_gen_cntl;
+        case RADEON_GRPH_BUFFER_CNTL:
+            return dev->grph_buffer_cntl;
         case RADEON_TMDS_TRANSMITTER_CNTL:
             return dev->tmds_transmitter_cntl;
         case RADEON_DISP_MISC_CNTL:
             return dev->disp_misc_cntl;
+        case RADEON_DISP_PWR_MAN:
+            return dev->disp_pwr_man;
+        case RADEON_DISP_OUTPUT_CNTL:
+            return dev->disp_output_cntl;
         default:
             *handled = 0;
             return 0;
@@ -606,20 +663,27 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             if (!(dev->clock_cntl_index & RADEON_PLL_WR_EN))
                 return 1;
             uint32_t idx = dev->clock_cntl_index & RADEON_PLL_ADDR_MASK;
-            dev->pll_regs[idx] = val;
+            if (idx == RADEON_PLL_TEST_CNTL) {
+                dev->pll_test_count_base = (uint8_t) (val >> 24);
+                dev->pll_test_zero_tsc   = tsc;
+                dev->pll_test_acc        = 0.0;
+                dev->pll_regs[idx]       = val & 0x00ffffffu;
+            } else {
+                dev->pll_regs[idx] = val;
+            }
             if ((idx >= RADEON_PLL_PPLL_REF_DIV && idx <= RADEON_PLL_PPLL_DIV_3)
                 || idx == RADEON_PLL_PPLL_CNTL || idx == RADEON_PLL_VCLK_ECP_CNTL) {
                 radeon_ppll_commit(dev);
-                if (radeon_do_log) {
-                    static uint32_t pll_logs = 0;
-                    if (pll_logs < 40u) {
-                        pll_logs++;
-                        radeon_log("RADEON PLL: idx=0x%02x val=0x%08x ref=0x%08x div3=0x%08x vclk=0x%08x dot=%.2fMHz\n",
-                                   idx, val, dev->ppll_work[0], dev->ppll_work[4],
-                                   dev->pll_regs[RADEON_PLL_VCLK_ECP_CNTL], radeon_dot_clock_hz(dev) / 1e6);
-                    }
-                }
                 svga_recalctimings(svga);
+            }
+            if (radeon_do_log) {
+                static uint32_t pll_logs = 0;
+                if (pll_logs < 80u) {
+                    pll_logs++;
+                    radeon_log("RADEON PLL WR: idx=0x%02x (cci=0x%03x) val=0x%08x ref=0x%08x div3=0x%08x vclk=0x%08x dot=%.2fMHz\n",
+                               idx, dev->clock_cntl_index, val, dev->ppll_work[0], dev->ppll_work[4],
+                               dev->pll_regs[RADEON_PLL_VCLK_ECP_CNTL], radeon_dot_clock_hz(dev) / 1e6);
+                }
             }
             return 1;
         }
@@ -660,6 +724,9 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             radeon_dac_mask_apply(dev);
             svga->fullchange = svga->monitor->mon_changeframecount;
             svga_recalctimings(svga);
+            return 1;
+        case RADEON_DAC_CNTL2:
+            dev->dac_cntl2 = val;
             return 1;
         case RADEON_DAC_EXT_CNTL:
             dev->dac_ext_cntl = val;
@@ -755,14 +822,29 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_FP_GEN_CNTL:
             dev->fp_gen_cntl = val;
             return 1;
+        case RADEON_FP_HORZ_STRETCH:
+            dev->fp_horz_stretch = val;
+            return 1;
+        case RADEON_FP_VERT_STRETCH:
+            dev->fp_vert_stretch = val;
+            return 1;
         case RADEON_LVDS_GEN_CNTL:
             dev->lvds_gen_cntl = val;
+            return 1;
+        case RADEON_GRPH_BUFFER_CNTL:
+            dev->grph_buffer_cntl = val;
             return 1;
         case RADEON_TMDS_TRANSMITTER_CNTL:
             dev->tmds_transmitter_cntl = val;
             return 1;
         case RADEON_DISP_MISC_CNTL:
             dev->disp_misc_cntl = val;
+            return 1;
+        case RADEON_DISP_PWR_MAN:
+            dev->disp_pwr_man = val;
+            return 1;
+        case RADEON_DISP_OUTPUT_CNTL:
+            dev->disp_output_cntl = val;
             return 1;
         default:
             return 0;

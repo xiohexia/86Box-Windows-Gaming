@@ -280,9 +280,23 @@ radeon_reg_readl_inner(radeon_t *dev, uint32_t addr)
             return 0;
 
         case RADEON_CONFIG_CNTL:
-            return dev->config_cntl;
+            return (dev->config_cntl & ~RADEON_CFG_ATI_REV_ID_MASK) | RADEON_CFG_ATI_REV_A13;
+        case RADEON_CONFIG_XSTRAP: {
+            uint32_t straps = 0;
+            if (dev->vga_disabled)
+                straps |= RADEON_XSTRAP_VGA_DISABLE;
+            if (dev->has_bios_rom)
+                straps |= RADEON_XSTRAP_ADDIN_CARD;
+            return straps;
+        }
         case RADEON_CONFIG_BONDS:
             return dev->config_bonds;
+        case RADEON_TEST_DEBUG_CNTL:
+            return dev->test_debug_cntl;
+        case RADEON_TEST_DEBUG_MUX:
+            return dev->test_debug_mux;
+        case RADEON_SE_CNTL_STATUS:
+            return dev->se_cntl_status;
         case RADEON_RBBM_CNTL:
             return dev->rbbm_cntl;
         case RADEON_RBBM_SOFT_RESET:
@@ -497,6 +511,15 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
                 radeon_vga_decode_update(dev);
             return;
         }
+        case RADEON_TEST_DEBUG_CNTL:
+            dev->test_debug_cntl = val;
+            return;
+        case RADEON_TEST_DEBUG_MUX:
+            dev->test_debug_mux = val;
+            return;
+        case RADEON_SE_CNTL_STATUS:
+            dev->se_cntl_status = val;
+            return;
         case RADEON_RBBM_CNTL:
             dev->rbbm_cntl = val;
             return;
@@ -732,7 +755,6 @@ radeon_io_remove(radeon_t *dev)
 static void
 radeon_io_set(radeon_t *dev)
 {
-    radeon_cp_close(dev);
     radeon_io_remove(dev);
     if ((dev->pci_regs[PCI_REG_COMMAND] & PCI_COMMAND_IO) && dev->io_base) {
         dev->io_mapped_base = dev->io_base & 0xff00u;
@@ -956,6 +978,7 @@ radeon_pci_write(UNUSED(int func), int addr, UNUSED(int len), uint8_t val, void 
             if (dev->pci_regs[PCI_REG_ROM_BAR_BYTE0] & 0x01) {
                 uint32_t romaddr = ((uint32_t) dev->pci_regs[PCI_REG_ROM_BAR_BYTE3] << 24)
                     | ((uint32_t) dev->pci_regs[PCI_REG_ROM_BAR_BYTE2] << 16);
+                radeon_log("RADEON PCI: ROM BAR enabled at 0x%08x\n", romaddr);
                 mem_mapping_set_addr(&dev->bios_rom.mapping, romaddr, RADEON_ROM_SIZE);
                 mem_mapping_enable(&dev->bios_rom.mapping);
             } else {
@@ -1041,6 +1064,9 @@ radeon_reset(void *priv)
     dev->host_path_cntl  = 0;
     dev->rbbm_soft_reset = 0;
     dev->rbbm_cntl       = 0x0000000fu;
+    dev->test_debug_cntl = 0;
+    dev->test_debug_mux  = 0;
+    dev->se_cntl_status  = 0;
 
     /* R100 128-bit SDR memory controller defaults (2 channels, SDR). */
     dev->mem_cntl           = 0x00000001u; /* 2 channels (128-bit) */

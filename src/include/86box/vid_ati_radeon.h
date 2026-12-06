@@ -88,6 +88,9 @@ typedef struct radeon_t {
     uint32_t host_path_cntl;
     uint32_t rbbm_soft_reset;
     uint32_t rbbm_cntl;
+    uint32_t test_debug_cntl;
+    uint32_t test_debug_mux;
+    uint32_t se_cntl_status;
 
     /* Interrupts */
     uint32_t gen_int_cntl;
@@ -137,11 +140,15 @@ typedef struct radeon_t {
     uint32_t clock_cntl_index;
     uint32_t pll_regs[RADEON_PLL_COUNT];
     uint32_t ppll_work[5]; /* PPLL_REF_DIV, PPLL_DIV_0..3 */
+    uint8_t  pll_test_count_base;
+    uint64_t pll_test_zero_tsc;
+    double   pll_test_acc;
 
     /* CRTC / DAC / Palette / Cursor */
     uint32_t crtc_gen_cntl;
     uint32_t crtc_ext_cntl;
     uint32_t dac_cntl;
+    uint32_t dac_cntl2;
     uint32_t dac_ext_cntl;
     uint8_t  dac_mask_prog;
     uint32_t crtc_status;
@@ -162,9 +169,14 @@ typedef struct radeon_t {
     uint32_t ovr_wid_left_right;
     uint32_t ovr_wid_top_bottom;
     uint32_t fp_gen_cntl;
+    uint32_t fp_horz_stretch;
+    uint32_t fp_vert_stretch;
     uint32_t lvds_gen_cntl;
+    uint32_t grph_buffer_cntl;
     uint32_t tmds_transmitter_cntl;
     uint32_t disp_misc_cntl;
+    uint32_t disp_pwr_man;
+    uint32_t disp_output_cntl;
 
     uint32_t palette_index;
     uint32_t cur_offset;

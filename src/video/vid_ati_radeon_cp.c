@@ -456,16 +456,38 @@ radeon_cp_write(radeon_t *dev, uint32_t addr, uint32_t val)
 {
     /* CSQ Primary PIO aperture (0x1000 - 0x12fc) */
     if (addr >= RADEON_CP_CSQ_APER_PRIMARY && addr <= RADEON_CP_CSQ_APER_PRI_END) {
+        if (radeon_do_log) {
+            static uint32_t pri_logs = 0;
+            if (pri_logs < 15u) {
+                pri_logs++;
+                radeon_log("RADEON CP: CSQ_PRI [0x%04x] = 0x%08x\n", addr, val);
+            }
+        }
         radeon_pm4_push(dev, &dev->cp_pri_stream, val);
         return 1;
     }
     /* CSQ Indirect PIO aperture (0x1300 - 0x13fc) */
     if (addr >= RADEON_CP_CSQ_APER_INDIRECT && addr <= RADEON_CP_CSQ_APER_IND_END) {
+        if (radeon_do_log) {
+            static uint32_t ind_logs = 0;
+            if (ind_logs < 15u) {
+                ind_logs++;
+                radeon_log("RADEON CP: CSQ_IND [0x%04x] = 0x%08x\n", addr, val);
+            }
+        }
         radeon_pm4_push(dev, &dev->cp_ind_stream, val);
         return 1;
     }
 
     if (addr >= RADEON_SCRATCH_REG0 && addr <= RADEON_SCRATCH_REG7) {
+        if (radeon_do_log) {
+            static uint32_t scr_logs = 0;
+            if (scr_logs < 15u) {
+                scr_logs++;
+                radeon_log("RADEON CP: SCRATCH[%u] = 0x%08x (umsk=0x%02x addr=0x%08x)\n",
+                           (addr - RADEON_SCRATCH_REG0) >> 2, val, dev->scratch_umsk, dev->scratch_addr);
+            }
+        }
         radeon_scratch_write(dev, (int) ((addr - RADEON_SCRATCH_REG0) >> 2), val);
         return 1;
     }

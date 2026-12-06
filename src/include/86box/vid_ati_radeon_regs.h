@@ -40,7 +40,7 @@
 #define RADEON_LFB_SIZE             0x04000000u /* 64 MB */
 #define RADEON_IO_SIZE              0x00000100u /* 256 B */
 #define RADEON_MMIO_SIZE            0x00010000u /* 64 KB */
-#define RADEON_ROM_SIZE             0x00010000u /* 64 KB ROM window */
+#define RADEON_ROM_SIZE             0x00020000u /* 128 KB ROM BAR window */
 
 #define RADEON_ROM_PATH_7200        "roms/video/ati_radeon/radeon7200_155-155mhz.VBI"
 
@@ -154,9 +154,18 @@
 #define RADEON_PALETTE_30_DATA      0x00b8
 
 /* Config & Memory Controller (0x00e0 - 0x01ff). */
+#define RADEON_DAC_CNTL2            0x007c
 #define RADEON_CONFIG_CNTL          0x00e0
 #define RADEON_CFG_VGA_IO_DIS       (1u << 9)
+#define RADEON_CFG_ATI_REV_A13      (2u << 16)
+#define RADEON_CFG_ATI_REV_ID_MASK  (0xfu << 16)
+#define RADEON_CONFIG_XSTRAP        0x00e4
+#define RADEON_XSTRAP_VGA_DISABLE   (1u << 0)
+#define RADEON_XSTRAP_ADDIN_CARD    (1u << 28)
 #define RADEON_CONFIG_BONDS         0x00e8
+#define RADEON_TEST_DEBUG_CNTL      0x0120
+#define RADEON_TEST_DEBUG_MUX       0x0124
+#define RADEON_TEST_DEBUG_CLK_SHIFT 8
 #define RADEON_RBBM_SOFT_RESET      0x00f0
 #define RADEON_SOFT_RESET_CP        (1u << 0)
 #define RADEON_SOFT_RESET_HI        (1u << 1)
@@ -237,10 +246,16 @@
 
 /* Display misc / TV / FP stubs. */
 #define RADEON_FP_GEN_CNTL          0x0284
+#define RADEON_FP_HORZ_STRETCH      0x028c
+#define RADEON_FP_VERT_STRETCH      0x0290
 #define RADEON_LVDS_GEN_CNTL        0x02d0
+#define RADEON_GRPH_BUFFER_CNTL     0x02f0
 #define RADEON_TMDS_TRANSMITTER_CNTL 0x02a4
 #define RADEON_DISP_MISC_CNTL       0x0d00
+#define RADEON_DISP_PWR_MAN         0x0d08
+#define RADEON_DISP_OUTPUT_CNTL     0x0d64
 #define RADEON_DAC_EXT_CNTL         0x0280
+#define RADEON_SE_CNTL_STATUS       0x2140
 
 /* ------------------------------------------------------------------ */
 /* Command Processor (CP) registers (0x0700 - 0x07ff, Phase 2).       */
@@ -360,6 +375,7 @@
 #define RADEON_PLL_MDLL_RDCKA       0x10
 #define RADEON_PLL_MDLL_RDCKB       0x11
 #define RADEON_PLL_MCLK_CNTL        0x12
+#define RADEON_PLL_TEST_CNTL        0x13
 #define RADEON_PLL_CLK_PWRMGT_CNTL  0x14
 #define RADEON_PLL_COUNT            64
 
