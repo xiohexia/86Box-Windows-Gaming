@@ -218,11 +218,15 @@ static void emit_disarm_if_events(codeblock_t *block);
 
 host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS] = {
   /*R12-R15 are callee-saved and already saved by the block prologue (R12 is
-  reserved only on rare CODEBLOCK_NO_IMMEDIATES blocks). Put R14/R15 ahead of
-  R13/R12 so the hottest non-byte registers avoid R13's forced disp8=0 and
-  R12's forced SIB byte when used as a memory base.*/
+  reserved only on rare CODEBLOCK_NO_IMMEDIATES blocks). R10-R11 are caller-
+  saved (zero prologue/epilogue cost), never used by inline hot uops, and
+  explicitly preserved around non-barrier helper calls just like EAX/EDX.
+  Put R14/R15/R10/R11 ahead of R13/R12 so the hottest non-byte registers avoid
+  R13's forced disp8=0 and R12's forced SIB byte when used as a memory base.*/
     { REG_R14, HOST_REG_FLAG_NO_BYTE},
     { REG_R15, HOST_REG_FLAG_NO_BYTE},
+    { REG_R10, HOST_REG_FLAG_NO_BYTE},
+    { REG_R11, HOST_REG_FLAG_NO_BYTE},
     { REG_R13, HOST_REG_FLAG_NO_BYTE},
     { REG_R12, HOST_REG_FLAG_NO_BYTE},
   /*Note: while EAX and EDX are normally volatile registers under x86
@@ -281,16 +285,16 @@ host_reg_def_t codegen_host_fp_reg_list[CODEGEN_HOST_FP_REGS] = {
 static void
 build_load_misaligned(codeblock_t *block, int size, int is_float, uint8_t *c_path)
 {
-    uint8_t *to_c[2];
-    uint8_t *charge = NULL;
-    uint8_t *skip   = NULL;
+    uint32_t *to_c[2];
+    uint8_t  *charge = NULL;
+    uint8_t  *skip   = NULL;
 
     host_x86_MOV32_REG_REG(block, REG_EDI, REG_ECX);
     host_x86_AND32_REG_IMM(block, REG_EDI, 0xfff);
     host_x86_CMP32_REG_IMM(block, REG_EDI, 0x1000 - size);
-    to_c[0] = host_x86_JNBE_short(block);
+    to_c[0] = host_x86_JNBE_long(block);
     host_x86_CMP64_REG_IMM(block, REG_RSI, (uint32_t) -1);
-    to_c[1] = host_x86_JZ_short(block);
+    to_c[1] = host_x86_JZ_long(block);
 
     /*readmem*l() clears high_page on every call; checkio()'s I/O map read
       through readmemw_n() does not and would see a stale one*/
@@ -331,7 +335,7 @@ build_load_misaligned(codeblock_t *block, int size, int is_float, uint8_t *c_pat
     host_x86_RET(block);
 
     for (int c = 0; c < 2; c++)
-        *to_c[c] = (uint8_t) ((uintptr_t) c_path - (uintptr_t) to_c[c]) - 1;
+        *to_c[c] = (uint32_t) ((uintptr_t) c_path - ((uintptr_t) to_c[c] + 4));
 }
 
 /*ea_rule: take the direct load whenever the address is aligned or at most
@@ -341,10 +345,11 @@ build_load_misaligned(codeblock_t *block, int size, int is_float, uint8_t *c_pat
 static void
 build_load_routine(codeblock_t *block, int size, int is_float, int ea_rule, void **miss_out, void **misaligned_out)
 {
-    uint8_t *branch_offset;
-    uint8_t *misaligned_offset = NULL;
-    uint8_t *aligned_offset;
-    uint8_t *c_path;
+    uint8_t  *branch_offset;
+    uint8_t  *misaligned_offset = NULL;
+    uint32_t *misaligned_long   = NULL;
+    uint8_t  *aligned_offset;
+    uint8_t  *c_path;
 
     /*In - ESI = address
       Out - ECX = data, ESI = abrt*/
@@ -380,7 +385,7 @@ build_load_routine(codeblock_t *block, int size, int is_float, int ea_rule, void
         *aligned_offset   = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) aligned_offset) - 1;
     } else if (size != 1) {
         host_x86_TEST32_REG_IMM(block, REG_ECX, size - 1);
-        misaligned_offset = host_x86_JNZ_short(block);
+        misaligned_long = host_x86_JNZ_long(block);
     }
     host_x86_CMP64_REG_IMM(block, REG_RSI, (uint32_t) -1);
     branch_offset = host_x86_JZ_short(block);
@@ -407,6 +412,8 @@ build_load_routine(codeblock_t *block, int size, int is_float, int ea_rule, void
         *miss_out = c_path;
     host_x86_PUSH(block, REG_RAX);
     host_x86_PUSH(block, REG_RDX);
+    host_x86_PUSH(block, REG_R10);
+    host_x86_PUSH(block, REG_R11);
 #    if _WIN64
     host_x86_SUB64_REG_IMM(block, REG_RSP, 0x28);
     // host_x86_MOV32_REG_REG(block, REG_ECX, uop->imm_data);
@@ -441,13 +448,15 @@ build_load_routine(codeblock_t *block, int size, int is_float, int ea_rule, void
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     host_x86_CALL(block, codegen_disarm_if_events_rout);
 #    endif
+    host_x86_POP(block, REG_R11);
+    host_x86_POP(block, REG_R10);
     host_x86_POP(block, REG_RDX);
     host_x86_POP(block, REG_RAX);
     host_x86_MOVZX_REG_ABS_32_8(block, REG_ESI, &cpu_state.abrt);
     host_x86_RET(block);
 
     if (!ea_rule && size != 1) {
-        *misaligned_offset = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) misaligned_offset) - 1;
+        *misaligned_long = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) misaligned_long + 4));
         if (misaligned_out != NULL)
             *misaligned_out = &block_write_data[block_pos];
         build_load_misaligned(block, size, is_float, c_path);
@@ -476,6 +485,8 @@ build_store_data(codeblock_t *block, int size)
     else
         host_x86_MOV32_BASE_INDEX_REG(block, REG_R9, REG_R8, REG_ECX);
     host_x86_XOR32_REG_REG(block, REG_ESI, REG_ESI);
+    host_x86_POP(block, REG_R11);
+    host_x86_POP(block, REG_R10);
     host_x86_RET(block);
 }
 
@@ -513,6 +524,11 @@ build_store_tracked(codeblock_t *block, int size, uint32_t **to_c)
         write_fn     = (void *) mem_write_raml_page;
         write_offset = offsetof(page_t, write_l);
     }
+
+    /*Save allocated caller-saved R10/R11 across tracked-store scratch usage;
+      two pushes keep RSP 16-byte aligned for page_add_to_evict_list.*/
+    host_x86_PUSH(block, REG_R10);
+    host_x86_PUSH(block, REG_R11);
 
     /*No armed debug breakpoint is tested for: arming one empties page_lookup
       (cpu_dr7_update() -> flushmmucache_nopc()), and addwritelookup_remapped()
@@ -700,6 +716,8 @@ build_store_tracked(codeblock_t *block, int size, uint32_t **to_c)
     for (int c = 0; c < 3; c++)
         jump_long_here(done[c]);
     host_x86_XOR32_REG_REG(block, REG_ESI, REG_ESI);
+    host_x86_POP(block, REG_R11);
+    host_x86_POP(block, REG_R10);
     host_x86_RET(block);
 
     return nr_to_c;
@@ -861,12 +879,16 @@ build_store_routine(codeblock_t *block, int size, int is_float)
 
         for (int c = 0; c < nr_to_c; c++)
             jump_long_here(to_c[c]);
+        host_x86_POP(block, REG_R11);
+        host_x86_POP(block, REG_R10);
     } else
 #    endif
         *branch_offset = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) branch_offset) - 1;
     c_path = &block_write_data[block_pos];
     host_x86_PUSH(block, REG_RAX);
     host_x86_PUSH(block, REG_RDX);
+    host_x86_PUSH(block, REG_R10);
+    host_x86_PUSH(block, REG_R11);
 #    if _WIN64
     host_x86_SUB64_REG_IMM(block, REG_RSP, 0x28);
     if (size == 4 && is_float)
@@ -902,6 +924,8 @@ build_store_routine(codeblock_t *block, int size, int is_float)
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     host_x86_CALL(block, codegen_disarm_if_events_rout);
 #    endif
+    host_x86_POP(block, REG_R11);
+    host_x86_POP(block, REG_R10);
     host_x86_POP(block, REG_RDX);
     host_x86_POP(block, REG_RAX);
     host_x86_MOVZX_REG_ABS_32_8(block, REG_ESI, &cpu_state.abrt);
@@ -938,34 +962,34 @@ routine_start(codeblock_t *block, int size)
 static void
 build_loadstore_routines(codeblock_t *block)
 {
-    codegen_mem_load_byte = routine_start(block, 0xa0);
+    codegen_mem_load_byte = routine_start(block, 0xc0);
     build_load_routine(block, 1, 0, 0, &codegen_mem_load_byte_miss, NULL);
-    codegen_mem_load_word = routine_start(block, 0xe0);
+    codegen_mem_load_word = routine_start(block, 0x100);
     build_load_routine(block, 2, 0, 0, &codegen_mem_load_word_miss, &codegen_mem_load_word_misaligned);
-    codegen_mem_load_long = routine_start(block, 0xe0);
+    codegen_mem_load_long = routine_start(block, 0x100);
     build_load_routine(block, 4, 0, 0, &codegen_mem_load_long_miss, &codegen_mem_load_long_misaligned);
-    codegen_mem_load_quad = routine_start(block, 0xe0);
+    codegen_mem_load_quad = routine_start(block, 0x100);
     build_load_routine(block, 8, 0, 0, &codegen_mem_load_quad_miss, &codegen_mem_load_quad_misaligned);
-    codegen_mem_load_single = routine_start(block, 0xe0);
+    codegen_mem_load_single = routine_start(block, 0x100);
     build_load_routine(block, 4, 1, 0, &codegen_mem_load_single_miss, &codegen_mem_load_single_misaligned);
-    codegen_mem_load_double = routine_start(block, 0xe0);
+    codegen_mem_load_double = routine_start(block, 0x100);
     build_load_routine(block, 8, 1, 0, &codegen_mem_load_double_miss, &codegen_mem_load_double_misaligned);
-    codegen_mem_load_word_ea = routine_start(block, 0xa0);
+    codegen_mem_load_word_ea = routine_start(block, 0xc0);
     build_load_routine(block, 2, 0, 1, NULL, NULL);
-    codegen_mem_load_long_ea = routine_start(block, 0xa0);
+    codegen_mem_load_long_ea = routine_start(block, 0xc0);
     build_load_routine(block, 4, 0, 1, NULL, NULL);
 
-    codegen_mem_store_byte = routine_start(block, 0xe0);
+    codegen_mem_store_byte = routine_start(block, 0x100);
     build_store_routine(block, 1, 0);
-    codegen_mem_store_word = routine_start(block, 0x120);
+    codegen_mem_store_word = routine_start(block, 0x140);
     build_store_routine(block, 2, 0);
-    codegen_mem_store_long = routine_start(block, 0x120);
+    codegen_mem_store_long = routine_start(block, 0x140);
     build_store_routine(block, 4, 0);
-    codegen_mem_store_quad = routine_start(block, 0x120);
+    codegen_mem_store_quad = routine_start(block, 0x140);
     build_store_routine(block, 8, 0);
-    codegen_mem_store_single = routine_start(block, 0x120);
+    codegen_mem_store_single = routine_start(block, 0x140);
     build_store_routine(block, 4, 1);
-    codegen_mem_store_double = routine_start(block, 0x120);
+    codegen_mem_store_double = routine_start(block, 0x140);
     build_store_routine(block, 8, 1);
 }
 

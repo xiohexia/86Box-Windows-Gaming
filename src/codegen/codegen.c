@@ -2037,13 +2037,13 @@ generate_call:
         int jump_uop;
 
         codegen_fpu_es_check = 0;
-        uop_MOVZX(ir, IREG_temp3, IREG_NPXS);
-        uop_AND_IMM(ir, IREG_temp3, IREG_temp3, FPU_SW_Summary);
 #ifdef CODEGEN_BACKEND_HAS_COLD_REGION
         /* A cold region that goes on, when the helper answers 0, with the
            registers as they were */
-        jump_uop = uop_CMP_IMM_JZ_DEST_COLD(ir, IREG_temp3, 0);
+        jump_uop = uop_TEST_IMM_JZ_DEST_COLD(ir, IREG_NPXS, FPU_SW_Summary);
 #else
+        uop_MOVZX(ir, IREG_temp3, IREG_NPXS);
+        uop_AND_IMM(ir, IREG_temp3, IREG_temp3, FPU_SW_Summary);
         jump_uop = uop_CMP_IMM_JZ_DEST(ir, IREG_temp3, 0);
 #endif
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);

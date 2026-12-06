@@ -519,6 +519,8 @@ codegen_CALL_FUNC_ORDERED(codeblock_t *block, uop_t *uop)
 {
     host_x86_PUSH(block, REG_RAX);
     host_x86_PUSH(block, REG_RDX);
+    host_x86_PUSH(block, REG_R10);
+    host_x86_PUSH(block, REG_R11);
 #    if _WIN64
     host_x86_SUB64_REG_IMM(block, REG_RSP, 0x20);
 #    endif
@@ -526,6 +528,8 @@ codegen_CALL_FUNC_ORDERED(codeblock_t *block, uop_t *uop)
 #    if _WIN64
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x20);
 #    endif
+    host_x86_POP(block, REG_R11);
+    host_x86_POP(block, REG_R10);
     host_x86_POP(block, REG_RDX);
     host_x86_POP(block, REG_RAX);
 
@@ -533,7 +537,7 @@ codegen_CALL_FUNC_ORDERED(codeblock_t *block, uop_t *uop)
 }
 
 /*As codegen_CALL_FUNC_ORDERED. The result goes through ESI, which is not
-  allocated, so that EAX and EDX can be put back before dest_reg is set; if
+  allocated, so that EAX/EDX/R10/R11 can be put back before dest_reg is set; if
   dest_reg is one of them, its old contents were written back before the
   call and are not needed.*/
 static int
@@ -543,6 +547,8 @@ codegen_CALL_FUNC_RESULT_ORDERED(codeblock_t *block, uop_t *uop)
 
     host_x86_PUSH(block, REG_RAX);
     host_x86_PUSH(block, REG_RDX);
+    host_x86_PUSH(block, REG_R10);
+    host_x86_PUSH(block, REG_R11);
 #    if _WIN64
     host_x86_SUB64_REG_IMM(block, REG_RSP, 0x20);
 #    endif
@@ -551,6 +557,8 @@ codegen_CALL_FUNC_RESULT_ORDERED(codeblock_t *block, uop_t *uop)
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x20);
 #    endif
     host_x86_MOV32_REG_REG(block, REG_ESI, REG_EAX);
+    host_x86_POP(block, REG_R11);
+    host_x86_POP(block, REG_R10);
     host_x86_POP(block, REG_RDX);
     host_x86_POP(block, REG_RAX);
     host_x86_MOV32_REG_REG(block, dest_reg, REG_ESI);
@@ -603,6 +611,8 @@ codegen_CALL_REP_STRING(codeblock_t *block, uop_t *uop)
 {
     host_x86_PUSH(block, REG_RAX);
     host_x86_PUSH(block, REG_RDX);
+    host_x86_PUSH(block, REG_R10);
+    host_x86_PUSH(block, REG_R11);
 #    if _WIN64
     host_x86_SUB64_REG_IMM(block, REG_RSP, 0x20);
     host_x86_MOV32_REG_IMM(block, REG_ECX, uop->imm_data);
@@ -614,6 +624,8 @@ codegen_CALL_REP_STRING(codeblock_t *block, uop_t *uop)
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x20);
 #    endif
     host_x86_MOV32_REG_REG(block, REG_ESI, REG_EAX);
+    host_x86_POP(block, REG_R11);
+    host_x86_POP(block, REG_R10);
     host_x86_POP(block, REG_RDX);
     host_x86_POP(block, REG_RAX);
     host_x86_TEST32_REG(block, REG_ESI, REG_ESI);
@@ -1081,6 +1093,8 @@ codegen_FDIV_FLAGS_JSLOW_DEST(codeblock_t *block, uop_t *uop)
         if ((c != q_reg) && (c != num_reg) && (c != den_reg))
             w[nr_w++] = c;
     }
+    host_x86_PUSH(block, REG_R10);
+    host_x86_PUSH(block, REG_R11);
     for (int c = 1; c < 5; c++)
         host_x86_MOVQ_REG_XREG(block, REG_R8 + c - 1, w[c]);
 
@@ -1122,6 +1136,8 @@ codegen_FDIV_FLAGS_JSLOW_DEST(codeblock_t *block, uop_t *uop)
     host_x86_MOVQ_REG_XREG(block, REG_RCX, w[1]);
     for (int c = 1; c < 5; c++)
         host_x86_MOVQ_XREG_REG(block, w[c], REG_R8 + c - 1);
+    host_x86_POP(block, REG_R11);
+    host_x86_POP(block, REG_R10);
 
     host_x86_MOVQ_REG_XREG(block, REG_RSI, num_reg);
     host_x86_SHR64_IMM(block, REG_RSI, 63);
