@@ -81,6 +81,12 @@ void  codegen_cold_patch(codeblock_t *block, uint32_t *patch);
 void  codegen_cold_emit_jmp(codeblock_t *block, void *target);
 void  codegen_ir_emit_cold_regions(codeblock_t *block);
 
+/* Shared block-entry trampoline in Block 0: saves callee-saved registers,
+   sets RBP = &cpu_state + 128, and jumps to the block entry (removing 78
+   bytes of duplicate Win64 prologue / 24 bytes SysV from every block). */
+#define CODEGEN_BACKEND_HAS_ENTER_ROUT
+extern void *(*codegen_enter_rout)(const void *entry);
+
 /* Blocks jump straight to their successor when nothing between them needs
    the C loop (codegen_link.h). The option below adds work to every loop
    iteration that the link routine does not repeat; so do the debug registers

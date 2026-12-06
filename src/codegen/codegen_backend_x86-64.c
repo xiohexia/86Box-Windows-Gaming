@@ -249,6 +249,9 @@ host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS] = {
 #define CODEGEN_XMM10_SAVE  0x90
 #define CODEGEN_XMM11_SAVE  0xa0
 
+void *(*codegen_enter_rout)(const void *entry);
+static void *codegen_enter_rout_addr;
+
 host_reg_def_t codegen_host_fp_reg_list[CODEGEN_HOST_FP_REGS] = {
 #    if _WIN64
     /*Windows x86-64 calling convention preserves XMM6-XMM15*/
@@ -3465,6 +3468,40 @@ codegen_backend_init(void)
     host_x86_POP(block, REG_RBX);
     host_x86_RET(block);
 
+    /*Shared block-entry trampoline: saves callee-saved registers, pins RBP to
+      &cpu_state + 128, and jumps to the block entry in RCX (Win64) / RDI (SysV).*/
+    codegen_enter_rout_addr = routine_start(block, 0x80);
+    codegen_enter_rout      = (void *(*)(const void *)) codegen_enter_rout_addr;
+    host_x86_PUSH(block, REG_RBX);
+    host_x86_PUSH(block, REG_RBP);
+#ifdef _WIN64
+    host_x86_PUSH(block, REG_RSI);
+    host_x86_PUSH(block, REG_RDI);
+#endif
+    host_x86_PUSH(block, REG_R12);
+    host_x86_PUSH(block, REG_R13);
+    host_x86_PUSH(block, REG_R14);
+    host_x86_PUSH(block, REG_R15);
+#ifdef _WIN64
+    host_x86_SUB64_REG_IMM(block, REG_RSP, CODEGEN_WIN64_FRAME);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM6_SAVE, REG_XMM6);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM7_SAVE, REG_XMM7);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM8_SAVE, REG_XMM8);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM9_SAVE, REG_XMM9);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM10_SAVE, REG_XMM10);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM11_SAVE, REG_XMM11);
+#else
+    host_x86_SUB64_REG_IMM(block, REG_RSP, 0x48);
+#endif
+    host_x86_MOV64_REG_IMM(block, REG_RBP, ((uintptr_t) &cpu_state) + 128);
+    codegen_alloc_bytes(block, 2);
+    codegen_addbyte(block, 0xff);
+#ifdef _WIN64
+    codegen_addbyte(block, 0xe1); /*JMP RCX*/
+#else
+    codegen_addbyte(block, 0xe7); /*JMP RDI*/
+#endif
+
     /*#SS(0): an operand through SS outside its limit (CHECK_SEG_LIMITS)*/
     codegen_ss_rout = routine_start(block, 0x80);
 #    if _WIN64
@@ -3567,6 +3604,7 @@ codegen_stub_name_at(const void *p)
         {  &codegen_mem_store_double, "mem_store_double" },
         {          &codegen_gpf_rout,         "gpf_rout" },
         {         &codegen_exit_rout,        "exit_rout" },
+        {   &codegen_enter_rout_addr,       "enter_rout" },
         {           &codegen_ss_rout,          "ss_rout" },
         {           &codegen_de_rout,          "de_rout" },
         {   &codegen_exit_charged[0],     "exit_charged" },
@@ -3683,33 +3721,9 @@ entry_check_emit(codeblock_t *block)
 void
 codegen_backend_prologue(codeblock_t *block)
 {
-    block_pos = BLOCK_START; /*Entry code*/
+    block_pos = BLOCK_START; /*Entry code (callee-saved prologue lives in codegen_enter_rout)*/
     codegen_mem_slow_reset();
     codegen_backend_mxcsr_reset();
-    host_x86_PUSH(block, REG_RBX);
-    host_x86_PUSH(block, REG_RBP);
-#ifdef _WIN64
-    host_x86_PUSH(block, REG_RSI);
-    host_x86_PUSH(block, REG_RDI);
-#endif
-    host_x86_PUSH(block, REG_R12);
-    host_x86_PUSH(block, REG_R13);
-    host_x86_PUSH(block, REG_R14);
-    host_x86_PUSH(block, REG_R15);
-#ifdef _WIN64
-    host_x86_SUB64_REG_IMM(block, REG_RSP, CODEGEN_WIN64_FRAME);
-    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM6_SAVE, REG_XMM6);
-    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM7_SAVE, REG_XMM7);
-    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM8_SAVE, REG_XMM8);
-    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM9_SAVE, REG_XMM9);
-    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM10_SAVE, REG_XMM10);
-    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM11_SAVE, REG_XMM11);
-#else
-    host_x86_SUB64_REG_IMM(block, REG_RSP, 0x48);
-#endif
-    /* RBP stays pinned to &cpu_state + 128 across link_rout, direct chains, and
-       RAS returns, so initialize it once before link_entry (C entry only). */
-    host_x86_MOV64_REG_IMM(block, REG_RBP, ((uintptr_t) &cpu_state) + 128);
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
     if (block_pos != BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET)
         fatal("codegen_backend_prologue - link entry at %i\n", block_pos);

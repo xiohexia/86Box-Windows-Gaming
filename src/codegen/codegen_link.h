@@ -176,12 +176,11 @@ extern uint16_t codegen_link_site_set[BLOCK_SIZE * CODEGEN_LINK_SLOTS];
   instruction after the prologue's register saves.*/
 #if defined(__aarch64__) || defined(_M_ARM64)
 #    define CODEGEN_LINK_ENTRY_OFFSET 24
-#elif defined(_WIN64)
-/*Eight pushes (12), SUB RSP, 0xb8 (7), XMM6..XMM11 saves (6+6+7+10+10+10),
-  and MOV RBP, &cpu_state + 128 (10) = 78 bytes*/
-#    define CODEGEN_LINK_ENTRY_OFFSET 78
+#elif defined(__amd64__) || defined(_M_X64)
+/*Shared codegen_enter_rout in Block 0 holds the callee-saved prologue;
+  each block starts directly at its link entry (0 bytes of prologue).*/
+#    define CODEGEN_LINK_ENTRY_OFFSET 0
 #else
-/*Six pushes, the frame, and MOV RBP, &cpu_state + 128*/
 #    define CODEGEN_LINK_ENTRY_OFFSET 24
 #endif
 

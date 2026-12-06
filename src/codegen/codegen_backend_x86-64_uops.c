@@ -2877,7 +2877,10 @@ codegen_MOV_IMM(codeblock_t *block, uop_t *uop)
     int dest_size = IREG_GET_SIZE(uop->dest_reg_a_real);
 
     if (REG_IS_L(dest_size)) {
-        host_x86_MOV32_REG_IMM(block, dest_reg, uop->imm_data);
+        if (uop->imm_data == 0)
+            host_x86_XOR32_REG_REG(block, dest_reg, dest_reg);
+        else
+            host_x86_MOV32_REG_IMM(block, dest_reg, uop->imm_data);
     } else if (REG_IS_W(dest_size)) {
         host_x86_MOV16_REG_IMM(block, dest_reg, uop->imm_data);
     } else if (REG_IS_B(dest_size)) {
@@ -4419,8 +4422,9 @@ codegen_SUB_IMM(codeblock_t *block, uop_t *uop)
 
     if (REG_IS_L(dest_size) && REG_IS_L(src_size)) {
         if (dest_reg != src_reg)
-            host_x86_MOV32_REG_REG(block, dest_reg, src_reg);
-        host_x86_SUB32_REG_IMM(block, dest_reg, uop->imm_data);
+            host_x86_LEA_REG_IMM(block, dest_reg, src_reg, (uint32_t) (-(int32_t) uop->imm_data));
+        else if (uop->imm_data != 0)
+            host_x86_SUB32_REG_IMM(block, dest_reg, uop->imm_data);
     } else if (REG_IS_W(dest_size) && REG_IS_W(src_size)) {
         if (dest_reg != src_reg)
             host_x86_MOV16_REG_REG(block, dest_reg, src_reg);

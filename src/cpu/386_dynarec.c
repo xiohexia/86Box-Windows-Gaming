@@ -781,7 +781,11 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
                                                      && (ras_top->key == (((uint64_t) cs << 32) | (uint64_t) cpu_state.pc));
 
             if (LIKELY(!need_direct && !need_ras)) {
+#    ifdef CODEGEN_BACKEND_HAS_ENTER_ROUT
+                const void *code_entry = slot->entry;
+#    else
                 codegen_link_slot_t *(*code)(void) = (void *) (slot->entry - CODEGEN_LINK_ENTRY_OFFSET);
+#    endif
 
 #    ifdef CODEGEN_BACKEND_HAS_LINK_SETS
                 if (promote_set != NULL) {
@@ -824,7 +828,11 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
                     }
                 }
                 inrecomp  = 1;
+#    ifdef CODEGEN_BACKEND_HAS_ENTER_ROUT
+                link_from = (codegen_link_slot_t *) codegen_enter_rout(code_entry);
+#    else
                 link_from = code();
+#    endif
                 inrecomp  = 0;
                 if (UNLIKELY(x86_was_reset)) {
                     x86_reset_deferred();
@@ -1173,7 +1181,11 @@ exec386_dynarec_dyn(const int dbg)
     if (valid_block && (block->flags & CODEBLOCK_WAS_RECOMPILED))
     {
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
+#        ifdef CODEGEN_BACKEND_HAS_ENTER_ROUT
+        const void *code_entry = &block->data[BLOCK_START];
+#        else
         codegen_link_slot_t *(*code)(void) = (void *) &block->data[BLOCK_START];
+#        endif
         /* Only codegen_init() and codegen_reset() change it. */
         const int link = codegen_block_link;
 
@@ -1187,7 +1199,11 @@ exec386_dynarec_dyn(const int dbg)
 #    endif
         }
 #    else
+#        ifdef CODEGEN_BACKEND_HAS_ENTER_ROUT
+        const void *code_entry = &block->data[BLOCK_START];
+#        else
         void (*code)(void) = (void *) &block->data[BLOCK_START];
+#        endif
 #    endif
 
         codegen_block_set_used(block, 1); /* run: the eviction sweep passes it over once */
@@ -1221,12 +1237,23 @@ exec386_dynarec_dyn(const int dbg)
         inrecomp = 1;
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
         /* A block compiled without links returns nothing. */
+#        ifdef CODEGEN_BACKEND_HAS_ENTER_ROUT
+        if (link)
+            link_from = (codegen_link_slot_t *) codegen_enter_rout(code_entry);
+        else
+            codegen_enter_rout(code_entry);
+#        else
         if (link)
             link_from = code();
         else
             code();
+#        endif
 #    else
+#        ifdef CODEGEN_BACKEND_HAS_ENTER_ROUT
+        codegen_enter_rout(code_entry);
+#        else
         code();
+#        endif
 #    endif
         inrecomp = 0;
         /* Only a reset raised inside the block defers, and it sets
