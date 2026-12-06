@@ -773,6 +773,13 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             return 1;
         case RADEON_DP_GUI_MASTER_CNTL:
         case RADEON_DP_GUI_MASTER_CNTL_C:
+            if (radeon_do_log) {
+                static uint32_t gmc_logs = 0;
+                if (gmc_logs < 10u) {
+                    gmc_logs++;
+                    radeon_log("RADEON 2D: DP_GUI_MASTER_CNTL = 0x%08x\n", val);
+                }
+            }
             r100_apply_gmc(dev, val);
             return 1;
         case RADEON_BRUSH_SCALE:

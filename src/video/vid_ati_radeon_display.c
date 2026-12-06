@@ -412,8 +412,11 @@ radeon_recalctimings(svga_t *svga)
     svga->memaddr_latch = radeon_scanout_vram_off(dev) >> 2;
 
     dot_hz = radeon_dot_clock_hz(dev);
-    if (dot_hz < 1000000.0)
-        dot_hz = dev->ref_freq_hz;
+    if (dot_hz < 10000000.0) {
+        double htot = (double) ((svga->htotal > 0 ? svga->htotal : 100) * 8);
+        double vtot = (double) (svga->vtotal > 0 ? svga->vtotal : 525);
+        dot_hz      = htot * vtot * 60.0;
+    }
     svga->clock = (cpuclock * (double) (1ULL << 32)) / dot_hz;
 
     uint32_t pitch8 = dev->crtc_pitch & 0x7ffu;

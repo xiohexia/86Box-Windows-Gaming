@@ -39,6 +39,14 @@ radeon_mc_resolve_host_phys(const radeon_t *dev, uint32_t mc_addr, uint32_t *out
 
         dma_bm_read(pte_addr, (uint8_t *) &pte, 4, 4);
         *out_phys = (pte & 0xfffff000u) | (mc_addr & 0x0fffu);
+        if (radeon_do_log) {
+            static uint32_t gart_logs = 0;
+            if (gart_logs < 8u) {
+                gart_logs++;
+                radeon_log("RADEON GART: mc=0x%08x pte_addr=0x%08x pte=0x%08x -> phys=0x%08x\n",
+                           mc_addr, pte_addr, pte, *out_phys);
+            }
+        }
         return 1;
     }
 

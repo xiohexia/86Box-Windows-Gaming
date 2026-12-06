@@ -79,6 +79,57 @@ radeon_gen_int_raise(radeon_t *dev, uint32_t bit)
         radeon_gen_int_update(dev);
 }
 
+static void
+radeon_log_rom_rd(uint32_t base, int bits, uint32_t addr, uint32_t val)
+{
+    static uint32_t last_base = 0;
+    static uint32_t cnt       = 0;
+
+    if (!radeon_do_log || base < 0x100000u)
+        return;
+    if (base != last_base) {
+        last_base = base;
+        cnt       = 0;
+    }
+    if (cnt < 6u) {
+        cnt++;
+        radeon_log("RADEON ROM RD%d: [0x%08x] -> 0x%08x\n", bits, addr, val);
+    }
+}
+
+static uint8_t
+radeon_rom_readb(uint32_t addr, void *priv)
+{
+    radeon_t *dev = (radeon_t *) priv;
+    if (addr < dev->bios_rom.mapping.base || addr >= dev->bios_rom.mapping.base + dev->bios_rom.sz)
+        return 0xff;
+    uint8_t v = dev->bios_rom.rom[(addr - dev->bios_rom.mapping.base) & dev->bios_rom.mask];
+    radeon_log_rom_rd(dev->bios_rom.mapping.base, 8, addr, v);
+    return v;
+}
+
+static uint16_t
+radeon_rom_readw(uint32_t addr, void *priv)
+{
+    radeon_t *dev = (radeon_t *) priv;
+    if (addr < dev->bios_rom.mapping.base || addr + 1u >= dev->bios_rom.mapping.base + dev->bios_rom.sz)
+        return 0xffff;
+    uint16_t v = *(const uint16_t *) &dev->bios_rom.rom[(addr - dev->bios_rom.mapping.base) & dev->bios_rom.mask];
+    radeon_log_rom_rd(dev->bios_rom.mapping.base, 16, addr, v);
+    return v;
+}
+
+static uint32_t
+radeon_rom_readl(uint32_t addr, void *priv)
+{
+    radeon_t *dev = (radeon_t *) priv;
+    if (addr < dev->bios_rom.mapping.base || addr + 3u >= dev->bios_rom.mapping.base + dev->bios_rom.sz)
+        return 0xffffffffu;
+    uint32_t v = *(const uint32_t *) &dev->bios_rom.rom[(addr - dev->bios_rom.mapping.base) & dev->bios_rom.mask];
+    radeon_log_rom_rd(dev->bios_rom.mapping.base, 32, addr, v);
+    return v;
+}
+
 /* ------------------------------------------------------------------ */
 /* Linear Framebuffer (BAR0).                                          */
 /* ------------------------------------------------------------------ */
@@ -1158,6 +1209,10 @@ radeon_init(const device_t *info)
 
     rom_init(&dev->bios_rom, RADEON_ROM_PATH_7200,
              0xc0000, RADEON_ROM_SIZE, RADEON_ROM_SIZE - 1u, 0, MEM_MAPPING_EXTERNAL);
+    mem_mapping_set_handler(&dev->bios_rom.mapping,
+                            radeon_rom_readb, radeon_rom_readw, radeon_rom_readl,
+                            NULL, NULL, NULL);
+    mem_mapping_set_p(&dev->bios_rom.mapping, dev);
     mem_mapping_disable(&dev->bios_rom.mapping);
 
     radeon_cp_init(dev);
