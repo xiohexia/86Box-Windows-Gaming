@@ -449,10 +449,10 @@
 #define RADEON_DST_BRES_DEC         0x1630
 #define RADEON_DST_BRES_LNTH        0x1634
 #define RADEON_DST_BRES_LNTH_SUB    0x1638
-#define RADEON_SC_TOP               0x164c
-#define RADEON_SC_BOTTOM            0x1650
 #define RADEON_SC_LEFT              0x1640
 #define RADEON_SC_RIGHT             0x1644
+#define RADEON_SC_TOP               0x1648
+#define RADEON_SC_BOTTOM            0x164c
 #define RADEON_SRC_SC_RIGHT         0x1654
 #define RADEON_SRC_SC_BOTTOM        0x165c
 

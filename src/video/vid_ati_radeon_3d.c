@@ -854,6 +854,29 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
         }
     }
 
+    if (radeon_do_log && (dev->r3d.rb3d_cntl & RADEON_Z_ENABLE)) {
+        static uint32_t zdraw_logs = 0;
+        if (zdraw_logs < 6u) {
+            zdraw_logs++;
+            uint32_t mp0 = (dev->r3d.tcl_matrix_select[1] & 15u) * 4u;
+            radeon_log("RADEON 3D ZDRAW[%u]: op=0x%02x pp=0x%08x misc=0x%08x rb=0x%08x zs=0x%08x bl=0x%08x "
+                       "col=0x%08x(p=%u) zb=0x%08x(p=%u) ab0=0x%08x "
+                       "mp0_r0=(%.2f,%.2f,%.2f,%.2f) vp=(%.1f,%.1f + %.1f,%.1f) "
+                       "v0=(%.1f,%.1f,%.1f) v3=(%.1f,%.1f,%.1f)\n",
+                       zdraw_logs, op, dev->r3d.pp_cntl, dev->r3d.pp_misc, dev->r3d.rb3d_cntl,
+                       dev->r3d.rb3d_zstencilcntl, dev->r3d.rb3d_blendcntl,
+                       dev->r3d.rb3d_coloroffset, dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK,
+                       dev->r3d.rb3d_depthoffset, dev->r3d.rb3d_depthpitch & RADEON_DEPTHPITCH_MASK,
+                       dev->r3d.tex[0].ablend,
+                       dev->r3d.tcl_vec[mp0][0], dev->r3d.tcl_vec[mp0][1],
+                       dev->r3d.tcl_vec[mp0][2], dev->r3d.tcl_vec[mp0][3],
+                       r100_u32_to_f32(dev->r3d.se_vport_xscale), r100_u32_to_f32(dev->r3d.se_vport_yscale),
+                       r100_u32_to_f32(dev->r3d.se_vport_xoffset), r100_u32_to_f32(dev->r3d.se_vport_yoffset),
+                       verts[0].pos[0], verts[0].pos[1], verts[0].pos[2],
+                       verts[out_verts - 1u].pos[0], verts[out_verts - 1u].pos[1], verts[out_verts - 1u].pos[2]);
+        }
+    }
+
     if (num_inds > 0u || prim_type <= RADEON_VF_PRIM_TYPE_LINE_STRIP
         || prim_type == RADEON_VF_PRIM_TYPE_POINT_LIST_3
         || prim_type == RADEON_VF_PRIM_TYPE_LINE_LIST_3) {

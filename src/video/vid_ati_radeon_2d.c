@@ -296,9 +296,41 @@ r100_mc_write_pixel(radeon_t *dev, uint32_t base_mc, uint32_t pitch, int x, int 
 }
 
 static void
+r100_2d_sync_3d(radeon_t *dev)
+{
+    if (!dev->r3d.vk)
+        return;
+
+    uint32_t col_off = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
+    uint32_t zb_off  = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
+    uint32_t rt_w    = dev->r3d.re_width_height & 0x7ffu;
+    uint32_t rt_h    = (dev->r3d.re_width_height >> 16) & 0x7ffu;
+    uint32_t col_p   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
+    uint32_t zb_p    = dev->r3d.rb3d_depthpitch & RADEON_DEPTHPITCH_MASK;
+    uint32_t col_sz  = (col_p ? col_p : (rt_w ? rt_w : 1024u)) * 4u * (rt_h ? rt_h + 1u : 768u);
+    uint32_t zb_sz   = (zb_p ? zb_p : (rt_w ? rt_w : 1024u)) * 4u * (rt_h ? rt_h + 1u : 768u);
+
+    uint32_t d_off = dev->dst_offset;
+    uint32_t s_off = dev->src_offset;
+
+    /* Flush pending 3D draws if 2D reads or writes the active 3D color/depth RT. */
+    int touch_col = (d_off >= col_off && d_off < col_off + col_sz)
+        || (s_off >= col_off && s_off < col_off + col_sz);
+    int touch_zb  = (zb_off != 0u && d_off >= zb_off && d_off < zb_off + zb_sz);
+
+    if (touch_col || touch_zb) {
+        radeon_3d_flush(dev);
+        if (d_off >= col_off && d_off < col_off + col_sz)
+            dev->r3d.rt_dirty_from_vram = 1;
+        if (touch_zb)
+            dev->r3d.zb_dirty_from_vram = 1;
+    }
+}
+
+static void
 r100_2d_blt(radeon_t *dev, int allow_hostdata)
 {
-    radeon_3d_flush(dev);
+    r100_2d_sync_3d(dev);
 
     int bpp = r100_dst_bpp(dev);
     int w   = dev->dst_width;

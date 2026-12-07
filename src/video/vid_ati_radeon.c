@@ -176,6 +176,8 @@ radeon_lfb_writeb(uint32_t addr, uint8_t val, void *priv)
         return;
     dev->svga.vram[off]                 = val;
     dev->svga.changedvram[off >> 12]    = changeframecount;
+    dev->r3d.rt_dirty_from_vram         = 1;
+    dev->r3d.zb_dirty_from_vram         = 1;
 }
 
 static void
@@ -188,6 +190,8 @@ radeon_lfb_writew(uint32_t addr, uint16_t val, void *priv)
         return;
     *(uint16_t *) &dev->svga.vram[off]  = val;
     dev->svga.changedvram[off >> 12]    = changeframecount;
+    dev->r3d.rt_dirty_from_vram         = 1;
+    dev->r3d.zb_dirty_from_vram         = 1;
 }
 
 static void
@@ -200,6 +204,8 @@ radeon_lfb_writel(uint32_t addr, uint32_t val, void *priv)
         return;
     *(uint32_t *) &dev->svga.vram[off]  = val;
     dev->svga.changedvram[off >> 12]    = changeframecount;
+    dev->r3d.rt_dirty_from_vram         = 1;
+    dev->r3d.zb_dirty_from_vram         = 1;
 }
 
 /* ------------------------------------------------------------------ */
