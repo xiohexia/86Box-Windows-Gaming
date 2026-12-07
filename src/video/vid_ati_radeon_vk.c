@@ -355,10 +355,13 @@ rvk_find_mem_type(const radeon_vk_t *vk, uint32_t type_bits, VkMemoryPropertyFla
 
 static int
 rvk_create_buf(radeon_vk_t *vk, uint32_t size, VkBufferUsageFlags usage,
-               VkMemoryPropertyFlags props, rvk_buf_t *out)
+               VkMemoryPropertyFlags pref_props, VkMemoryPropertyFlags req_props,
+               rvk_buf_t *out, int *out_got_pref)
 {
     memset(out, 0, sizeof(*out));
     out->size = size;
+    if (out_got_pref)
+        *out_got_pref = 0;
 
     VkBufferCreateInfo bci = { 0 };
     bci.sType              = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -372,7 +375,13 @@ rvk_create_buf(radeon_vk_t *vk, uint32_t size, VkBufferUsageFlags usage,
     VkMemoryRequirements mr;
     vk->vkGetBufferMemoryRequirements(vk->device, out->buf, &mr);
 
-    uint32_t mt = rvk_find_mem_type(vk, mr.memoryTypeBits, props);
+    uint32_t mt = rvk_find_mem_type(vk, mr.memoryTypeBits, pref_props);
+    if (mt != UINT32_MAX) {
+        if (out_got_pref)
+            *out_got_pref = 1;
+    } else {
+        mt = rvk_find_mem_type(vk, mr.memoryTypeBits, req_props);
+    }
     if (mt == UINT32_MAX) {
         vk->vkDestroyBuffer(vk->device, out->buf, NULL);
         out->buf = VK_NULL_HANDLE;
@@ -398,7 +407,7 @@ rvk_create_buf(radeon_vk_t *vk, uint32_t size, VkBufferUsageFlags usage,
         return 0;
     }
 
-    if (props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+    if (req_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
         if (vk->vkMapMemory(vk->device, out->mem, 0, size, 0, &out->mapped) != VK_SUCCESS) {
             vk->vkFreeMemory(vk->device, out->mem, NULL);
             vk->vkDestroyBuffer(vk->device, out->buf, NULL);
@@ -920,9 +929,12 @@ rvk_decode_tex_row(uint32_t fmt, const uint8_t *src, uint32_t *dst, uint32_t w)
         case RADEON_TXFORMAT_RGB565:
             for (uint32_t x = 0; x < w; x++) {
                 uint16_t p = ((const uint16_t *) src)[x];
-                uint32_t r = ((p >> 11) & 31u) * 255u / 31u;
-                uint32_t g = ((p >> 5) & 63u) * 255u / 63u;
-                uint32_t b = (p & 31u) * 255u / 31u;
+                uint32_t r = (p >> 11) & 31u;
+                uint32_t g = (p >> 5) & 63u;
+                uint32_t b = p & 31u;
+                r          = (r << 3) | (r >> 2);
+                g          = (g << 2) | (g >> 4);
+                b          = (b << 3) | (b >> 2);
                 dst[x]     = 0xff000000u | (r << 16) | (g << 8) | b;
             }
             break;
@@ -930,9 +942,12 @@ rvk_decode_tex_row(uint32_t fmt, const uint8_t *src, uint32_t *dst, uint32_t w)
             for (uint32_t x = 0; x < w; x++) {
                 uint16_t p = ((const uint16_t *) src)[x];
                 uint32_t a = (p & 0x8000u) ? 255u : 0u;
-                uint32_t r = ((p >> 10) & 31u) * 255u / 31u;
-                uint32_t g = ((p >> 5) & 31u) * 255u / 31u;
-                uint32_t b = (p & 31u) * 255u / 31u;
+                uint32_t r = (p >> 10) & 31u;
+                uint32_t g = (p >> 5) & 31u;
+                uint32_t b = p & 31u;
+                r          = (r << 3) | (r >> 2);
+                g          = (g << 3) | (g >> 2);
+                b          = (b << 3) | (b >> 2);
                 dst[x]     = (a << 24) | (r << 16) | (g << 8) | b;
             }
             break;
@@ -1266,9 +1281,12 @@ rvk_upload_color_from_vram(radeon_t *dev, uint32_t w, uint32_t h,
             case RADEON_COLOR_FORMAT_RGB565:
                 for (uint32_t x = 0; x < w; x++) {
                     uint16_t p = ((const uint16_t *) src)[x];
-                    uint32_t r = ((p >> 11) & 31u) * 255u / 31u;
-                    uint32_t g = ((p >> 5) & 63u) * 255u / 63u;
-                    uint32_t b = (p & 31u) * 255u / 31u;
+                    uint32_t r = (p >> 11) & 31u;
+                    uint32_t g = (p >> 5) & 63u;
+                    uint32_t b = p & 31u;
+                    r          = (r << 3) | (r >> 2);
+                    g          = (g << 2) | (g >> 4);
+                    b          = (b << 3) | (b >> 2);
                     dst[x]     = 0xff000000u | (r << 16) | (g << 8) | b;
                 }
                 break;
@@ -1276,9 +1294,12 @@ rvk_upload_color_from_vram(radeon_t *dev, uint32_t w, uint32_t h,
                 for (uint32_t x = 0; x < w; x++) {
                     uint16_t p = ((const uint16_t *) src)[x];
                     uint32_t a = (p & 0x8000u) ? 255u : 0u;
-                    uint32_t r = ((p >> 10) & 31u) * 255u / 31u;
-                    uint32_t g = ((p >> 5) & 31u) * 255u / 31u;
-                    uint32_t b = (p & 31u) * 255u / 31u;
+                    uint32_t r = (p >> 10) & 31u;
+                    uint32_t g = (p >> 5) & 31u;
+                    uint32_t b = p & 31u;
+                    r          = (r << 3) | (r >> 2);
+                    g          = (g << 3) | (g >> 2);
+                    b          = (b << 3) | (b >> 2);
                     dst[x]     = (a << 24) | (r << 16) | (g << 8) | b;
                 }
                 break;
@@ -1482,17 +1503,21 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
     if (!vk || !vk->ready || num_verts == 0u)
         return;
 
-    uint32_t rt_w = dev->r3d.re_width_height & 0x7ffu;
-    uint32_t rt_h = (dev->r3d.re_width_height >> 16) & 0x7ffu;
+    uint32_t rt_w        = dev->r3d.re_width_height & 0x7ffu;
+    uint32_t rt_h        = (dev->r3d.re_width_height >> 16) & 0x7ffu;
+    uint32_t color_off   = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
+    uint32_t color_pitch = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
     if (rt_w == 0u || rt_h == 0u) {
-        rt_w = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
+        rt_w = color_pitch;
         rt_h = (dev->svga.vdisp > 0) ? (uint32_t) dev->svga.vdisp : 480u;
+    } else if ((rt_w & 1u) && color_pitch >= rt_w + 1u) {
+        /* Catalyst D3D programs RE_WIDTH_HEIGHT as inclusive (w-1, h-1), e.g. 639x479. */
+        rt_w += 1u;
+        rt_h += 1u;
     }
     if (rt_w == 0u || rt_h == 0u)
         return;
 
-    uint32_t color_off   = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
-    uint32_t color_pitch = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
     uint32_t color_fmt   = (dev->r3d.rb3d_cntl >> RADEON_RB3D_COLOR_FORMAT_SHIFT) & 0x0fu;
     uint32_t depth_off   = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
     uint32_t depth_pitch = dev->r3d.rb3d_depthpitch & RADEON_DEPTHPITCH_MASK;
@@ -2456,21 +2481,25 @@ radeon_vk_init(UNUSED(radeon_t *dev))
         return NULL;
     }
 
-    /* Streaming & staging buffers */
-    VkMemoryPropertyFlags host_coh = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    if (!rvk_create_buf(vk, RVK_VB_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_coh, &vk->vb)
-        || !rvk_create_buf(vk, RVK_IB_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_coh, &vk->ib)
-        || !rvk_create_buf(vk, RVK_UBO_SIZE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_coh, &vk->ubo)
-        || !rvk_create_buf(vk, RVK_TEX_STAGING_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_coh, &vk->tex_staging)
+    /* Streaming & staging buffers:
+       Prefer HOST_CACHED for RT readback buffers so CPU readback runs at full
+       system RAM bandwidth instead of uncached PCIe write-combined speed. */
+    VkMemoryPropertyFlags host_coh    = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkMemoryPropertyFlags host_cached = host_coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    int                   rt_cached   = 0;
+    if (!rvk_create_buf(vk, RVK_VB_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_coh, host_coh, &vk->vb, NULL)
+        || !rvk_create_buf(vk, RVK_IB_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_coh, host_coh, &vk->ib, NULL)
+        || !rvk_create_buf(vk, RVK_UBO_SIZE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_coh, host_coh, &vk->ubo, NULL)
+        || !rvk_create_buf(vk, RVK_TEX_STAGING_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_coh, host_coh, &vk->tex_staging, NULL)
         || !rvk_create_buf(vk, RVK_MAX_RT_W * RVK_MAX_RT_H * 4u,
                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                           host_coh, &vk->rt_color_staging)
+                           host_cached, host_coh, &vk->rt_color_staging, &rt_cached)
         || !rvk_create_buf(vk, RVK_MAX_RT_W * RVK_MAX_RT_H * 4u,
                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                           host_coh, &vk->rt_depth_staging)
+                           host_cached, host_coh, &vk->rt_depth_staging, NULL)
         || !rvk_create_buf(vk, RVK_MAX_RT_W * RVK_MAX_RT_H,
                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                           host_coh, &vk->rt_stencil_staging)) {
+                           host_cached, host_coh, &vk->rt_stencil_staging, NULL)) {
         radeon_log("RADEON VK: failed to allocate streaming/staging buffers\n");
         radeon_vk_close(vk);
         return NULL;
@@ -2485,12 +2514,12 @@ radeon_vk_init(UNUSED(radeon_t *dev))
     }
 
     vk->ready = 1;
-    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, ubo_stride=%u)\n",
+    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, cached_rb=%d, ubo_stride=%u)\n",
           vk->phys_props.deviceName,
           VK_VERSION_MAJOR(vk->phys_props.apiVersion),
           VK_VERSION_MINOR(vk->phys_props.apiVersion),
           VK_VERSION_PATCH(vk->phys_props.apiVersion),
-          vk->bc_supported, vk->aniso_supported, vk->ubo_stride);
+          vk->bc_supported, vk->aniso_supported, rt_cached, vk->ubo_stride);
     return vk;
 }
 

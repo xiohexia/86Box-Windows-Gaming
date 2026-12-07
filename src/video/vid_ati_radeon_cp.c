@@ -424,12 +424,18 @@ radeon_cp_ring_drain(radeon_t *dev)
     uint32_t wptr = dev->cp_rb_wptr & ring_mask;
     uint32_t guard = 0;
 
+    if (dev->cp_wait_pflip && dev->crtc_pflip_pending)
+        return;
+    dev->cp_wait_pflip = 0;
+
     while (rptr != wptr && guard < ring_dwords) {
         uint32_t dw = radeon_mc_readl(dev, (dev->cp_rb_base & ~3u) + (rptr << 2));
         rptr        = (rptr + 1u) & ring_mask;
         dev->cp_rb_rptr = rptr;
         guard++;
         radeon_pm4_push(dev, &dev->cp_ring_stream, dw);
+        if (dev->cp_wait_pflip && dev->crtc_pflip_pending)
+            break;
     }
 
     if (radeon_do_log && guard > 0) {
@@ -468,13 +474,23 @@ radeon_cp_close(radeon_t *dev)
 }
 
 void
+radeon_cp_vsync_resume(radeon_t *dev)
+{
+    if (dev->cp_wait_pflip) {
+        dev->cp_wait_pflip = 0;
+        radeon_cp_ring_drain(dev);
+    }
+}
+
+void
 radeon_cp_soft_reset(radeon_t *dev)
 {
     /* RBBM_SOFT_RESET.SOFT_RESET_CP resets the CP execution engine and FIFO
        pointers without wiping RB_BASE, RB_CNTL, RPTR_ADDR, or SCRATCH_ADDR. */
-    dev->cp_rb_rptr  = 0;
-    dev->cp_rb_wptr  = 0;
-    dev->cp_ib_depth = 0;
+    dev->cp_rb_rptr    = 0;
+    dev->cp_rb_wptr    = 0;
+    dev->cp_ib_depth   = 0;
+    dev->cp_wait_pflip = 0;
     radeon_pm4_stream_reset(&dev->cp_ring_stream);
     radeon_pm4_stream_reset(&dev->cp_pri_stream);
     radeon_pm4_stream_reset(&dev->cp_ind_stream);
@@ -617,7 +633,8 @@ radeon_cp_write(radeon_t *dev, uint32_t addr, uint32_t val)
             return 1;
         case RADEON_CP_RB_RPTR_WR:
             if (dev->cp_rb_cntl & RADEON_RB_RPTR_WR_ENA) {
-                dev->cp_rb_rptr = val;
+                dev->cp_rb_rptr    = val;
+                dev->cp_wait_pflip = 0;
                 radeon_pm4_stream_reset(&dev->cp_ring_stream);
             }
             return 1;
@@ -649,9 +666,14 @@ radeon_cp_write(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->cp_csq_cntl  = val;
             if (old_mode != new_mode) {
                 radeon_log("RADEON CP: CSQ_CNTL=0x%08x (mode %u -> %u)\n", val, old_mode, new_mode);
-                if (new_mode != RADEON_CSQ_PRIDIS_INDDIS && new_mode != RADEON_CSQ_PRIPIO_INDDIS
-                    && new_mode != RADEON_CSQ_PRIPIO_INDBM && new_mode != RADEON_CSQ_PRIPIO_INDPIO)
+                if (new_mode == RADEON_CSQ_PRIDIS_INDDIS) {
+                    dev->cp_wait_pflip      = 0;
+                    dev->crtc_pflip_pending = 0;
+                } else if (new_mode != RADEON_CSQ_PRIPIO_INDDIS
+                           && new_mode != RADEON_CSQ_PRIPIO_INDBM
+                           && new_mode != RADEON_CSQ_PRIPIO_INDPIO) {
                     radeon_cp_ring_drain(dev);
+                }
             }
             return 1;
         }

@@ -163,6 +163,8 @@ typedef struct radeon_t {
     uint32_t crtc_offset;
     uint32_t crtc_offset_latched;
     uint32_t crtc_offset_cntl;
+    int      crtc_pflip_pending;
+    int      cp_wait_pflip;
     uint32_t crtc_pitch;
     uint32_t display_base_addr;
     uint32_t ovr_clr;
@@ -455,6 +457,7 @@ void     radeon_cp_init(radeon_t *dev);
 void     radeon_cp_close(radeon_t *dev);
 void     radeon_cp_reset(radeon_t *dev);
 void     radeon_cp_soft_reset(radeon_t *dev);
+void     radeon_cp_vsync_resume(radeon_t *dev);
 uint32_t radeon_mc_readl(radeon_t *dev, uint32_t mc_addr);
 void     radeon_mc_writel(radeon_t *dev, uint32_t mc_addr, uint32_t val);
 void     radeon_mc_read_bytes(radeon_t *dev, uint32_t mc_addr, uint8_t *dst, uint32_t len);

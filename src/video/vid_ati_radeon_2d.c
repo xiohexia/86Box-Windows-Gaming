@@ -1068,6 +1068,18 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_WAIT_UNTIL:
             if (val & (RADEON_WAIT_3D_IDLE | RADEON_WAIT_3D_IDLECLEAN | RADEON_WAIT_HOST_IDLECLEAN))
                 radeon_3d_flush(dev);
+            if ((val & (1u << 0)) && dev->crtc_pflip_pending && dev->cp_ib_depth == 0) {
+                radeon_3d_flush(dev);
+                dev->cp_wait_pflip = 1;
+            }
+            if (radeon_do_log && (val & 0x0fu)) {
+                static uint32_t wu_logs = 0;
+                if (wu_logs < 12u) {
+                    wu_logs++;
+                    radeon_log("RADEON WAIT_UNTIL: val=0x%08x pflip_pend=%d wait_pflip=%d\n",
+                               val, dev->crtc_pflip_pending, dev->cp_wait_pflip);
+                }
+            }
             return 1;
         case RADEON_RB2D_DSTCACHE_MODE:
             dev->rb2d_dstcache_mode = val;

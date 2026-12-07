@@ -325,11 +325,13 @@ radeon_vsync_callback(svga_t *svga)
     radeon_t *dev = (radeon_t *) svga->priv;
 
     dev->crtc_crnt_frame = (dev->crtc_crnt_frame + 1) & 0x000fffffu;
+    dev->crtc_pflip_pending = 0;
     if (!(dev->crtc_offset & RADEON_CRTC_OFFSET_LOCK)) {
         dev->crtc_offset_latched = dev->crtc_offset;
         if (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
             svga->memaddr_latch = radeon_scanout_vram_off(dev) >> 2;
     }
+    radeon_cp_vsync_resume(dev);
     radeon_gen_int_raise(dev, RADEON_CRTC_VSYNC_MASK);
 }
 
@@ -511,6 +513,8 @@ radeon_display_reset(radeon_t *dev)
     dev->crtc_offset           = 0;
     dev->crtc_offset_latched   = 0;
     dev->crtc_offset_cntl      = 0;
+    dev->crtc_pflip_pending    = 0;
+    dev->cp_wait_pflip         = 0;
     dev->crtc_pitch            = 0;
     dev->display_base_addr     = 0;
     dev->ovr_clr               = 0;
@@ -813,10 +817,18 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             radeon_3d_flush(dev);
             if (radeon_do_log) {
                 static uint32_t co_logs = 0;
-                if (co_logs < 12u) {
+                if (co_logs < 16u) {
                     co_logs++;
-                    radeon_log("RADEON CRTC: OFFSET=0x%08x dispbase=0x%08x\n", val, dev->display_base_addr);
+                    radeon_log("RADEON CRTC: OFFSET=0x%08x (prev=0x%08x) dispbase=0x%08x\n",
+                               val, dev->crtc_offset, dev->display_base_addr);
                 }
+            }
+            if ((val & 0x07fffff8u) != (dev->crtc_offset_latched & 0x07fffff8u)
+                && (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
+                && (dev->crtc_gen_cntl & RADEON_CRTC_EN)
+                && !(dev->crtc_offset_cntl & RADEON_CRTC_OFFSET_FLIP_CNTL)
+                && !svga->dpms) {
+                dev->crtc_pflip_pending = 1;
             }
             dev->crtc_offset = val;
             if (!(val & RADEON_CRTC_OFFSET_LOCK)) {
