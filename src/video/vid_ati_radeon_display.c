@@ -324,8 +324,9 @@ radeon_vsync_callback(svga_t *svga)
 {
     radeon_t *dev = (radeon_t *) svga->priv;
 
-    dev->crtc_crnt_frame = (dev->crtc_crnt_frame + 1) & 0x000fffffu;
-    dev->crtc_pflip_pending = 0;
+    dev->crtc_crnt_frame       = (dev->crtc_crnt_frame + 1) & 0x000fffffu;
+    dev->crtc_pflip_pending    = 0;
+    dev->crtc_flips_this_vsync = 0;
     if (!(dev->crtc_offset & RADEON_CRTC_OFFSET_LOCK)) {
         dev->crtc_offset_latched = dev->crtc_offset;
         if (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
@@ -835,9 +836,16 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             if ((val & 0x07fffff8u) != (dev->crtc_offset_latched & 0x07fffff8u)
                 && (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
                 && (dev->crtc_gen_cntl & RADEON_CRTC_EN)
-                && !(dev->crtc_offset_cntl & RADEON_CRTC_OFFSET_FLIP_CNTL)
                 && !svga->dpms) {
                 dev->crtc_pflip_pending = 1;
+                dev->crtc_flips_this_vsync++;
+                dev->perf_pflips++;
+                /* Pace fullscreen 3D page-flips submitted via CP to 1 flip/VSync (60 FPS)
+                   so un-vsynced loops don't spin at 10,000+ FPS and starve the guest CPU. */
+                if ((dev->cp_in_ring || dev->cp_ib_depth == 1) && dev->cp_ib_depth <= 1
+                    && dev->r3d.draw_count > 0u) {
+                    dev->cp_wait_pflip = 1;
+                }
             }
             dev->crtc_offset = val;
             if (!(val & RADEON_CRTC_OFFSET_LOCK)) {

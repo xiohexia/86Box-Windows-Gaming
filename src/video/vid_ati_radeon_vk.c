@@ -1566,20 +1566,23 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
     if (!vk || !vk->ready || num_verts == 0u)
         return;
 
-    uint32_t rt_w        = dev->r3d.re_width_height & 0x7ffu;
-    uint32_t rt_h        = (dev->r3d.re_width_height >> 16) & 0x7ffu;
+    uint32_t rt_w        = 0u;
+    uint32_t rt_h        = 0u;
     uint32_t color_off   = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
     uint32_t color_pitch = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
-    if (rt_w == 0u || rt_h == 0u) {
-        rt_w = color_pitch;
-        rt_h = (dev->svga.vdisp > 0) ? (uint32_t) dev->svga.vdisp : 480u;
-    } else if ((rt_w & 1u) && color_pitch >= rt_w + 1u) {
-        /* Catalyst D3D programs RE_WIDTH_HEIGHT as inclusive (w-1, h-1), e.g. 639x479. */
-        rt_w += 1u;
-        rt_h += 1u;
-    }
+    radeon_3d_rt_dims(dev, &rt_w, &rt_h);
     if (rt_w == 0u || rt_h == 0u)
         return;
+
+    /* Never shrink an active offscreen RT if RE_WIDTH_HEIGHT shrinks for a sub-viewport. */
+    if (vk->fb != VK_NULL_HANDLE
+        && vk->batch_color_offset == color_off
+        && vk->batch_color_pitch == color_pitch) {
+        if (rt_w < vk->rt_w)
+            rt_w = vk->rt_w;
+        if (rt_h < vk->rt_h)
+            rt_h = vk->rt_h;
+    }
 
     uint32_t color_fmt   = (dev->r3d.rb3d_cntl >> RADEON_RB3D_COLOR_FORMAT_SHIFT) & 0x0fu;
     uint32_t depth_off   = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
@@ -1814,27 +1817,47 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
 
     vk->ubo_used += vk->ubo_stride;
 
-    /* Compute scissor rectangle */
-    VkRect2D sc;
-    if (dev->r3d.pp_cntl & RADEON_SCISSOR_ENABLE) {
-        int32_t x0 = (int32_t) (dev->r3d.re_scissor_tl & 0x7ffu);
-        int32_t y0 = (int32_t) ((dev->r3d.re_scissor_tl >> 16) & 0x7ffu);
-        int32_t x1 = (int32_t) (dev->r3d.re_scissor_br & 0x7ffu) + 1;
-        int32_t y1 = (int32_t) ((dev->r3d.re_scissor_br >> 16) & 0x7ffu) + 1;
-        if (x0 < 0) x0 = 0;
-        if (y0 < 0) y0 = 0;
-        if (x1 > (int32_t) vk->rt_w) x1 = (int32_t) vk->rt_w;
-        if (y1 > (int32_t) vk->rt_h) y1 = (int32_t) vk->rt_h;
-        sc.offset.x      = x0;
-        sc.offset.y      = y0;
-        sc.extent.width  = (x1 > x0) ? (uint32_t) (x1 - x0) : 0u;
-        sc.extent.height = (y1 > y0) ? (uint32_t) (y1 - y0) : 0u;
-    } else {
-        sc.offset.x      = 0;
-        sc.offset.y      = 0;
-        sc.extent.width  = vk->rt_w;
-        sc.extent.height = vk->rt_h;
+    /* Compute scissor rectangle: RE_TOP_LEFT .. RE_WIDTH_HEIGHT hardware viewport clip,
+       intersected with RE_SCISSOR_TL_0 .. RE_SCISSOR_BR_0 when SCISSOR_ENABLE is set. */
+    int32_t sx0 = 0;
+    int32_t sy0 = 0;
+    int32_t sx1 = (int32_t) vk->rt_w;
+    int32_t sy1 = (int32_t) vk->rt_h;
+
+    if (dev->r3d.re_width_height != 0u) {
+        int32_t rx0 = (int32_t) (dev->r3d.re_top_left & 0x7ffu);
+        int32_t ry0 = (int32_t) ((dev->r3d.re_top_left >> 16) & 0x7ffu);
+        int32_t rx1 = (int32_t) (dev->r3d.re_width_height & 0x7ffu) + 1;
+        int32_t ry1 = (int32_t) ((dev->r3d.re_width_height >> 16) & 0x7ffu) + 1;
+        if (rx0 > sx0) sx0 = rx0;
+        if (ry0 > sy0) sy0 = ry0;
+        if (rx1 < sx1) sx1 = rx1;
+        if (ry1 < sy1) sy1 = ry1;
     }
+
+    if (dev->r3d.pp_cntl & RADEON_SCISSOR_ENABLE) {
+        int32_t cx0 = (int32_t) (dev->r3d.re_scissor_tl & 0x7ffu);
+        int32_t cy0 = (int32_t) ((dev->r3d.re_scissor_tl >> 16) & 0x7ffu);
+        int32_t cx1 = (int32_t) (dev->r3d.re_scissor_br & 0x7ffu) + 1;
+        int32_t cy1 = (int32_t) ((dev->r3d.re_scissor_br >> 16) & 0x7ffu) + 1;
+        if (cx0 > sx0) sx0 = cx0;
+        if (cy0 > sy0) sy0 = cy0;
+        if (cx1 < sx1) sx1 = cx1;
+        if (cy1 < sy1) sy1 = cy1;
+    }
+
+    if (sx0 < 0) sx0 = 0;
+    if (sy0 < 0) sy0 = 0;
+    if (sx0 > (int32_t) vk->rt_w) sx0 = (int32_t) vk->rt_w;
+    if (sy0 > (int32_t) vk->rt_h) sy0 = (int32_t) vk->rt_h;
+    if (sx1 < sx0) sx1 = sx0;
+    if (sy1 < sy0) sy1 = sy0;
+
+    VkRect2D sc;
+    sc.offset.x      = sx0;
+    sc.offset.y      = sy0;
+    sc.extent.width  = (uint32_t) (sx1 - sx0);
+    sc.extent.height = (uint32_t) (sy1 - sy0);
 
     rvk_draw_cmd_t *dc = &vk->draws[vk->num_draws++];
     dc->pipe           = pipe;
@@ -2233,15 +2256,16 @@ radeon_vk_perf_vsync(radeon_t *dev)
     if (vk->perf_vsyncs < 60u)
         return;
 
-    if (vk->perf_flushes > 0u || dev->r3d.perf_hostdata_bytes > 0u) {
-        radeon_log("RADEON PERF(60v): fl=%u dr=%u tup=%u upc=%u fcc=%u upz=%u fcz=%u vk=%.1fms rb=%.1fms tex=%.1fms hd=%uKB\n",
-                   vk->perf_flushes, vk->perf_draws, vk->perf_tex_up,
+    if (vk->perf_flushes > 0u || dev->r3d.perf_hostdata_bytes > 0u || dev->perf_pflips > 0u) {
+        radeon_log("RADEON PERF(60v): pf=%u fl=%u dr=%u tup=%u upc=%u fcc=%u upz=%u fcz=%u vk=%.1fms rb=%.1fms tex=%.1fms hd=%uKB\n",
+                   dev->perf_pflips, vk->perf_flushes, vk->perf_draws, vk->perf_tex_up,
                    vk->perf_up_col, vk->perf_fc_col, vk->perf_up_zb, vk->perf_fc_zb,
                    (double) vk->perf_vk_us / 1000.0,
                    (double) vk->perf_rb_us / 1000.0,
                    (double) vk->perf_tex_us / 1000.0,
                    dev->r3d.perf_hostdata_bytes >> 10);
     }
+    dev->perf_pflips             = 0;
     vk->perf_vsyncs              = 0;
     vk->perf_flushes             = 0;
     vk->perf_draws               = 0;

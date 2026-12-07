@@ -86,17 +86,48 @@ radeon_3d_flush(radeon_t *dev)
 }
 
 void
+radeon_3d_rt_dims(const radeon_t *dev, uint32_t *out_w, uint32_t *out_h)
+{
+    uint32_t cp   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
+    uint32_t re_w = dev->r3d.re_width_height & 0x7ffu;
+    uint32_t re_h = (dev->r3d.re_width_height >> 16) & 0x7ffu;
+
+    if (re_w > 0u && (re_w & 1u) && (cp == 0u || cp >= re_w + 1u)) {
+        re_w += 1u;
+        re_h += 1u;
+    }
+
+    uint32_t disp_w = (dev->svga.hdisp >= 320) ? (uint32_t) dev->svga.hdisp : 0u;
+    uint32_t disp_h = (dev->svga.dispend >= 200) ? (uint32_t) dev->svga.dispend : 0u;
+    uint32_t w, h;
+
+    if (disp_w > 0u && disp_h > 0u && cp >= disp_w && cp <= disp_w + 128u) {
+        /* Main display / backbuffer render target: RE_WIDTH_HEIGHT is a per-draw
+           viewport clip rect (not the RT image size), so use display dimensions. */
+        w = disp_w;
+        h = disp_h;
+        if (re_w > w && re_w <= cp)
+            w = re_w;
+        if (re_h > h)
+            h = re_h;
+    } else {
+        /* Offscreen render target or windowed surface */
+        w = cp ? cp : (re_w ? re_w : disp_w);
+        h = re_h ? re_h : disp_h;
+    }
+
+    *out_w = w;
+    *out_h = h;
+}
+
+void
 radeon_3d_update_rt_bounds(radeon_t *dev)
 {
-    uint32_t rt_w = dev->r3d.re_width_height & 0x7ffu;
-    uint32_t rt_h = (dev->r3d.re_width_height >> 16) & 0x7ffu;
+    uint32_t rt_w = 0u, rt_h = 0u;
     uint32_t cp   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
     uint32_t zp   = dev->r3d.rb3d_depthpitch & RADEON_DEPTHPITCH_MASK;
 
-    if ((rt_w & 1u) && cp >= rt_w + 1u) {
-        rt_w += 1u;
-        rt_h += 1u;
-    }
+    radeon_3d_rt_dims(dev, &rt_w, &rt_h);
     if (rt_w == 0u || rt_h == 0u) {
         dev->r3d.col_vram_start = 0;
         dev->r3d.col_vram_end   = 0;
@@ -146,8 +177,8 @@ radeon_3d_notify_vram_write(radeon_t *dev, uint32_t vram_off, uint32_t len)
     uint32_t w_end = vram_off + len;
 
     /* Check overlap with active color RT */
-    uint32_t rt_w = dev->r3d.re_width_height & 0x7ffu;
-    uint32_t rt_h = (dev->r3d.re_width_height >> 16) & 0x7ffu;
+    uint32_t rt_w = 0u, rt_h = 0u;
+    radeon_3d_rt_dims(dev, &rt_w, &rt_h);
     if (rt_w > 0u && rt_h > 0u) {
         uint32_t col_off   = radeon_mc_to_vram(dev, dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK);
         uint32_t col_pitch = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
@@ -323,12 +354,9 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             }
             return 1;
         case RADEON_RE_WIDTH_HEIGHT:
-            if (dev->r3d.re_width_height != val) {
-                radeon_3d_flush(dev);
-                dev->r3d.re_width_height = val;
-                radeon_3d_update_rt_bounds(dev);
-                dev->r3d.rt_dirty_from_vram = 1;
-            }
+            /* RE_WIDTH_HEIGHT is a dynamic hardware viewport clip rect (bottom-right),
+               not the RT dimensions; changing it never flushes or reallocates the RT. */
+            dev->r3d.re_width_height = val;
             return 1;
         case RADEON_RB3D_COLORPITCH:
             if (dev->r3d.rb3d_colorpitch != val) {

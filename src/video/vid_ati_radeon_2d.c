@@ -351,12 +351,12 @@ r100_2d_sync_3d(radeon_t *dev, int skip_fc_materialize_dst)
 
     uint32_t col_off = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
     uint32_t zb_off  = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
-    uint32_t rt_w    = dev->r3d.re_width_height & 0x7ffu;
-    uint32_t rt_h    = (dev->r3d.re_width_height >> 16) & 0x7ffu;
+    uint32_t rt_w = 0u, rt_h = 0u;
+    radeon_3d_rt_dims(dev, &rt_w, &rt_h);
     uint32_t col_p   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
     uint32_t zb_p    = dev->r3d.rb3d_depthpitch & RADEON_DEPTHPITCH_MASK;
-    uint32_t col_sz  = (col_p ? col_p : (rt_w ? rt_w : 1024u)) * 4u * (rt_h ? rt_h + 1u : 768u);
-    uint32_t zb_sz   = (zb_p ? zb_p : (rt_w ? rt_w : 1024u)) * 4u * (rt_h ? rt_h + 1u : 768u);
+    uint32_t col_sz  = (col_p ? col_p : (rt_w ? rt_w : 1024u)) * 4u * (rt_h ? rt_h : 768u);
+    uint32_t zb_sz   = (zb_p ? zb_p : (rt_w ? rt_w : 1024u)) * 4u * (rt_h ? rt_h : 768u);
 
     uint32_t d_off = dev->dst_offset;
     uint32_t s_off = dev->src_offset;
@@ -460,13 +460,9 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
 
         /* Hardware fast-clear interception for full-RT 3D color/depth clears. */
         if (dev->r3d.vk && x0 == 0 && y0 == 0) {
-            uint32_t rt_w = dev->r3d.re_width_height & 0x7ffu;
-            uint32_t rt_h = (dev->r3d.re_width_height >> 16) & 0x7ffu;
+            uint32_t rt_w = 0u, rt_h = 0u;
             uint32_t cp   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
-            if ((rt_w & 1u) && cp >= rt_w + 1u) {
-                rt_w += 1u;
-                rt_h += 1u;
-            }
+            radeon_3d_rt_dims(dev, &rt_w, &rt_h);
             if (rt_w >= 320u && rt_h >= 200u && (uint32_t) (x1 + 1) >= rt_w && (uint32_t) (y1 + 1) >= rt_h) {
                 uint32_t zb_off  = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
                 uint32_t col_off = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
@@ -1226,11 +1222,10 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_RB2D_DSTCACHE_CTLSTAT:
         case RADEON_RB3D_ZCACHE_CTLSTAT:
         case RADEON_RB3D_DSTCACHE_CTLSTAT:
-            radeon_3d_flush(dev);
+            /* Internal on-chip pixel/Z cache flush: Vulkan RT stays coherent without
+               forcing a mid-frame GPU submit + VRAM readback. */
             return 1;
         case RADEON_WAIT_UNTIL:
-            if (val & (RADEON_WAIT_3D_IDLE | RADEON_WAIT_3D_IDLECLEAN | RADEON_WAIT_HOST_IDLECLEAN))
-                radeon_3d_flush(dev);
             if ((val & (1u << 0)) && dev->crtc_pflip_pending && dev->cp_ib_depth <= 1) {
                 radeon_3d_flush(dev);
                 dev->cp_wait_pflip = 1;

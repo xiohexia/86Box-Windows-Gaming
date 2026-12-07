@@ -164,6 +164,8 @@ typedef struct radeon_t {
     uint32_t crtc_offset_latched;
     uint32_t crtc_offset_cntl;
     int      crtc_pflip_pending;
+    uint32_t crtc_flips_this_vsync;
+    uint32_t perf_pflips;
     int      cp_wait_pflip;
     uint32_t crtc_pitch;
     uint32_t display_base_addr;
@@ -208,6 +210,7 @@ typedef struct radeon_t {
     uint32_t scratch_addr;
     uint32_t scratch_reg[8];
     int      cp_ib_depth;
+    int      cp_in_ring;
     uint32_t cp_paused_ib_addr;
     uint32_t cp_paused_ib_rem;
     radeon_pm4_stream_t cp_ring_stream;
@@ -501,6 +504,7 @@ void     radeon_3d_init(radeon_t *dev);
 void     radeon_3d_close(radeon_t *dev);
 void     radeon_3d_reset(radeon_t *dev);
 void     radeon_3d_flush(radeon_t *dev);
+void     radeon_3d_rt_dims(const radeon_t *dev, uint32_t *out_w, uint32_t *out_h);
 void     radeon_3d_update_rt_bounds(radeon_t *dev);
 void     radeon_3d_notify_vram_write(radeon_t *dev, uint32_t vram_off, uint32_t len);
 uint32_t radeon_3d_read(radeon_t *dev, uint32_t addr, int *handled);

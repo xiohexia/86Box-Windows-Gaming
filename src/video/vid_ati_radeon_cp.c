@@ -254,8 +254,9 @@ radeon_pm4_dispatch_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_
             return;
 
         case RADEON_PKT3_WAIT_FOR_IDLE:
-        case 0x2d: /* PURGE pixel cache */
             radeon_3d_flush(dev);
+            return;
+        case 0x2d: /* PURGE pixel cache (no-op on coherent Vulkan RT) */
             return;
 
         case RADEON_PKT3_SET_SCISSORS:
@@ -469,6 +470,7 @@ radeon_cp_ring_drain(radeon_t *dev)
         return;
     dev->cp_wait_pflip = 0;
 
+    dev->cp_in_ring = 1;
     while (rptr != wptr && guard < ring_dwords) {
         uint32_t dw = radeon_mc_readl(dev, (dev->cp_rb_base & ~3u) + (rptr << 2));
         rptr        = (rptr + 1u) & ring_mask;
@@ -478,6 +480,7 @@ radeon_cp_ring_drain(radeon_t *dev)
         if (dev->cp_wait_pflip && dev->crtc_pflip_pending)
             break;
     }
+    dev->cp_in_ring = 0;
 
     if (radeon_do_log && guard > 0) {
         static uint32_t drain_logs = 0;
@@ -521,7 +524,9 @@ radeon_cp_vsync_resume(radeon_t *dev)
 {
     if (dev->cp_wait_pflip) {
         dev->cp_wait_pflip = 0;
+        dev->cp_in_ring    = 1;
         radeon_cp_ib_resume(dev);
+        dev->cp_in_ring = 0;
         if (!dev->cp_wait_pflip)
             radeon_cp_ring_drain(dev);
     }
