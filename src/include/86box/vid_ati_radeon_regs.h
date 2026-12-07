@@ -115,6 +115,8 @@
 #define RADEON_CRTC_CRT_ON          (1u << 15)
 #define RADEON_VGA_MEM_PS_EN        (1u << 19)
 
+#define RADEON_DAC_CMP_EN           (1u << 3)
+#define RADEON_DAC_CMP_OUTPUT       (1u << 7)
 #define RADEON_DAC_8BIT_EN          (1u << 8)
 #define RADEON_DAC_VGA_ADR_EN       (1u << 13)
 #define RADEON_DAC_PDWN             (1u << 15)

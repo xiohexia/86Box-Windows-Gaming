@@ -315,7 +315,8 @@ radeon_reg_readl_inner(radeon_t *dev, uint32_t addr)
             return dev->gen_int_status;
 
         case RADEON_GPIO_VGA_DDC:
-            return radeon_ddc_sense(dev, dev->gpio_vga_ddc, RADEON_GPIO_Y_0, RADEON_GPIO_Y_1);
+            /* On R100 GPIO_VGA_DDC (0x0060): bit 1 = SCL (clock), bit 0 = SDA (data). */
+            return radeon_ddc_sense(dev, dev->gpio_vga_ddc, RADEON_GPIO_Y_1, RADEON_GPIO_Y_0);
         case RADEON_GPIO_DVI_DDC:
             return dev->gpio_dvi_ddc | RADEON_GPIO_Y_0 | RADEON_GPIO_Y_1;
         case RADEON_GPIO_MONID:
@@ -526,10 +527,18 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
             return;
 
         case RADEON_GPIO_VGA_DDC:
-            dev->gpio_vga_ddc = val;
-            radeon_ddc_drive(dev, val,
-                             RADEON_GPIO_A_0, RADEON_GPIO_EN_0, RADEON_GPIO_MASK_0,
-                             RADEON_GPIO_A_1, RADEON_GPIO_EN_1, RADEON_GPIO_MASK_1);
+            if (radeon_do_log) {
+                static uint32_t ddc_logs = 0;
+                if (ddc_logs < 16u) {
+                    ddc_logs++;
+                    radeon_log("RADEON DDC: WR GPIO_VGA_DDC=0x%08x\n", val);
+                }
+            }
+            dev->gpio_vga_ddc = val & ~0x0000ff00u;
+            /* On R100 GPIO_VGA_DDC (0x0060): bit 1 = SCL (clock), bit 0 = SDA (data). */
+            radeon_ddc_drive(dev, dev->gpio_vga_ddc,
+                             RADEON_GPIO_A_1, RADEON_GPIO_EN_1, RADEON_GPIO_MASK_1,
+                             RADEON_GPIO_A_0, RADEON_GPIO_EN_0, RADEON_GPIO_MASK_0);
             return;
         case RADEON_GPIO_DVI_DDC:
             dev->gpio_dvi_ddc = val;

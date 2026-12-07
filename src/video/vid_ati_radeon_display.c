@@ -573,7 +573,11 @@ radeon_display_read(radeon_t *dev, uint32_t addr, int *handled)
         case RADEON_CRTC_EXT_CNTL:
             return dev->crtc_ext_cntl;
         case RADEON_DAC_CNTL:
-            return (dev->dac_cntl & 0x00ffffffu) | ((uint32_t) dev->dac_mask_prog << RADEON_DAC_MASK_SHIFT);
+            /* DAC_CMP_OUTPUT [7] is the read-only monitor-sense comparator;
+               report a terminated CRT load attached whenever DAC is powered. */
+            return (dev->dac_cntl & 0x00ffff7fu)
+                | RADEON_DAC_CMP_OUTPUT
+                | ((uint32_t) dev->dac_mask_prog << RADEON_DAC_MASK_SHIFT);
         case RADEON_DAC_CNTL2:
             return dev->dac_cntl2;
         case RADEON_DAC_EXT_CNTL:
@@ -721,7 +725,15 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             return 1;
         }
         case RADEON_DAC_CNTL:
-            dev->dac_cntl      = val;
+            if (radeon_do_log && (val & RADEON_DAC_CMP_EN)) {
+                static uint32_t cmp_logs = 0;
+                if (cmp_logs < 16u) {
+                    cmp_logs++;
+                    radeon_log("RADEON DAC: load-detect probe DAC_CNTL=0x%08x DAC_EXT_CNTL=0x%08x\n",
+                               val, dev->dac_ext_cntl);
+                }
+            }
+            dev->dac_cntl      = val & ~RADEON_DAC_CMP_OUTPUT;
             dev->dac_mask_prog = (uint8_t) (val >> RADEON_DAC_MASK_SHIFT);
             svga_set_ramdac_type(svga, (val & RADEON_DAC_8BIT_EN) ? RAMDAC_8BIT : RAMDAC_6BIT);
             radeon_dac_mask_apply(dev);
