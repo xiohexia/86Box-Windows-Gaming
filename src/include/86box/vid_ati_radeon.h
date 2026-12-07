@@ -287,6 +287,15 @@ radeon_mc_fb_end(const radeon_t *dev)
     return ((dev->mc_fb_location >> 16) << 16) | 0xffffu;
 }
 
+static inline int
+radeon_mc_is_vram(const radeon_t *dev, uint32_t mc_addr)
+{
+    uint32_t fb_start = radeon_mc_fb_start(dev);
+    uint32_t fb_end   = radeon_mc_fb_end(dev);
+
+    return (mc_addr >= fb_start && mc_addr <= fb_end);
+}
+
 static inline uint32_t
 radeon_mc_to_vram(const radeon_t *dev, uint32_t mc_addr)
 {
@@ -333,6 +342,7 @@ void     radeon_cp_soft_reset(radeon_t *dev);
 uint32_t radeon_mc_readl(radeon_t *dev, uint32_t mc_addr);
 void     radeon_mc_writel(radeon_t *dev, uint32_t mc_addr, uint32_t val);
 void     radeon_mc_read_bytes(radeon_t *dev, uint32_t mc_addr, uint8_t *dst, uint32_t len);
+void     radeon_mc_write_bytes(radeon_t *dev, uint32_t mc_addr, const uint8_t *src, uint32_t len);
 void     radeon_scratch_write(radeon_t *dev, int idx, uint32_t val);
 uint32_t radeon_cp_read(radeon_t *dev, uint32_t addr, int *handled);
 int      radeon_cp_write(radeon_t *dev, uint32_t addr, uint32_t val);

@@ -126,6 +126,37 @@ radeon_mc_read_bytes(radeon_t *dev, uint32_t mc_addr, uint8_t *dst, uint32_t len
     }
 }
 
+void
+radeon_mc_write_bytes(radeon_t *dev, uint32_t mc_addr, const uint8_t *src, uint32_t len)
+{
+    uint32_t fb_start = radeon_mc_fb_start(dev);
+    uint32_t fb_end   = radeon_mc_fb_end(dev);
+
+    while (len > 0) {
+        if (mc_addr >= fb_start && mc_addr <= fb_end) {
+            uint32_t off   = (mc_addr - fb_start) & dev->vram_mask;
+            uint32_t avail = dev->vram_size - off;
+            uint32_t chunk = (len < avail) ? len : avail;
+            memcpy(&dev->svga.vram[off], src, chunk);
+            uint32_t end_pg = (off + chunk - 1u) >> 12;
+            for (uint32_t pg = off >> 12; pg <= end_pg; pg++)
+                dev->svga.changedvram[pg] = changeframecount;
+            src += chunk;
+            mc_addr += chunk;
+            len -= chunk;
+        } else {
+            uint32_t page_rem = 0x1000u - (mc_addr & 0x0fffu);
+            uint32_t chunk    = (len < page_rem) ? len : page_rem;
+            uint32_t phys     = 0;
+            if (radeon_mc_resolve_host_phys(dev, mc_addr, &phys))
+                dma_bm_write(phys, (uint8_t *) (uintptr_t) src, (int) chunk, 4);
+            src += chunk;
+            mc_addr += chunk;
+            len -= chunk;
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* SCRATCH register writeback.                                         */
 /* ------------------------------------------------------------------ */
@@ -178,6 +209,7 @@ radeon_pm4_dispatch_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_
         case RADEON_PKT3_NOP:
         case RADEON_PKT3_LOAD_MICROCODE:
         case RADEON_PKT3_WAIT_FOR_IDLE:
+        case 0x2d: /* PURGE pixel cache */
             return;
 
         case RADEON_PKT3_SET_SCISSORS:
@@ -197,9 +229,15 @@ radeon_pm4_dispatch_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_
 
         default:
             if (radeon_do_log) {
-                static uint32_t pkt3_logs = 0;
-                if (pkt3_logs < 16u) {
-                    pkt3_logs++;
+                static uint32_t sg_logs   = 0;
+                static uint32_t desk_logs = 0;
+                int             is_sg     = (op == RADEON_PKT3_CNTL_HOSTDATA_BLT && count == 1033u && pl[1] == 0x01390fc9u)
+                    || (op == RADEON_PKT3_CNTL_BITBLT && count == 9u && (pl[1] == 0x01390fc9u || pl[2] == 0x01390fc9u));
+                if ((is_sg && sg_logs < 4u) || (!is_sg && desk_logs < 32u)) {
+                    if (is_sg)
+                        sg_logs++;
+                    else
+                        desk_logs++;
                     radeon_log("RADEON CP PKT3: op=0x%02x cnt=%u pl=[0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x]\n",
                                op, count,
                                count > 0 ? pl[0] : 0u, count > 1 ? pl[1] : 0u,
@@ -275,6 +313,13 @@ radeon_pm4_push(radeon_t *dev, radeon_pm4_stream_t *st, uint32_t dw)
         st->remain--;
         if (st->remain == 0)
             st->state = 0;
+        if (radeon_do_log && (reg < RADEON_SCRATCH_REG0 || reg > RADEON_SCRATCH_REG7)) {
+            static uint32_t pkt0_logs = 0;
+            if (pkt0_logs < 16u) {
+                pkt0_logs++;
+                radeon_log("RADEON CP PKT0: [0x%04x] = 0x%08x\n", reg, dw);
+            }
+        }
         radeon_reg_writel(dev, reg, dw);
         return;
     }
@@ -284,6 +329,13 @@ radeon_pm4_push(radeon_t *dev, radeon_pm4_stream_t *st, uint32_t dw)
         st->remain--;
         if (st->remain == 0)
             st->state = 0;
+        if (radeon_do_log && (reg < RADEON_SCRATCH_REG0 || reg > RADEON_SCRATCH_REG7)) {
+            static uint32_t pkt0_logs = 0;
+            if (pkt0_logs < 16u) {
+                pkt0_logs++;
+                radeon_log("RADEON CP PKT0: [0x%04x] = 0x%08x\n", reg, dw);
+            }
+        }
         radeon_reg_writel(dev, reg, dw);
         return;
     }

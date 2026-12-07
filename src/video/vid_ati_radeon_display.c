@@ -785,6 +785,13 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->crtc_gui_trig_vline = val;
             return 1;
         case RADEON_CRTC_OFFSET:
+            if (radeon_do_log) {
+                static uint32_t co_logs = 0;
+                if (co_logs < 12u) {
+                    co_logs++;
+                    radeon_log("RADEON CRTC: OFFSET=0x%08x dispbase=0x%08x\n", val, dev->display_base_addr);
+                }
+            }
             dev->crtc_offset = val;
             if (!(val & RADEON_CRTC_OFFSET_LOCK)) {
                 dev->crtc_offset_latched = val;
@@ -794,6 +801,13 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             svga->fullchange = 3;
             return 1;
         case RADEON_CRTC_OFFSET_CNTL:
+            if (radeon_do_log) {
+                static uint32_t coc_logs = 0;
+                if (coc_logs < 12u) {
+                    coc_logs++;
+                    radeon_log("RADEON CRTC: OFFSET_CNTL=0x%08x\n", val);
+                }
+            }
             dev->crtc_offset_cntl = val;
             return 1;
         case RADEON_CRTC_PITCH:

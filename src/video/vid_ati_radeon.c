@@ -650,6 +650,13 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
             return;
 
         case RADEON_SURFACE_CNTL:
+            if (radeon_do_log) {
+                static uint32_t sc_logs = 0;
+                if (sc_logs < 8u) {
+                    sc_logs++;
+                    radeon_log("RADEON SURF: SURFACE_CNTL=0x%08x\n", val);
+                }
+            }
             dev->surface_cntl = val;
             return;
 
@@ -660,6 +667,13 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
     if (addr >= RADEON_SURFACE0_LOWER_BOUND && addr < RADEON_SURFACE0_LOWER_BOUND + RADEON_NUM_SURFACES * 16u) {
         uint32_t idx = (addr - RADEON_SURFACE0_LOWER_BOUND) >> 4;
         uint32_t sub = (addr - RADEON_SURFACE0_LOWER_BOUND) & 0x0cu;
+        if (radeon_do_log) {
+            static uint32_t sf_logs = 0;
+            if (sf_logs < 24u) {
+                sf_logs++;
+                radeon_log("RADEON SURF[%u].%u = 0x%08x\n", idx, sub >> 2, val);
+            }
+        }
         if (sub == 0)
             dev->surf_lower[idx] = val;
         else if (sub == 4)

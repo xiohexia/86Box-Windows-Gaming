@@ -26,6 +26,19 @@
 #include <86box/vid_ati_radeon.h>
 
 static inline int
+r100_sx14(uint32_t v)
+{
+    int32_t s = (int32_t) ((v & 0x3fffu) << 18) >> 18;
+    return (int) s;
+}
+
+static inline int
+r100_rop3_uses_src(uint8_t rop)
+{
+    return (rop & 0x33u) != ((rop >> 2) & 0x33u);
+}
+
+static inline int
 r100_dst_bpp(const radeon_t *dev)
 {
     switch (dev->dp_datatype & 0x0fu) {
@@ -260,8 +273,30 @@ r100_plot_pixel(radeon_t *dev, int x, int y, uint32_t src, int bpp,
     r100_write_pixel(dev, dst_base, dst_pitch, x, y, bpp, out);
 }
 
+static inline uint32_t
+r100_mc_read_pixel(radeon_t *dev, uint32_t base_mc, uint32_t pitch, int x, int y, int bpp)
+{
+    uint32_t mc  = base_mc + (uint32_t) y * pitch + (uint32_t) x * (uint32_t) bpp;
+    uint8_t  buf[4] = { 0, 0, 0, 0 };
+    radeon_mc_read_bytes(dev, mc, buf, (uint32_t) bpp);
+    return (uint32_t) buf[0] | ((uint32_t) buf[1] << 8)
+        | ((uint32_t) buf[2] << 16) | ((uint32_t) buf[3] << 24);
+}
+
+static inline void
+r100_mc_write_pixel(radeon_t *dev, uint32_t base_mc, uint32_t pitch, int x, int y, int bpp, uint32_t val)
+{
+    uint32_t mc  = base_mc + (uint32_t) y * pitch + (uint32_t) x * (uint32_t) bpp;
+    uint8_t  buf[4];
+    buf[0] = (uint8_t) val;
+    buf[1] = (uint8_t) (val >> 8);
+    buf[2] = (uint8_t) (val >> 16);
+    buf[3] = (uint8_t) (val >> 24);
+    radeon_mc_write_bytes(dev, mc, buf, (uint32_t) bpp);
+}
+
 static void
-r100_2d_blt(radeon_t *dev)
+r100_2d_blt(radeon_t *dev, int allow_hostdata)
 {
     int bpp = r100_dst_bpp(dev);
     int w   = dev->dst_width;
@@ -270,13 +305,17 @@ r100_2d_blt(radeon_t *dev)
     if (bpp == 0 || w <= 0 || h <= 0)
         return;
 
-    int xdir   = (dev->dp_cntl & RADEON_DST_X_LEFT_TO_RIGHT) ? 1 : -1;
-    int ydir   = (dev->dp_cntl & RADEON_DST_Y_TOP_TO_BOTTOM) ? 1 : -1;
-    int src_op = r100_src_source(dev);
+    int     xdir   = (dev->dp_cntl & RADEON_DST_X_LEFT_TO_RIGHT) ? 1 : -1;
+    int     ydir   = (dev->dp_cntl & RADEON_DST_Y_TOP_TO_BOTTOM) ? 1 : -1;
+    int     src_op = r100_src_source(dev);
+    uint8_t rop    = r100_rop3(dev);
 
     /* Host-data source (3 = dword-aligned, 4 = byte-aligned) arms streaming
-       via HOST_DATA0..7 / HOST_DATA_LAST. */
-    if (src_op == RADEON_SRC_SOURCE_HOST_DATA || src_op == RADEON_SRC_SOURCE_HOST_DATA_ALIGN) {
+       via HOST_DATA0..7 / HOST_DATA_LAST only for register-triggered ops whose
+       ROP actually consumes a source operand (never for PM4 PAINT packets). */
+    if (allow_hostdata
+        && (src_op == RADEON_SRC_SOURCE_HOST_DATA || src_op == RADEON_SRC_SOURCE_HOST_DATA_ALIGN)
+        && r100_rop3_uses_src(rop)) {
         dev->host2d.active    = 1;
         dev->host2d.start_x   = dev->dst_x;
         dev->host2d.start_y   = dev->dst_y;
@@ -293,11 +332,12 @@ r100_2d_blt(radeon_t *dev)
         return;
     }
 
+    int      dst_vram  = radeon_mc_is_vram(dev, dev->dst_offset);
+    int      src_vram  = radeon_mc_is_vram(dev, dev->src_offset);
     uint32_t dst_base  = radeon_mc_to_vram(dev, dev->dst_offset);
     uint32_t src_base  = radeon_mc_to_vram(dev, dev->src_offset);
     uint32_t dst_pitch = dev->dst_pitch;
     uint32_t src_pitch = dev->src_pitch;
-    uint8_t  rop       = r100_rop3(dev);
     int      bdt       = r100_brush_dt(dev);
     int      wmsk_on   = !(dev->dp_gui_master_cntl & RADEON_GMC_WR_MSK_DIS);
     int      cmp_on    = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 7u);
@@ -306,7 +346,7 @@ r100_2d_blt(radeon_t *dev)
         return;
 
     /* Fast path: solid fill (PATCOPY with solid brush, no color compare, full write mask). */
-    if (rop == 0xf0 && (bdt == RADEON_BRUSH_SOLID_COLOR || bdt == RADEON_BRUSH_NONE)
+    if (dst_vram && rop == 0xf0 && (bdt == RADEON_BRUSH_SOLID_COLOR || bdt == RADEON_BRUSH_NONE)
         && !cmp_on && (!wmsk_on || dev->dp_write_mask == 0xffffffffu)) {
         int x0 = (xdir > 0) ? dev->dst_x : (dev->dst_x - w + 1);
         int x1 = x0 + w - 1;
@@ -354,9 +394,52 @@ r100_2d_blt(radeon_t *dev)
         return;
     }
 
-    /* Fast path: screen-to-screen SRCCOPY with no color compare or write mask. */
+    /* Fast path: screen-to-screen or PCI-GART SRCCOPY with no color compare or write mask. */
     if (rop == 0xcc && src_op == RADEON_SRC_SOURCE_MEMORY && src_pitch > 0
         && !cmp_on && (!wmsk_on || dev->dp_write_mask == 0xffffffffu)) {
+        if (!src_vram || !dst_vram) {
+            uint8_t row_buf[16384];
+            for (int row = 0; row < h; row++) {
+                int dy = dev->dst_y + row * ydir;
+                int sy = dev->src_y + row * ydir;
+                if (dy < dev->sc_top || dy > dev->sc_bottom || dy < 0 || sy < 0)
+                    continue;
+                if (xdir > 0) {
+                    int x_start = 0;
+                    int x_end   = w;
+                    if (dev->dst_x + x_start < dev->sc_left)
+                        x_start = dev->sc_left - dev->dst_x;
+                    if (dev->dst_x + x_end - 1 > dev->sc_right)
+                        x_end = dev->sc_right - dev->dst_x + 1;
+                    if (x_start < x_end) {
+                        int      dx  = dev->dst_x + x_start;
+                        int      sx  = dev->src_x + x_start;
+                        uint32_t len = (uint32_t) (x_end - x_start) * (uint32_t) bpp;
+                        if (dx >= 0 && sx >= 0 && len <= sizeof(row_buf)) {
+                            uint32_t s_mc = dev->src_offset + (uint32_t) sy * src_pitch + (uint32_t) sx * (uint32_t) bpp;
+                            uint32_t d_mc = dev->dst_offset + (uint32_t) dy * dst_pitch + (uint32_t) dx * (uint32_t) bpp;
+                            radeon_mc_read_bytes(dev, s_mc, row_buf, len);
+                            radeon_mc_write_bytes(dev, d_mc, row_buf, len);
+                            continue;
+                        }
+                    }
+                }
+                for (int col = 0; col < w; col++) {
+                    int dx = dev->dst_x + col * xdir;
+                    int sx = dev->src_x + col * xdir;
+                    if (dx < dev->sc_left || dx > dev->sc_right || dx < 0 || sx < 0)
+                        continue;
+                    uint32_t src = src_vram
+                        ? r100_read_pixel(dev, src_base, src_pitch, sx, sy, bpp)
+                        : r100_mc_read_pixel(dev, dev->src_offset, src_pitch, sx, sy, bpp);
+                    if (dst_vram)
+                        r100_write_pixel(dev, dst_base, dst_pitch, dx, dy, bpp, src);
+                    else
+                        r100_mc_write_pixel(dev, dev->dst_offset, dst_pitch, dx, dy, bpp, src);
+                }
+            }
+            return;
+        }
         for (int row = 0; row < h; row++) {
             int dy = dev->dst_y + row * ydir;
             int sy = dev->src_y + row * ydir;
@@ -409,9 +492,23 @@ r100_2d_blt(radeon_t *dev)
             if (dx < dev->sc_left || dx > dev->sc_right || dx < 0)
                 continue;
             uint32_t src = (need_src && sx >= 0 && sy >= 0)
-                ? r100_read_pixel(dev, src_base, src_pitch, sx, sy, bpp)
+                ? (src_vram ? r100_read_pixel(dev, src_base, src_pitch, sx, sy, bpp)
+                            : r100_mc_read_pixel(dev, dev->src_offset, src_pitch, sx, sy, bpp))
                 : dev->dp_src_frgd_clr;
-            r100_plot_pixel(dev, dx, dy, src, bpp, dst_base, dst_pitch);
+            if (dst_vram)
+                r100_plot_pixel(dev, dx, dy, src, bpp, dst_base, dst_pitch);
+            else {
+                uint32_t pat = 0;
+                if (r100_brush_pixel(dev, dx, dy, bpp, &pat)) {
+                    uint32_t dst = r100_mc_read_pixel(dev, dev->dst_offset, dst_pitch, dx, dy, bpp);
+                    if (!r100_clr_cmp_reject(dev, src, dst)) {
+                        uint32_t out = r100_apply_rop3(rop, dst, src, pat);
+                        if (wmsk_on)
+                            out = (out & dev->dp_write_mask) | (dst & ~dev->dp_write_mask);
+                        r100_mc_write_pixel(dev, dev->dst_offset, dst_pitch, dx, dy, bpp, out);
+                    }
+                }
+            }
         }
     }
 }
@@ -550,6 +647,13 @@ r100_apply_gmc(radeon_t *dev, uint32_t data)
         dev->sc_right  = dev->default_sc_right;
         dev->sc_bottom = dev->default_sc_bottom;
     }
+    if (data & RADEON_GMC_WR_MSK_DIS) {
+        dev->dp_write_mask = 0xffffffffu;
+        dev->clr_cmp_mask  = 0xffffffffu;
+    }
+    if (data & RADEON_GMC_CLR_CMP_CNTL_DIS)
+        dev->clr_cmp_cntl &= ~0x00000707u;
+    dev->dp_cntl |= RADEON_DST_X_LEFT_TO_RIGHT | RADEON_DST_Y_TOP_TO_BOTTOM;
 }
 
 void
@@ -731,22 +835,22 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             return 1;
         case RADEON_DST_WIDTH:
             dev->dst_width = (int32_t) (val & 0x3fffu);
-            r100_2d_blt(dev);
+            r100_2d_blt(dev, 1);
             return 1;
         case RADEON_DST_HEIGHT:
             dev->dst_height = (int32_t) (val & 0x3fffu);
             return 1;
         case RADEON_SRC_X:
-            dev->src_x = (int32_t) (val & 0x3fffu);
+            dev->src_x = r100_sx14(val);
             return 1;
         case RADEON_SRC_Y:
-            dev->src_y = (int32_t) (val & 0x3fffu);
+            dev->src_y = r100_sx14(val);
             return 1;
         case RADEON_DST_X:
-            dev->dst_x = (int32_t) (val & 0x3fffu);
+            dev->dst_x = r100_sx14(val);
             return 1;
         case RADEON_DST_Y:
-            dev->dst_y = (int32_t) (val & 0x3fffu);
+            dev->dst_y = r100_sx14(val);
             return 1;
         case RADEON_SRC_PITCH_OFFSET:
             dev->src_offset = (val & 0x3fffffu) << 10;
@@ -760,17 +864,17 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->dst_tile   = (val >> 30) & 3u;
             return 1;
         case RADEON_SRC_Y_X:
-            dev->src_x = (int32_t) (val & 0x3fffu);
-            dev->src_y = (int32_t) ((val >> 16) & 0x3fffu);
+            dev->src_x = r100_sx14(val);
+            dev->src_y = r100_sx14(val >> 16);
             return 1;
         case RADEON_DST_Y_X:
-            dev->dst_x = (int32_t) (val & 0x3fffu);
-            dev->dst_y = (int32_t) ((val >> 16) & 0x3fffu);
+            dev->dst_x = r100_sx14(val);
+            dev->dst_y = r100_sx14(val >> 16);
             return 1;
         case RADEON_DST_HEIGHT_WIDTH:
             dev->dst_width  = (int32_t) (val & 0x3fffu);
             dev->dst_height = (int32_t) ((val >> 16) & 0x3fffu);
-            r100_2d_blt(dev);
+            r100_2d_blt(dev, 1);
             return 1;
         case RADEON_DP_GUI_MASTER_CNTL:
         case RADEON_DP_GUI_MASTER_CNTL_C:
@@ -796,36 +900,36 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->dp_brush_frgd_clr = val;
             return 1;
         case RADEON_DST_WIDTH_X:
-            dev->dst_x     = (int32_t) (val & 0x3fffu);
+            dev->dst_x     = r100_sx14(val);
             dev->dst_width = (int32_t) ((val >> 16) & 0x3fffu);
-            r100_2d_blt(dev);
+            r100_2d_blt(dev, 1);
             return 1;
         case RADEON_DST_HEIGHT_WIDTH_8:
             dev->dst_width  = (int32_t) (val & 0x3fffu);
             dev->dst_height = (int32_t) ((val >> 16) & 0x3fffu);
-            r100_2d_blt(dev);
+            r100_2d_blt(dev, 1);
             return 1;
         case RADEON_SRC_X_Y:
-            dev->src_y = (int32_t) (val & 0x3fffu);
-            dev->src_x = (int32_t) ((val >> 16) & 0x3fffu);
+            dev->src_y = r100_sx14(val);
+            dev->src_x = r100_sx14(val >> 16);
             return 1;
         case RADEON_DST_X_Y:
-            dev->dst_y = (int32_t) (val & 0x3fffu);
-            dev->dst_x = (int32_t) ((val >> 16) & 0x3fffu);
+            dev->dst_y = r100_sx14(val);
+            dev->dst_x = r100_sx14(val >> 16);
             return 1;
         case RADEON_DST_WIDTH_HEIGHT:
             dev->dst_height = (int32_t) (val & 0x3fffu);
             dev->dst_width  = (int32_t) ((val >> 16) & 0x3fffu);
-            r100_2d_blt(dev);
+            r100_2d_blt(dev, 1);
             return 1;
         case RADEON_DST_WIDTH_X_INCY:
-            dev->dst_x     = (int32_t) (val & 0x3fffu);
+            dev->dst_x     = r100_sx14(val);
             dev->dst_width = (int32_t) ((val >> 16) & 0x3fffu);
-            r100_2d_blt(dev);
+            r100_2d_blt(dev, 1);
             dev->dst_y++;
             return 1;
         case RADEON_DST_HEIGHT_Y:
-            dev->dst_y      = (int32_t) (val & 0x3fffu);
+            dev->dst_y      = r100_sx14(val);
             dev->dst_height = (int32_t) ((val >> 16) & 0x3fffu);
             return 1;
         case RADEON_SRC_OFFSET:
@@ -837,7 +941,7 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_DST_HEIGHT_WIDTH_BW:
             dev->dst_width  = (int32_t) (val & 0x3fffu);
             dev->dst_height = (int32_t) ((val >> 16) & 0x3fffu);
-            r100_2d_blt(dev);
+            r100_2d_blt(dev, 1);
             return 1;
         case RADEON_CLR_CMP_CNTL:
             dev->clr_cmp_cntl = val;
@@ -881,22 +985,22 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->dst_bres_lnth = val;
             return 1;
         case RADEON_SC_LEFT:
-            dev->sc_left = (int32_t) (val & 0x3fffu);
+            dev->sc_left = r100_sx14(val);
             return 1;
         case RADEON_SC_RIGHT:
-            dev->sc_right = (int32_t) (val & 0x3fffu);
+            dev->sc_right = r100_sx14(val);
             return 1;
         case RADEON_SC_TOP:
-            dev->sc_top = (int32_t) (val & 0x3fffu);
+            dev->sc_top = r100_sx14(val);
             return 1;
         case RADEON_SC_BOTTOM:
-            dev->sc_bottom = (int32_t) (val & 0x3fffu);
+            dev->sc_bottom = r100_sx14(val);
             return 1;
         case RADEON_SRC_SC_RIGHT:
-            dev->src_sc_right = (int32_t) (val & 0x3fffu);
+            dev->src_sc_right = r100_sx14(val);
             return 1;
         case RADEON_SRC_SC_BOTTOM:
-            dev->src_sc_bottom = (int32_t) (val & 0x3fffu);
+            dev->src_sc_bottom = r100_sx14(val);
             return 1;
         case RADEON_DP_CNTL:
             dev->dp_cntl = val;
@@ -941,20 +1045,20 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->default_tile  = (val >> 16) & 3u;
             return 1;
         case RADEON_DEFAULT_SC_BOTTOM_RIGHT:
-            dev->default_sc_right  = (int32_t) (val & 0x3fffu);
-            dev->default_sc_bottom = (int32_t) ((val >> 16) & 0x3fffu);
+            dev->default_sc_right  = r100_sx14(val);
+            dev->default_sc_bottom = r100_sx14(val >> 16);
             return 1;
         case RADEON_SC_TOP_LEFT:
-            dev->sc_left = (int32_t) (val & 0x3fffu);
-            dev->sc_top  = (int32_t) ((val >> 16) & 0x3fffu);
+            dev->sc_left = r100_sx14(val);
+            dev->sc_top  = r100_sx14(val >> 16);
             return 1;
         case RADEON_SC_BOTTOM_RIGHT:
-            dev->sc_right  = (int32_t) (val & 0x3fffu);
-            dev->sc_bottom = (int32_t) ((val >> 16) & 0x3fffu);
+            dev->sc_right  = r100_sx14(val);
+            dev->sc_bottom = r100_sx14(val >> 16);
             return 1;
         case RADEON_SRC_SC_BOTTOM_RIGHT:
-            dev->src_sc_right  = (int32_t) (val & 0x3fffu);
-            dev->src_sc_bottom = (int32_t) ((val >> 16) & 0x3fffu);
+            dev->src_sc_right  = r100_sx14(val);
+            dev->src_sc_bottom = r100_sx14(val >> 16);
             return 1;
         case RADEON_DSTCACHE_CTLSTAT:
         case RADEON_RB2D_DSTCACHE_CTLSTAT:
@@ -993,13 +1097,6 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
 /* ------------------------------------------------------------------ */
 /* PM4 Type-3 2D Packet Dispatcher (called from vid_ati_radeon_cp.c). */
 /* ------------------------------------------------------------------ */
-static inline int
-r100_sx14(uint32_t v)
-{
-    int32_t s = (int32_t) ((v & 0x3fffu) << 18) >> 18;
-    return (int) s;
-}
-
 static void
 r100_2d_set_pitch_offset(radeon_t *dev, int is_dst, uint32_t val)
 {
@@ -1167,6 +1264,7 @@ r100_2d_color_rect(radeon_t *dev, int x, int y, int w, int h,
     if (bpp == 0 || w <= 0 || h <= 0 || dev->dst_pitch == 0)
         return;
 
+    int      dst_vram  = radeon_mc_is_vram(dev, dev->dst_offset);
     uint32_t dst_base  = radeon_mc_to_vram(dev, dev->dst_offset);
     uint32_t dst_pitch = dev->dst_pitch;
     uint32_t row_bytes = (uint32_t) w * (uint32_t) bpp;
@@ -1195,6 +1293,11 @@ r100_2d_color_rect(radeon_t *dev, int x, int y, int w, int h,
                     if (src_row_off + col_off >= data_bytes)
                         continue;
                     len = data_bytes - (src_row_off + col_off);
+                }
+                if (!dst_vram) {
+                    uint32_t d_mc = dev->dst_offset + (uint32_t) dy * dst_pitch + (uint32_t) x0 * (uint32_t) bpp;
+                    radeon_mc_write_bytes(dev, d_mc, data + src_row_off + col_off, len);
+                    continue;
                 }
                 uint32_t d_off = (dst_base + (uint32_t) dy * dst_pitch + (uint32_t) x0 * (uint32_t) bpp) & dev->vram_mask;
                 if (d_off + len <= dev->vram_size) {
@@ -1232,7 +1335,7 @@ r100_2d_do_rect(radeon_t *dev, int x, int y, int w, int h)
     dev->dst_y      = y;
     dev->dst_width  = w;
     dev->dst_height = h;
-    r100_2d_blt(dev);
+    r100_2d_blt(dev, 0);
 }
 
 static void
@@ -1258,7 +1361,7 @@ r100_2d_do_blit(radeon_t *dev, int sx, int sy, int dx, int dy, int w, int h)
     dev->dst_y      = (ydir > 0) ? dy : (dy + h - 1);
     dev->dst_width  = w;
     dev->dst_height = h;
-    r100_2d_blt(dev);
+    r100_2d_blt(dev, 0);
 }
 
 int
@@ -1275,6 +1378,27 @@ radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
                 int w = (int16_t) (pl[p + 1u] & 0xffffu) - x;
                 int h = (int16_t) (pl[p + 1u] >> 16) - y;
                 r100_2d_do_rect(dev, x, y, w, h);
+            }
+            return 1;
+        }
+
+        case RADEON_PKT3_NEXT_CHAR: {
+            if (count < 2u)
+                return 0;
+            int      x     = r100_sx14(pl[0]);
+            int      y     = r100_sx14(pl[0] >> 16);
+            int      w     = (int) (pl[1] & 0x3fffu);
+            int      h     = (int) ((pl[1] >> 16) & 0x3fffu);
+            uint32_t nd    = count - 2u;
+            int      srcdt = r100_src_dt(dev);
+            if (w <= 0 || h <= 0)
+                return 1;
+            if (srcdt == RADEON_SRC_DATATYPE_COLOR) {
+                r100_2d_color_rect(dev, x, y, w, h,
+                                   (const uint8_t *) &pl[2], nd * 4u);
+            } else if ((uint64_t) nd * 32u >= (uint64_t) w * (uint64_t) h) {
+                r100_2d_mono_rect(dev, x, y, w, h,
+                                  (const uint8_t *) &pl[2], (uint32_t) w);
             }
             return 1;
         }
@@ -1318,11 +1442,11 @@ radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
             if (g & RADEON_GMC_DST_CLIPPING) {
                 if (p + 2u > count)
                     return 0;
-                dev->sc_left   = (int32_t) (pl[p] & 0x3fffu);
-                dev->sc_top    = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                dev->sc_left   = r100_sx14(pl[p]);
+                dev->sc_top    = r100_sx14(pl[p] >> 16);
                 p++;
-                dev->sc_right  = (int32_t) (pl[p] & 0x3fffu);
-                dev->sc_bottom = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                dev->sc_right  = r100_sx14(pl[p]);
+                dev->sc_bottom = r100_sx14(pl[p] >> 16);
                 p++;
             }
             if (!r100_2d_parse_brush(dev, g, pl, count, &p))
@@ -1390,18 +1514,18 @@ radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
             if (g & RADEON_GMC_SRC_CLIPPING) {
                 if (p >= count)
                     return 0;
-                dev->src_sc_right  = (int32_t) (pl[p] & 0x3fffu);
-                dev->src_sc_bottom = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                dev->src_sc_right  = r100_sx14(pl[p]);
+                dev->src_sc_bottom = r100_sx14(pl[p] >> 16);
                 p++;
             }
             if (g & RADEON_GMC_DST_CLIPPING) {
                 if (p + 2u > count)
                     return 0;
-                dev->sc_left   = (int32_t) (pl[p] & 0x3fffu);
-                dev->sc_top    = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                dev->sc_left   = r100_sx14(pl[p]);
+                dev->sc_top    = r100_sx14(pl[p] >> 16);
                 p++;
-                dev->sc_right  = (int32_t) (pl[p] & 0x3fffu);
-                dev->sc_bottom = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                dev->sc_right  = r100_sx14(pl[p]);
+                dev->sc_bottom = r100_sx14(pl[p] >> 16);
                 p++;
             }
             if (!r100_2d_parse_brush(dev, g, pl, count, &p))
@@ -1451,11 +1575,11 @@ radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
             if (g & RADEON_GMC_DST_CLIPPING) {
                 if (p + 2u > count)
                     return 0;
-                dev->sc_left   = (int32_t) (pl[p] & 0x3fffu);
-                dev->sc_top    = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                dev->sc_left   = r100_sx14(pl[p]);
+                dev->sc_top    = r100_sx14(pl[p] >> 16);
                 p++;
-                dev->sc_right  = (int32_t) (pl[p] & 0x3fffu);
-                dev->sc_bottom = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                dev->sc_right  = r100_sx14(pl[p]);
+                dev->sc_bottom = r100_sx14(pl[p] >> 16);
                 p++;
             }
             if (p + 2u > count)
@@ -1496,18 +1620,18 @@ radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
             if (g & RADEON_GMC_SRC_CLIPPING) {
                 if (p >= count)
                     return 0;
-                dev->src_sc_right  = (int32_t) (pl[p] & 0x3fffu);
-                dev->src_sc_bottom = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                dev->src_sc_right  = r100_sx14(pl[p]);
+                dev->src_sc_bottom = r100_sx14(pl[p] >> 16);
                 p++;
             }
             if (g & RADEON_GMC_DST_CLIPPING) {
                 if (p + 2u > count)
                     return 0;
-                dev->sc_left   = (int32_t) (pl[p] & 0x3fffu);
-                dev->sc_top    = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                dev->sc_left   = r100_sx14(pl[p]);
+                dev->sc_top    = r100_sx14(pl[p] >> 16);
                 p++;
-                dev->sc_right  = (int32_t) (pl[p] & 0x3fffu);
-                dev->sc_bottom = (int32_t) ((pl[p] >> 16) & 0x3fffu);
+                dev->sc_right  = r100_sx14(pl[p]);
+                dev->sc_bottom = r100_sx14(pl[p] >> 16);
                 p++;
             }
 
