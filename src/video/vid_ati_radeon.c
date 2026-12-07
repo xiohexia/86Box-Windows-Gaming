@@ -206,15 +206,18 @@ radeon_lfb_writel(uint32_t addr, uint32_t val, void *priv)
 /* GPIO DDC2 / EDID bit-bang helper.                                   */
 /* ------------------------------------------------------------------ */
 static void
-radeon_ddc_drive(radeon_t *dev, uint32_t reg, uint32_t clk_a, uint32_t clk_en, uint32_t clk_mask,
-                 uint32_t dat_a, uint32_t dat_en, uint32_t dat_mask)
+radeon_ddc_drive(radeon_t *dev, uint32_t reg, uint32_t clk_a, uint32_t clk_en,
+                 uint32_t dat_a, uint32_t dat_en)
 {
     int scl = 1;
     int sda = 1;
 
-    if ((reg & clk_mask) && (reg & clk_en))
+    /* Catalyst writes GPIO_VGA_DDC with GPIO_MASK=0 and toggles GPIO_EN_0/1
+       directly (A=0, EN=1 pulls open-drain line low; EN=0 releases to pull-up).
+       Linux DRM sets GPIO_MASK=1 and also toggles GPIO_EN_0/1 identically. */
+    if (reg & clk_en)
         scl = !!(reg & clk_a);
-    if ((reg & dat_mask) && (reg & dat_en))
+    if (reg & dat_en)
         sda = !!(reg & dat_a);
 
     i2c_gpio_set(dev->i2c, scl, sda);
@@ -537,17 +540,17 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->gpio_vga_ddc = val & ~0x0000ff00u;
             /* On R100 GPIO_VGA_DDC (0x0060): bit 1 = SCL (clock), bit 0 = SDA (data). */
             radeon_ddc_drive(dev, dev->gpio_vga_ddc,
-                             RADEON_GPIO_A_1, RADEON_GPIO_EN_1, RADEON_GPIO_MASK_1,
-                             RADEON_GPIO_A_0, RADEON_GPIO_EN_0, RADEON_GPIO_MASK_0);
+                             RADEON_GPIO_A_1, RADEON_GPIO_EN_1,
+                             RADEON_GPIO_A_0, RADEON_GPIO_EN_0);
             return;
         case RADEON_GPIO_DVI_DDC:
             dev->gpio_dvi_ddc = val;
             return;
         case RADEON_GPIO_MONID:
-            dev->gpio_monid = val;
-            radeon_ddc_drive(dev, val,
-                             RADEON_GPIO_A_2, RADEON_GPIO_EN_2, RADEON_GPIO_MASK_2,
-                             RADEON_GPIO_A_1, RADEON_GPIO_EN_1, RADEON_GPIO_MASK_1);
+            dev->gpio_monid = val & ~0x0000ff00u;
+            radeon_ddc_drive(dev, dev->gpio_monid,
+                             RADEON_GPIO_A_2, RADEON_GPIO_EN_2,
+                             RADEON_GPIO_A_1, RADEON_GPIO_EN_1);
             return;
         case RADEON_GPIO_CRT2_DDC:
             dev->gpio_crt2_ddc = val;
