@@ -1638,6 +1638,17 @@ radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
                 int      h      = (int) ((geom >> 24) & 0xffu);
                 uint32_t nd     = ((uint32_t) w * (uint32_t) h + 31u) / 32u;
 
+                /* R100 CP microcode emits a second pre-decoded geometry dword:
+                   dw1 = (h << 24) | (w << 16) | (abs(adv) << 8) | ascent. */
+                if (p < count) {
+                    uint8_t  adv_abs = (adv < 0) ? (uint8_t) (-adv) : (uint8_t) adv;
+                    uint32_t exp_dw1 = (geom & 0xffff0000u)
+                        | ((uint32_t) adv_abs << 8)
+                        | ((geom >> 8) & 0xffu);
+                    if (pl[p] == exp_dw1)
+                        p++;
+                }
+
                 x += adv;
                 if (w == 0 || h == 0)
                     continue;
