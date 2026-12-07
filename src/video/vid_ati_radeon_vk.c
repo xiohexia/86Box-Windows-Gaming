@@ -1817,36 +1817,34 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
 
     vk->ubo_used += vk->ubo_stride;
 
-    /* Compute scissor rectangle (apply RE_SCISSOR_TL_0..BR_0 when SCISSOR_ENABLE is set) */
-    if (radeon_do_log && dev->r3d.re_top_left != 0u) {
-        static uint32_t re_draw_logs = 0;
-        static uint32_t last_rtl     = 0xffffffffu;
-        static uint32_t last_rwh     = 0xffffffffu;
-        if (re_draw_logs < 32u && (dev->r3d.re_top_left != last_rtl || dev->r3d.re_width_height != last_rwh)) {
-            last_rtl = dev->r3d.re_top_left;
-            last_rwh = dev->r3d.re_width_height;
-            re_draw_logs++;
-            radeon_log("RADEON RE_DRAW: rtl=0x%08x rwh=0x%08x rmisc=0x%08x pp=0x%08x sc_tl=0x%08x sc_br=0x%08x v0=(%.1f,%.1f)\n",
-                       last_rtl, last_rwh, dev->r3d.re_misc, dev->r3d.pp_cntl,
-                       dev->r3d.re_scissor_tl, dev->r3d.re_scissor_br,
-                       verts[0].pos[0], verts[0].pos[1]);
-        }
-    }
-
+    /* On R100, PP_CNTL.SCISSOR_ENABLE (bit 1) enables the RE_TOP_LEFT..RE_WIDTH_HEIGHT
+       hardware scissor rectangle (and RE_SCISSOR_TL_0..BR_0 if programmed). */
     int32_t sx0 = 0;
     int32_t sy0 = 0;
     int32_t sx1 = (int32_t) vk->rt_w;
     int32_t sy1 = (int32_t) vk->rt_h;
 
     if (dev->r3d.pp_cntl & RADEON_SCISSOR_ENABLE) {
-        int32_t cx0 = (int32_t) (dev->r3d.re_scissor_tl & 0x7ffu);
-        int32_t cy0 = (int32_t) ((dev->r3d.re_scissor_tl >> 16) & 0x7ffu);
-        int32_t cx1 = (int32_t) (dev->r3d.re_scissor_br & 0x7ffu) + 1;
-        int32_t cy1 = (int32_t) ((dev->r3d.re_scissor_br >> 16) & 0x7ffu) + 1;
-        if (cx0 > sx0) sx0 = cx0;
-        if (cy0 > sy0) sy0 = cy0;
-        if (cx1 < sx1) sx1 = cx1;
-        if (cy1 < sy1) sy1 = cy1;
+        if (dev->r3d.re_width_height != 0u) {
+            int32_t rx0 = (int32_t) (dev->r3d.re_top_left & 0x7ffu);
+            int32_t ry0 = (int32_t) ((dev->r3d.re_top_left >> 16) & 0x7ffu);
+            int32_t rx1 = (int32_t) (dev->r3d.re_width_height & 0x7ffu) + 1;
+            int32_t ry1 = (int32_t) ((dev->r3d.re_width_height >> 16) & 0x7ffu) + 1;
+            if (rx0 > sx0) sx0 = rx0;
+            if (ry0 > sy0) sy0 = ry0;
+            if (rx1 < sx1) sx1 = rx1;
+            if (ry1 < sy1) sy1 = ry1;
+        }
+        if (dev->r3d.re_scissor_br != 0u) {
+            int32_t cx0 = (int32_t) (dev->r3d.re_scissor_tl & 0x7ffu);
+            int32_t cy0 = (int32_t) ((dev->r3d.re_scissor_tl >> 16) & 0x7ffu);
+            int32_t cx1 = (int32_t) (dev->r3d.re_scissor_br & 0x7ffu) + 1;
+            int32_t cy1 = (int32_t) ((dev->r3d.re_scissor_br >> 16) & 0x7ffu) + 1;
+            if (cx0 > sx0) sx0 = cx0;
+            if (cy0 > sy0) sy0 = cy0;
+            if (cx1 < sx1) sx1 = cx1;
+            if (cy1 < sy1) sy1 = cy1;
+        }
     }
 
     if (sx0 < 0) sx0 = 0;
