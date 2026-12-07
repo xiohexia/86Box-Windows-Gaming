@@ -558,8 +558,8 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
 
         case RADEON_I2C_CNTL_0:
             dev->i2c_cntl_0 = val & ~0x00001007u;
-            if (val & (1u << 12)) /* I2C_GO -> immediate NACK on empty bus */
-                dev->i2c_cntl_0 |= 0x03u;
+            if (val & (1u << 12)) /* I2C_GO -> immediate NACK (I2C_DONE clear) on empty bus */
+                dev->i2c_cntl_0 |= 0x02u;
             return;
         case RADEON_I2C_CNTL_1:
             dev->i2c_cntl_1 = val;

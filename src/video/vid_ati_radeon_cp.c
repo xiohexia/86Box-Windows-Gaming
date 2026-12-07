@@ -196,6 +196,17 @@ radeon_pm4_dispatch_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_
             return;
 
         default:
+            if (radeon_do_log) {
+                static uint32_t pkt3_logs = 0;
+                if (pkt3_logs < 16u) {
+                    pkt3_logs++;
+                    radeon_log("RADEON CP PKT3: op=0x%02x cnt=%u pl=[0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x]\n",
+                               op, count,
+                               count > 0 ? pl[0] : 0u, count > 1 ? pl[1] : 0u,
+                               count > 2 ? pl[2] : 0u, count > 3 ? pl[3] : 0u,
+                               count > 4 ? pl[4] : 0u, count > 5 ? pl[5] : 0u);
+                }
+            }
             if (radeon_2d_pkt3(dev, op, pl, count))
                 return;
             if (radeon_do_log) {
