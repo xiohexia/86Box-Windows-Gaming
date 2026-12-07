@@ -440,8 +440,27 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_SE_TCL_PER_LIGHT_CTL_2:    dev->r3d.tcl_per_light_ctl[2] = val; return 1;
         case RADEON_SE_TCL_PER_LIGHT_CTL_3:    dev->r3d.tcl_per_light_ctl[3] = val; return 1;
 
-        case RADEON_RE_TOP_LEFT:               dev->r3d.re_top_left = val; return 1;
-        case RADEON_RE_MISC:                   dev->r3d.re_misc = val; return 1;
+        case RADEON_RE_TOP_LEFT:
+            if (radeon_do_log && val != dev->r3d.re_top_left) {
+                static uint32_t rtl_logs = 0;
+                if (rtl_logs < 32u) {
+                    rtl_logs++;
+                    radeon_log("RADEON RE_TOP_LEFT: 0x%08x (rwh=0x%08x rmisc=0x%08x pp=0x%08x)\n",
+                               val, dev->r3d.re_width_height, dev->r3d.re_misc, dev->r3d.pp_cntl);
+                }
+            }
+            dev->r3d.re_top_left = val;
+            return 1;
+        case RADEON_RE_MISC:
+            if (radeon_do_log && val != dev->r3d.re_misc) {
+                static uint32_t rm_logs = 0;
+                if (rm_logs < 16u) {
+                    rm_logs++;
+                    radeon_log("RADEON RE_MISC: 0x%08x\n", val);
+                }
+            }
+            dev->r3d.re_misc = val;
+            return 1;
         case RADEON_RE_POINTSIZE:              dev->r3d.re_pointsize = val; return 1;
 
         default:

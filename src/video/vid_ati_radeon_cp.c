@@ -254,8 +254,6 @@ radeon_pm4_dispatch_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_
             return;
 
         case RADEON_PKT3_WAIT_FOR_IDLE:
-            radeon_3d_flush(dev);
-            return;
         case 0x2d: /* PURGE pixel cache (no-op on coherent Vulkan RT) */
             return;
 
