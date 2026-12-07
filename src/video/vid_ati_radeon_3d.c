@@ -217,6 +217,10 @@ radeon_3d_notify_vram_write(radeon_t *dev, uint32_t vram_off, uint32_t len)
             dev->r3d.zb_dirty_from_vram = 1;
         }
     }
+    if (dev->r3d.vk) {
+        uint32_t fb_start = radeon_mc_fb_start(dev);
+        radeon_vk_invalidate_mc(dev, fb_start + vram_off, fb_start + w_end);
+    }
     dev->r3d.tex_gen++;
 }
 
@@ -337,9 +341,6 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
                 radeon_3d_flush(dev);
                 dev->r3d.rb3d_depthoffset = val;
                 radeon_3d_update_rt_bounds(dev);
-                if (!(dev->r3d.zb_fast_clear
-                      && dev->r3d.zb_fast_clear_off == (val & RADEON_COLOROFFSET_MASK)))
-                    dev->r3d.zb_dirty_from_vram = 1;
             }
             return 1;
         case RADEON_RB3D_DEPTHPITCH:
@@ -347,7 +348,6 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
                 radeon_3d_flush(dev);
                 dev->r3d.rb3d_depthpitch = val;
                 radeon_3d_update_rt_bounds(dev);
-                dev->r3d.zb_dirty_from_vram = 1;
             }
             return 1;
         case RADEON_RB3D_ZSTENCILCNTL:
@@ -369,9 +369,6 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
                     dev->r3d.prev_col_off = old_col;
                 dev->r3d.rb3d_coloroffset = val;
                 radeon_3d_update_rt_bounds(dev);
-                if (!(dev->r3d.rt_fast_clear
-                      && dev->r3d.rt_fast_clear_off == (val & RADEON_COLOROFFSET_MASK)))
-                    dev->r3d.rt_dirty_from_vram = 1;
             }
             return 1;
         case RADEON_RE_WIDTH_HEIGHT:
@@ -384,7 +381,6 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
                 radeon_3d_flush(dev);
                 dev->r3d.rb3d_colorpitch = val;
                 radeon_3d_update_rt_bounds(dev);
-                dev->r3d.rt_dirty_from_vram = 1;
             }
             return 1;
         case RADEON_SE_CNTL:             dev->r3d.se_cntl = val; return 1;
@@ -1052,6 +1048,56 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
         }
     }
 
+    if (radeon_do_log && tcl_en && out_verts >= 6u
+        && (prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_LIST
+            || prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_STRIP
+            || prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_FAN)) {
+        static uint32_t mesh_logs = 0;
+        if (mesh_logs < 16u) {
+            mesh_logs++;
+            uint32_t mp0 = (dev->r3d.tcl_matrix_select[1] & 15u) * 4u;
+            float    vx  = verts[0].pos[0];
+            float    vy  = verts[0].pos[1];
+            float    vz  = verts[0].pos[2];
+            float    vw  = (dev->r3d.tcl_ucp_vert_blend_ctl & (1u << 31)) ? 1.0f : verts[0].pos[3];
+            float    cx  = dev->r3d.tcl_vec[mp0 + 0u][0] * vx + dev->r3d.tcl_vec[mp0 + 0u][1] * vy
+                         + dev->r3d.tcl_vec[mp0 + 0u][2] * vz + dev->r3d.tcl_vec[mp0 + 0u][3] * vw;
+            float    cy  = dev->r3d.tcl_vec[mp0 + 1u][0] * vx + dev->r3d.tcl_vec[mp0 + 1u][1] * vy
+                         + dev->r3d.tcl_vec[mp0 + 1u][2] * vz + dev->r3d.tcl_vec[mp0 + 1u][3] * vw;
+            float    cz  = dev->r3d.tcl_vec[mp0 + 2u][0] * vx + dev->r3d.tcl_vec[mp0 + 2u][1] * vy
+                         + dev->r3d.tcl_vec[mp0 + 2u][2] * vz + dev->r3d.tcl_vec[mp0 + 2u][3] * vw;
+            float    cw  = dev->r3d.tcl_vec[mp0 + 3u][0] * vx + dev->r3d.tcl_vec[mp0 + 3u][1] * vy
+                         + dev->r3d.tcl_vec[mp0 + 3u][2] * vz + dev->r3d.tcl_vec[mp0 + 3u][3] * vw;
+            float    iw  = (fabsf(cw) > 1e-6f) ? (1.0f / cw) : 0.0f;
+            radeon_log("RADEON 3D MESH[%u]: op=0x%02x fmt=0x%08x vfc=0x%08x prim=%u walk=%u nv=%u ni=%u "
+                       "vb0=0x%08x(%u,%u) pp=0x%08x misc=0x%08x rb=0x%08x zs=0x%08x bl=0x%08x se=0x%08x "
+                       "ucp=0x%08x sel=0x%08x lm=0x%08x v0=(%.2f,%.2f,%.2f,%.2f) clip=(%.2f,%.2f,%.2f,%.2f) ndc=(%.2f,%.2f,%.2f)\n",
+                       mesh_logs, op, vtx_fmt, vf_cntl, prim_type, prim_walk, out_verts, num_inds,
+                       dev->r3d.num_vb_arrays ? dev->r3d.vb_arrays[0].addr : 0u,
+                       dev->r3d.num_vb_arrays ? dev->r3d.vb_arrays[0].asize : 0u,
+                       dev->r3d.num_vb_arrays ? dev->r3d.vb_arrays[0].stride : 0u,
+                       dev->r3d.pp_cntl, dev->r3d.pp_misc, dev->r3d.rb3d_cntl,
+                       dev->r3d.rb3d_zstencilcntl, dev->r3d.rb3d_blendcntl, dev->r3d.se_cntl,
+                       dev->r3d.tcl_ucp_vert_blend_ctl, dev->r3d.tcl_output_vtx_sel,
+                       dev->r3d.tcl_light_model_ctl,
+                       vx, vy, vz, vw, cx, cy, cz, cw, cx * iw, cy * iw, cz * iw);
+        }
+    }
+
+    if (radeon_do_log && !use_gen_vb
+        && (prim_walk == RADEON_VF_PRIM_WALK_LIST || prim_walk == RADEON_VF_PRIM_WALK_IND)
+        && dev->r3d.num_vb_arrays > 0u && dev->r3d.vb_arrays[0].addr < 0x10000000u) {
+        static uint32_t low_vb_logs = 0;
+        if (low_vb_logs < 8u) {
+            low_vb_logs++;
+            radeon_log("RADEON 3D LOW_VB[%u]: op=0x%02x walk=%u nv=%u vb0=0x%08x(asz=%u,str=%u) fmt=0x%08x v0=(%.2f,%.2f,%.2f)\n",
+                       low_vb_logs, op, prim_walk, out_verts,
+                       dev->r3d.vb_arrays[0].addr, dev->r3d.vb_arrays[0].asize,
+                       dev->r3d.vb_arrays[0].stride, vtx_fmt,
+                       verts[0].pos[0], verts[0].pos[1], verts[0].pos[2]);
+        }
+    }
+
     if (num_inds > 0u || prim_type <= RADEON_VF_PRIM_TYPE_LINE_STRIP
         || prim_type == RADEON_VF_PRIM_TYPE_POINT_LIST_3
         || prim_type == RADEON_VF_PRIM_TYPE_LINE_LIST_3) {
@@ -1208,6 +1254,27 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
             return 1;
 
         case RADEON_PKT3_3D_CLEAR_ZMASK:
+            if (count >= 3u && pl[1] > 0u && pl[2] != 0u) {
+                /* Hyper-Z Fast Z-Clear: marks Zmask tiles as cleared to 1.0 (max Z).
+                   Flush prior draws using the old depth buffer, then arm GPU depth fast-clear. */
+                radeon_3d_flush(dev);
+                uint32_t zb_off = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
+                dev->r3d.zb_fast_clear      = 2;
+                dev->r3d.zb_fast_clear_off  = zb_off;
+                dev->r3d.zb_fast_clear_val  = 0x00ffffffu;
+                dev->r3d.zb_dirty_from_vram = 0;
+                if (radeon_do_log) {
+                    static uint32_t zm_logs = 0;
+                    if (zm_logs < 16u) {
+                        zm_logs++;
+                        radeon_log("RADEON 3D CLEAR_ZMASK[%u]: pl=[0x%08x 0x%08x 0x%08x] zb=0x%08x dfmt=%u\n",
+                                   zm_logs, pl[0], pl[1], pl[2], zb_off,
+                                   dev->r3d.rb3d_zstencilcntl & RADEON_DEPTH_FORMAT_MASK);
+                    }
+                }
+            }
+            return 1;
+
         case RADEON_PKT3_3D_CLEAR_HIZ:
             return 1;
 

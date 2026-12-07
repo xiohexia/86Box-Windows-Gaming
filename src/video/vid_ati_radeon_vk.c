@@ -2005,7 +2005,7 @@ radeon_vk_flush(radeon_t *dev)
 
     int use_fc_depth = vk->batch_uses_depth
         && dev->r3d.zb_fast_clear
-        && dev->r3d.zb_fast_clear_off == vk->batch_depth_offset;
+        && (dev->r3d.zb_fast_clear_off == vk->batch_depth_offset || dev->r3d.zb_fast_clear_off == 0u);
 
     int need_color_upload = !use_fc_color
         && (!vk->gpu_color_valid
@@ -2147,20 +2147,26 @@ radeon_vk_flush(radeon_t *dev)
 
     VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
     if (use_fc_depth) {
-        uint32_t                 zv = dev->r3d.zb_fast_clear_val;
         VkClearDepthStencilValue ds;
-        if (vk->batch_depth_fmt == RADEON_DEPTH_FORMAT_16BIT_INT_Z) {
-            ds.depth   = (float) (zv & 0xffffu) * (1.0f / 65535.0f);
-            ds.stencil = 0u;
-        } else if (vk->batch_depth_fmt == RADEON_DEPTH_FORMAT_24BIT_INT_Z) {
-            ds.depth   = (float) (zv & 0x00ffffffu) * (1.0f / 16777215.0f);
-            ds.stencil = (zv >> 24) & 0xffu;
-        } else if (vk->batch_depth_fmt == RADEON_DEPTH_FORMAT_32BIT_FLOAT_Z) {
-            ds.depth   = rvk_u32_to_f32(zv);
+        if (dev->r3d.zb_fast_clear == 2) {
+            /* 3D_CLEAR_ZMASK always fast-clears depth to 1.0f, stencil to 0. */
+            ds.depth   = 1.0f;
             ds.stencil = 0u;
         } else {
-            ds.depth   = (float) ((double) zv * (1.0 / 4294967295.0));
-            ds.stencil = 0u;
+            uint32_t zv = dev->r3d.zb_fast_clear_val;
+            if (vk->batch_depth_fmt == RADEON_DEPTH_FORMAT_16BIT_INT_Z) {
+                ds.depth   = (float) (zv & 0xffffu) * (1.0f / 65535.0f);
+                ds.stencil = 0u;
+            } else if (vk->batch_depth_fmt == RADEON_DEPTH_FORMAT_24BIT_INT_Z) {
+                ds.depth   = (float) (zv & 0x00ffffffu) * (1.0f / 16777215.0f);
+                ds.stencil = (zv >> 24) & 0xffu;
+            } else if (vk->batch_depth_fmt == RADEON_DEPTH_FORMAT_32BIT_FLOAT_Z) {
+                ds.depth   = rvk_u32_to_f32(zv);
+                ds.stencil = 0u;
+            } else {
+                ds.depth   = (float) ((double) zv * (1.0 / 4294967295.0));
+                ds.stencil = 0u;
+            }
         }
         VkImageSubresourceRange drng = { ds_aspect, 0, 1, 0, 1 };
 
@@ -2203,10 +2209,19 @@ radeon_vk_flush(radeon_t *dev)
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
         vk->depth_layout_ready = 1;
     } else if (!vk->depth_layout_ready) {
+        VkClearDepthStencilValue ds   = { 1.0f, 0u };
+        VkImageSubresourceRange  drng = { ds_aspect, 0, 1, 0, 1 };
         rvk_img_barrier(vk, vk->cmd_buf, vk->depth_img, ds_aspect, 1,
-                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                        0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vk->vkCmdClearDepthStencilImage(vk->cmd_buf, vk->depth_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        &ds, 1, &drng);
+        rvk_img_barrier(vk, vk->cmd_buf, vk->depth_img, ds_aspect, 1,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
         vk->depth_layout_ready = 1;
     }
 
@@ -2330,6 +2345,7 @@ radeon_vk_flush(radeon_t *dev)
             vk->gpu_depth_pitch = vk->batch_depth_pitch;
             vk->gpu_depth_fmt   = vk->batch_depth_fmt;
         }
+        rvk_save_cur_rt(vk);
     }
 
     vk->total_flushes++;
@@ -2353,6 +2369,37 @@ radeon_vk_flush(radeon_t *dev)
     vk->batch_writes_depth      = 0;
     dev->r3d.rt_dirty_from_vram = 0;
     dev->r3d.zb_dirty_from_vram = 0;
+}
+
+void
+radeon_vk_invalidate_mc(radeon_t *dev, uint32_t mc_start, uint32_t mc_end)
+{
+    radeon_vk_t *vk = dev->r3d.vk;
+    if (!vk || !vk->ready || mc_end <= mc_start)
+        return;
+
+    rvk_save_cur_rt(vk);
+    for (uint32_t i = 0; i < RVK_MAX_RT_SLOTS; i++) {
+        rvk_rt_slot_t *s = &vk->rt_slots[i];
+        if (s->fb == VK_NULL_HANDLE)
+            continue;
+        if (s->gpu_color_valid && s->gpu_color_off) {
+            uint32_t ccpp   = rvk_color_cpp(s->gpu_color_fmt);
+            uint32_t col_sz = (s->gpu_color_pitch >= s->w ? s->gpu_color_pitch : s->w) * ccpp * s->h;
+            if (mc_start < s->gpu_color_off + col_sz && mc_end > s->gpu_color_off)
+                s->gpu_color_valid = 0;
+        }
+        if (s->gpu_depth_valid && s->gpu_depth_off) {
+            uint32_t dcpp  = rvk_depth_cpp(s->gpu_depth_fmt);
+            uint32_t zb_sz = (s->gpu_depth_pitch >= s->w ? s->gpu_depth_pitch : s->w) * dcpp * s->h;
+            if (mc_start < s->gpu_depth_off + zb_sz && mc_end > s->gpu_depth_off)
+                s->gpu_depth_valid = 0;
+        }
+    }
+    if (vk->cur_rt_idx >= 0 && vk->cur_rt_idx < (int) RVK_MAX_RT_SLOTS) {
+        vk->gpu_color_valid = vk->rt_slots[vk->cur_rt_idx].gpu_color_valid;
+        vk->gpu_depth_valid = vk->rt_slots[vk->cur_rt_idx].gpu_depth_valid;
+    }
 }
 
 void

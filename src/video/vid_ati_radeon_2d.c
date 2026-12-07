@@ -495,6 +495,8 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
         /* If a partial solid fill hits a pending fast-cleared RT, materialize it first. */
         if (dev->r3d.rt_fast_clear && dev->dst_offset == dev->r3d.rt_fast_clear_off)
             radeon_2d_materialize_fast_clear(dev);
+        if (dev->r3d.vk)
+            radeon_vk_invalidate_mc(dev, dev->dst_offset, dev->dst_offset + dst_pitch * (uint32_t) (y1 + 1));
         for (int y = y0; y <= y1; y++) {
             uint32_t row_off = (dst_base + (uint32_t) y * dst_pitch + (uint32_t) x0 * (uint32_t) bpp) & dev->vram_mask;
             int      cnt     = x1 - x0 + 1;
@@ -524,6 +526,12 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
             }
         }
         return;
+    }
+
+    if (dev->r3d.vk && dst_vram) {
+        int y_hi = (ydir > 0) ? (dev->dst_y + h) : (dev->dst_y + 1);
+        if (y_hi > 0)
+            radeon_vk_invalidate_mc(dev, dev->dst_offset, dev->dst_offset + dst_pitch * (uint32_t) y_hi);
     }
 
     /* Fast path: screen-to-screen or PCI-GART SRCCOPY with no color compare or write mask. */

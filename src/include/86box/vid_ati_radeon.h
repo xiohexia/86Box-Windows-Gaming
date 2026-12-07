@@ -405,7 +405,7 @@ typedef struct radeon_t {
         int      rt_fast_clear_w;
         int      rt_fast_clear_h;
         uint32_t rt_fast_clear_val;
-        int      zb_fast_clear;
+        int      zb_fast_clear; /* 0 = none, 1 = 2D PAINT val, 2 = 3D_CLEAR_ZMASK (1.0f) */
         uint32_t zb_fast_clear_off;
         uint32_t zb_fast_clear_val;
 
@@ -532,6 +532,7 @@ void                radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en
                                    const radeon_vk_vertex_t *verts, uint32_t num_verts,
                                    const uint32_t *indices, uint32_t num_indices);
 void                radeon_vk_flush(radeon_t *dev);
+void                radeon_vk_invalidate_mc(radeon_t *dev, uint32_t mc_start, uint32_t mc_end);
 void                radeon_vk_perf_vsync(radeon_t *dev);
 
 #endif /* VIDEO_ATI_RADEON_H */
