@@ -200,6 +200,8 @@ radeon_cp_ib_exec(radeon_t *dev, uint32_t ib_base, uint32_t count_dw)
     }
     dev->cp_ib_depth--;
     free(st.buf);
+    if (dev->cp_ib_depth == 0)
+        radeon_3d_flush(dev);
 }
 
 static void
@@ -208,8 +210,11 @@ radeon_pm4_dispatch_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_
     switch (op) {
         case RADEON_PKT3_NOP:
         case RADEON_PKT3_LOAD_MICROCODE:
+            return;
+
         case RADEON_PKT3_WAIT_FOR_IDLE:
         case 0x2d: /* PURGE pixel cache */
+            radeon_3d_flush(dev);
             return;
 
         case RADEON_PKT3_SET_SCISSORS:
@@ -248,7 +253,9 @@ radeon_pm4_dispatch_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_
             return;
 
         default: {
-            int ok = radeon_2d_pkt3(dev, op, pl, count);
+            int ok = radeon_3d_pkt3(dev, op, pl, count);
+            if (!ok)
+                ok = radeon_2d_pkt3(dev, op, pl, count);
             if (radeon_do_log) {
                 static uint64_t seen_sig[64];
                 static uint32_t seen_cnt = 0;
@@ -434,6 +441,7 @@ radeon_cp_ring_drain(radeon_t *dev)
         }
     }
 
+    radeon_3d_flush(dev);
     radeon_cp_rptr_writeback(dev);
 }
 

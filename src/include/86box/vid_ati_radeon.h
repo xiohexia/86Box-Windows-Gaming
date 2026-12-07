@@ -270,7 +270,122 @@ typedef struct radeon_t {
     uint32_t scl_palette[256];
 
     radeon_2d_host_t host2d;
+
+    /* 3D / TCL Engine State (Phase 3/4) */
+    struct {
+        /* Pixel Pipeline */
+        uint32_t pp_cntl;
+        uint32_t pp_misc;
+        uint32_t pp_fog_color;
+        uint32_t re_solid_color;
+        uint32_t pp_lum_matrix;
+        uint32_t pp_rot_matrix[2];
+        uint32_t pp_chroma_key[3];
+        uint32_t pp_chroma_mask[3];
+
+        /* 3 Texture Units */
+        struct {
+            uint32_t filter;
+            uint32_t format;
+            uint32_t offset;
+            uint32_t cblend;
+            uint32_t ablend;
+            uint32_t tfactor;
+            uint32_t tex_size;
+            uint32_t tex_pitch;
+            uint32_t border_color;
+            uint32_t cubic_faces;
+            uint32_t cubic_offset[5];
+        } tex[3];
+
+        /* Render Backend (Color / Depth / Stencil / Blend) */
+        uint32_t rb3d_cntl;
+        uint32_t rb3d_blendcntl;
+        uint32_t rb3d_coloroffset;
+        uint32_t rb3d_colorpitch;
+        uint32_t rb3d_depthoffset;
+        uint32_t rb3d_depthpitch;
+        uint32_t rb3d_zstencilcntl;
+        uint32_t rb3d_depthxy_offset;
+        uint32_t rb3d_clrcmp_cntl;
+        uint32_t rb3d_stencilrefmask;
+        uint32_t rb3d_ropcntl;
+        uint32_t rb3d_planemask;
+
+        /* Raster / Setup Engine */
+        uint32_t re_width_height;
+        uint32_t re_top_left;
+        uint32_t re_misc;
+        uint32_t re_pointsize;
+        uint32_t re_line_pattern;
+        uint32_t re_line_state;
+        uint32_t re_scissor_tl;
+        uint32_t re_scissor_br;
+
+        uint32_t se_cntl;
+        uint32_t se_coord_fmt;
+        uint32_t se_vport_xscale;
+        uint32_t se_vport_xoffset;
+        uint32_t se_vport_yscale;
+        uint32_t se_vport_yoffset;
+        uint32_t se_vport_zscale;
+        uint32_t se_vport_zoffset;
+        uint32_t se_zbias_factor;
+        uint32_t se_zbias_constant;
+        uint32_t se_line_width;
+        uint32_t se_vtx_fmt;
+        uint32_t se_vf_cntl;
+
+        /* Hardware TCL */
+        uint32_t tcl_vec_indx;
+        uint32_t tcl_vec_comp;
+        uint32_t tcl_scl_indx;
+        float    tcl_vec[RADEON_VS_VEC_COUNT][4];
+        float    tcl_scl[RADEON_SS_SCL_COUNT];
+        float    tcl_mat_emissive[4];
+        float    tcl_mat_ambient[4];
+        float    tcl_mat_diffuse[4];
+        float    tcl_mat_specular[4];
+        float    tcl_shininess;
+        uint32_t tcl_output_vtx_fmt;
+        uint32_t tcl_output_vtx_sel;
+        uint32_t tcl_matrix_select[2];
+        uint32_t tcl_ucp_vert_blend_ctl;
+        uint32_t tcl_texture_proc_ctl;
+        uint32_t tcl_light_model_ctl;
+        uint32_t tcl_per_light_ctl[4];
+
+        /* Vertex Array / Index Buffer state (LOAD_VBPNTR / INDX_BUFFER) */
+        uint32_t num_vb_arrays;
+        struct {
+            uint32_t addr;   /* MC byte address */
+            uint32_t asize;  /* components per vertex (dwords) */
+            uint32_t stride; /* stride between vertices (dwords) */
+        } vb_arrays[16];
+        uint32_t indx_buf_addr;
+        uint32_t indx_buf_size;
+
+        /* Render-target coherency tracking */
+        uint32_t rt_dirty_from_vram;
+        uint32_t zb_dirty_from_vram;
+        uint32_t tex_gen;
+        uint64_t draw_count;
+
+        /* Opaque native Vulkan backend context */
+        struct radeon_vk_t *vk;
+    } r3d;
 } radeon_t;
+
+typedef struct radeon_vk_vertex_t {
+    float pos[4];     /* x, y, z, w */
+    float norm[4];    /* nx, ny, nz, pad */
+    float diffuse[4]; /* r, g, b, a */
+    float spec[4];    /* sr, sg, sb, fog */
+    float tc0[4];     /* s0, t0, q0, 1 */
+    float tc1[4];     /* s1, t1, q1, 1 */
+    float tc2[4];     /* s2, t2, q2, 1 */
+    float weights[4]; /* blend weights 0..3 */
+} radeon_vk_vertex_t;
 
 extern int radeon_do_log;
 void       radeon_log(const char *fmt, ...);
@@ -353,5 +468,24 @@ void     radeon_2d_reset(radeon_t *dev);
 uint32_t radeon_2d_read(radeon_t *dev, uint32_t addr, int *handled);
 int      radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val);
 int      radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count);
+
+/* 3D / TCL engine module (vid_ati_radeon_3d.c) */
+void     radeon_3d_init(radeon_t *dev);
+void     radeon_3d_close(radeon_t *dev);
+void     radeon_3d_reset(radeon_t *dev);
+void     radeon_3d_flush(radeon_t *dev);
+void     radeon_3d_notify_vram_write(radeon_t *dev, uint32_t vram_off, uint32_t len);
+uint32_t radeon_3d_read(radeon_t *dev, uint32_t addr, int *handled);
+int      radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val);
+int      radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count);
+
+/* Native Vulkan 3D backend (vid_ati_radeon_vk.c) */
+struct radeon_vk_t *radeon_vk_init(radeon_t *dev);
+void                radeon_vk_close(struct radeon_vk_t *vk);
+void                radeon_vk_reset(struct radeon_vk_t *vk);
+void                radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
+                                   const radeon_vk_vertex_t *verts, uint32_t num_verts,
+                                   const uint32_t *indices, uint32_t num_indices);
+void                radeon_vk_flush(radeon_t *dev);
 
 #endif /* VIDEO_ATI_RADEON_H */

@@ -810,6 +810,7 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->crtc_gui_trig_vline = val;
             return 1;
         case RADEON_CRTC_OFFSET:
+            radeon_3d_flush(dev);
             if (radeon_do_log) {
                 static uint32_t co_logs = 0;
                 if (co_logs < 12u) {

@@ -298,6 +298,8 @@ r100_mc_write_pixel(radeon_t *dev, uint32_t base_mc, uint32_t pitch, int x, int 
 static void
 r100_2d_blt(radeon_t *dev, int allow_hostdata)
 {
+    radeon_3d_flush(dev);
+
     int bpp = r100_dst_bpp(dev);
     int w   = dev->dst_width;
     int h   = dev->dst_height;
@@ -739,12 +741,10 @@ radeon_2d_read(radeon_t *dev, uint32_t addr, int *handled)
                 | ((dev->src_pitch << 16) & 0x3fc00000u)
                 | (dev->src_tile << 30);
         case RADEON_DST_PITCH_OFFSET:
-        case RADEON_DST_PITCH_OFFSET_C:
             return ((dev->dst_offset >> 10) & 0x3fffffu)
                 | ((dev->dst_pitch << 16) & 0x3fc00000u)
                 | (dev->dst_tile << 30);
         case RADEON_DP_GUI_MASTER_CNTL:
-        case RADEON_DP_GUI_MASTER_CNTL_C:
             return dev->dp_gui_master_cntl;
         case RADEON_BRUSH_SCALE:
             return dev->brush_scale;
@@ -859,7 +859,6 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->src_tile   = (val >> 30) & 3u;
             return 1;
         case RADEON_DST_PITCH_OFFSET:
-        case RADEON_DST_PITCH_OFFSET_C:
             dev->dst_offset = (val & 0x3fffffu) << 10;
             dev->dst_pitch  = (val & 0x3fc00000u) >> 16;
             dev->dst_tile   = (val >> 30) & 3u;
@@ -878,7 +877,6 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             r100_2d_blt(dev, 1);
             return 1;
         case RADEON_DP_GUI_MASTER_CNTL:
-        case RADEON_DP_GUI_MASTER_CNTL_C:
             if (radeon_do_log) {
                 static uint32_t gmc_logs = 0;
                 if (gmc_logs < 10u) {
@@ -1065,7 +1063,11 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_RB2D_DSTCACHE_CTLSTAT:
         case RADEON_RB3D_ZCACHE_CTLSTAT:
         case RADEON_RB3D_DSTCACHE_CTLSTAT:
+            radeon_3d_flush(dev);
+            return 1;
         case RADEON_WAIT_UNTIL:
+            if (val & (RADEON_WAIT_3D_IDLE | RADEON_WAIT_3D_IDLECLEAN | RADEON_WAIT_HOST_IDLECLEAN))
+                radeon_3d_flush(dev);
             return 1;
         case RADEON_RB2D_DSTCACHE_MODE:
             dev->rb2d_dstcache_mode = val;

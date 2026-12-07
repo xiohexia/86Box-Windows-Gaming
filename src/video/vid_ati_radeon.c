@@ -443,6 +443,10 @@ radeon_reg_readl_inner(radeon_t *dev, uint32_t addr)
     if (handled)
         return val;
 
+    val = radeon_3d_read(dev, addr, &handled);
+    if (handled)
+        return val;
+
     if (radeon_do_log) {
         static uint8_t logged_r[16384];
         uint32_t       slot = (addr >> 2) & 16383u;
@@ -592,6 +596,9 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
                 radeon_cp_soft_reset(dev);
             if (val & RADEON_SOFT_RESET_E2)
                 radeon_2d_reset(dev);
+            if (val & (RADEON_SOFT_RESET_SE | RADEON_SOFT_RESET_RE
+                       | RADEON_SOFT_RESET_PP | RADEON_SOFT_RESET_RB))
+                radeon_3d_reset(dev);
             return;
         case RADEON_CONFIG_MEMSIZE:
             dev->config_memsize = val & 0x1fffffffu;
@@ -690,6 +697,9 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
         return;
 
     if (radeon_2d_write(dev, addr, val))
+        return;
+
+    if (radeon_3d_write(dev, addr, val))
         return;
 
     if (radeon_do_log) {
@@ -1178,6 +1188,7 @@ radeon_reset(void *priv)
     radeon_cp_reset(dev);
     radeon_display_reset(dev);
     radeon_2d_reset(dev);
+    radeon_3d_reset(dev);
     radeon_vga_decode_update(dev);
 }
 
@@ -1242,6 +1253,7 @@ radeon_init(const device_t *info)
     mem_mapping_disable(&dev->bios_rom.mapping);
 
     radeon_cp_init(dev);
+    radeon_3d_init(dev);
     radeon_reset(dev);
 
     pci_add_card(dev->is_agp ? PCI_ADD_AGP : PCI_ADD_NORMAL,
@@ -1260,6 +1272,7 @@ radeon_close(void *priv)
 {
     radeon_t *dev = (radeon_t *) priv;
 
+    radeon_3d_close(dev);
     radeon_cp_close(dev);
     radeon_io_remove(dev);
     io_removehandler(0x03a0, 0x0040,

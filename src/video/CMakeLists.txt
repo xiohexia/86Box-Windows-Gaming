@@ -152,6 +152,8 @@ add_library(vid OBJECT
     vid_ati_radeon_display.c
     vid_ati_radeon_2d.c
     vid_ati_radeon_cp.c
+    vid_ati_radeon_3d.c
+    vid_ati_radeon_vk.c
 
     # Chips & Technologies
     vid_chips_45x.c
@@ -289,11 +291,11 @@ find_package(Vulkan QUIET)
 # Vulkan_INCLUDE_DIR is still populated in that case, and is used as the hint.
 find_path(R128_VULKAN_INCLUDE_DIR vulkan/vulkan.h HINTS ${Vulkan_INCLUDE_DIR})
 if(R128_VULKAN_INCLUDE_DIR)
-    target_compile_definitions(vid PRIVATE R128_GPU_HAVE_VULKAN)
+    target_compile_definitions(vid PRIVATE R128_GPU_HAVE_VULKAN RADEON_HAVE_VULKAN)
     target_include_directories(vid PRIVATE ${R128_VULKAN_INCLUDE_DIR})
-    message(STATUS "Rage 128 GPU raster backend: Vulkan headers found (${R128_VULKAN_INCLUDE_DIR}), enabled (runtime dlopen)")
+    message(STATUS "Rage 128 & Radeon R100 Vulkan backend: headers found (${R128_VULKAN_INCLUDE_DIR}), enabled (runtime dlopen)")
 else()
-    message(STATUS "Rage 128 GPU raster backend: Vulkan headers not found, stubbed out")
+    message(STATUS "Rage 128 & Radeon R100 Vulkan backend: Vulkan headers not found, stubbed out")
 endif()
 
 # 3Dfx Voodoo
