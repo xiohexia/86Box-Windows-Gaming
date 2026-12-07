@@ -56,18 +56,39 @@ radeon_3d_close(radeon_t *dev)
         radeon_vk_close(dev->r3d.vk);
         dev->r3d.vk = NULL;
     }
+    free(dev->r3d.scratch_verts);
+    free(dev->r3d.scratch_inds);
+    free(dev->r3d.scratch_ib_dw);
+    dev->r3d.scratch_verts     = NULL;
+    dev->r3d.scratch_verts_cap = 0;
+    dev->r3d.scratch_inds      = NULL;
+    dev->r3d.scratch_inds_cap  = 0;
+    dev->r3d.scratch_ib_dw     = NULL;
+    dev->r3d.scratch_ib_cap    = 0;
 }
 
 void
 radeon_3d_reset(radeon_t *dev)
 {
-    struct radeon_vk_t *vk = dev->r3d.vk;
+    struct radeon_vk_t *vk       = dev->r3d.vk;
+    void               *sv       = dev->r3d.scratch_verts;
+    uint32_t            sv_cap   = dev->r3d.scratch_verts_cap;
+    uint32_t           *si       = dev->r3d.scratch_inds;
+    uint32_t            si_cap   = dev->r3d.scratch_inds_cap;
+    uint32_t           *sib      = dev->r3d.scratch_ib_dw;
+    uint32_t            sib_cap  = dev->r3d.scratch_ib_cap;
 
     if (vk)
         radeon_vk_reset(vk);
 
     memset(&dev->r3d, 0, sizeof(dev->r3d));
-    dev->r3d.vk              = vk;
+    dev->r3d.vk                = vk;
+    dev->r3d.scratch_verts     = sv;
+    dev->r3d.scratch_verts_cap = sv_cap;
+    dev->r3d.scratch_inds      = si;
+    dev->r3d.scratch_inds_cap  = si_cap;
+    dev->r3d.scratch_ib_dw     = sib;
+    dev->r3d.scratch_ib_cap    = sib_cap;
     dev->r3d.rb3d_planemask  = 0xffffffffu;
     dev->r3d.se_vport_xscale = 0x3f800000u; /* 1.0f */
     dev->r3d.se_vport_yscale = 0x3f800000u;
@@ -664,14 +685,25 @@ r100_fetch_vb_vertex(radeon_t *dev, uint32_t vtx_fmt, uint32_t vf_cntl,
                      radeon_vk_vertex_t *out)
 {
     uint32_t dw[48];
-    uint32_t ndw = 0;
+    uint32_t ndw      = 0;
+    uint32_t fb_start = radeon_mc_fb_start(dev);
+    uint32_t fb_end   = radeon_mc_fb_end(dev);
 
     if (use_gen_vb) {
-        uint32_t vsz  = r100_vtx_dwords(vtx_fmt);
+        uint32_t vsz = r100_vtx_dwords(vtx_fmt);
         if (vsz > 48u)
             vsz = 48u;
-        uint32_t addr = gen_vb_addr + vtx_idx * vsz * 4u;
-        radeon_mc_read_bytes(dev, addr, (uint8_t *) dw, vsz * 4u);
+        uint32_t addr  = gen_vb_addr + vtx_idx * vsz * 4u;
+        uint32_t bytes = vsz * 4u;
+        if (addr >= fb_start && addr <= fb_end) {
+            uint32_t off = (addr - fb_start) & dev->vram_mask;
+            if (off + bytes <= dev->vram_size)
+                memcpy(dw, &dev->svga.vram[off], bytes);
+            else
+                radeon_mc_read_bytes(dev, addr, (uint8_t *) dw, bytes);
+        } else {
+            radeon_mc_read_bytes(dev, addr, (uint8_t *) dw, bytes);
+        }
         ndw = vsz;
     } else if (dev->r3d.num_vb_arrays > 0u) {
         for (uint32_t a = 0; a < dev->r3d.num_vb_arrays && ndw < 48u; a++) {
@@ -681,8 +713,17 @@ r100_fetch_vb_vertex(radeon_t *dev, uint32_t vtx_fmt, uint32_t vf_cntl,
                 continue;
             if (ndw + asize > 48u)
                 asize = 48u - ndw;
-            uint32_t addr = dev->r3d.vb_arrays[a].addr + vtx_idx * stride * 4u;
-            radeon_mc_read_bytes(dev, addr, (uint8_t *) &dw[ndw], asize * 4u);
+            uint32_t addr  = dev->r3d.vb_arrays[a].addr + vtx_idx * stride * 4u;
+            uint32_t bytes = asize * 4u;
+            if (addr >= fb_start && addr <= fb_end) {
+                uint32_t off = (addr - fb_start) & dev->vram_mask;
+                if (off + bytes <= dev->vram_size)
+                    memcpy(&dw[ndw], &dev->svga.vram[off], bytes);
+                else
+                    radeon_mc_read_bytes(dev, addr, (uint8_t *) &dw[ndw], bytes);
+            } else {
+                radeon_mc_read_bytes(dev, addr, (uint8_t *) &dw[ndw], bytes);
+            }
             ndw += asize;
         }
     }
@@ -727,24 +768,34 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
     if (nverts > 65535u)
         nverts = 65535u;
 
-    /* Allocate temporary unpacked vertex array (max nverts + rect_v3s) */
+    /* Reuse persistent scratch arrays for unpacked vertices & assembled indices */
     uint32_t max_verts = (prim_type == RADEON_VF_PRIM_TYPE_RECTANGLE_LIST)
         ? (nverts + (nverts / 3u) + 1u)
         : nverts;
     uint32_t max_inds  = max_verts * 3u + 6u;
 
-    radeon_vk_vertex_t *verts = malloc(max_verts * sizeof(radeon_vk_vertex_t));
-    uint32_t           *inds  = malloc(max_inds * sizeof(uint32_t));
-    if (!verts || !inds) {
-        free(verts);
-        free(inds);
-        return;
+    if (max_verts > dev->r3d.scratch_verts_cap) {
+        void *nv = realloc(dev->r3d.scratch_verts, max_verts * sizeof(radeon_vk_vertex_t));
+        if (!nv)
+            return;
+        dev->r3d.scratch_verts     = nv;
+        dev->r3d.scratch_verts_cap = max_verts;
     }
+    if (max_inds > dev->r3d.scratch_inds_cap) {
+        uint32_t *ni = realloc(dev->r3d.scratch_inds, max_inds * sizeof(uint32_t));
+        if (!ni)
+            return;
+        dev->r3d.scratch_inds     = ni;
+        dev->r3d.scratch_inds_cap = max_inds;
+    }
+
+    radeon_vk_vertex_t *verts = (radeon_vk_vertex_t *) dev->r3d.scratch_verts;
+    uint32_t           *inds  = dev->r3d.scratch_inds;
 
     uint32_t unpacked = 0;
 
     if (prim_walk == RADEON_VF_PRIM_WALK_RING) {
-        /* Inline vertex stream in packet */
+        /* Inline vertex stream in packet (or streamed from INDX_BUFFER) */
         uint32_t vsz = r100_vtx_dwords(vtx_fmt);
         if (vsz > 0u) {
             uint32_t avail = inline_cnt / vsz;
@@ -763,23 +814,35 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
         unpacked = nverts;
     } else if (prim_walk == RADEON_VF_PRIM_WALK_IND) {
         /* Indexed vertices: inline indices if inline_cnt > 0, else INDX_BUFFER */
+        const uint32_t *ib_src = inline_dw;
+        uint32_t        ib_dw  = inline_cnt;
+        uint32_t        skip   = 0u;
+        if (ib_dw == 0u && dev->r3d.indx_buf_addr) {
+            skip = idx32 ? 0u : dev->r3d.indx_buf_skip;
+            uint32_t need_dw = idx32 ? nverts : ((nverts + skip + 1u) >> 1);
+            if (dev->r3d.indx_buf_size > 0u && need_dw > dev->r3d.indx_buf_size)
+                need_dw = dev->r3d.indx_buf_size;
+            if (need_dw > dev->r3d.scratch_ib_cap) {
+                uint32_t *nb = realloc(dev->r3d.scratch_ib_dw, need_dw * sizeof(uint32_t));
+                if (!nb)
+                    return;
+                dev->r3d.scratch_ib_dw  = nb;
+                dev->r3d.scratch_ib_cap = need_dw;
+            }
+            radeon_mc_read_bytes(dev, dev->r3d.indx_buf_addr, (uint8_t *) dev->r3d.scratch_ib_dw, need_dw * 4u);
+            ib_src = dev->r3d.scratch_ib_dw;
+            ib_dw  = need_dw;
+        }
         for (uint32_t i = 0; i < nverts; i++) {
             uint32_t vi = 0;
-            if (inline_cnt > 0u) {
+            if (ib_dw > 0u) {
                 if (idx32) {
-                    vi = (i < inline_cnt) ? inline_dw[i] : 0u;
+                    vi = (i < ib_dw) ? ib_src[i] : 0u;
                 } else {
-                    uint32_t dw_i = i >> 1;
-                    uint32_t word = (dw_i < inline_cnt) ? inline_dw[dw_i] : 0u;
-                    vi            = (i & 1u) ? (word >> 16) : (word & 0xffffu);
-                }
-            } else if (dev->r3d.indx_buf_addr) {
-                if (idx32) {
-                    vi = radeon_mc_readl(dev, dev->r3d.indx_buf_addr + i * 4u);
-                } else {
-                    uint16_t h = 0;
-                    radeon_mc_read_bytes(dev, dev->r3d.indx_buf_addr + i * 2u, (uint8_t *) &h, 2u);
-                    vi = h;
+                    uint32_t idx16 = i + skip;
+                    uint32_t dw_i  = idx16 >> 1;
+                    uint32_t word  = (dw_i < ib_dw) ? ib_src[dw_i] : 0u;
+                    vi             = (idx16 & 1u) ? (word >> 16) : (word & 0xffffu);
                 }
             }
             r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, vi, use_gen_vb, gen_vb_addr, &verts[i]);
@@ -787,11 +850,8 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
         unpacked = nverts;
     }
 
-    if (unpacked == 0u) {
-        free(verts);
-        free(inds);
+    if (unpacked == 0u)
         return;
-    }
 
     /* Assemble indices / primitives */
     uint32_t num_inds  = 0;
@@ -919,8 +979,6 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
             break;
 
         default:
-            free(verts);
-            free(inds);
             return;
     }
 
@@ -975,15 +1033,31 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
         }
     }
 
+    if (radeon_do_log && (prim_walk == RADEON_VF_PRIM_WALK_IND && inline_cnt == 0u)) {
+        static uint32_t ind_draw_logs = 0;
+        if (ind_draw_logs < 12u) {
+            ind_draw_logs++;
+            uint32_t mp0 = (dev->r3d.tcl_matrix_select[1] & 15u) * 4u;
+            radeon_log("RADEON 3D IB_DRAW[%u]: op=0x%02x fmt=0x%08x vfc=0x%08x prim=%u nv=%u tcl=%d "
+                       "vb0=0x%08x ib=0x%08x(sk=%u) pp=0x%08x rb=0x%08x zs=0x%08x se=0x%08x "
+                       "mp0_r0=(%.2f,%.2f,%.2f,%.2f) v0=(%.2f,%.2f,%.2f) uv0=(%.2f,%.2f)\n",
+                       ind_draw_logs, op, vtx_fmt, vf_cntl, prim_type, out_verts, tcl_en,
+                       dev->r3d.num_vb_arrays ? dev->r3d.vb_arrays[0].addr : 0u,
+                       dev->r3d.indx_buf_addr, dev->r3d.indx_buf_skip,
+                       dev->r3d.pp_cntl, dev->r3d.rb3d_cntl, dev->r3d.rb3d_zstencilcntl, dev->r3d.se_cntl,
+                       dev->r3d.tcl_vec[mp0][0], dev->r3d.tcl_vec[mp0][1],
+                       dev->r3d.tcl_vec[mp0][2], dev->r3d.tcl_vec[mp0][3],
+                       verts[0].pos[0], verts[0].pos[1], verts[0].pos[2],
+                       verts[0].tc0[0], verts[0].tc0[1]);
+        }
+    }
+
     if (num_inds > 0u || prim_type <= RADEON_VF_PRIM_TYPE_LINE_STRIP
         || prim_type == RADEON_VF_PRIM_TYPE_POINT_LIST_3
         || prim_type == RADEON_VF_PRIM_TYPE_LINE_LIST_3) {
         radeon_vk_draw(dev, vk_prim, tcl_en, verts, out_verts,
                        num_inds > 0u ? inds : NULL, num_inds);
     }
-
-    free(verts);
-    free(inds);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1005,16 +1079,16 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
             for (; i + 1u < c && p + 2u < count; i += 2u, p += 3u) {
                 uint32_t w = pl[p];
                 dev->r3d.vb_arrays[i + 0u].asize  = w & 0xffu;
-                dev->r3d.vb_arrays[i + 0u].stride = (w >> 8) & 0x7fu;
+                dev->r3d.vb_arrays[i + 0u].stride = (w >> 8) & 0xffu;
                 dev->r3d.vb_arrays[i + 0u].addr   = pl[p + 1u];
                 dev->r3d.vb_arrays[i + 1u].asize  = (w >> 16) & 0xffu;
-                dev->r3d.vb_arrays[i + 1u].stride = (w >> 24) & 0x7fu;
+                dev->r3d.vb_arrays[i + 1u].stride = (w >> 24) & 0xffu;
                 dev->r3d.vb_arrays[i + 1u].addr   = pl[p + 2u];
             }
             if ((c & 1u) && p + 1u < count) {
                 uint32_t w = pl[p];
                 dev->r3d.vb_arrays[i].asize  = w & 0xffu;
-                dev->r3d.vb_arrays[i].stride = (w >> 8) & 0x7fu;
+                dev->r3d.vb_arrays[i].stride = (w >> 8) & 0xffu;
                 dev->r3d.vb_arrays[i].addr   = pl[p + 1u];
             }
             if (radeon_do_log && c > 0u) {
@@ -1031,8 +1105,48 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
 
         case RADEON_PKT3_INDX_BUFFER:
             if (count >= 3u) {
-                dev->r3d.indx_buf_addr = pl[1];
-                dev->r3d.indx_buf_size = pl[2];
+                uint32_t skip = (pl[0] >> 16) & 7u;
+                uint32_t addr = pl[1] & ~3u;
+                uint32_t sz   = pl[2] & 0x000fffffu;
+                dev->r3d.indx_buf_addr = addr;
+                dev->r3d.indx_buf_size = sz;
+                dev->r3d.indx_buf_skip = skip;
+
+                if (radeon_do_log) {
+                    static uint32_t ib_logs = 0;
+                    if (ib_logs < 24u) {
+                        ib_logs++;
+                        radeon_log("RADEON 3D INDX_BUF[%u]: pl0=0x%08x addr=0x%08x sz=%u skip=%u pend=%d op=0x%02x vfc=0x%08x vb0=0x%08x(asz=%u,str=%u)\n",
+                                   ib_logs, pl[0], addr, sz, skip, dev->r3d.pending_indx_draw,
+                                   dev->r3d.pending_indx_op, dev->r3d.pending_indx_vf_cntl,
+                                   dev->r3d.num_vb_arrays ? dev->r3d.vb_arrays[0].addr : 0u,
+                                   dev->r3d.num_vb_arrays ? dev->r3d.vb_arrays[0].asize : 0u,
+                                   dev->r3d.num_vb_arrays ? dev->r3d.vb_arrays[0].stride : 0u);
+                    }
+                }
+
+                if (dev->r3d.pending_indx_draw) {
+                    uint32_t pop  = dev->r3d.pending_indx_op;
+                    uint32_t pfmt = dev->r3d.pending_indx_vtx_fmt;
+                    uint32_t pvfc = dev->r3d.pending_indx_vf_cntl;
+                    uint32_t pwalk = (pvfc >> RADEON_VF_PRIM_WALK_SHIFT) & 3u;
+                    dev->r3d.pending_indx_draw = 0;
+
+                    if (pwalk == RADEON_VF_PRIM_WALK_RING && sz > 0u) {
+                        /* INDX_BUFFER streaming inline vertex data into VF */
+                        if (sz > dev->r3d.scratch_ib_cap) {
+                            uint32_t *nb = realloc(dev->r3d.scratch_ib_dw, sz * sizeof(uint32_t));
+                            if (!nb)
+                                return 1;
+                            dev->r3d.scratch_ib_dw  = nb;
+                            dev->r3d.scratch_ib_cap = sz;
+                        }
+                        radeon_mc_read_bytes(dev, addr, (uint8_t *) dev->r3d.scratch_ib_dw, sz * 4u);
+                        r100_3d_draw(dev, pop, pfmt, pvfc, dev->r3d.scratch_ib_dw, sz, 0, 0);
+                    } else {
+                        r100_3d_draw(dev, pop, pfmt, pvfc, NULL, 0u, 0, 0);
+                    }
+                }
             }
             return 1;
 
@@ -1052,9 +1166,23 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
         case RADEON_PKT3_3D_DRAW_VBUF:
         case RADEON_PKT3_3D_DRAW_INDX:
             if (count >= 2u) {
-                r100_3d_draw(dev, op, pl[0], pl[1],
-                             count > 2u ? &pl[2] : NULL, count > 2u ? count - 2u : 0u,
-                             0, 0);
+                uint32_t vtx_fmt    = pl[0];
+                uint32_t vf_cntl    = pl[1];
+                uint32_t inline_cnt = count - 2u;
+                uint32_t walk       = (vf_cntl >> RADEON_VF_PRIM_WALK_SHIFT) & 3u;
+                if (inline_cnt == 0u && (walk == RADEON_VF_PRIM_WALK_IND || walk == RADEON_VF_PRIM_WALK_RING)) {
+                    /* Indices/vertices follow in the immediately subsequent PKT3_INDX_BUFFER. */
+                    dev->r3d.se_vtx_fmt           = vtx_fmt;
+                    dev->r3d.se_vf_cntl           = vf_cntl;
+                    dev->r3d.pending_indx_draw    = 1;
+                    dev->r3d.pending_indx_op      = op;
+                    dev->r3d.pending_indx_vtx_fmt = vtx_fmt;
+                    dev->r3d.pending_indx_vf_cntl = vf_cntl;
+                } else {
+                    dev->r3d.pending_indx_draw = 0;
+                    r100_3d_draw(dev, op, vtx_fmt, vf_cntl,
+                                 inline_cnt > 0u ? &pl[2] : NULL, inline_cnt, 0, 0);
+                }
             }
             return 1;
 
@@ -1062,9 +1190,20 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
         case RADEON_PKT3_3D_DRAW_VBUF_2:
         case RADEON_PKT3_3D_DRAW_INDX_2:
             if (count >= 1u) {
-                r100_3d_draw(dev, op, dev->r3d.se_vtx_fmt, pl[0],
-                             count > 1u ? &pl[1] : NULL, count > 1u ? count - 1u : 0u,
-                             0, 0);
+                uint32_t vf_cntl    = pl[0];
+                uint32_t inline_cnt = count - 1u;
+                uint32_t walk       = (vf_cntl >> RADEON_VF_PRIM_WALK_SHIFT) & 3u;
+                if (inline_cnt == 0u && (walk == RADEON_VF_PRIM_WALK_IND || walk == RADEON_VF_PRIM_WALK_RING)) {
+                    dev->r3d.se_vf_cntl           = vf_cntl;
+                    dev->r3d.pending_indx_draw    = 1;
+                    dev->r3d.pending_indx_op      = op;
+                    dev->r3d.pending_indx_vtx_fmt = dev->r3d.se_vtx_fmt;
+                    dev->r3d.pending_indx_vf_cntl = vf_cntl;
+                } else {
+                    dev->r3d.pending_indx_draw = 0;
+                    r100_3d_draw(dev, op, dev->r3d.se_vtx_fmt, vf_cntl,
+                                 inline_cnt > 0u ? &pl[1] : NULL, inline_cnt, 0, 0);
+                }
             }
             return 1;
 

@@ -47,6 +47,29 @@
 #    define RVK_MAX_DESC_SETS     2048u
 #    define RVK_MAX_RT_W          2048u
 #    define RVK_MAX_RT_H          2048u
+#    define RVK_MAX_RT_SLOTS      4u
+
+typedef struct rvk_rt_slot_t {
+    uint32_t       w;
+    uint32_t       h;
+    VkImage        color_img;
+    VkDeviceMemory color_mem;
+    VkImageView    color_view;
+    VkImage        depth_img;
+    VkDeviceMemory depth_mem;
+    VkImageView    depth_view;
+    VkFramebuffer  fb;
+    int            gpu_color_valid;
+    uint32_t       gpu_color_off;
+    uint32_t       gpu_color_pitch;
+    uint32_t       gpu_color_fmt;
+    int            gpu_depth_valid;
+    int            depth_layout_ready;
+    uint32_t       gpu_depth_off;
+    uint32_t       gpu_depth_pitch;
+    uint32_t       gpu_depth_fmt;
+    uint64_t       last_used;
+} rvk_rt_slot_t;
 
 /* Must match std140 layout of RadeonUBO in vid_ati_radeon_vs.glsl / fs.glsl */
 typedef struct rvk_ubo_t {
@@ -276,7 +299,10 @@ typedef struct radeon_vk_t {
     VkRenderPass          render_pass;
     VkFormat              depth_fmt;
 
-    /* Current Render Target */
+    /* Current Render Target (active view into rt_slots[cur_rt_idx]) */
+    rvk_rt_slot_t  rt_slots[RVK_MAX_RT_SLOTS];
+    int            cur_rt_idx;
+    uint64_t       rt_lru_tick;
     uint32_t       rt_w;
     uint32_t       rt_h;
     VkImage        color_img;
@@ -531,38 +557,93 @@ rvk_img_barrier(radeon_vk_t *vk, VkCommandBuffer cmd, VkImage img,
 }
 
 static void
+rvk_save_cur_rt(radeon_vk_t *vk)
+{
+    if (vk->cur_rt_idx < 0 || vk->cur_rt_idx >= (int) RVK_MAX_RT_SLOTS)
+        return;
+    rvk_rt_slot_t *s    = &vk->rt_slots[vk->cur_rt_idx];
+    s->w                = vk->rt_w;
+    s->h                = vk->rt_h;
+    s->color_img        = vk->color_img;
+    s->color_mem        = vk->color_mem;
+    s->color_view       = vk->color_view;
+    s->depth_img        = vk->depth_img;
+    s->depth_mem        = vk->depth_mem;
+    s->depth_view       = vk->depth_view;
+    s->fb               = vk->fb;
+    s->gpu_color_valid  = vk->gpu_color_valid;
+    s->gpu_color_off    = vk->gpu_color_off;
+    s->gpu_color_pitch  = vk->gpu_color_pitch;
+    s->gpu_color_fmt    = vk->gpu_color_fmt;
+    s->gpu_depth_valid  = vk->gpu_depth_valid;
+    s->depth_layout_ready = vk->depth_layout_ready;
+    s->gpu_depth_off    = vk->gpu_depth_off;
+    s->gpu_depth_pitch  = vk->gpu_depth_pitch;
+    s->gpu_depth_fmt    = vk->gpu_depth_fmt;
+}
+
+static void
+rvk_load_cur_rt(radeon_vk_t *vk, int idx)
+{
+    rvk_rt_slot_t *s      = &vk->rt_slots[idx];
+    vk->cur_rt_idx        = idx;
+    s->last_used          = ++vk->rt_lru_tick;
+    vk->rt_w              = s->w;
+    vk->rt_h              = s->h;
+    vk->color_img         = s->color_img;
+    vk->color_mem         = s->color_mem;
+    vk->color_view        = s->color_view;
+    vk->depth_img         = s->depth_img;
+    vk->depth_mem         = s->depth_mem;
+    vk->depth_view        = s->depth_view;
+    vk->fb                = s->fb;
+    vk->gpu_color_valid   = s->gpu_color_valid;
+    vk->gpu_color_off     = s->gpu_color_off;
+    vk->gpu_color_pitch   = s->gpu_color_pitch;
+    vk->gpu_color_fmt     = s->gpu_color_fmt;
+    vk->gpu_depth_valid   = s->gpu_depth_valid;
+    vk->depth_layout_ready = s->depth_layout_ready;
+    vk->gpu_depth_off     = s->gpu_depth_off;
+    vk->gpu_depth_pitch   = s->gpu_depth_pitch;
+    vk->gpu_depth_fmt     = s->gpu_depth_fmt;
+}
+
+static void
+rvk_destroy_rt_slot(radeon_vk_t *vk, rvk_rt_slot_t *s)
+{
+    if (s->fb)
+        vk->vkDestroyFramebuffer(vk->device, s->fb, NULL);
+    if (s->color_view)
+        vk->vkDestroyImageView(vk->device, s->color_view, NULL);
+    if (s->color_img)
+        vk->vkDestroyImage(vk->device, s->color_img, NULL);
+    if (s->color_mem)
+        vk->vkFreeMemory(vk->device, s->color_mem, NULL);
+    if (s->depth_view)
+        vk->vkDestroyImageView(vk->device, s->depth_view, NULL);
+    if (s->depth_img)
+        vk->vkDestroyImage(vk->device, s->depth_img, NULL);
+    if (s->depth_mem)
+        vk->vkFreeMemory(vk->device, s->depth_mem, NULL);
+    memset(s, 0, sizeof(*s));
+}
+
+static void
 rvk_destroy_rt(radeon_vk_t *vk)
 {
-    if (vk->fb) {
-        vk->vkDestroyFramebuffer(vk->device, vk->fb, NULL);
-        vk->fb = VK_NULL_HANDLE;
-    }
-    if (vk->color_view) {
-        vk->vkDestroyImageView(vk->device, vk->color_view, NULL);
-        vk->color_view = VK_NULL_HANDLE;
-    }
-    if (vk->color_img) {
-        vk->vkDestroyImage(vk->device, vk->color_img, NULL);
-        vk->color_img = VK_NULL_HANDLE;
-    }
-    if (vk->color_mem) {
-        vk->vkFreeMemory(vk->device, vk->color_mem, NULL);
-        vk->color_mem = VK_NULL_HANDLE;
-    }
-    if (vk->depth_view) {
-        vk->vkDestroyImageView(vk->device, vk->depth_view, NULL);
-        vk->depth_view = VK_NULL_HANDLE;
-    }
-    if (vk->depth_img) {
-        vk->vkDestroyImage(vk->device, vk->depth_img, NULL);
-        vk->depth_img = VK_NULL_HANDLE;
-    }
-    if (vk->depth_mem) {
-        vk->vkFreeMemory(vk->device, vk->depth_mem, NULL);
-        vk->depth_mem = VK_NULL_HANDLE;
-    }
+    rvk_save_cur_rt(vk);
+    for (uint32_t i = 0; i < RVK_MAX_RT_SLOTS; i++)
+        rvk_destroy_rt_slot(vk, &vk->rt_slots[i]);
+    vk->cur_rt_idx         = -1;
     vk->rt_w               = 0;
     vk->rt_h               = 0;
+    vk->color_img          = VK_NULL_HANDLE;
+    vk->color_mem          = VK_NULL_HANDLE;
+    vk->color_view         = VK_NULL_HANDLE;
+    vk->depth_img          = VK_NULL_HANDLE;
+    vk->depth_mem          = VK_NULL_HANDLE;
+    vk->depth_view         = VK_NULL_HANDLE;
+    vk->fb                 = VK_NULL_HANDLE;
     vk->gpu_color_valid    = 0;
     vk->gpu_depth_valid    = 0;
     vk->depth_layout_ready = 0;
@@ -583,8 +664,35 @@ rvk_ensure_rt(radeon_vk_t *vk, uint32_t w, uint32_t h)
     if (vk->rt_w == w && vk->rt_h == h && vk->fb != VK_NULL_HANDLE)
         return 1;
 
-    vk->vkDeviceWaitIdle(vk->device);
-    rvk_destroy_rt(vk);
+    rvk_save_cur_rt(vk);
+
+    /* Fast path: reuse an already-allocated RT slot of matching dimensions */
+    for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
+        if (vk->rt_slots[i].fb != VK_NULL_HANDLE && vk->rt_slots[i].w == w && vk->rt_slots[i].h == h) {
+            rvk_load_cur_rt(vk, i);
+            return 1;
+        }
+    }
+
+    /* Pick a free or LRU slot */
+    int      slot     = 0;
+    uint64_t best_lru = UINT64_MAX;
+    for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
+        if (vk->rt_slots[i].fb == VK_NULL_HANDLE) {
+            slot = i;
+            break;
+        }
+        if (vk->rt_slots[i].last_used < best_lru) {
+            best_lru = vk->rt_slots[i].last_used;
+            slot     = i;
+        }
+    }
+
+    if (vk->rt_slots[slot].fb != VK_NULL_HANDLE) {
+        vk->vkDeviceWaitIdle(vk->device);
+        rvk_destroy_rt_slot(vk, &vk->rt_slots[slot]);
+    }
+    rvk_load_cur_rt(vk, slot);
 
     /* Color image (BGRA8) */
     VkImageCreateInfo ici = { 0 };
@@ -670,7 +778,8 @@ rvk_ensure_rt(radeon_vk_t *vk, uint32_t w, uint32_t h)
     vk->gpu_color_valid    = 0;
     vk->gpu_depth_valid    = 0;
     vk->depth_layout_ready = 0;
-    radeon_log("RADEON VK: RT created %ux%u\n", w, h);
+    rvk_save_cur_rt(vk);
+    radeon_log("RADEON VK: RT created %ux%u (slot %d)\n", w, h, vk->cur_rt_idx);
     return 1;
 }
 
@@ -2735,7 +2844,8 @@ radeon_vk_init(UNUSED(radeon_t *dev))
     }
 
     rvk_init_luts();
-    vk->ready = 1;
+    vk->cur_rt_idx = -1;
+    vk->ready      = 1;
     pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, cached_rb=%d, ubo_stride=%u)\n",
           vk->phys_props.deviceName,
           VK_VERSION_MAJOR(vk->phys_props.apiVersion),
@@ -2763,6 +2873,12 @@ radeon_vk_reset(radeon_vk_t *vk)
     vk->gpu_color_valid    = 0;
     vk->gpu_depth_valid    = 0;
     vk->depth_layout_ready = 0;
+    rvk_save_cur_rt(vk);
+    for (uint32_t i = 0; i < RVK_MAX_RT_SLOTS; i++) {
+        vk->rt_slots[i].gpu_color_valid    = 0;
+        vk->rt_slots[i].gpu_depth_valid    = 0;
+        vk->rt_slots[i].depth_layout_ready = 0;
+    }
 
     for (uint32_t i = 0; i < RVK_MAX_TEX_CACHE; i++)
         rvk_free_tex_entry(vk, &vk->tex_cache[i]);

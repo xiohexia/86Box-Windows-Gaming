@@ -372,6 +372,19 @@ typedef struct radeon_t {
         } vb_arrays[16];
         uint32_t indx_buf_addr;
         uint32_t indx_buf_size;
+        uint32_t indx_buf_skip;
+        int      pending_indx_draw;
+        uint32_t pending_indx_op;
+        uint32_t pending_indx_vtx_fmt;
+        uint32_t pending_indx_vf_cntl;
+
+        /* Reusable scratch buffers for vertex/index unpacking */
+        void    *scratch_verts;
+        uint32_t scratch_verts_cap;
+        uint32_t *scratch_inds;
+        uint32_t scratch_inds_cap;
+        uint32_t *scratch_ib_dw;
+        uint32_t scratch_ib_cap;
 
         /* Render-target coherency tracking */
         uint32_t rt_dirty_from_vram;
