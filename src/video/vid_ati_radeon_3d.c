@@ -839,6 +839,21 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                    verts[0].tc0[0], verts[0].tc0[1]);
     }
 
+    if (radeon_do_log && tcl_en) {
+        static uint32_t tcl_logs = 0;
+        if (tcl_logs < 4u) {
+            tcl_logs++;
+            radeon_log("RADEON TCL[%u]: lm=0x%08x l01=0x%08x sel=0x%08x ms0=0x%08x ms1=0x%08x "
+                       "ga=(%.2f,%.2f,%.2f) l0d=(%.2f,%.2f,%.2f) md=(%.2f,%.2f,%.2f)\n",
+                       tcl_logs, dev->r3d.tcl_light_model_ctl, dev->r3d.tcl_per_light_ctl[0],
+                       dev->r3d.tcl_output_vtx_sel, dev->r3d.tcl_matrix_select[0],
+                       dev->r3d.tcl_matrix_select[1],
+                       dev->r3d.tcl_vec[122][0], dev->r3d.tcl_vec[122][1], dev->r3d.tcl_vec[122][2],
+                       dev->r3d.tcl_vec[72][0], dev->r3d.tcl_vec[72][1], dev->r3d.tcl_vec[72][2],
+                       dev->r3d.tcl_mat_diffuse[0], dev->r3d.tcl_mat_diffuse[1], dev->r3d.tcl_mat_diffuse[2]);
+        }
+    }
+
     if (num_inds > 0u || prim_type <= RADEON_VF_PRIM_TYPE_LINE_STRIP
         || prim_type == RADEON_VF_PRIM_TYPE_POINT_LIST_3
         || prim_type == RADEON_VF_PRIM_TYPE_LINE_LIST_3) {

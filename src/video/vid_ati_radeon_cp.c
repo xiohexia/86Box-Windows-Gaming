@@ -173,6 +173,7 @@ radeon_scratch_write(radeon_t *dev, int idx, uint32_t val)
 /* ------------------------------------------------------------------ */
 /* PM4 Packet Stream Parser.                                           */
 /* ------------------------------------------------------------------ */
+static void radeon_pm4_stream_reset(radeon_pm4_stream_t *st);
 static void radeon_pm4_push(radeon_t *dev, radeon_pm4_stream_t *st, uint32_t dw);
 
 static void
@@ -185,21 +186,65 @@ radeon_cp_ib_exec(radeon_t *dev, uint32_t ib_base, uint32_t count_dw)
         return;
     }
 
-    radeon_pm4_stream_t st;
-    memset(&st, 0, sizeof(st));
-    st.buf = malloc(RADEON_PM4_MAX_PAYLOAD * sizeof(uint32_t));
-    if (!st.buf)
-        return;
+    radeon_pm4_stream_t  local_st;
+    radeon_pm4_stream_t *st;
+    if (dev->cp_ib_depth == 0) {
+        st = &dev->cp_ib_stream;
+        radeon_pm4_stream_reset(st);
+    } else {
+        memset(&local_st, 0, sizeof(local_st));
+        local_st.buf = malloc(RADEON_PM4_MAX_PAYLOAD * sizeof(uint32_t));
+        if (!local_st.buf)
+            return;
+        st = &local_st;
+    }
 
     dev->cp_ib_depth++;
     uint32_t addr = ib_base & ~3u;
     for (uint32_t i = 0; i < count_dw; i++) {
         uint32_t dw = radeon_mc_readl(dev, addr);
         addr += 4u;
-        radeon_pm4_push(dev, &st, dw);
+        radeon_pm4_push(dev, st, dw);
+        if (dev->cp_ib_depth == 1 && dev->cp_wait_pflip && dev->crtc_pflip_pending) {
+            dev->cp_paused_ib_addr = addr;
+            dev->cp_paused_ib_rem  = count_dw - i - 1u;
+            dev->cp_ib_depth--;
+            radeon_3d_flush(dev);
+            return;
+        }
     }
     dev->cp_ib_depth--;
-    free(st.buf);
+    if (st == &local_st)
+        free(local_st.buf);
+    if (dev->cp_ib_depth == 0)
+        radeon_3d_flush(dev);
+}
+
+static void
+radeon_cp_ib_resume(radeon_t *dev)
+{
+    if (dev->cp_paused_ib_rem == 0u)
+        return;
+
+    uint32_t addr = dev->cp_paused_ib_addr;
+    uint32_t rem  = dev->cp_paused_ib_rem;
+    dev->cp_paused_ib_addr = 0;
+    dev->cp_paused_ib_rem  = 0;
+
+    dev->cp_ib_depth++;
+    for (uint32_t i = 0; i < rem; i++) {
+        uint32_t dw = radeon_mc_readl(dev, addr);
+        addr += 4u;
+        radeon_pm4_push(dev, &dev->cp_ib_stream, dw);
+        if (dev->cp_ib_depth == 1 && dev->cp_wait_pflip && dev->crtc_pflip_pending) {
+            dev->cp_paused_ib_addr = addr;
+            dev->cp_paused_ib_rem  = rem - i - 1u;
+            dev->cp_ib_depth--;
+            radeon_3d_flush(dev);
+            return;
+        }
+    }
+    dev->cp_ib_depth--;
     if (dev->cp_ib_depth == 0)
         radeon_3d_flush(dev);
 }
@@ -460,6 +505,7 @@ radeon_cp_init(radeon_t *dev)
     dev->cp_ring_stream.buf = calloc(RADEON_PM4_MAX_PAYLOAD, sizeof(uint32_t));
     dev->cp_pri_stream.buf  = calloc(RADEON_PM4_MAX_PAYLOAD, sizeof(uint32_t));
     dev->cp_ind_stream.buf  = calloc(RADEON_PM4_MAX_PAYLOAD, sizeof(uint32_t));
+    dev->cp_ib_stream.buf   = calloc(RADEON_PM4_MAX_PAYLOAD, sizeof(uint32_t));
 }
 
 void
@@ -468,9 +514,11 @@ radeon_cp_close(radeon_t *dev)
     free(dev->cp_ring_stream.buf);
     free(dev->cp_pri_stream.buf);
     free(dev->cp_ind_stream.buf);
+    free(dev->cp_ib_stream.buf);
     dev->cp_ring_stream.buf = NULL;
     dev->cp_pri_stream.buf  = NULL;
     dev->cp_ind_stream.buf  = NULL;
+    dev->cp_ib_stream.buf   = NULL;
 }
 
 void
@@ -478,7 +526,9 @@ radeon_cp_vsync_resume(radeon_t *dev)
 {
     if (dev->cp_wait_pflip) {
         dev->cp_wait_pflip = 0;
-        radeon_cp_ring_drain(dev);
+        radeon_cp_ib_resume(dev);
+        if (!dev->cp_wait_pflip)
+            radeon_cp_ring_drain(dev);
     }
 }
 
@@ -487,13 +537,16 @@ radeon_cp_soft_reset(radeon_t *dev)
 {
     /* RBBM_SOFT_RESET.SOFT_RESET_CP resets the CP execution engine and FIFO
        pointers without wiping RB_BASE, RB_CNTL, RPTR_ADDR, or SCRATCH_ADDR. */
-    dev->cp_rb_rptr    = 0;
-    dev->cp_rb_wptr    = 0;
-    dev->cp_ib_depth   = 0;
-    dev->cp_wait_pflip = 0;
+    dev->cp_rb_rptr        = 0;
+    dev->cp_rb_wptr        = 0;
+    dev->cp_ib_depth       = 0;
+    dev->cp_wait_pflip     = 0;
+    dev->cp_paused_ib_addr = 0;
+    dev->cp_paused_ib_rem  = 0;
     radeon_pm4_stream_reset(&dev->cp_ring_stream);
     radeon_pm4_stream_reset(&dev->cp_pri_stream);
     radeon_pm4_stream_reset(&dev->cp_ind_stream);
+    radeon_pm4_stream_reset(&dev->cp_ib_stream);
 }
 
 void
@@ -515,11 +568,15 @@ radeon_cp_reset(radeon_t *dev)
     dev->cp_me_ram_raddr  = 0;
     dev->scratch_umsk     = 0;
     dev->scratch_addr     = 0;
-    dev->cp_ib_depth      = 0;
+    dev->cp_ib_depth       = 0;
+    dev->cp_wait_pflip     = 0;
+    dev->cp_paused_ib_addr = 0;
+    dev->cp_paused_ib_rem  = 0;
     memset(dev->scratch_reg, 0, sizeof(dev->scratch_reg));
     radeon_pm4_stream_reset(&dev->cp_ring_stream);
     radeon_pm4_stream_reset(&dev->cp_pri_stream);
     radeon_pm4_stream_reset(&dev->cp_ind_stream);
+    radeon_pm4_stream_reset(&dev->cp_ib_stream);
 }
 
 uint32_t
@@ -669,6 +726,8 @@ radeon_cp_write(radeon_t *dev, uint32_t addr, uint32_t val)
                 if (new_mode == RADEON_CSQ_PRIDIS_INDDIS) {
                     dev->cp_wait_pflip      = 0;
                     dev->crtc_pflip_pending = 0;
+                    dev->cp_paused_ib_addr  = 0;
+                    dev->cp_paused_ib_rem   = 0;
                 } else if (new_mode != RADEON_CSQ_PRIPIO_INDDIS
                            && new_mode != RADEON_CSQ_PRIPIO_INDBM
                            && new_mode != RADEON_CSQ_PRIPIO_INDPIO) {

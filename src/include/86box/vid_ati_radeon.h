@@ -208,9 +208,12 @@ typedef struct radeon_t {
     uint32_t scratch_addr;
     uint32_t scratch_reg[8];
     int      cp_ib_depth;
+    uint32_t cp_paused_ib_addr;
+    uint32_t cp_paused_ib_rem;
     radeon_pm4_stream_t cp_ring_stream;
     radeon_pm4_stream_t cp_pri_stream;
     radeon_pm4_stream_t cp_ind_stream;
+    radeon_pm4_stream_t cp_ib_stream;
 
     /* 2D GUI engine state */
     uint32_t default_offset; /* MC byte offset */

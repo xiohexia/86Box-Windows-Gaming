@@ -1068,7 +1068,7 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_WAIT_UNTIL:
             if (val & (RADEON_WAIT_3D_IDLE | RADEON_WAIT_3D_IDLECLEAN | RADEON_WAIT_HOST_IDLECLEAN))
                 radeon_3d_flush(dev);
-            if ((val & (1u << 0)) && dev->crtc_pflip_pending && dev->cp_ib_depth == 0) {
+            if ((val & (1u << 0)) && dev->crtc_pflip_pending && dev->cp_ib_depth <= 1) {
                 radeon_3d_flush(dev);
                 dev->cp_wait_pflip = 1;
             }
