@@ -375,6 +375,26 @@ typedef struct radeon_t {
         uint32_t zb_dirty_from_vram;
         uint32_t tex_gen;
         uint64_t draw_count;
+        uint32_t prev_col_off;
+        uint32_t col_vram_start;
+        uint32_t col_vram_end;
+        uint32_t zb_vram_start;
+        uint32_t zb_vram_end;
+
+        /* Hardware fast-clear tracking (2D PAINT -> Vulkan GPU clear) */
+        int      rt_fast_clear;
+        uint32_t rt_fast_clear_off;
+        uint32_t rt_fast_clear_pitch;
+        int      rt_fast_clear_bpp;
+        int      rt_fast_clear_w;
+        int      rt_fast_clear_h;
+        uint32_t rt_fast_clear_val;
+        int      zb_fast_clear;
+        uint32_t zb_fast_clear_off;
+        uint32_t zb_fast_clear_val;
+
+        /* Per-second perf telemetry accumulator (RADEON_LOG=1) */
+        uint32_t perf_hostdata_bytes;
 
         /* Opaque native Vulkan backend context */
         struct radeon_vk_t *vk;
@@ -471,6 +491,7 @@ int      radeon_cp_write(radeon_t *dev, uint32_t addr, uint32_t val);
 
 /* 2D GUI engine module (vid_ati_radeon_2d.c) */
 void     radeon_2d_reset(radeon_t *dev);
+void     radeon_2d_materialize_fast_clear(radeon_t *dev);
 uint32_t radeon_2d_read(radeon_t *dev, uint32_t addr, int *handled);
 int      radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val);
 int      radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count);
@@ -480,6 +501,7 @@ void     radeon_3d_init(radeon_t *dev);
 void     radeon_3d_close(radeon_t *dev);
 void     radeon_3d_reset(radeon_t *dev);
 void     radeon_3d_flush(radeon_t *dev);
+void     radeon_3d_update_rt_bounds(radeon_t *dev);
 void     radeon_3d_notify_vram_write(radeon_t *dev, uint32_t vram_off, uint32_t len);
 uint32_t radeon_3d_read(radeon_t *dev, uint32_t addr, int *handled);
 int      radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val);
@@ -493,5 +515,6 @@ void                radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en
                                    const radeon_vk_vertex_t *verts, uint32_t num_verts,
                                    const uint32_t *indices, uint32_t num_indices);
 void                radeon_vk_flush(radeon_t *dev);
+void                radeon_vk_perf_vsync(radeon_t *dev);
 
 #endif /* VIDEO_ATI_RADEON_H */

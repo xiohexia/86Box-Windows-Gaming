@@ -216,8 +216,6 @@ radeon_cp_ib_exec(radeon_t *dev, uint32_t ib_base, uint32_t count_dw)
     dev->cp_ib_depth--;
     if (st == &local_st)
         free(local_st.buf);
-    if (dev->cp_ib_depth == 0)
-        radeon_3d_flush(dev);
 }
 
 static void
@@ -245,8 +243,6 @@ radeon_cp_ib_resume(radeon_t *dev)
         }
     }
     dev->cp_ib_depth--;
-    if (dev->cp_ib_depth == 0)
-        radeon_3d_flush(dev);
 }
 
 static void
@@ -492,7 +488,6 @@ radeon_cp_ring_drain(radeon_t *dev)
         }
     }
 
-    radeon_3d_flush(dev);
     radeon_cp_rptr_writeback(dev);
 }
 

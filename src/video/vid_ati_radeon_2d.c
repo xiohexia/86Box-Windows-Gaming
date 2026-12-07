@@ -295,8 +295,56 @@ r100_mc_write_pixel(radeon_t *dev, uint32_t base_mc, uint32_t pitch, int x, int 
     radeon_mc_write_bytes(dev, mc, buf, (uint32_t) bpp);
 }
 
+void
+radeon_2d_materialize_fast_clear(radeon_t *dev)
+{
+    if (!dev->r3d.rt_fast_clear)
+        return;
+
+    uint32_t dst_base  = radeon_mc_to_vram(dev, dev->r3d.rt_fast_clear_off);
+    uint32_t dst_pitch = dev->r3d.rt_fast_clear_pitch;
+    int      bpp       = dev->r3d.rt_fast_clear_bpp;
+    int      w         = dev->r3d.rt_fast_clear_w;
+    int      h         = dev->r3d.rt_fast_clear_h;
+    uint32_t clr       = dev->r3d.rt_fast_clear_val;
+
+    dev->r3d.rt_fast_clear = 0;
+
+    if (bpp <= 0 || w <= 0 || h <= 0 || dst_pitch == 0)
+        return;
+
+    for (int y = 0; y < h; y++) {
+        uint32_t row_off = (dst_base + (uint32_t) y * dst_pitch) & dev->vram_mask;
+        if (bpp == 4 && row_off + (uint32_t) w * 4u <= dev->vram_size) {
+            uint32_t *p = (uint32_t *) &dev->svga.vram[row_off];
+            for (int i = 0; i < w; i++)
+                p[i] = clr;
+            uint32_t end_pg = (row_off + (uint32_t) w * 4u - 1u) >> 12;
+            for (uint32_t pg = row_off >> 12; pg <= end_pg; pg++)
+                dev->svga.changedvram[pg] = changeframecount;
+        } else if (bpp == 2 && row_off + (uint32_t) w * 2u <= dev->vram_size) {
+            uint16_t *p   = (uint16_t *) &dev->svga.vram[row_off];
+            uint16_t  c16 = (uint16_t) clr;
+            for (int i = 0; i < w; i++)
+                p[i] = c16;
+            uint32_t end_pg = (row_off + (uint32_t) w * 2u - 1u) >> 12;
+            for (uint32_t pg = row_off >> 12; pg <= end_pg; pg++)
+                dev->svga.changedvram[pg] = changeframecount;
+        } else if (bpp == 1 && row_off + (uint32_t) w <= dev->vram_size) {
+            memset(&dev->svga.vram[row_off], (int) (clr & 0xffu), (size_t) w);
+            uint32_t end_pg = (row_off + (uint32_t) w - 1u) >> 12;
+            for (uint32_t pg = row_off >> 12; pg <= end_pg; pg++)
+                dev->svga.changedvram[pg] = changeframecount;
+        }
+    }
+
+    uint32_t col_off = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
+    if (dev->r3d.rt_fast_clear_off == col_off)
+        dev->r3d.rt_dirty_from_vram = 1;
+}
+
 static void
-r100_2d_sync_3d(radeon_t *dev)
+r100_2d_sync_3d(radeon_t *dev, int skip_fc_materialize_dst)
 {
     if (!dev->r3d.vk)
         return;
@@ -313,6 +361,15 @@ r100_2d_sync_3d(radeon_t *dev)
     uint32_t d_off = dev->dst_offset;
     uint32_t s_off = dev->src_offset;
 
+    if (dev->r3d.rt_fast_clear) {
+        uint32_t fc_off = dev->r3d.rt_fast_clear_off;
+        uint32_t fc_sz  = dev->r3d.rt_fast_clear_pitch * (uint32_t) dev->r3d.rt_fast_clear_h;
+        int      hit_d  = (!skip_fc_materialize_dst) && (d_off >= fc_off && d_off < fc_off + fc_sz);
+        int      hit_s  = (s_off >= fc_off && s_off < fc_off + fc_sz);
+        if (hit_d || hit_s)
+            radeon_2d_materialize_fast_clear(dev);
+    }
+
     /* Flush pending 3D draws if 2D reads or writes the active 3D color/depth RT. */
     int touch_col = (d_off >= col_off && d_off < col_off + col_sz)
         || (s_off >= col_off && s_off < col_off + col_sz);
@@ -322,27 +379,34 @@ r100_2d_sync_3d(radeon_t *dev)
         radeon_3d_flush(dev);
         if (d_off >= col_off && d_off < col_off + col_sz)
             dev->r3d.rt_dirty_from_vram = 1;
-        if (touch_zb)
+        if (touch_zb) {
             dev->r3d.zb_dirty_from_vram = 1;
+            dev->r3d.zb_fast_clear      = 0;
+        }
     }
 }
 
 static void
 r100_2d_blt(radeon_t *dev, int allow_hostdata)
 {
-    r100_2d_sync_3d(dev);
-
-    int bpp = r100_dst_bpp(dev);
-    int w   = dev->dst_width;
-    int h   = dev->dst_height;
-
-    if (bpp == 0 || w <= 0 || h <= 0)
-        return;
-
+    int     bpp    = r100_dst_bpp(dev);
+    int     w      = dev->dst_width;
+    int     h      = dev->dst_height;
     int     xdir   = (dev->dp_cntl & RADEON_DST_X_LEFT_TO_RIGHT) ? 1 : -1;
     int     ydir   = (dev->dp_cntl & RADEON_DST_Y_TOP_TO_BOTTOM) ? 1 : -1;
     int     src_op = r100_src_source(dev);
     uint8_t rop    = r100_rop3(dev);
+    int     bdt    = r100_brush_dt(dev);
+    int     wmsk_on = !(dev->dp_gui_master_cntl & RADEON_GMC_WR_MSK_DIS);
+    int     cmp_on  = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 7u);
+    int     is_solid_fill = (rop == 0xf0 && (bdt == RADEON_BRUSH_SOLID_COLOR || bdt == RADEON_BRUSH_NONE)
+                             && !cmp_on && (!wmsk_on || dev->dp_write_mask == 0xffffffffu)
+                             && radeon_mc_is_vram(dev, dev->dst_offset));
+
+    r100_2d_sync_3d(dev, is_solid_fill);
+
+    if (bpp == 0 || w <= 0 || h <= 0)
+        return;
 
     /* Host-data source (3 = dword-aligned, 4 = byte-aligned) arms streaming
        via HOST_DATA0..7 / HOST_DATA_LAST only for register-triggered ops whose
@@ -372,16 +436,12 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
     uint32_t src_base  = radeon_mc_to_vram(dev, dev->src_offset);
     uint32_t dst_pitch = dev->dst_pitch;
     uint32_t src_pitch = dev->src_pitch;
-    int      bdt       = r100_brush_dt(dev);
-    int      wmsk_on   = !(dev->dp_gui_master_cntl & RADEON_GMC_WR_MSK_DIS);
-    int      cmp_on    = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 7u);
 
     if (dst_pitch == 0)
         return;
 
     /* Fast path: solid fill (PATCOPY with solid brush, no color compare, full write mask). */
-    if (dst_vram && rop == 0xf0 && (bdt == RADEON_BRUSH_SOLID_COLOR || bdt == RADEON_BRUSH_NONE)
-        && !cmp_on && (!wmsk_on || dev->dp_write_mask == 0xffffffffu)) {
+    if (is_solid_fill) {
         int x0 = (xdir > 0) ? dev->dst_x : (dev->dst_x - w + 1);
         int x1 = x0 + w - 1;
         int y0 = (ydir > 0) ? dev->dst_y : (dev->dst_y - h + 1);
@@ -397,6 +457,48 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
             return;
 
         uint32_t clr = dev->dp_brush_frgd_clr;
+
+        /* Hardware fast-clear interception for full-RT 3D color/depth clears. */
+        if (dev->r3d.vk && x0 == 0 && y0 == 0) {
+            uint32_t rt_w = dev->r3d.re_width_height & 0x7ffu;
+            uint32_t rt_h = (dev->r3d.re_width_height >> 16) & 0x7ffu;
+            uint32_t cp   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
+            if ((rt_w & 1u) && cp >= rt_w + 1u) {
+                rt_w += 1u;
+                rt_h += 1u;
+            }
+            if (rt_w >= 320u && rt_h >= 200u && (uint32_t) (x1 + 1) >= rt_w && (uint32_t) (y1 + 1) >= rt_h) {
+                uint32_t zb_off  = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
+                uint32_t col_off = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
+                if (zb_off != 0u && dev->dst_offset == zb_off) {
+                    dev->r3d.zb_fast_clear      = 1;
+                    dev->r3d.zb_fast_clear_off  = zb_off;
+                    dev->r3d.zb_fast_clear_val  = clr;
+                    dev->r3d.zb_dirty_from_vram = 0;
+                    return;
+                }
+                if (dev->r3d.draw_count > 0u
+                    && (dev->dst_offset == col_off
+                        || (dev->r3d.prev_col_off != 0u && dev->dst_offset == dev->r3d.prev_col_off)
+                        || (cp != 0u && dst_pitch == cp * (uint32_t) bpp))) {
+                    if (dev->r3d.rt_fast_clear && dev->r3d.rt_fast_clear_off != dev->dst_offset)
+                        radeon_2d_materialize_fast_clear(dev);
+                    dev->r3d.rt_fast_clear       = 1;
+                    dev->r3d.rt_fast_clear_off   = dev->dst_offset;
+                    dev->r3d.rt_fast_clear_pitch = dst_pitch;
+                    dev->r3d.rt_fast_clear_bpp   = bpp;
+                    dev->r3d.rt_fast_clear_w     = x1 + 1;
+                    dev->r3d.rt_fast_clear_h     = y1 + 1;
+                    dev->r3d.rt_fast_clear_val   = clr;
+                    if (dev->dst_offset == col_off)
+                        dev->r3d.rt_dirty_from_vram = 0;
+                    return;
+                }
+            }
+        }
+        /* If a partial solid fill hits a pending fast-cleared RT, materialize it first. */
+        if (dev->r3d.rt_fast_clear && dev->dst_offset == dev->r3d.rt_fast_clear_off)
+            radeon_2d_materialize_fast_clear(dev);
         for (int y = y0; y <= y1; y++) {
             uint32_t row_off = (dst_base + (uint32_t) y * dst_pitch + (uint32_t) x0 * (uint32_t) bpp) & dev->vram_mask;
             int      cnt     = x1 - x0 + 1;
@@ -587,7 +689,36 @@ r100_2d_hostdata_dword(radeon_t *dev, uint32_t dw, int is_last)
             }
         }
     } else {
-        /* Color host-data: feed 4 bytes into pixel assembler. */
+        dev->r3d.perf_hostdata_bytes += 4u;
+        /* Fast path for unclipped left-to-right SRCCOPY color HOST_DATA (e.g. video/texture upload). */
+        uint8_t rop     = r100_rop3(dev);
+        int     wmsk_on = !(dev->dp_gui_master_cntl & RADEON_GMC_WR_MSK_DIS);
+        int     cmp_on  = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 7u);
+        if (rop == 0xcc && !cmp_on && (!wmsk_on || dev->dp_write_mask == 0xffffffffu)
+            && hd->xdir > 0 && hd->byte_cnt == 0 && hd->cur_y < hd->height
+            && (hd->bpp == 4 || hd->bpp == 2 || hd->bpp == 1)) {
+            int pxs = 4 / hd->bpp;
+            int dx  = hd->start_x + hd->cur_x;
+            int dy  = hd->start_y + hd->cur_y * hd->ydir;
+            if (hd->cur_x + pxs <= hd->width
+                && dy >= dev->sc_top && dy <= dev->sc_bottom && dy >= 0
+                && dx >= dev->sc_left && dx + pxs - 1 <= dev->sc_right && dx >= 0) {
+                uint32_t off = (dst_base + (uint32_t) dy * dst_pitch + (uint32_t) dx * (uint32_t) hd->bpp) & dev->vram_mask;
+                if (off + 4u <= dev->vram_size) {
+                    *(uint32_t *) &dev->svga.vram[off] = dw;
+                    dev->svga.changedvram[off >> 12]   = changeframecount;
+                    hd->cur_x += pxs;
+                    if (hd->cur_x >= hd->width) {
+                        hd->cur_x = 0;
+                        hd->cur_y++;
+                    }
+                    if (is_last || hd->cur_y >= hd->height)
+                        hd->active = 0;
+                    return;
+                }
+            }
+        }
+        /* General color host-data: feed 4 bytes into pixel assembler. */
         for (int b = 0; b < 4 && hd->cur_y < hd->height; b++) {
             hd->byte_buf[hd->byte_cnt++] = (uint8_t) (dw >> (b * 8));
             if (hd->byte_cnt == hd->bpp) {
@@ -1307,6 +1438,8 @@ static void
 r100_2d_color_rect(radeon_t *dev, int x, int y, int w, int h,
                    const uint8_t *data, uint32_t data_bytes)
 {
+    r100_2d_sync_3d(dev, 0);
+    dev->r3d.perf_hostdata_bytes += data_bytes;
     int bpp = r100_dst_bpp(dev);
     if (bpp == 0 || w <= 0 || h <= 0 || dev->dst_pitch == 0)
         return;

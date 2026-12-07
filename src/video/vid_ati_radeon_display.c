@@ -332,6 +332,10 @@ radeon_vsync_callback(svga_t *svga)
             svga->memaddr_latch = radeon_scanout_vram_off(dev) >> 2;
     }
     radeon_cp_vsync_resume(dev);
+    radeon_3d_flush(dev);
+    if (dev->r3d.rt_fast_clear)
+        radeon_2d_materialize_fast_clear(dev);
+    radeon_vk_perf_vsync(dev);
     radeon_gen_int_raise(dev, RADEON_CRTC_VSYNC_MASK);
 }
 
@@ -815,6 +819,11 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             return 1;
         case RADEON_CRTC_OFFSET:
             radeon_3d_flush(dev);
+            if (dev->r3d.rt_fast_clear) {
+                uint32_t flip_mc = dev->display_base_addr + (val & 0x07fffff8u);
+                if (flip_mc == dev->r3d.rt_fast_clear_off)
+                    radeon_2d_materialize_fast_clear(dev);
+            }
             if (radeon_do_log) {
                 static uint32_t co_logs = 0;
                 if (co_logs < 16u) {

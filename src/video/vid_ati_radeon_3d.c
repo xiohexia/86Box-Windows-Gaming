@@ -86,6 +86,58 @@ radeon_3d_flush(radeon_t *dev)
 }
 
 void
+radeon_3d_update_rt_bounds(radeon_t *dev)
+{
+    uint32_t rt_w = dev->r3d.re_width_height & 0x7ffu;
+    uint32_t rt_h = (dev->r3d.re_width_height >> 16) & 0x7ffu;
+    uint32_t cp   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
+    uint32_t zp   = dev->r3d.rb3d_depthpitch & RADEON_DEPTHPITCH_MASK;
+
+    if ((rt_w & 1u) && cp >= rt_w + 1u) {
+        rt_w += 1u;
+        rt_h += 1u;
+    }
+    if (rt_w == 0u || rt_h == 0u) {
+        dev->r3d.col_vram_start = 0;
+        dev->r3d.col_vram_end   = 0;
+        dev->r3d.zb_vram_start  = 0;
+        dev->r3d.zb_vram_end    = 0;
+        return;
+    }
+
+    uint32_t cfmt = (dev->r3d.rb3d_cntl >> RADEON_RB3D_COLOR_FORMAT_SHIFT) & 0x0fu;
+    uint32_t ccpp = (cfmt == RADEON_COLOR_FORMAT_RGB332 || cfmt == RADEON_COLOR_FORMAT_Y8)
+        ? 1u
+        : ((cfmt == RADEON_COLOR_FORMAT_RGB565 || cfmt == RADEON_COLOR_FORMAT_ARGB1555
+            || cfmt == RADEON_COLOR_FORMAT_ARGB4444)
+               ? 2u
+               : 4u);
+    uint32_t col_mc = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
+    if (col_mc && radeon_mc_is_vram(dev, col_mc)) {
+        uint32_t start          = radeon_mc_to_vram(dev, col_mc);
+        uint32_t sz             = (cp >= rt_w ? cp : rt_w) * ccpp * rt_h;
+        dev->r3d.col_vram_start = start;
+        dev->r3d.col_vram_end   = (start + sz <= dev->vram_size) ? (start + sz) : dev->vram_size;
+    } else {
+        dev->r3d.col_vram_start = 0;
+        dev->r3d.col_vram_end   = 0;
+    }
+
+    uint32_t dfmt  = dev->r3d.rb3d_zstencilcntl & RADEON_DEPTH_FORMAT_MASK;
+    uint32_t dcpp  = (dfmt == RADEON_DEPTH_FORMAT_16BIT_INT_Z) ? 2u : 4u;
+    uint32_t zb_mc = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
+    if (zb_mc && radeon_mc_is_vram(dev, zb_mc)) {
+        uint32_t start         = radeon_mc_to_vram(dev, zb_mc);
+        uint32_t sz            = (zp >= rt_w ? zp : rt_w) * dcpp * rt_h;
+        dev->r3d.zb_vram_start = start;
+        dev->r3d.zb_vram_end   = (start + sz <= dev->vram_size) ? (start + sz) : dev->vram_size;
+    } else {
+        dev->r3d.zb_vram_start = 0;
+        dev->r3d.zb_vram_end   = 0;
+    }
+}
+
+void
 radeon_3d_notify_vram_write(radeon_t *dev, uint32_t vram_off, uint32_t len)
 {
     if (!dev->r3d.vk || len == 0u)
@@ -231,40 +283,58 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_RB3D_DEPTHOFFSET:
             if (dev->r3d.rb3d_depthoffset != val) {
                 radeon_3d_flush(dev);
-                dev->r3d.rb3d_depthoffset   = val;
-                dev->r3d.zb_dirty_from_vram = 1;
+                dev->r3d.rb3d_depthoffset = val;
+                radeon_3d_update_rt_bounds(dev);
+                if (!(dev->r3d.zb_fast_clear
+                      && dev->r3d.zb_fast_clear_off == (val & RADEON_COLOROFFSET_MASK)))
+                    dev->r3d.zb_dirty_from_vram = 1;
             }
             return 1;
         case RADEON_RB3D_DEPTHPITCH:
             if (dev->r3d.rb3d_depthpitch != val) {
                 radeon_3d_flush(dev);
-                dev->r3d.rb3d_depthpitch    = val;
+                dev->r3d.rb3d_depthpitch = val;
+                radeon_3d_update_rt_bounds(dev);
                 dev->r3d.zb_dirty_from_vram = 1;
             }
             return 1;
-        case RADEON_RB3D_ZSTENCILCNTL:   dev->r3d.rb3d_zstencilcntl = val; return 1;
+        case RADEON_RB3D_ZSTENCILCNTL:
+            dev->r3d.rb3d_zstencilcntl = val;
+            radeon_3d_update_rt_bounds(dev);
+            return 1;
         case RADEON_RB3D_DEPTHXY_OFFSET: dev->r3d.rb3d_depthxy_offset = val; return 1;
         case RADEON_RB3D_CLRCMP_CNTL:    dev->r3d.rb3d_clrcmp_cntl = val; return 1;
         case RADEON_PP_CNTL:             dev->r3d.pp_cntl = val; return 1;
-        case RADEON_RB3D_CNTL:           dev->r3d.rb3d_cntl = val; return 1;
+        case RADEON_RB3D_CNTL:
+            dev->r3d.rb3d_cntl = val;
+            radeon_3d_update_rt_bounds(dev);
+            return 1;
         case RADEON_RB3D_COLOROFFSET:
             if (dev->r3d.rb3d_coloroffset != val) {
                 radeon_3d_flush(dev);
-                dev->r3d.rb3d_coloroffset   = val;
-                dev->r3d.rt_dirty_from_vram = 1;
+                uint32_t old_col = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
+                if (old_col)
+                    dev->r3d.prev_col_off = old_col;
+                dev->r3d.rb3d_coloroffset = val;
+                radeon_3d_update_rt_bounds(dev);
+                if (!(dev->r3d.rt_fast_clear
+                      && dev->r3d.rt_fast_clear_off == (val & RADEON_COLOROFFSET_MASK)))
+                    dev->r3d.rt_dirty_from_vram = 1;
             }
             return 1;
         case RADEON_RE_WIDTH_HEIGHT:
             if (dev->r3d.re_width_height != val) {
                 radeon_3d_flush(dev);
-                dev->r3d.re_width_height    = val;
+                dev->r3d.re_width_height = val;
+                radeon_3d_update_rt_bounds(dev);
                 dev->r3d.rt_dirty_from_vram = 1;
             }
             return 1;
         case RADEON_RB3D_COLORPITCH:
             if (dev->r3d.rb3d_colorpitch != val) {
                 radeon_3d_flush(dev);
-                dev->r3d.rb3d_colorpitch    = val;
+                dev->r3d.rb3d_colorpitch = val;
+                radeon_3d_update_rt_bounds(dev);
                 dev->r3d.rt_dirty_from_vram = 1;
             }
             return 1;

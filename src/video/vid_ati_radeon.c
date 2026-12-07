@@ -133,6 +133,25 @@ radeon_rom_readl(uint32_t addr, void *priv)
 /* ------------------------------------------------------------------ */
 /* Linear Framebuffer (BAR0).                                          */
 /* ------------------------------------------------------------------ */
+static inline void
+radeon_lfb_sync_rt(radeon_t *dev, uint32_t off, int is_write)
+{
+    if (dev->r3d.rt_fast_clear) {
+        uint32_t fc_start = radeon_mc_to_vram(dev, dev->r3d.rt_fast_clear_off);
+        uint32_t fc_end   = fc_start + dev->r3d.rt_fast_clear_pitch * (uint32_t) dev->r3d.rt_fast_clear_h;
+        if (off >= fc_start && off < fc_end)
+            radeon_2d_materialize_fast_clear(dev);
+    }
+    if (off >= dev->r3d.col_vram_start && off < dev->r3d.col_vram_end) {
+        radeon_3d_flush(dev);
+        if (is_write)
+            dev->r3d.rt_dirty_from_vram = 1;
+    } else if (is_write && off >= dev->r3d.zb_vram_start && off < dev->r3d.zb_vram_end) {
+        dev->r3d.zb_dirty_from_vram = 1;
+        dev->r3d.zb_fast_clear      = 0;
+    }
+}
+
 static uint8_t
 radeon_lfb_readb(uint32_t addr, void *priv)
 {
@@ -141,6 +160,7 @@ radeon_lfb_readb(uint32_t addr, void *priv)
 
     if (off >= dev->vram_size)
         return 0xff;
+    radeon_lfb_sync_rt(dev, off, 0);
     return dev->svga.vram[off];
 }
 
@@ -152,6 +172,7 @@ radeon_lfb_readw(uint32_t addr, void *priv)
 
     if (off + 1 >= dev->vram_size)
         return 0xffff;
+    radeon_lfb_sync_rt(dev, off, 0);
     return *(uint16_t *) &dev->svga.vram[off];
 }
 
@@ -163,6 +184,7 @@ radeon_lfb_readl(uint32_t addr, void *priv)
 
     if (off + 3 >= dev->vram_size)
         return 0xffffffffu;
+    radeon_lfb_sync_rt(dev, off, 0);
     return *(uint32_t *) &dev->svga.vram[off];
 }
 
@@ -174,10 +196,9 @@ radeon_lfb_writeb(uint32_t addr, uint8_t val, void *priv)
 
     if (off >= dev->vram_size)
         return;
-    dev->svga.vram[off]                 = val;
-    dev->svga.changedvram[off >> 12]    = changeframecount;
-    dev->r3d.rt_dirty_from_vram         = 1;
-    dev->r3d.zb_dirty_from_vram         = 1;
+    radeon_lfb_sync_rt(dev, off, 1);
+    dev->svga.vram[off]              = val;
+    dev->svga.changedvram[off >> 12] = changeframecount;
 }
 
 static void
@@ -188,10 +209,9 @@ radeon_lfb_writew(uint32_t addr, uint16_t val, void *priv)
 
     if (off + 1 >= dev->vram_size)
         return;
-    *(uint16_t *) &dev->svga.vram[off]  = val;
-    dev->svga.changedvram[off >> 12]    = changeframecount;
-    dev->r3d.rt_dirty_from_vram         = 1;
-    dev->r3d.zb_dirty_from_vram         = 1;
+    radeon_lfb_sync_rt(dev, off, 1);
+    *(uint16_t *) &dev->svga.vram[off] = val;
+    dev->svga.changedvram[off >> 12]   = changeframecount;
 }
 
 static void
@@ -202,10 +222,9 @@ radeon_lfb_writel(uint32_t addr, uint32_t val, void *priv)
 
     if (off + 3 >= dev->vram_size)
         return;
-    *(uint32_t *) &dev->svga.vram[off]  = val;
-    dev->svga.changedvram[off >> 12]    = changeframecount;
-    dev->r3d.rt_dirty_from_vram         = 1;
-    dev->r3d.zb_dirty_from_vram         = 1;
+    radeon_lfb_sync_rt(dev, off, 1);
+    *(uint32_t *) &dev->svga.vram[off] = val;
+    dev->svga.changedvram[off >> 12]   = changeframecount;
 }
 
 /* ------------------------------------------------------------------ */
@@ -621,6 +640,7 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
             return;
         case RADEON_MC_FB_LOCATION:
             dev->mc_fb_location = val;
+            radeon_3d_update_rt_bounds(dev);
             if (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
                 svga_recalctimings(&dev->svga);
             return;
