@@ -709,6 +709,7 @@ radeon_2d_reset(radeon_t *dev)
     dev->rb3d_zcache_mode   = 0;
     dev->rb3d_dstcache_mode = 0;
     dev->isync_cntl         = 0;
+    memset(dev->scl_palette, 0, sizeof(dev->scl_palette));
     memset(&dev->host2d, 0, sizeof(dev->host2d));
 }
 
@@ -1326,6 +1327,47 @@ r100_2d_color_rect(radeon_t *dev, int x, int y, int w, int h,
 }
 
 static void
+r100_2d_clut_rect(radeon_t *dev, int x, int y, int w, int h,
+                  const uint8_t *indices, uint32_t data_bytes)
+{
+    int bpp = r100_dst_bpp(dev);
+    if (bpp == 0 || w <= 0 || h <= 0 || dev->dst_pitch == 0)
+        return;
+
+    uint32_t dst_base  = radeon_mc_to_vram(dev, dev->dst_offset);
+    uint32_t dst_pitch = dev->dst_pitch;
+    uint32_t dst_dt    = dev->dp_datatype & 0x0fu;
+
+    for (int row = 0; row < h; row++) {
+        uint32_t row_off = (uint32_t) row * (uint32_t) w;
+        if (row_off >= data_bytes)
+            break;
+        int dy = y + row;
+        if (dy < dev->sc_top || dy > dev->sc_bottom || dy < 0)
+            continue;
+        for (int col = 0; col < w; col++) {
+            uint32_t off = row_off + (uint32_t) col;
+            if (off >= data_bytes)
+                return;
+            int dx = x + col;
+            if (dx < dev->sc_left || dx > dev->sc_right || dx < 0)
+                continue;
+            uint8_t  idx = indices[off];
+            uint32_t rgb = dev->scl_palette[idx];
+            uint32_t px  = rgb;
+            if (dst_dt == RADEON_DST_8BPP_CI) {
+                px = idx;
+            } else if (dst_dt == RADEON_DST_15BPP) {
+                px = (((rgb >> 19) & 0x1fu) << 10) | (((rgb >> 11) & 0x1fu) << 5) | ((rgb >> 3) & 0x1fu);
+            } else if (dst_dt == RADEON_DST_16BPP) {
+                px = (((rgb >> 19) & 0x1fu) << 11) | (((rgb >> 10) & 0x3fu) << 5) | ((rgb >> 3) & 0x1fu);
+            }
+            r100_plot_pixel(dev, dx, dy, px, bpp, dst_base, dst_pitch);
+        }
+    }
+}
+
+static void
 r100_2d_do_rect(radeon_t *dev, int x, int y, int w, int h)
 {
     if (w <= 0 || h <= 0)
@@ -1676,6 +1718,12 @@ radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
             if (src_dt == RADEON_SRC_DATATYPE_COLOR) {
                 r100_2d_color_rect(dev, x, y, w, h,
                                    (const uint8_t *) &pl[p], (count - p) * 4u);
+            } else if ((g & 0x08000000u) && src_dt == RADEON_SRC_DATATYPE_MONO_FG_LA
+                       && src_src == RADEON_SRC_SOURCE_HOST_DATA_ALIGN) {
+                /* 8-bit palettized host-data upload expanded through the 2D CLUT
+                   loaded by PKT3_LOAD_PALETTE (0x2c). */
+                r100_2d_clut_rect(dev, x, y, w, h,
+                                  (const uint8_t *) &pl[p], (count - p) * 4u);
             } else {
                 uint32_t bitpitch = ((uint32_t) w + 7u) & ~7u;
                 uint32_t avail_dw = count - p;

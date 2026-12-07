@@ -725,6 +725,14 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             return 1;
         }
         case RADEON_DAC_CNTL:
+            if (radeon_do_log) {
+                static uint32_t dac_logs = 0;
+                if (dac_logs < 12u) {
+                    dac_logs++;
+                    radeon_log("RADEON DAC: WR DAC_CNTL=0x%08x (8bit=%d pdwn=%d)\n",
+                               val, !!(val & RADEON_DAC_8BIT_EN), !!(val & RADEON_DAC_PDWN));
+                }
+            }
             if (radeon_do_log && (val & RADEON_DAC_CMP_EN)) {
                 static uint32_t cmp_logs = 0;
                 if (cmp_logs < 16u) {
@@ -754,9 +762,26 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->palette_index = val & 0x00ff00ffu;
             return 1;
         case RADEON_PALETTE_DATA:
+            if (radeon_do_log) {
+                uint32_t pidx = dev->palette_index & 0xffu;
+                static uint32_t pal_logs = 0;
+                if ((pidx == 0 || pidx == 128 || pidx == 255) && pal_logs < 18u) {
+                    pal_logs++;
+                    radeon_log("RADEON PAL: idx=%u data=0x%08x dac8=%d\n",
+                               pidx, val, !!(dev->dac_cntl & RADEON_DAC_8BIT_EN));
+                }
+            }
             radeon_palette_data_write(dev, val, 0);
             return 1;
         case RADEON_PALETTE_30_DATA:
+            if (radeon_do_log) {
+                uint32_t pidx = dev->palette_index & 0xffu;
+                static uint32_t pal30_logs = 0;
+                if ((pidx == 0 || pidx == 128 || pidx == 255) && pal30_logs < 18u) {
+                    pal30_logs++;
+                    radeon_log("RADEON PAL30: idx=%u data=0x%08x\n", pidx, val);
+                }
+            }
             radeon_palette_data_write(dev, val, 1);
             return 1;
         case RADEON_CRTC_H_TOTAL_DISP:

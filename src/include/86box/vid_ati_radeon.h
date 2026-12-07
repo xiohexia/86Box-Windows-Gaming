@@ -267,6 +267,7 @@ typedef struct radeon_t {
     uint32_t rb3d_zcache_mode;
     uint32_t rb3d_dstcache_mode;
     uint32_t isync_cntl;
+    uint32_t scl_palette[256];
 
     radeon_2d_host_t host2d;
 } radeon_t;

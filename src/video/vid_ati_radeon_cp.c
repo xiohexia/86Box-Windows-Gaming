@@ -214,38 +214,70 @@ radeon_pm4_dispatch_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_
 
         case RADEON_PKT3_SET_SCISSORS:
             if (count >= 2) {
+                if (radeon_do_log) {
+                    static uint32_t ss_logs = 0;
+                    if (ss_logs < 8u) {
+                        ss_logs++;
+                        radeon_log("RADEON CP PKT3: SET_SCISSORS tl=0x%08x br=0x%08x\n", pl[0], pl[1]);
+                    }
+                }
                 radeon_reg_writel(dev, RADEON_SC_TOP_LEFT, pl[0]);
                 radeon_reg_writel(dev, RADEON_SC_BOTTOM_RIGHT, pl[1]);
             }
             return;
 
         case RADEON_PKT3_LOAD_PALETTE:
+            /* Loads the 2D scaler/CLUT palette (pl[0] = 1 for 16 entries, 2 for 256),
+               NOT the CRTC display DAC LUT (which is programmed via MMIO PALETTE_DATA). */
             if (count >= 2) {
-                radeon_reg_writel(dev, RADEON_PALETTE_INDEX, pl[0] & 0xffu);
-                for (uint32_t i = 1; i < count; i++)
-                    radeon_reg_writel(dev, RADEON_PALETTE_DATA, pl[i]);
+                uint32_t max = (pl[0] == 1u) ? 16u : 256u;
+                uint32_t n   = count - 1u;
+                if (n > max)
+                    n = max;
+                for (uint32_t i = 0; i < n; i++)
+                    dev->scl_palette[i] = pl[i + 1u];
+                if (radeon_do_log) {
+                    static uint32_t lp_logs = 0;
+                    if (lp_logs < 8u) {
+                        lp_logs++;
+                        radeon_log("RADEON CP PKT3: LOAD_PALETTE(2D CLUT) cnt=%u fmt=0x%08x n=%u p0=0x%08x p1=0x%08x\n",
+                                   count, pl[0], n, pl[1], count > 2 ? pl[2] : 0u);
+                    }
+                }
             }
             return;
 
-        default:
+        default: {
+            int ok = radeon_2d_pkt3(dev, op, pl, count);
             if (radeon_do_log) {
-                static uint32_t sg_logs   = 0;
-                static uint32_t desk_logs = 0;
-                int             is_sg     = (op == RADEON_PKT3_CNTL_HOSTDATA_BLT && count == 1033u && pl[1] == 0x01390fc9u)
-                    || (op == RADEON_PKT3_CNTL_BITBLT && count == 9u && (pl[1] == 0x01390fc9u || pl[2] == 0x01390fc9u));
-                if ((is_sg && sg_logs < 4u) || (!is_sg && desk_logs < 32u)) {
-                    if (is_sg)
-                        sg_logs++;
-                    else
-                        desk_logs++;
-                    radeon_log("RADEON CP PKT3: op=0x%02x cnt=%u pl=[0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x]\n",
-                               op, count,
+                static uint64_t seen_sig[64];
+                static uint32_t seen_cnt = 0;
+                uint32_t        gmc      = count > 0 ? pl[0] : 0u;
+                uint32_t        dst_tag  = (dev->dst_offset == dev->default_offset) ? 1u : (dev->dst_offset >> 12);
+                uint64_t        sig      = ((uint64_t) (op & 0xffu) << 56)
+                    | ((uint64_t) (dst_tag & 0xffffu) << 40)
+                    | ((uint64_t) (gmc & 0xffffffffu));
+                int found = 0;
+                for (uint32_t i = 0; i < seen_cnt; i++) {
+                    if (seen_sig[i] == sig) {
+                        found = 1;
+                        break;
+                    }
+                }
+                if (!found && seen_cnt < 64u) {
+                    seen_sig[seen_cnt++] = sig;
+                    radeon_log("RADEON CP PKT3[%u]: op=0x%02x ok=%d cnt=%u dst=0x%08x(p=%u) src=0x%08x(p=%u) sc=[%d,%d..%d,%d] wm=0x%08x pl=[%08x %08x %08x %08x %08x %08x %08x %08x]\n",
+                               seen_cnt, op, ok, count, dev->dst_offset, dev->dst_pitch,
+                               dev->src_offset, dev->src_pitch,
+                               dev->sc_left, dev->sc_top, dev->sc_right, dev->sc_bottom,
+                               dev->dp_write_mask,
                                count > 0 ? pl[0] : 0u, count > 1 ? pl[1] : 0u,
                                count > 2 ? pl[2] : 0u, count > 3 ? pl[3] : 0u,
-                               count > 4 ? pl[4] : 0u, count > 5 ? pl[5] : 0u);
+                               count > 4 ? pl[4] : 0u, count > 5 ? pl[5] : 0u,
+                               count > 6 ? pl[6] : 0u, count > 7 ? pl[7] : 0u);
                 }
             }
-            if (radeon_2d_pkt3(dev, op, pl, count))
+            if (ok)
                 return;
             if (radeon_do_log) {
                 static uint8_t logged_op[256];
@@ -256,6 +288,7 @@ radeon_pm4_dispatch_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_
                 }
             }
             return;
+        }
     }
 }
 
@@ -592,6 +625,13 @@ radeon_cp_write(radeon_t *dev, uint32_t addr, uint32_t val)
             return 1;
         case RADEON_CP_IB_BUFSZ:
             dev->cp_ib_bufsz = val;
+            if (radeon_do_log) {
+                static uint32_t ib_logs = 0;
+                if (ib_logs < 8u) {
+                    ib_logs++;
+                    radeon_log("RADEON CP: IB_EXEC base=0x%08x bufsz=0x%08x\n", dev->cp_ib_base, val);
+                }
+            }
             if (val & 0x000fffffu)
                 radeon_cp_ib_exec(dev, dev->cp_ib_base, val & 0x000fffffu);
             return 1;

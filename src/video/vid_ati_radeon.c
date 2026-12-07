@@ -667,7 +667,7 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
     if (addr >= RADEON_SURFACE0_LOWER_BOUND && addr < RADEON_SURFACE0_LOWER_BOUND + RADEON_NUM_SURFACES * 16u) {
         uint32_t idx = (addr - RADEON_SURFACE0_LOWER_BOUND) >> 4;
         uint32_t sub = (addr - RADEON_SURFACE0_LOWER_BOUND) & 0x0cu;
-        if (radeon_do_log) {
+        if (radeon_do_log && val != 0) {
             static uint32_t sf_logs = 0;
             if (sf_logs < 24u) {
                 sf_logs++;
