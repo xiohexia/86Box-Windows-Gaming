@@ -45,11 +45,17 @@
 #    define RVK_TEX_HASH_SIZE     1024u
 #    define RVK_MAX_SAMPLERS      64u
 #    define RVK_MAX_PIPELINES     256u
-#    define RVK_MAX_DESC_SETS     4096u
+#    define RVK_MAX_DESC_SETS     8192u
 #    define RVK_DSET_HASH_SIZE    512u
 #    define RVK_MAX_RT_W          2048u
 #    define RVK_MAX_RT_H          2048u
 #    define RVK_MAX_RT_SLOTS      12u
+
+typedef struct rvk_dset_slot_t {
+    VkDescriptorSet dset;
+    VkImageView     views[3];
+    VkSampler       samplers[3];
+} rvk_dset_slot_t;
 
 typedef struct rvk_rt_slot_t {
     uint32_t       w;
@@ -390,9 +396,15 @@ typedef struct radeon_vk_t {
     uint32_t last_ubo_tex_h[3];
     uint32_t last_ubo_off;
 
+    /* Multi-pass command buffer state (batch multiple passes per single submit) */
+    int             cmd_recording;
+    uint32_t        desc_sets_used;
+    rvk_dset_slot_t dset_cache[RVK_DSET_HASH_SIZE];
+
     /* Per-second perf telemetry (RADEON_LOG=1) */
     uint32_t perf_vsyncs;
     uint32_t perf_flushes;
+    uint32_t perf_submits;
     uint32_t perf_draws;
     uint32_t perf_tex_up;
     uint32_t perf_up_col;
@@ -684,6 +696,8 @@ rvk_destroy_rt(radeon_vk_t *vk)
 }
 
 static void rvk_sync_slot_vram(radeon_t *dev, int slot_idx);
+static void rvk_submit_cmdbuf(radeon_t *dev);
+static void radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit);
 
 static int
 rvk_ensure_rt(radeon_t *dev, radeon_vk_t *vk, uint32_t w, uint32_t h, uint32_t color_off)
@@ -754,6 +768,8 @@ rvk_ensure_rt(radeon_t *dev, radeon_vk_t *vk, uint32_t w, uint32_t h, uint32_t c
     }
 
     if (vk->rt_slots[slot].fb != VK_NULL_HANDLE) {
+        if (vk->cmd_recording)
+            rvk_submit_cmdbuf(dev);
         if (vk->rt_slots[slot].vram_dirty)
             rvk_sync_slot_vram(dev, slot);
         vk->vkDeviceWaitIdle(vk->device);
@@ -1457,9 +1473,10 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
             total_upload_bytes += rvk_align_up(mw * mh * 4u, 16u);
     }
 
-    if (vk->tex_staging_used + total_upload_bytes > vk->tex_staging.size
-        || vk->num_tex_uploads + num_mips > RVK_MAX_TEX_UPLOADS) {
-        radeon_vk_flush(dev);
+    if (vk->tex_staging_used + total_upload_bytes > vk->tex_staging.size) {
+        radeon_vk_flush_ex(dev, 0, 1);
+    } else if (vk->num_tex_uploads + num_mips > RVK_MAX_TEX_UPLOADS) {
+        radeon_vk_flush_ex(dev, 0, 0);
     }
     if (total_upload_bytes > vk->tex_staging.size)
         return vk->dummy_view;
@@ -1477,10 +1494,10 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
     rvk_tex_entry_t *e = NULL;
     int              new_slot = -1;
     if (reuse_slot >= 0) {
-        /* Only flush if a draw in the current uncommitted batch already referenced this image. */
+        /* Only submit if a draw in the current uncommitted/recording batch referenced this image. */
         e = &vk->tex_cache[reuse_slot];
-        if (vk->num_draws > 0u && e->last_batch_id == vk->batch_id)
-            radeon_vk_flush(dev);
+        if ((vk->num_draws > 0u || vk->cmd_recording) && e->last_batch_id == vk->batch_id)
+            radeon_vk_flush_ex(dev, 0, 1);
     } else {
         int      slot     = -1;
         uint64_t best_lru = UINT64_MAX;
@@ -1495,8 +1512,8 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
             }
         }
         if (vk->tex_cache[slot].used) {
-            if (vk->num_draws > 0)
-                radeon_vk_flush(dev);
+            if (vk->num_draws > 0u || vk->cmd_recording)
+                radeon_vk_flush_ex(dev, 0, 1);
             rvk_free_tex_entry(vk, &vk->tex_cache[slot]);
             rvk_tex_hash_rebuild(vk);
         }
@@ -1882,11 +1899,12 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
 
     uint32_t vb_bytes = num_verts * (uint32_t) sizeof(radeon_vk_vertex_t);
     uint32_t ib_bytes = num_indices * (uint32_t) sizeof(uint32_t);
-    if (vk->num_draws >= RVK_MAX_DRAWS
-        || vk->vb_used + vb_bytes > vk->vb.size
+    if (vk->vb_used + vb_bytes > vk->vb.size
         || vk->ib_used + ib_bytes > vk->ib.size
         || vk->ubo_used + vk->ubo_stride > vk->ubo.size) {
-        radeon_vk_flush(dev);
+        radeon_vk_flush_ex(dev, 0, 1);
+    } else if (vk->num_draws >= RVK_MAX_DRAWS) {
+        radeon_vk_flush_ex(dev, 0, 0);
     }
     if (vb_bytes > vk->vb.size || ib_bytes > vk->ib.size)
         return;
@@ -2037,8 +2055,9 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
         ubo_off = vk->last_ubo_off;
     } else {
         ubo_off = vk->ubo_used;
-        /* vk->ubo is HOST_CACHED coherent RAM; assemble directly in-place (no double-copy). */
-        rvk_ubo_t *u = (rvk_ubo_t *) ((uint8_t *) vk->ubo.mapped + ubo_off);
+        /* Assemble UBO in cached stack memory, then burst-copy sequentially to WC/ReBAR GPU memory. */
+        rvk_ubo_t tmp;
+        rvk_ubo_t *u = &tmp;
 
         u->rt_size[0] = (float) vk->rt_w;
         u->rt_size[1] = (float) vk->rt_h;
@@ -2099,14 +2118,20 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
         u->txablend[3] = 0u;
         u->txformat[3] = 0u;
 
+        uint8_t *dst_u = (uint8_t *) vk->ubo.mapped + ubo_off;
         if (tcl_en) {
             memcpy(u->mat_emissive, dev->r3d.tcl_mat_emissive, sizeof(u->mat_emissive));
             memcpy(u->mat_ambient, dev->r3d.tcl_mat_ambient, sizeof(u->mat_ambient));
             memcpy(u->mat_diffuse, dev->r3d.tcl_mat_diffuse, sizeof(u->mat_diffuse));
             memcpy(u->mat_specular, dev->r3d.tcl_mat_specular, 3 * sizeof(float));
             u->mat_specular[3] = dev->r3d.tcl_shininess;
-            memcpy(u->tcl_vec, dev->r3d.tcl_vec, sizeof(u->tcl_vec));
-            memcpy(u->tcl_scl, dev->r3d.tcl_scl, sizeof(u->tcl_scl));
+
+            /* Burst-copy header + materials from stack, then TCL vec/scl directly. */
+            memcpy(dst_u, u, offsetof(rvk_ubo_t, tcl_vec));
+            memcpy(dst_u + offsetof(rvk_ubo_t, tcl_vec), dev->r3d.tcl_vec, sizeof(u->tcl_vec));
+            memcpy(dst_u + offsetof(rvk_ubo_t, tcl_scl), dev->r3d.tcl_scl, sizeof(u->tcl_scl));
+        } else {
+            memcpy(dst_u, u, offsetof(rvk_ubo_t, mat_emissive));
         }
 
         vk->ubo_used         += vk->ubo_stride;
@@ -2202,6 +2227,55 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
 }
 
 static void
+rvk_submit_cmdbuf(radeon_t *dev)
+{
+    radeon_vk_t *vk = dev->r3d.vk;
+    if (!vk || !vk->ready || !vk->cmd_recording)
+        return;
+
+    vk->vkEndCommandBuffer(vk->cmd_buf);
+
+    uint64_t t_vk0 = radeon_do_log ? rvk_now_us() : 0u;
+    vk->vkResetFences(vk->device, 1, &vk->fence);
+    VkSubmitInfo si       = { 0 };
+    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers    = &vk->cmd_buf;
+    if (vk->vkQueueSubmit(vk->queue, 1, &si, vk->fence) == VK_SUCCESS)
+        vk->vkWaitForFences(vk->device, 1, &vk->fence, VK_TRUE, UINT64_MAX);
+    if (radeon_do_log)
+        vk->perf_vk_us += rvk_now_us() - t_vk0;
+    vk->perf_submits++;
+
+    vk->cmd_recording  = 0;
+    vk->desc_sets_used = 0;
+    if (vk->num_draws == 0u) {
+        vk->vb_used          = 0;
+        vk->ib_used          = 0;
+        vk->ubo_used         = 0;
+        vk->tex_staging_used = 0;
+        vk->has_last_ubo     = 0;
+        vk->batch_id++;
+    }
+}
+
+static void
+rvk_ensure_cmdbuf_begin(radeon_vk_t *vk)
+{
+    if (vk->cmd_recording)
+        return;
+    vk->vkResetCommandPool(vk->device, vk->cmd_pool, 0);
+    vk->vkResetDescriptorPool(vk->device, vk->desc_pool, 0);
+    memset(vk->dset_cache, 0, sizeof(vk->dset_cache));
+    vk->desc_sets_used = 0;
+    VkCommandBufferBeginInfo cbi = { 0 };
+    cbi.sType                    = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbi.flags                    = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk->vkBeginCommandBuffer(vk->cmd_buf, &cbi);
+    vk->cmd_recording = 1;
+}
+
+static void
 rvk_sync_slot_vram(radeon_t *dev, int slot_idx)
 {
     radeon_vk_t *vk = dev->r3d.vk;
@@ -2216,11 +2290,7 @@ rvk_sync_slot_vram(radeon_t *dev, int slot_idx)
     }
 
     uint64_t t_start = radeon_do_log ? rvk_now_us() : 0u;
-    vk->vkResetCommandPool(vk->device, vk->cmd_pool, 0);
-    VkCommandBufferBeginInfo cbi = { 0 };
-    cbi.sType                    = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    cbi.flags                    = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk->vkBeginCommandBuffer(vk->cmd_buf, &cbi);
+    rvk_ensure_cmdbuf_begin(vk);
 
     rvk_img_barrier(vk, vk->cmd_buf, s->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -2238,23 +2308,13 @@ rvk_sync_slot_vram(radeon_t *dev, int slot_idx)
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    vk->vkEndCommandBuffer(vk->cmd_buf);
 
-    uint64_t t_vk0 = radeon_do_log ? rvk_now_us() : 0u;
-    vk->vkResetFences(vk->device, 1, &vk->fence);
-    VkSubmitInfo si       = { 0 };
-    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers    = &vk->cmd_buf;
-    if (vk->vkQueueSubmit(vk->queue, 1, &si, vk->fence) == VK_SUCCESS) {
-        vk->vkWaitForFences(vk->device, 1, &vk->fence, VK_TRUE, UINT64_MAX);
-        uint64_t t_rb0 = radeon_do_log ? rvk_now_us() : 0u;
-        if (radeon_do_log)
-            vk->perf_vk_us += t_rb0 - t_vk0;
-        rvk_readback_color_to_vram(dev, s->w, s->h, s->gpu_color_off, s->gpu_color_pitch, s->gpu_color_fmt);
-        if (radeon_do_log)
-            vk->perf_rb_us += rvk_now_us() - t_rb0;
-    }
+    rvk_submit_cmdbuf(dev);
+    uint64_t t_rb0 = radeon_do_log ? rvk_now_us() : 0u;
+    rvk_readback_color_to_vram(dev, s->w, s->h, s->gpu_color_off, s->gpu_color_pitch, s->gpu_color_fmt);
+    if (radeon_do_log)
+        vk->perf_rb_us += rvk_now_us() - t_rb0;
+
     s->vram_dirty = 0;
     if (slot_idx == vk->cur_rt_idx)
         vk->vram_dirty = 0;
@@ -2263,11 +2323,20 @@ rvk_sync_slot_vram(radeon_t *dev, int slot_idx)
 }
 
 static void
-radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback)
+radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit)
 {
     radeon_vk_t *vk = dev->r3d.vk;
-    if (!vk || !vk->ready || vk->num_draws == 0u)
+    if (!vk || !vk->ready)
         return;
+    if (vk->num_draws == 0u) {
+        if ((force_submit || need_vram_readback) && vk->cmd_recording) {
+            uint64_t t_s0 = radeon_do_log ? rvk_now_us() : 0u;
+            rvk_submit_cmdbuf(dev);
+            if (radeon_do_log)
+                vk->perf_flush_nested_us += rvk_now_us() - t_s0;
+        }
+        return;
+    }
 
     uint64_t t_flush_start = radeon_do_log ? rvk_now_us() : 0u;
 
@@ -2305,6 +2374,14 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback)
             || vk->gpu_depth_pitch != vk->batch_depth_pitch
             || vk->gpu_depth_fmt != vk->batch_depth_fmt);
 
+    /* Submit any prior recorded passes if we need the shared RT upload staging
+       buffer or if descriptor pool headroom is low. */
+    if (vk->cmd_recording
+        && (need_color_upload || need_depth_upload
+            || vk->desc_sets_used + vk->num_draws >= RVK_MAX_DESC_SETS)) {
+        rvk_submit_cmdbuf(dev);
+    }
+
     /* 1. Upload VRAM color / depth only when guest modified them or target changed */
     if (need_color_upload) {
         rvk_upload_color_from_vram(dev, w, h, vk->batch_color_offset,
@@ -2340,13 +2417,9 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback)
         vk->perf_fc_zb++;
     }
 
-    /* 2. Record command buffer */
+    /* 2. Record command buffer (append pass into active cmd_buf when multi-pass batching) */
     uint64_t t_rec0 = radeon_do_log ? rvk_now_us() : 0u;
-    vk->vkResetCommandPool(vk->device, vk->cmd_pool, 0);
-    VkCommandBufferBeginInfo cbi = { 0 };
-    cbi.sType                    = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    cbi.flags                    = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk->vkBeginCommandBuffer(vk->cmd_buf, &cbi);
+    rvk_ensure_cmdbuf_begin(vk);
 
     /* 2a. Pending texture uploads */
     for (uint32_t i = 0; i < vk->num_tex_uploads; i++) {
@@ -2542,16 +2615,7 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback)
     vk->vkCmdSetViewport(vk->cmd_buf, 0, 1, &vp);
 
     VkPipeline last_pipe = VK_NULL_HANDLE;
-    vk->vkResetDescriptorPool(vk->device, vk->desc_pool, 0);
-
-    /* Per-flush descriptor set cache keyed on (tex_view[0..2], tex_sampler[0..2]). */
-    typedef struct {
-        VkDescriptorSet dset;
-        VkImageView     views[3];
-        VkSampler       samplers[3];
-    } rvk_dset_slot_t;
-    rvk_dset_slot_t dset_cache[RVK_DSET_HASH_SIZE];
-    memset(dset_cache, 0, sizeof(dset_cache));
+    rvk_dset_slot_t *dset_cache = vk->dset_cache;
 
     VkDescriptorSet last_dset         = VK_NULL_HANDLE;
     uint32_t        last_dyn_off      = UINT32_MAX;
@@ -2605,6 +2669,7 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback)
 
             if (vk->vkAllocateDescriptorSets(vk->device, &dsai, &dset) != VK_SUCCESS)
                 break;
+            vk->desc_sets_used++;
 
             VkDescriptorBufferInfo bi = { vk->ubo.buf, 0, sizeof(rvk_ubo_t) };
             VkDescriptorImageInfo  ii[3];
@@ -2709,51 +2774,29 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback)
                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     }
 
-    vk->vkEndCommandBuffer(vk->cmd_buf);
-
-    /* 3. Submit & wait */
-    uint64_t t_vk0 = radeon_do_log ? rvk_now_us() : 0u;
     if (radeon_do_log)
-        vk->perf_rec_us += t_vk0 - t_rec0;
-    vk->vkResetFences(vk->device, 1, &vk->fence);
-    VkSubmitInfo si       = { 0 };
-    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers    = &vk->cmd_buf;
-    if (vk->vkQueueSubmit(vk->queue, 1, &si, vk->fence) == VK_SUCCESS) {
-        vk->vkWaitForFences(vk->device, 1, &vk->fence, VK_TRUE, UINT64_MAX);
-        uint64_t t_rb0 = radeon_do_log ? rvk_now_us() : 0u;
-        if (radeon_do_log)
-            vk->perf_vk_us += t_rb0 - t_vk0;
-        if (do_readback) {
-            /* 4. Write color pixels back to guest VRAM */
-            rvk_readback_color_to_vram(dev, w, h, vk->batch_color_offset,
-                                       vk->batch_color_pitch, vk->batch_color_fmt);
-            if (radeon_do_log)
-                vk->perf_rb_us += rvk_now_us() - t_rb0;
-            vk->vram_dirty = 0;
-        } else {
-            vk->vram_dirty = 1;
-        }
-        vk->gpu_color_valid = 1;
-        vk->gpu_color_off   = vk->batch_color_offset;
-        vk->gpu_color_pitch = vk->batch_color_pitch;
-        vk->gpu_color_fmt   = vk->batch_color_fmt;
-        if (vk->batch_uses_depth) {
-            vk->gpu_depth_valid = 1;
-            vk->gpu_depth_off   = vk->batch_depth_offset;
-            vk->gpu_depth_pitch = vk->batch_depth_pitch;
-            vk->gpu_depth_fmt   = vk->batch_depth_fmt;
-            if (vk->batch_writes_depth && vk->batch_depth_offset != 0u) {
-                for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
-                    if (i != vk->cur_rt_idx && vk->rt_slots[i].gpu_depth_valid
-                        && vk->rt_slots[i].gpu_depth_off == vk->batch_depth_offset)
-                        vk->rt_slots[i].gpu_depth_valid = 0;
-                }
+        vk->perf_rec_us += rvk_now_us() - t_rec0;
+
+    /* Update GPU RT slot state (valid immediately for subsequent GPU passes in this cmd_buf!) */
+    vk->vram_dirty      = do_readback ? 0 : 1;
+    vk->gpu_color_valid = 1;
+    vk->gpu_color_off   = vk->batch_color_offset;
+    vk->gpu_color_pitch = vk->batch_color_pitch;
+    vk->gpu_color_fmt   = vk->batch_color_fmt;
+    if (vk->batch_uses_depth) {
+        vk->gpu_depth_valid = 1;
+        vk->gpu_depth_off   = vk->batch_depth_offset;
+        vk->gpu_depth_pitch = vk->batch_depth_pitch;
+        vk->gpu_depth_fmt   = vk->batch_depth_fmt;
+        if (vk->batch_writes_depth && vk->batch_depth_offset != 0u) {
+            for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
+                if (i != vk->cur_rt_idx && vk->rt_slots[i].gpu_depth_valid
+                    && vk->rt_slots[i].gpu_depth_off == vk->batch_depth_offset)
+                    vk->rt_slots[i].gpu_depth_valid = 0;
             }
         }
-        rvk_save_cur_rt(vk);
     }
+    rvk_save_cur_rt(vk);
 
     vk->total_flushes++;
     vk->perf_flushes++;
@@ -2765,19 +2808,25 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback)
                    vk->batch_uses_depth, use_fc_color, use_fc_depth);
     }
 
-    /* Reset batch state (keep gpu_color_valid & gpu_depth_valid live on GPU!) */
+    /* Reset per-pass draw queue (keep streaming vb/ib/ubo/cmd_buf live until submit!) */
     vk->num_draws               = 0;
     vk->num_tex_uploads         = 0;
-    vk->vb_used                 = 0;
-    vk->ib_used                 = 0;
-    vk->ubo_used                = 0;
-    vk->tex_staging_used        = 0;
-    vk->has_last_ubo            = 0;
-    vk->batch_id++;
     vk->batch_uses_depth        = 0;
     vk->batch_writes_depth      = 0;
     dev->r3d.rt_dirty_from_vram = 0;
     dev->r3d.zb_dirty_from_vram = 0;
+
+    /* 3. Only submit & wait when VRAM readback or buffer reclaim is needed! */
+    if (do_readback || force_submit) {
+        rvk_submit_cmdbuf(dev);
+        if (do_readback) {
+            uint64_t t_rb0 = radeon_do_log ? rvk_now_us() : 0u;
+            rvk_readback_color_to_vram(dev, w, h, vk->batch_color_offset,
+                                       vk->batch_color_pitch, vk->batch_color_fmt);
+            if (radeon_do_log)
+                vk->perf_rb_us += rvk_now_us() - t_rb0;
+        }
+    }
     if (radeon_do_log)
         vk->perf_flush_nested_us += rvk_now_us() - t_flush_start;
 }
@@ -2785,7 +2834,7 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback)
 void
 radeon_vk_flush(radeon_t *dev)
 {
-    radeon_vk_flush_ex(dev, 0);
+    radeon_vk_flush_ex(dev, 0, 0);
 }
 
 void
@@ -2795,7 +2844,9 @@ radeon_vk_flush_vram(radeon_t *dev)
     if (!vk || !vk->ready)
         return;
     if (vk->num_draws > 0u)
-        radeon_vk_flush_ex(dev, 1);
+        radeon_vk_flush_ex(dev, 1, 1);
+    else if (vk->cmd_recording)
+        rvk_submit_cmdbuf(dev);
     rvk_save_cur_rt(vk);
     for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
         if (vk->rt_slots[i].vram_dirty)
@@ -2810,12 +2861,14 @@ radeon_vk_flush_target_vram(radeon_t *dev, uint32_t target_mc)
     if (!vk || !vk->ready)
         return;
     if (vk->num_draws > 0u)
-        radeon_vk_flush_ex(dev, vk->batch_color_offset == target_mc ? 1 : 0);
+        radeon_vk_flush_ex(dev, vk->batch_color_offset == target_mc ? 1 : 0, 0);
     rvk_save_cur_rt(vk);
     for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
         if (vk->rt_slots[i].vram_dirty && vk->rt_slots[i].gpu_color_off == target_mc)
             rvk_sync_slot_vram(dev, i);
     }
+    if (vk->cmd_recording)
+        rvk_submit_cmdbuf(dev);
 }
 
 void
@@ -2863,8 +2916,8 @@ radeon_vk_perf_vsync(radeon_t *dev)
         return;
 
     if (vk->perf_flushes > 0u || dev->r3d.perf_hostdata_bytes > 0u || dev->perf_pflips > 0u) {
-        radeon_log("RADEON PERF(60v): pf=%u fl=%u dr=%u tup=%u upc=%u(i=%u,d=%u,o=%u,p=%u) fcc=%u upz=%u fcz=%u lut=%d vk=%.1fms rb=%.1fms rec=%.1fms draw=%.1fms upk=%.1fms cp=%.1fms mmr=%u(0x%04x) hd=%uKB\n",
-                   dev->perf_pflips, vk->perf_flushes, vk->perf_draws, vk->perf_tex_up,
+        radeon_log("RADEON PERF(60v): pf=%u fl=%u(sub=%u) dr=%u tup=%u upc=%u(i=%u,d=%u,o=%u,p=%u) fcc=%u upz=%u fcz=%u lut=%d vk=%.1fms rb=%.1fms rec=%.1fms draw=%.1fms upk=%.1fms cp=%.1fms mmr=%u(0x%04x) hd=%uKB\n",
+                   dev->perf_pflips, vk->perf_flushes, vk->perf_submits, vk->perf_draws, vk->perf_tex_up,
                    vk->perf_up_col, vk->perf_up_inv, vk->perf_up_drt, vk->perf_up_off, vk->perf_up_pf,
                    vk->perf_fc_col, vk->perf_up_zb, vk->perf_fc_zb, dev->svga.lut_map,
                    (double) vk->perf_vk_us / 1000.0,
@@ -2879,6 +2932,7 @@ radeon_vk_perf_vsync(radeon_t *dev)
     dev->perf_pflips             = 0;
     vk->perf_vsyncs              = 0;
     vk->perf_flushes             = 0;
+    vk->perf_submits             = 0;
     vk->perf_draws               = 0;
     vk->perf_tex_up              = 0;
     vk->perf_up_col              = 0;
@@ -3322,18 +3376,21 @@ radeon_vk_init(UNUSED(radeon_t *dev))
     }
 
     /* Streaming & staging buffers:
-       - Prefer HOST_VISIBLE | HOST_COHERENT | HOST_CACHED system RAM for CPU-written
-         streaming buffers (vb, ib, ubo, tex_staging) AND RT readback staging: CPU
-         writes hit L1/L2 cache instead of stalling on WC PCIe ReBAR, while the GPU
-         reads each streaming draw buffer once over PCIe DMA. */
+       - Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (ReBAR VRAM) for
+         streaming buffers (vb, ib, ubo, tex_staging) so the GPU reads geometry &
+         uniforms at full VRAM bandwidth (HOST_CACHED causes 4x higher GPU shader
+         fetch latency on 33K draws/s!).
+       - Prefer HOST_CACHED for RT readback buffers so CPU readback runs at
+         full system RAM bandwidth. */
     VkMemoryPropertyFlags host_coh    = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkMemoryPropertyFlags host_rebar  = host_coh | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     VkMemoryPropertyFlags host_cached = host_coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     int                   rt_cached   = 0;
-    int                   vb_cached   = 0;
-    if (!rvk_create_buf(vk, RVK_VB_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_cached, host_coh, &vk->vb, &vb_cached)
-        || !rvk_create_buf(vk, RVK_IB_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_cached, host_coh, &vk->ib, NULL)
-        || !rvk_create_buf(vk, RVK_UBO_SIZE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_cached, host_coh, &vk->ubo, NULL)
-        || !rvk_create_buf(vk, RVK_TEX_STAGING_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_cached, host_coh, &vk->tex_staging, NULL)
+    int                   vb_rebar    = 0;
+    if (!rvk_create_buf(vk, RVK_VB_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_rebar, host_coh, &vk->vb, &vb_rebar)
+        || !rvk_create_buf(vk, RVK_IB_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_rebar, host_coh, &vk->ib, NULL)
+        || !rvk_create_buf(vk, RVK_UBO_SIZE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_rebar, host_coh, &vk->ubo, NULL)
+        || !rvk_create_buf(vk, RVK_TEX_STAGING_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_rebar, host_coh, &vk->tex_staging, NULL)
         || !rvk_create_buf(vk, RVK_MAX_RT_W * RVK_MAX_RT_H * 4u,
                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                            host_cached, host_coh, &vk->rt_color_staging, &rt_cached)
@@ -3361,12 +3418,12 @@ radeon_vk_init(UNUSED(radeon_t *dev))
     vk->batch_id   = 1u;
     vk->cur_rt_idx = -1;
     vk->ready      = 1;
-    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, cached_vb=%d, cached_rb=%d, ubo_stride=%u)\n",
+    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, rebar=%d, cached_rb=%d, ubo_stride=%u)\n",
           vk->phys_props.deviceName,
           VK_VERSION_MAJOR(vk->phys_props.apiVersion),
           VK_VERSION_MINOR(vk->phys_props.apiVersion),
           VK_VERSION_PATCH(vk->phys_props.apiVersion),
-          vk->bc_supported, vk->aniso_supported, vb_cached, rt_cached, vk->ubo_stride);
+          vk->bc_supported, vk->aniso_supported, vb_rebar, rt_cached, vk->ubo_stride);
     return vk;
 }
 
@@ -3377,6 +3434,8 @@ radeon_vk_reset(radeon_vk_t *vk)
         return;
 
     vk->vkDeviceWaitIdle(vk->device);
+    vk->cmd_recording      = 0;
+    vk->desc_sets_used     = 0;
     vk->num_draws          = 0;
     vk->num_tex_uploads    = 0;
     vk->vb_used            = 0;
