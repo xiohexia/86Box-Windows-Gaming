@@ -929,7 +929,9 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
     radeon_vk_vertex_t *verts = (radeon_vk_vertex_t *) dev->r3d.scratch_verts;
     uint32_t           *inds  = dev->r3d.scratch_inds;
 
-    uint32_t unpacked = 0;
+    uint32_t unpacked    = 0;
+    uint32_t pre_inds    = 0;
+    int      pre_indexed = 0;
 
     uint64_t t_upk0 = radeon_do_log ? plat_get_ns() : 0u;
     if (prim_walk == RADEON_VF_PRIM_WALK_RING) {
@@ -1000,40 +1002,158 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
         uint32_t asize  = fast_vram1 ? dev->r3d.vb_arrays[0].asize : 0u;
         uint32_t sbytes = fast_vram1 ? (dev->r3d.vb_arrays[0].stride * 4u) : 0u;
         uint32_t abytes = asize * 4u;
-        for (uint32_t i = 0; i < nverts; i++) {
-            uint32_t vi = 0;
-            if (ib_dw > 0u) {
-                if (idx32) {
-                    vi = (i < ib_dw) ? ib_src[i] : 0u;
-                } else {
+
+        int can_dedup = (ib_dw > 0u && nverts >= 6u)
+            && (prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_LIST
+                || prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_FLAG
+                || prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_STRIP
+                || prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_FAN
+                || prim_type == RADEON_VF_PRIM_TYPE_POLYGON
+                || prim_type == RADEON_VF_PRIM_TYPE_LINE_LIST
+                || prim_type == RADEON_VF_PRIM_TYPE_LINE_LIST_3
+                || prim_type == RADEON_VF_PRIM_TYPE_LINE_STRIP
+                || prim_type == RADEON_VF_PRIM_TYPE_POINT_LIST
+                || prim_type == RADEON_VF_PRIM_TYPE_POINT_LIST_3);
+
+        if (can_dedup) {
+            uint32_t eff_n = (prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_LIST
+                              || prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_FLAG)
+                ? (nverts - (nverts % 3u))
+                : nverts;
+            if (eff_n == 0u)
+                return;
+
+            /* Fast scan for dense index range [min_vi .. max_vi] */
+            uint32_t min_vi = UINT32_MAX;
+            uint32_t max_vi = 0u;
+            if (idx32) {
+                for (uint32_t i = 0; i < eff_n; i++) {
+                    uint32_t vi = (i < ib_dw) ? ib_src[i] : 0u;
+                    if (vi < min_vi) min_vi = vi;
+                    if (vi > max_vi) max_vi = vi;
+                }
+            } else {
+                const uint16_t *ib16 = (const uint16_t *) ib_src;
+                uint32_t        max16 = ib_dw * 2u;
+                for (uint32_t i = 0; i < eff_n; i++) {
                     uint32_t idx16 = i + skip;
-                    uint32_t dw_i  = idx16 >> 1;
-                    uint32_t word  = (dw_i < ib_dw) ? ib_src[dw_i] : 0u;
-                    vi             = (idx16 & 1u) ? (word >> 16) : (word & 0xffffu);
+                    uint32_t vi    = (idx16 < max16) ? ib16[idx16] : 0u;
+                    if (vi < min_vi) min_vi = vi;
+                    if (vi > max_vi) max_vi = vi;
                 }
             }
-            if (fast_vram1) {
-                uint32_t off = (vbase + vi * sbytes) & dev->vram_mask;
-                if (off + abytes <= dev->vram_size)
-                    r100_unpack_vertex_fast(vtx_fmt, vf_cntl, (const uint32_t *) &dev->svga.vram[off], asize, &verts[i]);
-                else
-                    r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, vi, 0, 0, &verts[i]);
+
+            uint32_t span = (max_vi >= min_vi) ? (max_vi - min_vi + 1u) : 0u;
+            if (span > 0u && span <= 4096u) {
+                uint16_t remap[4096];
+                memset(remap, 0xff, span * sizeof(uint16_t));
+                const uint16_t *ib16  = (const uint16_t *) ib_src;
+                uint32_t        max16 = ib_dw * 2u;
+                for (uint32_t i = 0; i < eff_n; i++) {
+                    uint32_t vi;
+                    if (idx32)
+                        vi = (i < ib_dw) ? ib_src[i] : 0u;
+                    else {
+                        uint32_t idx16 = i + skip;
+                        vi             = (idx16 < max16) ? ib16[idx16] : 0u;
+                    }
+                    uint32_t k  = vi - min_vi;
+                    uint16_t rv = remap[k];
+                    if (rv == 0xffffu) {
+                        rv       = (uint16_t) unpacked;
+                        remap[k] = rv;
+                        if (fast_vram1) {
+                            uint32_t off = (vbase + vi * sbytes) & dev->vram_mask;
+                            if (off + abytes <= dev->vram_size)
+                                r100_unpack_vertex_fast(vtx_fmt, vf_cntl, (const uint32_t *) &dev->svga.vram[off], asize, &verts[unpacked]);
+                            else
+                                r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, vi, 0, 0, &verts[unpacked]);
+                        } else {
+                            r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, vi, use_gen_vb, gen_vb_addr, &verts[unpacked]);
+                        }
+                        unpacked++;
+                    }
+                    inds[i] = (uint32_t) rv;
+                }
             } else {
-                r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, vi, use_gen_vb, gen_vb_addr, &verts[i]);
+                /* Sparse indices: 512-entry direct-mapped vertex dedup cache */
+                uint32_t        tag[512];
+                uint16_t        slot_v[512];
+                const uint16_t *ib16  = (const uint16_t *) ib_src;
+                uint32_t        max16 = ib_dw * 2u;
+                memset(tag, 0xff, sizeof(tag));
+                for (uint32_t i = 0; i < eff_n; i++) {
+                    uint32_t vi;
+                    if (idx32)
+                        vi = (i < ib_dw) ? ib_src[i] : 0u;
+                    else {
+                        uint32_t idx16 = i + skip;
+                        vi             = (idx16 < max16) ? ib16[idx16] : 0u;
+                    }
+                    uint32_t s = vi & 511u;
+                    if (tag[s] != vi) {
+                        tag[s]    = vi;
+                        slot_v[s] = (uint16_t) unpacked;
+                        if (fast_vram1) {
+                            uint32_t off = (vbase + vi * sbytes) & dev->vram_mask;
+                            if (off + abytes <= dev->vram_size)
+                                r100_unpack_vertex_fast(vtx_fmt, vf_cntl, (const uint32_t *) &dev->svga.vram[off], asize, &verts[unpacked]);
+                            else
+                                r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, vi, 0, 0, &verts[unpacked]);
+                        } else {
+                            r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, vi, use_gen_vb, gen_vb_addr, &verts[unpacked]);
+                        }
+                        unpacked++;
+                    }
+                    inds[i] = (uint32_t) slot_v[s];
+                }
             }
+            pre_indexed = 1;
+            pre_inds    = eff_n;
+        } else {
+            for (uint32_t i = 0; i < nverts; i++) {
+                uint32_t vi = 0;
+                if (ib_dw > 0u) {
+                    if (idx32) {
+                        vi = (i < ib_dw) ? ib_src[i] : 0u;
+                    } else {
+                        uint32_t idx16 = i + skip;
+                        uint32_t dw_i  = idx16 >> 1;
+                        uint32_t word  = (dw_i < ib_dw) ? ib_src[dw_i] : 0u;
+                        vi             = (idx16 & 1u) ? (word >> 16) : (word & 0xffffu);
+                    }
+                }
+                if (fast_vram1) {
+                    uint32_t off = (vbase + vi * sbytes) & dev->vram_mask;
+                    if (off + abytes <= dev->vram_size)
+                        r100_unpack_vertex_fast(vtx_fmt, vf_cntl, (const uint32_t *) &dev->svga.vram[off], asize, &verts[i]);
+                    else
+                        r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, vi, 0, 0, &verts[i]);
+                } else {
+                    r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, vi, use_gen_vb, gen_vb_addr, &verts[i]);
+                }
+            }
+            unpacked = nverts;
         }
-        unpacked = nverts;
     }
 
     if (unpacked == 0u)
         return;
 
     /* Assemble indices / primitives */
-    uint32_t num_inds  = 0;
+    uint32_t num_inds  = pre_indexed ? pre_inds : 0u;
     uint32_t out_verts = unpacked;
     uint32_t vk_prim   = prim_type;
 
-    switch (prim_type) {
+    if (pre_indexed) {
+        if (prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_FLAG)
+            vk_prim = RADEON_VF_PRIM_TYPE_TRIANGLE_LIST;
+        else if (prim_type == RADEON_VF_PRIM_TYPE_POLYGON)
+            vk_prim = RADEON_VF_PRIM_TYPE_TRIANGLE_FAN;
+        if ((vk_prim == RADEON_VF_PRIM_TYPE_TRIANGLE_LIST || vk_prim == RADEON_VF_PRIM_TYPE_TRIANGLE_STRIP
+             || vk_prim == RADEON_VF_PRIM_TYPE_TRIANGLE_FAN) && num_inds < 3u)
+            return;
+    } else switch (prim_type) {
         case RADEON_VF_PRIM_TYPE_POINT_LIST:
         case RADEON_VF_PRIM_TYPE_POINT_LIST_3:
         case RADEON_VF_PRIM_TYPE_LINE_LIST:

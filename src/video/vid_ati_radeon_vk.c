@@ -33,6 +33,42 @@
 #        include <dlfcn.h>
 #    endif
 #    include <86box/vid_ati_radeon_spv.h>
+#    if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+#        include <emmintrin.h>
+#        define RVK_HAVE_SSE2 1
+#    endif
+
+static inline void
+rvk_copy_wc(void *dst, const void *src, size_t bytes)
+{
+#    ifdef RVK_HAVE_SSE2
+    uint8_t       *d = (uint8_t *) dst;
+    const uint8_t *s = (const uint8_t *) src;
+    while (bytes >= 64u) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *) (s + 0));
+        __m128i v1 = _mm_loadu_si128((const __m128i *) (s + 16));
+        __m128i v2 = _mm_loadu_si128((const __m128i *) (s + 32));
+        __m128i v3 = _mm_loadu_si128((const __m128i *) (s + 48));
+        _mm_storeu_si128((__m128i *) (d + 0), v0);
+        _mm_storeu_si128((__m128i *) (d + 16), v1);
+        _mm_storeu_si128((__m128i *) (d + 32), v2);
+        _mm_storeu_si128((__m128i *) (d + 48), v3);
+        s += 64;
+        d += 64;
+        bytes -= 64u;
+    }
+    while (bytes >= 16u) {
+        _mm_storeu_si128((__m128i *) d, _mm_loadu_si128((const __m128i *) s));
+        s += 16;
+        d += 16;
+        bytes -= 16u;
+    }
+    if (bytes > 0u)
+        memcpy(d, s, bytes);
+#    else
+    memcpy(dst, src, bytes);
+#    endif
+}
 
 /* Sizing constants for persistently-mapped streaming buffers */
 #    define RVK_VB_SIZE           (16u * 1024u * 1024u)
@@ -2126,12 +2162,12 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
             memcpy(u->mat_specular, dev->r3d.tcl_mat_specular, 3 * sizeof(float));
             u->mat_specular[3] = dev->r3d.tcl_shininess;
 
-            /* Burst-copy header + materials from stack, then TCL vec/scl directly. */
-            memcpy(dst_u, u, offsetof(rvk_ubo_t, tcl_vec));
-            memcpy(dst_u + offsetof(rvk_ubo_t, tcl_vec), dev->r3d.tcl_vec, sizeof(u->tcl_vec));
-            memcpy(dst_u + offsetof(rvk_ubo_t, tcl_scl), dev->r3d.tcl_scl, sizeof(u->tcl_scl));
+            /* Burst-copy header + materials from stack, then TCL vec/scl directly via SSE2 WC stores. */
+            rvk_copy_wc(dst_u, u, offsetof(rvk_ubo_t, tcl_vec));
+            rvk_copy_wc(dst_u + offsetof(rvk_ubo_t, tcl_vec), dev->r3d.tcl_vec, sizeof(u->tcl_vec));
+            rvk_copy_wc(dst_u + offsetof(rvk_ubo_t, tcl_scl), dev->r3d.tcl_scl, sizeof(u->tcl_scl));
         } else {
-            memcpy(dst_u, u, offsetof(rvk_ubo_t, mat_emissive));
+            rvk_copy_wc(dst_u, u, offsetof(rvk_ubo_t, mat_emissive));
         }
 
         vk->ubo_used         += vk->ubo_stride;
@@ -2147,14 +2183,14 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
         vk->last_ubo_off = ubo_off;
     }
 
-    /* Copy vertices & indices into streaming buffers */
+    /* Copy vertices & indices into streaming buffers via SSE2 WC burst stores */
     uint32_t vb_off = vk->vb_used;
-    memcpy((uint8_t *) vk->vb.mapped + vb_off, verts, vb_bytes);
+    rvk_copy_wc((uint8_t *) vk->vb.mapped + vb_off, verts, vb_bytes);
     vk->vb_used += vb_bytes;
 
     uint32_t ib_off = vk->ib_used;
     if (num_indices > 0u) {
-        memcpy((uint8_t *) vk->ib.mapped + ib_off, indices, ib_bytes);
+        rvk_copy_wc((uint8_t *) vk->ib.mapped + ib_off, indices, ib_bytes);
         vk->ib_used += ib_bytes;
     }
 
@@ -2860,15 +2896,13 @@ radeon_vk_flush_target_vram(radeon_t *dev, uint32_t target_mc)
     radeon_vk_t *vk = dev->r3d.vk;
     if (!vk || !vk->ready)
         return;
-    if (vk->num_draws > 0u)
-        radeon_vk_flush_ex(dev, vk->batch_color_offset == target_mc ? 1 : 0, 0);
+    if (vk->num_draws > 0u && vk->batch_color_offset == target_mc)
+        radeon_vk_flush_ex(dev, 1, 1);
     rvk_save_cur_rt(vk);
     for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
         if (vk->rt_slots[i].vram_dirty && vk->rt_slots[i].gpu_color_off == target_mc)
             rvk_sync_slot_vram(dev, i);
     }
-    if (vk->cmd_recording)
-        rvk_submit_cmdbuf(dev);
 }
 
 void
