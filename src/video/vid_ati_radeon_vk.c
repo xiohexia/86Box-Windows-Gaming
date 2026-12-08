@@ -93,6 +93,7 @@ rvk_copy_wc(void *dst, const void *src, size_t bytes)
 
 /* Sizing constants for persistently-mapped streaming buffers */
 #    define RVK_VB_SIZE           (16u * 1024u * 1024u)
+#    define RVK_VB_DEF_BYTES      128u /* First 128 B hold static binding-1 defaults for vtx32 */
 #    define RVK_IB_SIZE           (4u * 1024u * 1024u)
 #    define RVK_UBO_SIZE          (16u * 1024u * 1024u)
 #    define RVK_TEX_STAGING_SIZE  (16u * 1024u * 1024u)
@@ -1071,13 +1072,54 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
     stages[1].module = vk->fs_mod;
     stages[1].pName  = "main";
 
-    VkVertexInputBindingDescription vbind = { 0 };
-    vbind.binding                         = 0;
-    vbind.inputRate                       = VK_VERTEX_INPUT_RATE_VERTEX;
+    VkVertexInputBindingDescription vbinds[2];
+    memset(vbinds, 0, sizeof(vbinds));
+    vbinds[0].binding   = 0;
+    vbinds[0].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+    uint32_t num_vbinds = 1u;
 
     VkVertexInputAttributeDescription vattrs[8];
-    if (key->compact_vtx) {
-        vbind.stride      = sizeof(radeon_vk_vtx64_t);
+    if (key->compact_vtx == 2u) {
+        vbinds[0].stride    = sizeof(radeon_vk_vtx32_t);
+        vbinds[1].binding   = 1;
+        vbinds[1].stride    = 0;
+        vbinds[1].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+        num_vbinds          = 2u;
+
+        vattrs[0].location = 0u;
+        vattrs[0].binding  = 0u;
+        vattrs[0].format   = VK_FORMAT_R32G32B32_SFLOAT;
+        vattrs[0].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, pos);
+        vattrs[1].location = 1u;
+        vattrs[1].binding  = 1u;
+        vattrs[1].format   = VK_FORMAT_R32G32B32A32_SFLOAT;
+        vattrs[1].offset   = 0u;  /* def_norm = (0, 0, 1, 0) */
+        vattrs[2].location = 2u;
+        vattrs[2].binding  = 0u;
+        vattrs[2].format   = VK_FORMAT_R8G8B8A8_UNORM;
+        vattrs[2].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, diffuse);
+        vattrs[3].location = 3u;
+        vattrs[3].binding  = 1u;
+        vattrs[3].format   = VK_FORMAT_R32G32B32A32_SFLOAT;
+        vattrs[3].offset   = 16u; /* def_spec = (0, 0, 0, 1) */
+        vattrs[4].location = 4u;
+        vattrs[4].binding  = 0u;
+        vattrs[4].format   = VK_FORMAT_R32G32_SFLOAT;
+        vattrs[4].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, tc0);
+        vattrs[5].location = 5u;
+        vattrs[5].binding  = 0u;
+        vattrs[5].format   = VK_FORMAT_R32G32_SFLOAT;
+        vattrs[5].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, tc1);
+        vattrs[6].location = 6u;
+        vattrs[6].binding  = 1u;
+        vattrs[6].format   = VK_FORMAT_R32G32B32A32_SFLOAT;
+        vattrs[6].offset   = 32u; /* def_tc2 = (0, 0, 1, 1) */
+        vattrs[7].location = 7u;
+        vattrs[7].binding  = 1u;
+        vattrs[7].format   = VK_FORMAT_R32G32B32A32_SFLOAT;
+        vattrs[7].offset   = 48u; /* def_weights = (1, 0, 0, 0) */
+    } else if (key->compact_vtx == 1u) {
+        vbinds[0].stride   = sizeof(radeon_vk_vtx64_t);
         vattrs[0].location = 0u;
         vattrs[0].binding  = 0u;
         vattrs[0].format   = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -1111,7 +1153,7 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
         vattrs[7].format   = VK_FORMAT_R8G8B8A8_UNORM;
         vattrs[7].offset   = (uint32_t) offsetof(radeon_vk_vtx64_t, weights);
     } else {
-        vbind.stride = sizeof(radeon_vk_vertex_t);
+        vbinds[0].stride = sizeof(radeon_vk_vertex_t);
         for (uint32_t i = 0; i < 8u; i++) {
             vattrs[i].location = i;
             vattrs[i].binding  = 0;
@@ -1122,8 +1164,8 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
 
     VkPipelineVertexInputStateCreateInfo vi = { 0 };
     vi.sType                                = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    vi.vertexBindingDescriptionCount        = 1;
-    vi.pVertexBindingDescriptions           = &vbind;
+    vi.vertexBindingDescriptionCount        = num_vbinds;
+    vi.pVertexBindingDescriptions           = vbinds;
     vi.vertexAttributeDescriptionCount      = 8;
     vi.pVertexAttributeDescriptions         = vattrs;
 
@@ -2087,8 +2129,9 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     if (!rvk_ensure_rt(dev, vk, rt_w, rt_h, color_off))
         return;
 
-    uint32_t vtx_stride = compact_vtx ? (uint32_t) sizeof(radeon_vk_vtx64_t) : (uint32_t) sizeof(radeon_vk_vertex_t);
-    uint32_t vb_align   = compact_vtx ? 64u : 128u;
+    uint32_t vtx_stride = (compact_vtx == 2) ? (uint32_t) sizeof(radeon_vk_vtx32_t)
+        : ((compact_vtx == 1) ? (uint32_t) sizeof(radeon_vk_vtx64_t) : (uint32_t) sizeof(radeon_vk_vertex_t));
+    uint32_t vb_align   = vtx_stride;
     uint32_t vb_bytes   = num_verts * vtx_stride;
     uint32_t ib_bytes   = num_indices * (uint32_t) sizeof(uint16_t);
     uint32_t ib_alloc   = rvk_align_up(ib_bytes, 16u);
@@ -2099,7 +2142,7 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     } else if (vk->num_draws >= RVK_MAX_DRAWS) {
         radeon_vk_flush_ex(dev, 0, 0);
     }
-    if (vb_bytes > vk->vb.size || ib_alloc > vk->ib.size)
+    if (RVK_VB_DEF_BYTES + vb_bytes > vk->vb.size || ib_alloc > vk->ib.size)
         return;
 
     if (vk->num_draws == 0u) {
@@ -2169,7 +2212,7 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         /* Build pipeline key */
         rvk_pipe_key_t pkey;
         memset(&pkey, 0, sizeof(pkey));
-        pkey.compact_vtx = compact_vtx ? 1u : 0u;
+        pkey.compact_vtx = (uint32_t) compact_vtx;
 
         switch (prim_type) {
             case RADEON_VF_PRIM_TYPE_POINT_LIST:
@@ -2335,16 +2378,40 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
 
         uint8_t *dst_u = (uint8_t *) vk->ubo.mapped + ubo_off;
         if (tcl_en) {
-            memcpy(u->mat_emissive, dev->r3d.tcl_mat_emissive, sizeof(u->mat_emissive));
-            memcpy(u->mat_ambient, dev->r3d.tcl_mat_ambient, sizeof(u->mat_ambient));
-            memcpy(u->mat_diffuse, dev->r3d.tcl_mat_diffuse, sizeof(u->mat_diffuse));
-            memcpy(u->mat_specular, dev->r3d.tcl_mat_specular, 3 * sizeof(float));
-            u->mat_specular[3] = dev->r3d.tcl_shininess;
+            if (dev->r3d.tcl_light_model_ctl & 1u) {
+                memcpy(u->mat_emissive, dev->r3d.tcl_mat_emissive, sizeof(u->mat_emissive));
+                memcpy(u->mat_ambient, dev->r3d.tcl_mat_ambient, sizeof(u->mat_ambient));
+                memcpy(u->mat_diffuse, dev->r3d.tcl_mat_diffuse, sizeof(u->mat_diffuse));
+                memcpy(u->mat_specular, dev->r3d.tcl_mat_specular, 3 * sizeof(float));
+                u->mat_specular[3] = dev->r3d.tcl_shininess;
 
-            /* Burst-copy header + materials from stack, then TCL vec/scl directly via SSE2 WC stores. */
-            rvk_copy_wc(dst_u, u, offsetof(rvk_ubo_t, tcl_vec));
-            rvk_copy_wc(dst_u + offsetof(rvk_ubo_t, tcl_vec), dev->r3d.tcl_vec, sizeof(u->tcl_vec));
-            rvk_copy_wc(dst_u + offsetof(rvk_ubo_t, tcl_scl), dev->r3d.tcl_scl, sizeof(u->tcl_scl));
+                /* Lit TCL: burst-copy header + materials + full TCL vec/scl via SSE2 WC stores. */
+                rvk_copy_wc(dst_u, u, offsetof(rvk_ubo_t, tcl_vec));
+                rvk_copy_wc(dst_u + offsetof(rvk_ubo_t, tcl_vec), dev->r3d.tcl_vec, sizeof(u->tcl_vec));
+                rvk_copy_wc(dst_u + offsetof(rvk_ubo_t, tcl_scl), dev->r3d.tcl_scl, sizeof(u->tcl_scl));
+            } else {
+                /* Unlit TCL (common 3D track/world path): skip materials, 768 B lights, 256 B scalars,
+                   and unused matrix slots above max_mat — cuts UBO WC traffic ~3x with zero shader changes! */
+                rvk_copy_wc(dst_u, u, offsetof(rvk_ubo_t, mat_emissive));
+                uint32_t ucp_b    = dev->r3d.tcl_ucp_vert_blend_ctl;
+                int      skinning = ((ucp_b & (1u << 16)) != 0u) && (((ucp_b >> 12) & 7u) > 0u);
+                int      tex_mat  = ((dev->r3d.tcl_texture_proc_ctl & 0x70u) != 0u);
+                uint32_t mat_bytes;
+                if (!skinning && !tex_mat) {
+                    uint32_t m0 = dev->r3d.tcl_matrix_select[0] & 15u;
+                    uint32_t m1 = (dev->r3d.tcl_matrix_select[0] >> 16) & 15u;
+                    uint32_t m2 = dev->r3d.tcl_matrix_select[1] & 15u;
+                    uint32_t mx = m0;
+                    if (m1 > mx) mx = m1;
+                    if (m2 > mx) mx = m2;
+                    mat_bytes = (mx + 1u) * 64u;
+                } else {
+                    mat_bytes = 64u * 16u; /* all 16 matrices: tcl_vec[0..63] */
+                }
+                rvk_copy_wc(dst_u + offsetof(rvk_ubo_t, tcl_vec), dev->r3d.tcl_vec, mat_bytes);
+                rvk_copy_wc(dst_u + offsetof(rvk_ubo_t, tcl_vec) + 112u * 16u,
+                            dev->r3d.tcl_vec[112], 16u * 16u);
+            }
         } else {
             rvk_copy_wc(dst_u, u, offsetof(rvk_ubo_t, mat_emissive));
         }
@@ -2433,7 +2500,7 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     dc->stencil_ref   = dev->r3d.rb3d_stencilrefmask & 0xffu;
     dc->stencil_mask  = (dev->r3d.rb3d_stencilrefmask >> 16) & 0xffu;
     dc->stencil_wmask = (dev->r3d.rb3d_stencilrefmask >> 24) & 0xffu;
-    dc->compact_vtx   = (uint8_t) (compact_vtx ? 1u : 0u);
+    dc->compact_vtx   = (uint8_t) compact_vtx;
     if (radeon_do_log) {
         uint64_t elapsed = rvk_now_us() - t_draw0;
         uint64_t nested  = vk->perf_flush_nested_us - t_flush0;
@@ -2467,7 +2534,7 @@ rvk_submit_cmdbuf(radeon_t *dev)
     if (vk->desc_sets_used >= RVK_MAX_DESC_SETS - 256u)
         vk->dset_dirty = 1;
     if (vk->num_draws == 0u) {
-        vk->vb_used           = 0;
+        vk->vb_used           = RVK_VB_DEF_BYTES;
         vk->ib_used           = 0;
         vk->ubo_used          = 0;
         vk->tex_staging_used  = 0;
@@ -2840,9 +2907,10 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit)
     VkViewport vp = { 0.0f, 0.0f, (float) w, (float) h, 0.0f, 1.0f };
     vk->vkCmdSetViewport(vk->cmd_buf, 0, 1, &vp);
 
-    /* Bind shared streaming VB and 16-bit IB once per render pass! */
-    VkDeviceSize zero_off = 0;
-    vk->vkCmdBindVertexBuffers(vk->cmd_buf, 0, 1, &vk->vb.buf, &zero_off);
+    /* Bind shared streaming VB (binding 0 = per-vertex, binding 1 = static defaults) and 16-bit IB once per render pass! */
+    VkBuffer     vbs[2]    = { vk->vb.buf, vk->vb.buf };
+    VkDeviceSize vboffs[2] = { 0, 0 };
+    vk->vkCmdBindVertexBuffers(vk->cmd_buf, 0, 2, vbs, vboffs);
     vk->vkCmdBindIndexBuffer(vk->cmd_buf, vk->ib.buf, 0, VK_INDEX_TYPE_UINT16);
 
     VkPipeline last_pipe = VK_NULL_HANDLE;
@@ -2972,7 +3040,8 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit)
         }
         have_state = 1;
 
-        int32_t vtx_off = dc->compact_vtx ? (int32_t) (dc->vb_offset >> 6) : (int32_t) (dc->vb_offset >> 7);
+        int32_t vtx_off = (dc->compact_vtx == 2u) ? (int32_t) (dc->vb_offset >> 5)
+            : ((dc->compact_vtx == 1u) ? (int32_t) (dc->vb_offset >> 6) : (int32_t) (dc->vb_offset >> 7));
         if (dc->num_indices > 0u) {
             vk->vkCmdDrawIndexed(vk->cmd_buf, dc->num_indices, 1, dc->ib_offset >> 1, vtx_off, 0);
         } else {
@@ -3639,6 +3708,18 @@ radeon_vk_init(UNUSED(radeon_t *dev))
         return NULL;
     }
 
+    /* Populate static binding-1 default attributes in vb[0..63] for 32-byte vtx32 pipelines */
+    {
+        static const float vtx32_defs[16] = {
+            0.0f, 0.0f, 1.0f, 0.0f, /* offset  0: def_norm */
+            0.0f, 0.0f, 0.0f, 1.0f, /* offset 16: def_spec */
+            0.0f, 0.0f, 1.0f, 1.0f, /* offset 32: def_tc2 */
+            1.0f, 0.0f, 0.0f, 0.0f  /* offset 48: def_weights */
+        };
+        rvk_copy_wc(vk->vb.mapped, vtx32_defs, sizeof(vtx32_defs));
+        vk->vb_used = RVK_VB_DEF_BYTES;
+    }
+
     rvk_init_luts();
     rvk_tex_hash_rebuild(vk);
     vk->batch_id   = 1u;
@@ -3670,7 +3751,7 @@ radeon_vk_reset(radeon_vk_t *vk)
     vk->last_tex_valid[2]  = 0;
     vk->num_draws          = 0;
     vk->num_tex_uploads    = 0;
-    vk->vb_used            = 0;
+    vk->vb_used            = RVK_VB_DEF_BYTES;
     vk->ib_used            = 0;
     vk->ubo_used           = 0;
     vk->tex_staging_used   = 0;

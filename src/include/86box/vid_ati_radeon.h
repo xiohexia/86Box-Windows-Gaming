@@ -434,6 +434,14 @@ typedef struct radeon_vk_vertex_t {
     float weights[4]; /* blend weights 0..3 */
 } radeon_vk_vertex_t;
 
+/* Ultra-compact 32-byte (half cache line) Vulkan vertex matching R100 0x80000088 & 0x80000188 natively */
+typedef struct radeon_vk_vtx32_t {
+    float    pos[3];  /*  0..11: R32G32B32_SFLOAT -> (x, y, z, 1.0) */
+    uint32_t diffuse; /* 12..15: R8G8B8A8_UNORM   -> (r, g, b, a)   */
+    float    tc0[2];  /* 16..23: R32G32_SFLOAT    -> (s0, t0, 0, 1) */
+    float    tc1[2];  /* 24..31: R32G32_SFLOAT    -> (s1, t1, 0, 1) */
+} radeon_vk_vtx32_t;
+
 /* Compact 64-byte (1 cache line, 4x16B SSE2 aligned) Vulkan vertex for common non-skinned, 2D-TC, PKCOLOR draws */
 typedef struct radeon_vk_vtx64_t {
     float    pos[4];  /*  0..15: R32G32B32A32_SFLOAT -> (x, y, z, w) */
