@@ -366,10 +366,11 @@ radeon_vsync_callback(svga_t *svga)
     }
     if (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
         svga->lut_map = !radeon_lut_is_identity(svga);
-    radeon_cp_vsync_resume(dev);
     /* Only flush 3D / materialize fast-clear on VSync if 3D is targeting the
        currently displayed scanout buffer (single-buffered / windowed apps).
-       Double-buffered fullscreen 3D flushes cleanly on CRTC_OFFSET page-flip. */
+       Double-buffered fullscreen 3D flushes cleanly on CRTC_OFFSET page-flip.
+       Run BEFORE radeon_cp_vsync_resume so a 60 FPS next-frame flip submitted
+       inside resume does not falsely stall and readback the in-flight frame. */
     uint32_t scanout_mc = radeon_mc_fb_start(dev) + radeon_scanout_vram_off(dev);
     int      dfb_ready  = (dev->r3d.direct_fb[0].valid && dev->r3d.direct_fb[0].mc == scanout_mc)
         || (dev->r3d.direct_fb[1].valid && dev->r3d.direct_fb[1].mc == scanout_mc);
@@ -377,6 +378,7 @@ radeon_vsync_callback(svga_t *svga)
         radeon_3d_flush_target_vram(dev, scanout_mc);
     if (dev->r3d.rt_fast_clear && dev->r3d.rt_fast_clear_off == scanout_mc)
         radeon_2d_materialize_fast_clear(dev);
+    radeon_cp_vsync_resume(dev);
     radeon_vk_perf_vsync(dev);
     radeon_gen_int_raise(dev, RADEON_CRTC_VSYNC_MASK);
 }
