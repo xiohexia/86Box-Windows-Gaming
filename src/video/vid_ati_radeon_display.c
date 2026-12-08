@@ -345,6 +345,17 @@ radeon_vsync_callback(svga_t *svga)
         if (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
             svga->memaddr_latch = radeon_scanout_vram_off(dev) >> 2;
     }
+    /* Complete any async GPU frame submission & readback right before SVGA scans out the flipped frame. */
+    radeon_3d_finish_async(dev);
+    if (dev->crtc_flip_fullchange) {
+        dev->crtc_flip_fullchange = 0;
+        if (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN) {
+            uint32_t off = radeon_scanout_vram_off(dev);
+            svga->memaddr = svga->memaddr_backup = off;
+        }
+        if (svga->fullchange < 1)
+            svga->fullchange = 1;
+    }
     if (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
         svga->lut_map = !radeon_lut_is_identity(svga);
     radeon_cp_vsync_resume(dev);
@@ -539,6 +550,7 @@ radeon_display_reset(radeon_t *dev)
     dev->crtc_offset_latched   = 0;
     dev->crtc_offset_cntl      = 0;
     dev->crtc_pflip_pending    = 0;
+    dev->crtc_flip_fullchange  = 0;
     dev->cp_wait_pflip         = 0;
     dev->crtc_pitch            = 0;
     dev->display_base_addr     = 0;
@@ -840,7 +852,7 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             return 1;
         case RADEON_CRTC_OFFSET: {
             uint32_t flip_mc = dev->display_base_addr + (val & 0x07fffff8u);
-            radeon_3d_flush_target_vram(dev, flip_mc);
+            radeon_3d_flush_target_vram_async(dev, flip_mc);
             if (dev->r3d.rt_fast_clear && flip_mc == dev->r3d.rt_fast_clear_off)
                 radeon_2d_materialize_fast_clear(dev);
             if (radeon_do_log) {
@@ -871,7 +883,10 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
                 if (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
                     svga->memaddr_latch = radeon_scanout_vram_off(dev) >> 2;
             }
-            svga->fullchange = 3;
+            if (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
+                dev->crtc_flip_fullchange = 1;
+            else
+                svga->fullchange = 2;
             return 1;
         }
         case RADEON_CRTC_OFFSET_CNTL:

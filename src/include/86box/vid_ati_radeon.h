@@ -164,6 +164,7 @@ typedef struct radeon_t {
     uint32_t crtc_offset_latched;
     uint32_t crtc_offset_cntl;
     int      crtc_pflip_pending;
+    int      crtc_flip_fullchange;
     uint32_t crtc_flips_this_vsync;
     uint32_t perf_pflips;
     int      cp_wait_pflip;
@@ -565,6 +566,8 @@ void     radeon_3d_reset(radeon_t *dev);
 void     radeon_3d_flush(radeon_t *dev);
 void     radeon_3d_flush_vram(radeon_t *dev);
 void     radeon_3d_flush_target_vram(radeon_t *dev, uint32_t target_mc);
+void     radeon_3d_flush_target_vram_async(radeon_t *dev, uint32_t target_mc);
+void     radeon_3d_finish_async(radeon_t *dev);
 void     radeon_3d_rt_dims(const radeon_t *dev, uint32_t *out_w, uint32_t *out_h);
 void     radeon_3d_update_rt_bounds(radeon_t *dev);
 void     radeon_3d_notify_vram_write(radeon_t *dev, uint32_t vram_off, uint32_t len);
@@ -582,6 +585,8 @@ void                radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en
 void                radeon_vk_flush(radeon_t *dev);
 void                radeon_vk_flush_vram(radeon_t *dev);
 void                radeon_vk_flush_target_vram(radeon_t *dev, uint32_t target_mc);
+void                radeon_vk_flush_target_vram_async(radeon_t *dev, uint32_t target_mc);
+void                radeon_vk_finish_async(radeon_t *dev);
 void                radeon_vk_invalidate_mc(radeon_t *dev, uint32_t mc_start, uint32_t mc_end);
 void                radeon_vk_perf_vsync(radeon_t *dev);
 
