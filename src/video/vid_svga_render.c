@@ -2217,28 +2217,42 @@ svga_render_32bpp_highres(svga_t *svga)
                         }
                     }
                 } else {
-                    const uint32_t *pallook = svga->pallook;
+                    static const uint32_t *cached_pal_ptr = NULL;
+                    static uint32_t        cached_pal[256];
+                    static uint32_t        lut_r[256];
+                    static uint32_t        lut_g[256];
+                    static uint32_t        lut_b[256];
+                    const uint32_t        *pallook = svga->pallook;
+                    if (cached_pal_ptr != pallook || svga->displine == 0 || svga->fullchange) {
+                        if (cached_pal_ptr != pallook || memcmp(cached_pal, pallook, sizeof(cached_pal)) != 0) {
+                            memcpy(cached_pal, pallook, sizeof(cached_pal));
+                            for (int i = 0; i < 256; i++) {
+                                uint32_t v = pallook[i];
+                                lut_r[i]   = (v & 0x00ff0000u) | 0xff000000u;
+                                lut_g[i]   = v & 0x0000ff00u;
+                                lut_b[i]   = v & 0x000000ffu;
+                            }
+                            cached_pal_ptr = pallook;
+                        }
+                    }
                     if (contig) {
                         const uint8_t *s8 = &svga->vram[mem_off];
                         int            x4 = count & ~3;
                         for (x = 0; x < x4; x += 4) {
-                            p[x]     = (pallook[s8[2]] & 0x00ff0000u) | (pallook[s8[1]] & 0x0000ff00u) | (pallook[s8[0]] & 0x000000ffu) | 0xff000000u;
-                            p[x + 1] = (pallook[s8[6]] & 0x00ff0000u) | (pallook[s8[5]] & 0x0000ff00u) | (pallook[s8[4]] & 0x000000ffu) | 0xff000000u;
-                            p[x + 2] = (pallook[s8[10]] & 0x00ff0000u) | (pallook[s8[9]] & 0x0000ff00u) | (pallook[s8[8]] & 0x000000ffu) | 0xff000000u;
-                            p[x + 3] = (pallook[s8[14]] & 0x00ff0000u) | (pallook[s8[13]] & 0x0000ff00u) | (pallook[s8[12]] & 0x000000ffu) | 0xff000000u;
+                            p[x]     = lut_r[s8[2]] | lut_g[s8[1]] | lut_b[s8[0]];
+                            p[x + 1] = lut_r[s8[6]] | lut_g[s8[5]] | lut_b[s8[4]];
+                            p[x + 2] = lut_r[s8[10]] | lut_g[s8[9]] | lut_b[s8[8]];
+                            p[x + 3] = lut_r[s8[14]] | lut_g[s8[13]] | lut_b[s8[12]];
                             s8 += 16;
                         }
                         for (; x < count; x++) {
-                            p[x] = (pallook[s8[2]] & 0x00ff0000u) | (pallook[s8[1]] & 0x0000ff00u) | (pallook[s8[0]] & 0x000000ffu) | 0xff000000u;
+                            p[x] = lut_r[s8[2]] | lut_g[s8[1]] | lut_b[s8[0]];
                             s8 += 4;
                         }
                     } else {
                         for (x = 0; x < count; x++) {
                             dat  = *(uint32_t *) (&svga->vram[(svga->memaddr + (x << 2)) & svga->vram_display_mask]);
-                            p[x] = (pallook[(dat >> 16) & 0xffu] & 0x00ff0000u)
-                                | (pallook[(dat >> 8) & 0xffu] & 0x0000ff00u)
-                                | (pallook[dat & 0xffu] & 0x000000ffu)
-                                | 0xff000000u;
+                            p[x] = lut_r[(dat >> 16) & 0xffu] | lut_g[(dat >> 8) & 0xffu] | lut_b[dat & 0xffu];
                         }
                     }
                 }

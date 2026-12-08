@@ -147,6 +147,7 @@ r100_write_pixel(radeon_t *dev, uint32_t base_vram, uint32_t pitch, int x, int y
 {
     uint32_t off = (base_vram + (uint32_t) y * pitch + (uint32_t) x * (uint32_t) bpp) & dev->vram_mask;
     uint8_t *p   = &dev->svga.vram[off];
+    dev->r3d.vram_block_gen[(off >> 16) & 1023u]++;
 
     switch (bpp) {
         case 1:
@@ -312,6 +313,8 @@ radeon_2d_materialize_fast_clear(radeon_t *dev)
 
     if (bpp <= 0 || w <= 0 || h <= 0 || dst_pitch == 0)
         return;
+
+    radeon_mark_vram_dirty_blocks(dev, dst_base, dst_pitch * (uint32_t) h);
 
     for (int y = 0; y < h; y++) {
         uint32_t row_off = (dst_base + (uint32_t) y * dst_pitch) & dev->vram_mask;
@@ -526,6 +529,8 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
             radeon_2d_materialize_fast_clear(dev);
         if (dev->r3d.vk)
             radeon_vk_invalidate_mc(dev, dev->dst_offset, dev->dst_offset + dst_pitch * (uint32_t) (y1 + 1));
+        radeon_mark_vram_dirty_blocks(dev, dst_base + (uint32_t) y0 * dst_pitch,
+                                      dst_pitch * (uint32_t) (y1 - y0 + 1));
         dev->r3d.tex_gen++;
         for (int y = y0; y <= y1; y++) {
             uint32_t row_off = (dst_base + (uint32_t) y * dst_pitch + (uint32_t) x0 * (uint32_t) bpp) & dev->vram_mask;
@@ -563,8 +568,14 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
         if (y_hi > 0)
             radeon_vk_invalidate_mc(dev, dev->dst_offset, dev->dst_offset + dst_pitch * (uint32_t) y_hi);
     }
-    if (dst_vram)
+    if (dst_vram) {
+        int y_lo = (ydir > 0) ? dev->dst_y : (dev->dst_y - h + 1);
+        if (y_lo < 0)
+            y_lo = 0;
+        radeon_mark_vram_dirty_blocks(dev, dst_base + (uint32_t) y_lo * dst_pitch,
+                                      dst_pitch * (uint32_t) h);
         dev->r3d.tex_gen++;
+    }
 
     /* Fast path: screen-to-screen or PCI-GART SRCCOPY with no color compare or write mask. */
     if (rop == 0xcc && src_op == RADEON_SRC_SOURCE_MEMORY && src_pitch > 0
@@ -743,6 +754,7 @@ r100_2d_hostdata_dword(radeon_t *dev, uint32_t dw, int is_last)
                 if (off + 4u <= dev->vram_size) {
                     *(uint32_t *) &dev->svga.vram[off] = dw;
                     dev->svga.changedvram[off >> 12]   = changeframecount;
+                    dev->r3d.vram_block_gen[(off >> 16) & 1023u]++;
                     hd->cur_x += pxs;
                     if (hd->cur_x >= hd->width) {
                         hd->cur_x = 0;
@@ -1525,6 +1537,7 @@ r100_2d_color_rect(radeon_t *dev, int x, int y, int w, int h,
                     uint32_t end_pg = (d_off + len - 1u) >> 12;
                     for (uint32_t pg = d_off >> 12; pg <= end_pg; pg++)
                         dev->svga.changedvram[pg] = changeframecount;
+                    radeon_mark_vram_dirty_blocks(dev, d_off, len);
                     continue;
                 }
             }

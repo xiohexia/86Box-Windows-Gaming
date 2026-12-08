@@ -390,6 +390,7 @@ typedef struct radeon_t {
         uint32_t rt_dirty_from_vram;
         uint32_t zb_dirty_from_vram;
         uint32_t tex_gen;
+        uint32_t vram_block_gen[1024]; /* 64KB block write generation (covers up to 64MB VRAM) */
         uint32_t ubo_gen;
         uint64_t draw_count;
         uint32_t prev_col_off;
@@ -432,6 +433,38 @@ typedef struct radeon_vk_vertex_t {
     float tc2[4];     /* s2, t2, q2, 1 */
     float weights[4]; /* blend weights 0..3 */
 } radeon_vk_vertex_t;
+
+/* Compact 64-byte (1 cache line) Vulkan vertex for common non-skinned, 2D-TC, PKCOLOR draws */
+typedef struct radeon_vk_vtx64_t {
+    float    pos[4];  /*  0..15: R32G32B32A32_SFLOAT -> (x, y, z, w) */
+    float    norm[3]; /* 16..27: R32G32B32_SFLOAT    -> (nx, ny, nz, 1.0) */
+    uint32_t diffuse; /* 28..31: R8G8B8A8_UNORM      -> (r, g, b, a) */
+    uint32_t spec;    /* 32..35: R8G8B8A8_UNORM      -> (sr, sg, sb, fog) */
+    float    tc0[2];  /* 36..43: R32G32_SFLOAT       -> (s0, t0, 0, 1) */
+    float    tc1[2];  /* 44..51: R32G32_SFLOAT       -> (s1, t1, 0, 1) */
+    float    tc2[2];  /* 52..59: R32G32_SFLOAT       -> (s2, t2, 0, 1) */
+    uint32_t weights; /* 60..63: R8G8B8A8_UNORM      -> (1, 0, 0, 0) */
+} radeon_vk_vtx64_t;
+
+static inline void
+radeon_mark_vram_dirty_blocks(radeon_t *dev, uint32_t vram_off, uint32_t len)
+{
+    if (len == 0u || dev->vram_size == 0u)
+        return;
+    if (len >= dev->vram_size) {
+        for (uint32_t b = 0; b < 1024u; b++)
+            dev->r3d.vram_block_gen[b]++;
+        return;
+    }
+    uint32_t start = vram_off & dev->vram_mask;
+    uint32_t end   = start + len - 1u;
+    if (end >= dev->vram_size)
+        end = dev->vram_size - 1u;
+    uint32_t b0 = (start >> 16) & 1023u;
+    uint32_t b1 = (end >> 16) & 1023u;
+    for (uint32_t b = b0; b <= b1; b++)
+        dev->r3d.vram_block_gen[b]++;
+}
 
 extern int radeon_do_log;
 void       radeon_log(const char *fmt, ...);
@@ -535,9 +568,8 @@ int      radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t
 struct radeon_vk_t *radeon_vk_init(radeon_t *dev);
 void                radeon_vk_close(struct radeon_vk_t *vk);
 void                radeon_vk_reset(struct radeon_vk_t *vk);
-radeon_vk_vertex_t *radeon_vk_vb_map(radeon_t *dev, uint32_t max_verts, uint32_t max_inds);
-void                radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
-                                   const radeon_vk_vertex_t *verts, uint32_t num_verts,
+void                radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
+                                   const void *verts, uint32_t num_verts,
                                    const uint32_t *indices, uint32_t num_indices);
 void                radeon_vk_flush(radeon_t *dev);
 void                radeon_vk_flush_vram(radeon_t *dev);
