@@ -1103,43 +1103,27 @@ r100_unpack_vtx64_fast(uint32_t vtx_fmt, uint32_t vf_cntl,
 static inline void
 r100_unpack_vtx32_st0_bgra(const uint32_t *dw, radeon_vk_vtx32_t *v)
 {
-    uint32_t c = dw[3];
-    uint32_t d = (c & 0xff00ff00u) | ((c >> 16) & 0xffu) | ((c & 0xffu) << 16);
-#ifdef R100_HAVE_SSE2
-    __m128i *dst = (__m128i *) v;
-    _mm_storeu_si128(dst + 0, _mm_setr_epi32((int) dw[0], (int) dw[1], (int) dw[2], (int) d));
-    _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[4]));
-#else
-    v->pos[0]  = r100_u32_to_f32(dw[0]);
-    v->pos[1]  = r100_u32_to_f32(dw[1]);
-    v->pos[2]  = r100_u32_to_f32(dw[2]);
-    v->diffuse = d;
-    v->tc0[0]  = r100_u32_to_f32(dw[4]);
-    v->tc0[1]  = r100_u32_to_f32(dw[5]);
-    v->tc1[0]  = 0.0f;
-    v->tc1[1]  = 0.0f;
-#endif
+    /* Pure 64-bit GPR loads/stores: avoids 4x GPR->XMM domain crossings of _mm_setr_epi32. */
+    uint64_t q0, q1, q2;
+    memcpy(&q0, &dw[0], 8);
+    memcpy(&q1, &dw[2], 8);
+    memcpy(&q2, &dw[4], 8);
+    uint64_t rb   = ((q1 >> 16) & 0x000000ff00000000ull) | ((q1 & 0x000000ff00000000ull) << 16);
+    uint64_t o[4] = { q0, (q1 & 0xff00ff00ffffffffull) | rb, q2, 0ull };
+    memcpy(v, o, 32);
 }
 
 static inline void
 r100_unpack_vtx32_st1_bgra(const uint32_t *dw, radeon_vk_vtx32_t *v)
 {
-    uint32_t c = dw[3];
-    uint32_t d = (c & 0xff00ff00u) | ((c >> 16) & 0xffu) | ((c & 0xffu) << 16);
-#ifdef R100_HAVE_SSE2
-    __m128i *dst = (__m128i *) v;
-    _mm_storeu_si128(dst + 0, _mm_setr_epi32((int) dw[0], (int) dw[1], (int) dw[2], (int) d));
-    _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[4]));
-#else
-    v->pos[0]  = r100_u32_to_f32(dw[0]);
-    v->pos[1]  = r100_u32_to_f32(dw[1]);
-    v->pos[2]  = r100_u32_to_f32(dw[2]);
-    v->diffuse = d;
-    v->tc0[0]  = r100_u32_to_f32(dw[4]);
-    v->tc0[1]  = r100_u32_to_f32(dw[5]);
-    v->tc1[0]  = r100_u32_to_f32(dw[6]);
-    v->tc1[1]  = r100_u32_to_f32(dw[7]);
-#endif
+    uint64_t q0, q1, q2, q3;
+    memcpy(&q0, &dw[0], 8);
+    memcpy(&q1, &dw[2], 8);
+    memcpy(&q2, &dw[4], 8);
+    memcpy(&q3, &dw[6], 8);
+    uint64_t rb   = ((q1 >> 16) & 0x000000ff00000000ull) | ((q1 & 0x000000ff00000000ull) << 16);
+    uint64_t o[4] = { q0, (q1 & 0xff00ff00ffffffffull) | rb, q2, q3 };
+    memcpy(v, o, 32);
 }
 
 static inline void

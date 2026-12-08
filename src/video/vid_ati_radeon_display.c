@@ -22,6 +22,7 @@
 #include <86box/device.h>
 #include <86box/io.h>
 #include <86box/mem.h>
+#include <86box/thread.h>
 #include <86box/timer.h>
 #include <86box/video.h>
 #include <86box/vid_svga.h>
@@ -341,6 +342,9 @@ radeon_vsync_callback(svga_t *svga)
 {
     radeon_t *dev = (radeon_t *) svga->priv;
 
+    radeon_display_scanout_wait(dev);
+    dev->scan_frame_active = 0;
+
     dev->crtc_crnt_frame       = (dev->crtc_crnt_frame + 1) & 0x000fffffu;
     dev->crtc_pflip_pending    = 0;
     dev->crtc_flips_this_vsync = 0;
@@ -377,11 +381,180 @@ radeon_vsync_callback(svga_t *svga)
     radeon_gen_int_raise(dev, RADEON_CRTC_VSYNC_MASK);
 }
 
+static void
+radeon_scan_update_lut(radeon_t *dev, const uint32_t *pallook)
+{
+    if (dev->scan_cached_pal_ptr != pallook
+        || memcmp(dev->scan_cached_pal, pallook, sizeof(dev->scan_cached_pal)) != 0) {
+        memcpy(dev->scan_cached_pal, pallook, sizeof(dev->scan_cached_pal));
+        for (int i = 0; i < 256; i++) {
+            uint32_t v        = pallook[i];
+            dev->scan_lut_r[i] = (v & 0x00ff0000u) | 0xff000000u;
+            dev->scan_lut_g[i] = v & 0x0000ff00u;
+            dev->scan_lut_b[i] = v & 0x000000ffu;
+        }
+        dev->scan_cached_pal_ptr = pallook;
+    }
+}
+
+static void
+radeon_scanout_convert_line(uint32_t *p, const uint32_t *src, int n, int count,
+                            int lut_map, const uint32_t *lut_r,
+                            const uint32_t *lut_g, const uint32_t *lut_b)
+{
+    int x = 0;
+
+    if (!lut_map) {
+#ifdef RADEON_DISP_SSE2
+        __m128i mask = _mm_set1_epi32(0x00ffffff);
+        int     n4   = n & ~3;
+        for (; x < n4; x += 4)
+            _mm_storeu_si128((__m128i *) (p + x),
+                             _mm_and_si128(_mm_loadu_si128((const __m128i *) (src + x)), mask));
+#endif
+        for (; x < n; x++)
+            p[x] = src[x] & 0xffffffu;
+    } else {
+        int n4 = n & ~3;
+        for (; x < n4; x += 4) {
+#ifdef RADEON_DISP_SSE2
+            if ((x & 15) == 0 && x + 16 < n)
+                _mm_prefetch((const char *) (src + x + 16), _MM_HINT_T0);
+#endif
+            uint32_t c0 = src[x];
+            uint32_t c1 = src[x + 1];
+            uint32_t c2 = src[x + 2];
+            uint32_t c3 = src[x + 3];
+            p[x]        = lut_r[(c0 >> 16) & 0xffu] | lut_g[(c0 >> 8) & 0xffu] | lut_b[c0 & 0xffu];
+            p[x + 1]    = lut_r[(c1 >> 16) & 0xffu] | lut_g[(c1 >> 8) & 0xffu] | lut_b[c1 & 0xffu];
+            p[x + 2]    = lut_r[(c2 >> 16) & 0xffu] | lut_g[(c2 >> 8) & 0xffu] | lut_b[c2 & 0xffu];
+            p[x + 3]    = lut_r[(c3 >> 16) & 0xffu] | lut_g[(c3 >> 8) & 0xffu] | lut_b[c3 & 0xffu];
+        }
+        for (; x < n; x++) {
+            uint32_t c = src[x];
+            p[x]       = lut_r[(c >> 16) & 0xffu] | lut_g[(c >> 8) & 0xffu] | lut_b[c & 0xffu];
+        }
+    }
+    for (; x < count; x++)
+        p[x] = p[n > 0 ? n - 1 : 0];
+}
+
+static void
+radeon_scanout_worker(void *param)
+{
+    radeon_t *dev = (radeon_t *) param;
+
+    for (;;) {
+        thread_wait_event(dev->scan_wake, -1);
+        thread_reset_event(dev->scan_wake);
+        if (dev->scan_stop)
+            break;
+
+        const uint32_t *src_base = dev->scan_src;
+        uint32_t        src_w    = dev->scan_src_w;
+        bitmap_t       *target   = dev->scan_target;
+        int             x_add    = dev->scan_x_add;
+        int             y_add    = dev->scan_y_add;
+        int             lines    = dev->scan_lines;
+        int             n        = dev->scan_n;
+        int             count    = dev->scan_count;
+        int             lut_map  = dev->scan_lut_map;
+
+        for (int y = 0; y < lines; y++) {
+            uint32_t *line = target->line[y + y_add];
+            if (line == NULL)
+                continue;
+            radeon_scanout_convert_line(&line[x_add], src_base + (uint32_t) y * src_w,
+                                        n, count, lut_map,
+                                        dev->scan_lut_r, dev->scan_lut_g, dev->scan_lut_b);
+        }
+
+        thread_set_event(dev->scan_done);
+    }
+}
+
+void
+radeon_display_scanout_wait(radeon_t *dev)
+{
+    if (!dev->scan_busy)
+        return;
+    thread_wait_event(dev->scan_done, -1);
+    thread_reset_event(dev->scan_done);
+    dev->scan_busy     = 0;
+    dev->scan_dfb_slot = -1;
+}
+
+void
+radeon_display_close(radeon_t *dev)
+{
+    radeon_display_scanout_wait(dev);
+    dev->scan_frame_active = 0;
+    if (dev->scan_thread != NULL) {
+        dev->scan_stop = 1;
+        thread_set_event(dev->scan_wake);
+        thread_wait(dev->scan_thread);
+        dev->scan_thread = NULL;
+    }
+    if (dev->scan_wake != NULL) {
+        thread_destroy_event(dev->scan_wake);
+        dev->scan_wake = NULL;
+    }
+    if (dev->scan_done != NULL) {
+        thread_destroy_event(dev->scan_done);
+        dev->scan_done = NULL;
+    }
+    dev->scan_stop = 0;
+}
+
+static int
+radeon_scanout_kick(radeon_t *dev, int dfb_slot, const uint32_t *src, uint32_t src_w,
+                    bitmap_t *target, int x_add, int y_add, int lines,
+                    int n, int count, int lut_map)
+{
+    if (dev->scan_thread == NULL) {
+        dev->scan_wake   = thread_create_event();
+        dev->scan_done   = thread_create_event();
+        dev->scan_stop   = 0;
+        dev->scan_thread = (dev->scan_wake && dev->scan_done)
+            ? thread_create_named(radeon_scanout_worker, dev, "radeon_scan")
+            : NULL;
+        if (dev->scan_thread == NULL) {
+            if (dev->scan_wake) {
+                thread_destroy_event(dev->scan_wake);
+                dev->scan_wake = NULL;
+            }
+            if (dev->scan_done) {
+                thread_destroy_event(dev->scan_done);
+                dev->scan_done = NULL;
+            }
+            return 0;
+        }
+    }
+
+    dev->scan_src          = src;
+    dev->scan_src_w        = src_w;
+    dev->scan_target       = target;
+    dev->scan_x_add        = x_add;
+    dev->scan_y_add        = y_add;
+    dev->scan_lines        = lines;
+    dev->scan_n            = n;
+    dev->scan_count        = count;
+    dev->scan_lut_map      = lut_map;
+    dev->scan_dfb_slot     = dfb_slot;
+    dev->scan_busy         = 1;
+    dev->scan_frame_active = 1;
+    thread_reset_event(dev->scan_done);
+    thread_set_event(dev->scan_wake);
+    return 1;
+}
+
 void
 radeon_vblank_start(svga_t *svga)
 {
     radeon_t *dev = (radeon_t *) svga->priv;
 
+    radeon_display_scanout_wait(dev);
+    dev->scan_frame_active = 0;
     dev->crtc_status |= RADEON_CRTC_VBLANK_SAVE;
     radeon_gen_int_raise(dev, RADEON_CRTC_VBLANK_MASK);
 }
@@ -397,22 +570,73 @@ static void
 radeon_render_32bpp_ext(svga_t *svga)
 {
     radeon_t *dev = (radeon_t *) svga->priv;
+    int       y   = svga->displine;
+
+    if (dev->scan_frame_active) {
+        if (y > 0 && y < dev->scan_lines) {
+            int count = svga->hdisp + svga->scrollcache + 1;
+            if (svga->hwcursor_on || svga->dac_hwcursor_on || svga->overlay_on)
+                radeon_display_scanout_wait(dev);
+            if (svga->firstline_draw == 2000)
+                svga->firstline_draw = y;
+            svga->lastline_draw = y;
+            svga->memaddr       = (svga->memaddr + (uint32_t) count * 4u) & svga->vram_display_mask;
+            return;
+        }
+        radeon_display_scanout_wait(dev);
+        dev->scan_frame_active = 0;
+    }
 
     if ((dev->r3d.direct_fb[0].valid || dev->r3d.direct_fb[1].valid)
         && !svga->force_old_addr && !svga->remap_required) {
-        int                       y       = svga->displine;
-        int                       count   = svga->hdisp + svga->scrollcache + 1;
-        uint32_t                  mem_off = svga->memaddr & svga->vram_display_mask;
-        const radeon_direct_fb_t *dfb     = NULL;
+        int                       count    = svga->hdisp + svga->scrollcache + 1;
+        uint32_t                  mem_off  = svga->memaddr & svga->vram_display_mask;
+        const radeon_direct_fb_t *dfb      = NULL;
+        int                       dfb_slot = -1;
         for (int s = 0; s < 2; s++) {
             const radeon_direct_fb_t *cand = &dev->r3d.direct_fb[s];
             if (cand->valid && y >= 0 && (uint32_t) y < cand->h
                 && mem_off == cand->vram + (uint32_t) y * cand->stride) {
-                dfb = cand;
+                dfb      = cand;
+                dfb_slot = s;
                 break;
             }
         }
         if (dfb != NULL) {
+            /* On row 0 (right after vid_svga.c has waited for video_blit to release target_buffer),
+               offload the entire frame's direct_fb -> target_buffer conversion to the background
+               scanout worker thread so the emulation thread skips all 768 scanlines! */
+            if (y == 0 && svga->fullchange && !dev->scan_busy
+                && !svga->interlace && !svga->vertical_linedbl && !svga->linedbl
+                && svga->rowcount == 0 && svga->split >= svga->dispend
+                && !svga->hwcursor_latch.ena && !svga->dac_hwcursor_latch.ena
+                && !svga->overlay_latch.ena
+                && !svga->hwcursor_on && !svga->dac_hwcursor_on && !svga->overlay_on
+                && svga->dispend > 0 && (uint32_t) svga->dispend <= dfb->h
+                && svga->monitor != NULL && svga->monitor->target_buffer != NULL
+                && svga->y_add >= 0 && svga->y_add + svga->dispend <= svga->monitor->target_buffer->h
+                && svga->x_add >= 0 && count > 0
+                && svga->x_add + count <= svga->monitor->target_buffer->w) {
+                uint32_t row_bytes = (svga->adv_flags & FLAG_NO_SHIFT3)
+                    ? (uint32_t) svga->rowoffset
+                    : ((uint32_t) svga->rowoffset << 3);
+                if (row_bytes == dfb->stride) {
+                    int n = (count <= (int) dfb->w) ? count : (int) dfb->w;
+                    if (svga->lut_map)
+                        radeon_scan_update_lut(dev, svga->pallook);
+                    if (radeon_scanout_kick(dev, dfb_slot, dfb->ptr, dfb->w,
+                                            svga->monitor->target_buffer,
+                                            svga->x_add, svga->y_add, svga->dispend,
+                                            n, count, svga->lut_map)) {
+                        if (svga->firstline_draw == 2000)
+                            svga->firstline_draw = 0;
+                        svga->lastline_draw = 0;
+                        svga->memaddr       = (svga->memaddr + (uint32_t) count * 4u) & svga->vram_display_mask;
+                        return;
+                    }
+                }
+            }
+
             if (svga->fullchange || svga->changedvram[mem_off >> 12] || svga->changedvram[(mem_off >> 12) + 1]) {
                 if (((y + svga->y_add) >= 0)
                     && (svga->monitor->target_buffer != NULL)
@@ -420,63 +644,16 @@ radeon_render_32bpp_ext(svga_t *svga)
                     uint32_t       *p   = &svga->monitor->target_buffer->line[y + svga->y_add][svga->x_add];
                     const uint32_t *src = dfb->ptr + (uint32_t) y * dfb->w;
                     int             n   = (count <= (int) dfb->w) ? count : (int) dfb->w;
-                    int             x   = 0;
 
                     if (svga->firstline_draw == 2000)
                         svga->firstline_draw = y;
                     svga->lastline_draw = y;
 
-                    if (!svga->lut_map) {
-#ifdef RADEON_DISP_SSE2
-                        __m128i mask = _mm_set1_epi32(0x00ffffff);
-                        int     n4   = n & ~3;
-                        for (; x < n4; x += 4)
-                            _mm_storeu_si128((__m128i *) (p + x),
-                                             _mm_and_si128(_mm_loadu_si128((const __m128i *) (src + x)), mask));
-#endif
-                        for (; x < n; x++)
-                            p[x] = src[x] & 0xffffffu;
-                    } else {
-                        static const uint32_t *cached_pal_ptr = NULL;
-                        static uint32_t        cached_pal[256];
-                        static uint32_t        lut_r[256];
-                        static uint32_t        lut_g[256];
-                        static uint32_t        lut_b[256];
-                        const uint32_t        *pallook = svga->pallook;
-                        if (cached_pal_ptr != pallook || y == 0) {
-                            if (cached_pal_ptr != pallook || memcmp(cached_pal, pallook, sizeof(cached_pal)) != 0) {
-                                memcpy(cached_pal, pallook, sizeof(cached_pal));
-                                for (int i = 0; i < 256; i++) {
-                                    uint32_t v = pallook[i];
-                                    lut_r[i]   = (v & 0x00ff0000u) | 0xff000000u;
-                                    lut_g[i]   = v & 0x0000ff00u;
-                                    lut_b[i]   = v & 0x000000ffu;
-                                }
-                                cached_pal_ptr = pallook;
-                            }
-                        }
-                        int n4 = n & ~3;
-                        for (; x < n4; x += 4) {
-#ifdef RADEON_DISP_SSE2
-                            if ((x & 15) == 0 && x + 16 < n)
-                                _mm_prefetch((const char *) (src + x + 16), _MM_HINT_T0);
-#endif
-                            uint32_t c0 = src[x];
-                            uint32_t c1 = src[x + 1];
-                            uint32_t c2 = src[x + 2];
-                            uint32_t c3 = src[x + 3];
-                            p[x]        = lut_r[(c0 >> 16) & 0xffu] | lut_g[(c0 >> 8) & 0xffu] | lut_b[c0 & 0xffu];
-                            p[x + 1]    = lut_r[(c1 >> 16) & 0xffu] | lut_g[(c1 >> 8) & 0xffu] | lut_b[c1 & 0xffu];
-                            p[x + 2]    = lut_r[(c2 >> 16) & 0xffu] | lut_g[(c2 >> 8) & 0xffu] | lut_b[c2 & 0xffu];
-                            p[x + 3]    = lut_r[(c3 >> 16) & 0xffu] | lut_g[(c3 >> 8) & 0xffu] | lut_b[c3 & 0xffu];
-                        }
-                        for (; x < n; x++) {
-                            uint32_t c = src[x];
-                            p[x]       = lut_r[(c >> 16) & 0xffu] | lut_g[(c >> 8) & 0xffu] | lut_b[c & 0xffu];
-                        }
-                    }
-                    for (; x < count; x++)
-                        p[x] = p[n > 0 ? n - 1 : 0];
+                    if (svga->lut_map && (dev->scan_cached_pal_ptr != svga->pallook || y == 0))
+                        radeon_scan_update_lut(dev, svga->pallook);
+
+                    radeon_scanout_convert_line(p, src, n, count, svga->lut_map,
+                                                dev->scan_lut_r, dev->scan_lut_g, dev->scan_lut_b);
                 }
             }
             svga->memaddr = (svga->memaddr + (uint32_t) count * 4u) & svga->vram_display_mask;
@@ -493,6 +670,9 @@ radeon_recalctimings(svga_t *svga)
     radeon_t *dev = (radeon_t *) svga->priv;
     double    dot_hz;
     uint32_t  hblank_strt;
+
+    radeon_display_scanout_wait(dev);
+    dev->scan_frame_active = 0;
 
     radeon_update_hwcursor(dev);
     radeon_dac_mask_apply(dev);
@@ -608,6 +788,10 @@ radeon_recalctimings(svga_t *svga)
 void
 radeon_display_reset(radeon_t *dev)
 {
+    radeon_display_scanout_wait(dev);
+    dev->scan_frame_active = 0;
+    dev->scan_dfb_slot     = -1;
+
     dev->clock_cntl_index = 0;
     memset(dev->pll_regs, 0, sizeof(dev->pll_regs));
     /* Sensible power-on PLL defaults (27 MHz XTAL, ref_div 60, 157 MHz SCLK/MCLK). */

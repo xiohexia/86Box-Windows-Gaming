@@ -1937,6 +1937,8 @@ rvk_depth_cpp(uint32_t fmt)
 static void
 rvk_release_staging_slot(radeon_t *dev, uint32_t slot)
 {
+    if (dev->scan_busy && dev->scan_dfb_slot == (int) slot)
+        radeon_display_scanout_wait(dev);
     radeon_direct_fb_t *dfb = &dev->r3d.direct_fb[slot];
     if (!dfb->valid)
         return;
@@ -2601,6 +2603,10 @@ radeon_vk_materialize_direct_fb_slot(radeon_t *dev, int slot)
     radeon_direct_fb_t *dfb = &dev->r3d.direct_fb[slot];
     if (!dfb->valid)
         return;
+    if (dev->scan_busy && dev->scan_dfb_slot == slot) {
+        radeon_display_scanout_wait(dev);
+        dev->scan_frame_active = 0;
+    }
 
     uint32_t w    = dfb->w;
     uint32_t h    = dfb->h;
@@ -3143,6 +3149,12 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
     rvk_dset_slot_t *dset_cache = vk->dset_cache;
 
     VkDescriptorSet last_dset         = VK_NULL_HANDLE;
+    VkImageView     last_dset_v0      = VK_NULL_HANDLE;
+    VkImageView     last_dset_v1      = VK_NULL_HANDLE;
+    VkImageView     last_dset_v2      = VK_NULL_HANDLE;
+    VkSampler       last_dset_s0      = VK_NULL_HANDLE;
+    VkSampler       last_dset_s1      = VK_NULL_HANDLE;
+    VkSampler       last_dset_s2      = VK_NULL_HANDLE;
     uint32_t        last_dyn_off      = UINT32_MAX;
     int             have_state        = 0;
     VkRect2D        last_scissor      = { { 0, 0 }, { 0, 0 } };
@@ -3160,75 +3172,89 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
             last_pipe = dc->pipe;
         }
 
-        /* Lookup or allocate descriptor set for this texture/sampler combination */
-        uint64_t h = (uint64_t) (uintptr_t) dc->tex_view[0] * 11400714819323198485ull
-                   ^ (uint64_t) (uintptr_t) dc->tex_view[1] * 14029467366897019727ull
-                   ^ (uint64_t) (uintptr_t) dc->tex_view[2] * 1609587929392839161ull
-                   ^ (uint64_t) (uintptr_t) dc->tex_sampler[0] * 9650029242287828579ull
-                   ^ (uint64_t) (uintptr_t) dc->tex_sampler[1] * 2870177450012600261ull
-                   ^ (uint64_t) (uintptr_t) dc->tex_sampler[2] * 11400714819323198485ull;
-        uint32_t        slot = (uint32_t) ((h ^ (h >> 32)) & (RVK_DSET_HASH_SIZE - 1u));
+        /* 1-entry MRU descriptor-set fast path before hashing & probing dset_cache */
         VkDescriptorSet dset = VK_NULL_HANDLE;
-        int             hit  = 0;
-        for (uint32_t p = 0; p < 16u; p++) {
-            rvk_dset_slot_t *ds = &dset_cache[(slot + p) & (RVK_DSET_HASH_SIZE - 1u)];
-            if (ds->dset == VK_NULL_HANDLE) {
-                slot = (slot + p) & (RVK_DSET_HASH_SIZE - 1u);
-                break;
-            }
-            if (ds->views[0] == dc->tex_view[0] && ds->views[1] == dc->tex_view[1]
-                && ds->views[2] == dc->tex_view[2] && ds->samplers[0] == dc->tex_sampler[0]
-                && ds->samplers[1] == dc->tex_sampler[1] && ds->samplers[2] == dc->tex_sampler[2]) {
-                dset = ds->dset;
-                hit  = 1;
-                break;
-            }
-        }
-
-        if (!hit) {
-            VkDescriptorSetAllocateInfo dsai = { 0 };
-            dsai.sType                       = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-            dsai.descriptorPool              = vk->desc_pool;
-            dsai.descriptorSetCount          = 1;
-            dsai.pSetLayouts                 = &vk->desc_layout;
-
-            if (vk->vkAllocateDescriptorSets(vk->device, &dsai, &dset) != VK_SUCCESS)
-                break;
-            vk->desc_sets_used++;
-
-            VkDescriptorBufferInfo bi = { vk->ubo.buf, 0, sizeof(rvk_ubo_t) };
-            VkDescriptorImageInfo  ii[3];
-            for (int u = 0; u < 3; u++) {
-                ii[u].sampler     = dc->tex_sampler[u];
-                ii[u].imageView   = dc->tex_view[u];
-                ii[u].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            }
-
-            VkWriteDescriptorSet writes[2];
-            memset(writes, 0, sizeof(writes));
-            writes[0].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[0].dstSet          = dset;
-            writes[0].dstBinding      = 0;
-            writes[0].descriptorCount = 1;
-            writes[0].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-            writes[0].pBufferInfo     = &bi;
-
-            writes[1].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[1].dstSet          = dset;
-            writes[1].dstBinding      = 1;
-            writes[1].descriptorCount = 3;
-            writes[1].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[1].pImageInfo      = ii;
-
-            vk->vkUpdateDescriptorSets(vk->device, 2, writes, 0, NULL);
-
-            if (dset_cache[slot].dset == VK_NULL_HANDLE) {
-                dset_cache[slot].dset = dset;
-                for (int u = 0; u < 3; u++) {
-                    dset_cache[slot].views[u]    = dc->tex_view[u];
-                    dset_cache[slot].samplers[u] = dc->tex_sampler[u];
+        if (last_dset != VK_NULL_HANDLE
+            && dc->tex_view[0] == last_dset_v0 && dc->tex_view[1] == last_dset_v1
+            && dc->tex_view[2] == last_dset_v2 && dc->tex_sampler[0] == last_dset_s0
+            && dc->tex_sampler[1] == last_dset_s1 && dc->tex_sampler[2] == last_dset_s2) {
+            dset = last_dset;
+        } else {
+            /* Lookup or allocate descriptor set for this texture/sampler combination */
+            uint64_t h = (uint64_t) (uintptr_t) dc->tex_view[0] * 11400714819323198485ull
+                       ^ (uint64_t) (uintptr_t) dc->tex_view[1] * 14029467366897019727ull
+                       ^ (uint64_t) (uintptr_t) dc->tex_view[2] * 1609587929392839161ull
+                       ^ (uint64_t) (uintptr_t) dc->tex_sampler[0] * 9650029242287828579ull
+                       ^ (uint64_t) (uintptr_t) dc->tex_sampler[1] * 2870177450012600261ull
+                       ^ (uint64_t) (uintptr_t) dc->tex_sampler[2] * 11400714819323198485ull;
+            uint32_t slot = (uint32_t) ((h ^ (h >> 32)) & (RVK_DSET_HASH_SIZE - 1u));
+            int      hit  = 0;
+            for (uint32_t p = 0; p < 16u; p++) {
+                rvk_dset_slot_t *ds = &dset_cache[(slot + p) & (RVK_DSET_HASH_SIZE - 1u)];
+                if (ds->dset == VK_NULL_HANDLE) {
+                    slot = (slot + p) & (RVK_DSET_HASH_SIZE - 1u);
+                    break;
+                }
+                if (ds->views[0] == dc->tex_view[0] && ds->views[1] == dc->tex_view[1]
+                    && ds->views[2] == dc->tex_view[2] && ds->samplers[0] == dc->tex_sampler[0]
+                    && ds->samplers[1] == dc->tex_sampler[1] && ds->samplers[2] == dc->tex_sampler[2]) {
+                    dset = ds->dset;
+                    hit  = 1;
+                    break;
                 }
             }
+
+            if (!hit) {
+                VkDescriptorSetAllocateInfo dsai = { 0 };
+                dsai.sType                       = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                dsai.descriptorPool              = vk->desc_pool;
+                dsai.descriptorSetCount          = 1;
+                dsai.pSetLayouts                 = &vk->desc_layout;
+
+                if (vk->vkAllocateDescriptorSets(vk->device, &dsai, &dset) != VK_SUCCESS)
+                    break;
+                vk->desc_sets_used++;
+
+                VkDescriptorBufferInfo bi = { vk->ubo.buf, 0, sizeof(rvk_ubo_t) };
+                VkDescriptorImageInfo  ii[3];
+                for (int u = 0; u < 3; u++) {
+                    ii[u].sampler     = dc->tex_sampler[u];
+                    ii[u].imageView   = dc->tex_view[u];
+                    ii[u].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                }
+
+                VkWriteDescriptorSet writes[2];
+                memset(writes, 0, sizeof(writes));
+                writes[0].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[0].dstSet          = dset;
+                writes[0].dstBinding      = 0;
+                writes[0].descriptorCount = 1;
+                writes[0].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+                writes[0].pBufferInfo     = &bi;
+
+                writes[1].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[1].dstSet          = dset;
+                writes[1].dstBinding      = 1;
+                writes[1].descriptorCount = 3;
+                writes[1].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[1].pImageInfo      = ii;
+
+                vk->vkUpdateDescriptorSets(vk->device, 2, writes, 0, NULL);
+
+                if (dset_cache[slot].dset == VK_NULL_HANDLE) {
+                    dset_cache[slot].dset = dset;
+                    for (int u = 0; u < 3; u++) {
+                        dset_cache[slot].views[u]    = dc->tex_view[u];
+                        dset_cache[slot].samplers[u] = dc->tex_sampler[u];
+                    }
+                }
+            }
+            last_dset_v0 = dc->tex_view[0];
+            last_dset_v1 = dc->tex_view[1];
+            last_dset_v2 = dc->tex_view[2];
+            last_dset_s0 = dc->tex_sampler[0];
+            last_dset_s1 = dc->tex_sampler[1];
+            last_dset_s2 = dc->tex_sampler[2];
         }
 
         uint32_t dyn_off = dc->ubo_offset;
@@ -4026,6 +4052,8 @@ radeon_vk_reset(radeon_vk_t *vk)
     vk->inflight           = 0;
     vk->inflight_has_rb    = 0;
     if (vk->dev) {
+        radeon_display_scanout_wait(vk->dev);
+        vk->dev->scan_frame_active       = 0;
         vk->dev->r3d.async_rb_pending    = 0;
         vk->dev->r3d.direct_fb[0].valid  = 0;
         vk->dev->r3d.direct_fb[1].valid  = 0;
@@ -4065,6 +4093,8 @@ radeon_vk_close(radeon_vk_t *vk)
         return;
 
     if (vk->dev) {
+        radeon_display_scanout_wait(vk->dev);
+        vk->dev->scan_frame_active       = 0;
         vk->dev->r3d.async_rb_pending    = 0;
         vk->dev->r3d.direct_fb[0].valid  = 0;
         vk->dev->r3d.direct_fb[1].valid  = 0;

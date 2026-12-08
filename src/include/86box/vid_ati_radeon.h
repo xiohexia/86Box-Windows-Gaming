@@ -203,6 +203,29 @@ typedef struct radeon_t {
 
     pc_timer_t vline_timer;
 
+    /* Async background scanout LUT/copy worker (offloads direct_fb -> target_buffer) */
+    void           *scan_thread;
+    void           *scan_wake;
+    void           *scan_done;
+    int             scan_stop;
+    int             scan_busy;
+    int             scan_frame_active;
+    int             scan_dfb_slot;
+    const uint32_t *scan_src;
+    uint32_t        scan_src_w;
+    bitmap_t       *scan_target;
+    int             scan_x_add;
+    int             scan_y_add;
+    int             scan_lines;
+    int             scan_n;
+    int             scan_count;
+    int             scan_lut_map;
+    uint32_t        scan_lut_r[256];
+    uint32_t        scan_lut_g[256];
+    uint32_t        scan_lut_b[256];
+    uint32_t        scan_cached_pal[256];
+    const uint32_t *scan_cached_pal_ptr;
+
     /* Command Processor & Scratch */
     uint32_t cp_rb_base;
     uint32_t cp_rb_cntl;
@@ -540,6 +563,8 @@ void    radeon_vga_out(uint16_t addr, uint8_t val, void *priv);
 
 /* Display / PLL / CRTC / DAC / Cursor module (vid_ati_radeon_display.c) */
 void     radeon_display_reset(radeon_t *dev);
+void     radeon_display_close(radeon_t *dev);
+void     radeon_display_scanout_wait(radeon_t *dev);
 void     radeon_update_banking(radeon_t *dev);
 void     radeon_dac_mask_apply(radeon_t *dev);
 void     radeon_recalctimings(svga_t *svga);

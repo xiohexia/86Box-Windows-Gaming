@@ -1372,6 +1372,7 @@ radeon_close(void *priv)
 {
     radeon_t *dev = (radeon_t *) priv;
 
+    radeon_display_close(dev);
     radeon_3d_close(dev);
     radeon_cp_close(dev);
     radeon_io_remove(dev);
