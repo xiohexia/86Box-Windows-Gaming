@@ -1886,6 +1886,58 @@ rvk_u32_to_f32(uint32_t u)
     return f;
 }
 
+radeon_vk_vertex_t *
+radeon_vk_vb_map(radeon_t *dev, uint32_t max_verts, uint32_t max_inds)
+{
+    radeon_vk_t *vk = dev->r3d.vk;
+    if (!vk || !vk->ready || max_verts == 0u)
+        return NULL;
+
+    uint32_t rt_w        = 0u;
+    uint32_t rt_h        = 0u;
+    uint32_t color_off   = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
+    uint32_t color_pitch = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
+    radeon_3d_rt_dims(dev, &rt_w, &rt_h);
+    if (rt_w == 0u || rt_h == 0u)
+        return NULL;
+
+    if (vk->fb != VK_NULL_HANDLE
+        && vk->batch_color_offset == color_off
+        && vk->batch_color_pitch == color_pitch) {
+        if (rt_w < vk->rt_w)
+            rt_w = vk->rt_w;
+        if (rt_h < vk->rt_h)
+            rt_h = vk->rt_h;
+    }
+
+    uint32_t color_fmt = (dev->r3d.rb3d_cntl >> RADEON_RB3D_COLOR_FORMAT_SHIFT) & 0x0fu;
+    if (vk->num_draws > 0u
+        && (vk->rt_w != rt_w || vk->rt_h != rt_h
+            || vk->batch_color_offset != color_off
+            || vk->batch_color_pitch != color_pitch
+            || vk->batch_color_fmt != color_fmt)) {
+        radeon_vk_flush(dev);
+    }
+
+    if (!rvk_ensure_rt(dev, vk, rt_w, rt_h, color_off))
+        return NULL;
+
+    uint32_t vb_bytes = max_verts * (uint32_t) sizeof(radeon_vk_vertex_t);
+    uint32_t ib_bytes = max_inds * (uint32_t) sizeof(uint32_t);
+    if (vb_bytes > vk->vb.size || ib_bytes > vk->ib.size)
+        return NULL;
+
+    if (vk->vb_used + vb_bytes > vk->vb.size
+        || vk->ib_used + ib_bytes > vk->ib.size
+        || vk->ubo_used + vk->ubo_stride > vk->ubo.size) {
+        radeon_vk_flush_ex(dev, 0, 1);
+    } else if (vk->num_draws >= RVK_MAX_DRAWS) {
+        radeon_vk_flush_ex(dev, 0, 0);
+    }
+
+    return (radeon_vk_vertex_t *) ((uint8_t *) vk->vb.mapped + vk->vb_used);
+}
+
 void
 radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
                const radeon_vk_vertex_t *verts, uint32_t num_verts,
@@ -1895,8 +1947,10 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
     if (!vk || !vk->ready || num_verts == 0u)
         return;
 
-    uint64_t t_draw0  = radeon_do_log ? rvk_now_us() : 0u;
-    uint64_t t_flush0 = vk->perf_flush_nested_us;
+    uint64_t t_draw0     = radeon_do_log ? rvk_now_us() : 0u;
+    uint64_t t_flush0    = vk->perf_flush_nested_us;
+    uint32_t pre_vb_used = vk->vb_used;
+    int      direct_vb   = (verts == (const radeon_vk_vertex_t *) ((const uint8_t *) vk->vb.mapped + pre_vb_used));
 
     uint32_t rt_w        = 0u;
     uint32_t rt_h        = 0u;
@@ -1935,12 +1989,14 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
 
     uint32_t vb_bytes = num_verts * (uint32_t) sizeof(radeon_vk_vertex_t);
     uint32_t ib_bytes = num_indices * (uint32_t) sizeof(uint32_t);
-    if (vk->vb_used + vb_bytes > vk->vb.size
-        || vk->ib_used + ib_bytes > vk->ib.size
-        || vk->ubo_used + vk->ubo_stride > vk->ubo.size) {
-        radeon_vk_flush_ex(dev, 0, 1);
-    } else if (vk->num_draws >= RVK_MAX_DRAWS) {
-        radeon_vk_flush_ex(dev, 0, 0);
+    if (!direct_vb) {
+        if (vk->vb_used + vb_bytes > vk->vb.size
+            || vk->ib_used + ib_bytes > vk->ib.size
+            || vk->ubo_used + vk->ubo_stride > vk->ubo.size) {
+            radeon_vk_flush_ex(dev, 0, 1);
+        } else if (vk->num_draws >= RVK_MAX_DRAWS) {
+            radeon_vk_flush_ex(dev, 0, 0);
+        }
     }
     if (vb_bytes > vk->vb.size || ib_bytes > vk->ib.size)
         return;
@@ -2183,10 +2239,16 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
         vk->last_ubo_off = ubo_off;
     }
 
-    /* Copy vertices & indices into streaming buffers via SSE2 WC burst stores */
-    uint32_t vb_off = vk->vb_used;
-    rvk_copy_wc((uint8_t *) vk->vb.mapped + vb_off, verts, vb_bytes);
-    vk->vb_used += vb_bytes;
+    /* Vertices were either unpacked directly into vk->vb.mapped (zero-copy!) or need WC copy. */
+    uint32_t vb_off;
+    if (direct_vb) {
+        vb_off      = pre_vb_used;
+        vk->vb_used = pre_vb_used + vb_bytes;
+    } else {
+        vb_off = vk->vb_used;
+        rvk_copy_wc((uint8_t *) vk->vb.mapped + vb_off, verts, vb_bytes);
+        vk->vb_used += vb_bytes;
+    }
 
     uint32_t ib_off = vk->ib_used;
     if (num_indices > 0u) {
@@ -3584,6 +3646,12 @@ radeon_vk_close(UNUSED(struct radeon_vk_t *vk))
 void
 radeon_vk_reset(UNUSED(struct radeon_vk_t *vk))
 {
+}
+
+radeon_vk_vertex_t *
+radeon_vk_vb_map(UNUSED(radeon_t *dev), UNUSED(uint32_t max_verts), UNUSED(uint32_t max_inds))
+{
+    return NULL;
 }
 
 void

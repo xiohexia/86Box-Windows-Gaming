@@ -535,6 +535,7 @@ int      radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t
 struct radeon_vk_t *radeon_vk_init(radeon_t *dev);
 void                radeon_vk_close(struct radeon_vk_t *vk);
 void                radeon_vk_reset(struct radeon_vk_t *vk);
+radeon_vk_vertex_t *radeon_vk_vb_map(radeon_t *dev, uint32_t max_verts, uint32_t max_inds);
 void                radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
                                    const radeon_vk_vertex_t *verts, uint32_t num_verts,
                                    const uint32_t *indices, uint32_t num_indices);

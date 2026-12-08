@@ -24,8 +24,12 @@
 #include <86box/video.h>
 #include <86box/vid_svga.h>
 #include <86box/vid_ati_radeon.h>
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
+#    include <xmmintrin.h>
+#    define R100_HAVE_SSE 1
+#endif
 
-static float
+static inline float
 r100_u32_to_f32(uint32_t u)
 {
     float f;
@@ -425,7 +429,14 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_SE_ZBIAS_CONSTANT:   dev->r3d.se_zbias_constant = val; return 1;
         case RADEON_SE_LINE_WIDTH:       dev->r3d.se_line_width = val; return 1;
         case RADEON_SE_TCL_STATE_FLUSH:  return 1;
-        case RADEON_SE_VTX_FMT:          SET_UBO(dev->r3d.se_vtx_fmt, val); return 1;
+        case RADEON_SE_VTX_FMT: {
+            uint32_t ubo_mask = RADEON_SE_VTX_FMT_BLND_MASK | RADEON_SE_VTX_FMT_N0
+                | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_FPCOLOR;
+            if ((dev->r3d.se_vtx_fmt & ubo_mask) != (val & ubo_mask))
+                dev->r3d.ubo_gen++;
+            dev->r3d.se_vtx_fmt = val;
+            return 1;
+        }
         case RADEON_SE_VF_CNTL:          dev->r3d.se_vf_cntl = val; return 1;
 
         /* Hardware TCL Vector RAM (128 x vec4) */
@@ -634,10 +645,13 @@ r100_unpack_pkcolor(uint32_t c, int is_rgba, float out[4])
 
 static void
 r100_unpack_vertex(uint32_t vtx_fmt, uint32_t vf_cntl,
-                   const uint32_t *dw, uint32_t n_dw, radeon_vk_vertex_t *v)
+                   const uint32_t *dw, uint32_t n_dw, radeon_vk_vertex_t *out_v)
 {
-    uint32_t p       = 0;
-    int      is_rgba = !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA);
+    /* Assemble on L1-cached stack then copy sequentially so WC ReBAR targets never stall. */
+    radeon_vk_vertex_t  tmp;
+    radeon_vk_vertex_t *v       = &tmp;
+    uint32_t            p       = 0;
+    int                 is_rgba = !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA);
 
     v->pos[0]     = 0.0f; v->pos[1]     = 0.0f; v->pos[2]     = 0.0f; v->pos[3]     = 1.0f;
     v->norm[0]    = 0.0f; v->norm[1]    = 0.0f; v->norm[2]    = 1.0f; v->norm[3]    = 0.0f;
@@ -727,84 +741,131 @@ r100_unpack_vertex(uint32_t vtx_fmt, uint32_t vf_cntl,
 
 #undef NEXT_F
 #undef NEXT_U
+#ifdef R100_HAVE_SSE
+    const float *sp = (const float *) &tmp;
+    float       *dp = (float *) out_v;
+    _mm_storeu_ps(dp + 0, _mm_loadu_ps(sp + 0));
+    _mm_storeu_ps(dp + 4, _mm_loadu_ps(sp + 4));
+    _mm_storeu_ps(dp + 8, _mm_loadu_ps(sp + 8));
+    _mm_storeu_ps(dp + 12, _mm_loadu_ps(sp + 12));
+    _mm_storeu_ps(dp + 16, _mm_loadu_ps(sp + 16));
+    _mm_storeu_ps(dp + 20, _mm_loadu_ps(sp + 20));
+    _mm_storeu_ps(dp + 24, _mm_loadu_ps(sp + 24));
+    _mm_storeu_ps(dp + 28, _mm_loadu_ps(sp + 28));
+#else
+    *out_v = tmp;
+#endif
+}
+
+static inline void
+r100_store_vec4(float dst[4], float x, float y, float z, float w)
+{
+#ifdef R100_HAVE_SSE
+    _mm_storeu_ps(dst, _mm_set_ps(w, z, y, x));
+#else
+    dst[0] = x; dst[1] = y; dst[2] = z; dst[3] = w;
+#endif
+}
+
+static inline void
+r100_store_pkcolor(float dst[4], uint32_t c, int is_rgba)
+{
+    if (is_rgba)
+        r100_store_vec4(dst, r100_u8_to_f32[c & 0xffu], r100_u8_to_f32[(c >> 8) & 0xffu],
+                        r100_u8_to_f32[(c >> 16) & 0xffu], r100_u8_to_f32[(c >> 24) & 0xffu]);
+    else
+        r100_store_vec4(dst, r100_u8_to_f32[(c >> 16) & 0xffu], r100_u8_to_f32[(c >> 8) & 0xffu],
+                        r100_u8_to_f32[c & 0xffu], r100_u8_to_f32[(c >> 24) & 0xffu]);
 }
 
 static inline void
 r100_unpack_vertex_fast(uint32_t vtx_fmt, uint32_t vf_cntl,
                         const uint32_t *dw, uint32_t n_dw, radeon_vk_vertex_t *v)
 {
+    int is_rgba = !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA);
+
     if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0) && n_dw >= 6u) {
         /* 0x80000088: XYZ + PKCOLOR + ST0 (primary 3D mesh format) */
-        v->pos[0] = r100_u32_to_f32(dw[0]);
-        v->pos[1] = r100_u32_to_f32(dw[1]);
-        v->pos[2] = r100_u32_to_f32(dw[2]);
-        v->pos[3] = 1.0f;
-        v->norm[0] = 0.0f; v->norm[1] = 0.0f; v->norm[2] = 1.0f; v->norm[3] = 0.0f;
-        r100_unpack_pkcolor(dw[3], !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA), v->diffuse);
-        v->spec[0] = 0.0f; v->spec[1] = 0.0f; v->spec[2] = 0.0f; v->spec[3] = 1.0f;
-        v->tc0[0]  = r100_u32_to_f32(dw[4]);
-        v->tc0[1]  = r100_u32_to_f32(dw[5]);
-        v->tc0[2]  = 1.0f; v->tc0[3] = 1.0f;
-        v->tc1[0]  = 0.0f; v->tc1[1] = 0.0f; v->tc1[2] = 1.0f; v->tc1[3] = 1.0f;
-        v->tc2[0]  = 0.0f; v->tc2[1] = 0.0f; v->tc2[2] = 1.0f; v->tc2[3] = 1.0f;
-        v->weights[0] = 1.0f; v->weights[1] = 0.0f; v->weights[2] = 0.0f; v->weights[3] = 0.0f;
+        r100_store_vec4(v->pos, r100_u32_to_f32(dw[0]), r100_u32_to_f32(dw[1]), r100_u32_to_f32(dw[2]), 1.0f);
+        r100_store_vec4(v->norm, 0.0f, 0.0f, 1.0f, 0.0f);
+        r100_store_pkcolor(v->diffuse, dw[3], is_rgba);
+        r100_store_vec4(v->spec, 0.0f, 0.0f, 0.0f, 1.0f);
+        r100_store_vec4(v->tc0, r100_u32_to_f32(dw[4]), r100_u32_to_f32(dw[5]), 1.0f, 1.0f);
+        r100_store_vec4(v->tc1, 0.0f, 0.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->tc2, 0.0f, 0.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->weights, 1.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
     if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0) && n_dw >= 7u) {
         /* 0x80000089: XYZW + PKCOLOR + ST0 (primary UI/HUD format) */
-        v->pos[0] = r100_u32_to_f32(dw[0]);
-        v->pos[1] = r100_u32_to_f32(dw[1]);
-        v->pos[2] = r100_u32_to_f32(dw[2]);
-        v->pos[3] = r100_u32_to_f32(dw[3]);
-        v->norm[0] = 0.0f; v->norm[1] = 0.0f; v->norm[2] = 1.0f; v->norm[3] = 0.0f;
-        r100_unpack_pkcolor(dw[4], !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA), v->diffuse);
-        v->spec[0] = 0.0f; v->spec[1] = 0.0f; v->spec[2] = 0.0f; v->spec[3] = 1.0f;
-        v->tc0[0]  = r100_u32_to_f32(dw[5]);
-        v->tc0[1]  = r100_u32_to_f32(dw[6]);
-        v->tc0[2]  = 1.0f; v->tc0[3] = 1.0f;
-        v->tc1[0]  = 0.0f; v->tc1[1] = 0.0f; v->tc1[2] = 1.0f; v->tc1[3] = 1.0f;
-        v->tc2[0]  = 0.0f; v->tc2[1] = 0.0f; v->tc2[2] = 1.0f; v->tc2[3] = 1.0f;
-        v->weights[0] = 1.0f; v->weights[1] = 0.0f; v->weights[2] = 0.0f; v->weights[3] = 0.0f;
+        r100_store_vec4(v->pos, r100_u32_to_f32(dw[0]), r100_u32_to_f32(dw[1]), r100_u32_to_f32(dw[2]), r100_u32_to_f32(dw[3]));
+        r100_store_vec4(v->norm, 0.0f, 0.0f, 1.0f, 0.0f);
+        r100_store_pkcolor(v->diffuse, dw[4], is_rgba);
+        r100_store_vec4(v->spec, 0.0f, 0.0f, 0.0f, 1.0f);
+        r100_store_vec4(v->tc0, r100_u32_to_f32(dw[5]), r100_u32_to_f32(dw[6]), 1.0f, 1.0f);
+        r100_store_vec4(v->tc1, 0.0f, 0.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->tc2, 0.0f, 0.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->weights, 1.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
     if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0) && n_dw >= 9u) {
         /* 0x80040088: XYZ + N0 + PKCOLOR + ST0 */
-        v->pos[0]  = r100_u32_to_f32(dw[0]);
-        v->pos[1]  = r100_u32_to_f32(dw[1]);
-        v->pos[2]  = r100_u32_to_f32(dw[2]);
-        v->pos[3]  = 1.0f;
-        v->norm[0] = r100_u32_to_f32(dw[3]);
-        v->norm[1] = r100_u32_to_f32(dw[4]);
-        v->norm[2] = r100_u32_to_f32(dw[5]);
-        v->norm[3] = 0.0f;
-        r100_unpack_pkcolor(dw[6], !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA), v->diffuse);
-        v->spec[0] = 0.0f; v->spec[1] = 0.0f; v->spec[2] = 0.0f; v->spec[3] = 1.0f;
-        v->tc0[0]  = r100_u32_to_f32(dw[7]);
-        v->tc0[1]  = r100_u32_to_f32(dw[8]);
-        v->tc0[2]  = 1.0f; v->tc0[3] = 1.0f;
-        v->tc1[0]  = 0.0f; v->tc1[1] = 0.0f; v->tc1[2] = 1.0f; v->tc1[3] = 1.0f;
-        v->tc2[0]  = 0.0f; v->tc2[1] = 0.0f; v->tc2[2] = 1.0f; v->tc2[3] = 1.0f;
-        v->weights[0] = 1.0f; v->weights[1] = 0.0f; v->weights[2] = 0.0f; v->weights[3] = 0.0f;
+        r100_store_vec4(v->pos, r100_u32_to_f32(dw[0]), r100_u32_to_f32(dw[1]), r100_u32_to_f32(dw[2]), 1.0f);
+        r100_store_vec4(v->norm, r100_u32_to_f32(dw[3]), r100_u32_to_f32(dw[4]), r100_u32_to_f32(dw[5]), 0.0f);
+        r100_store_pkcolor(v->diffuse, dw[6], is_rgba);
+        r100_store_vec4(v->spec, 0.0f, 0.0f, 0.0f, 1.0f);
+        r100_store_vec4(v->tc0, r100_u32_to_f32(dw[7]), r100_u32_to_f32(dw[8]), 1.0f, 1.0f);
+        r100_store_vec4(v->tc1, 0.0f, 0.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->tc2, 0.0f, 0.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->weights, 1.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
     if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_ST0) && n_dw >= 8u) {
         /* 0x80040080: XYZ + N0 + ST0 */
-        v->pos[0]  = r100_u32_to_f32(dw[0]);
-        v->pos[1]  = r100_u32_to_f32(dw[1]);
-        v->pos[2]  = r100_u32_to_f32(dw[2]);
-        v->pos[3]  = 1.0f;
-        v->norm[0] = r100_u32_to_f32(dw[3]);
-        v->norm[1] = r100_u32_to_f32(dw[4]);
-        v->norm[2] = r100_u32_to_f32(dw[5]);
-        v->norm[3] = 0.0f;
-        v->diffuse[0] = 1.0f; v->diffuse[1] = 1.0f; v->diffuse[2] = 1.0f; v->diffuse[3] = 1.0f;
-        v->spec[0] = 0.0f; v->spec[1] = 0.0f; v->spec[2] = 0.0f; v->spec[3] = 1.0f;
-        v->tc0[0]  = r100_u32_to_f32(dw[6]);
-        v->tc0[1]  = r100_u32_to_f32(dw[7]);
-        v->tc0[2]  = 1.0f; v->tc0[3] = 1.0f;
-        v->tc1[0]  = 0.0f; v->tc1[1] = 0.0f; v->tc1[2] = 1.0f; v->tc1[3] = 1.0f;
-        v->tc2[0]  = 0.0f; v->tc2[1] = 0.0f; v->tc2[2] = 1.0f; v->tc2[3] = 1.0f;
-        v->weights[0] = 1.0f; v->weights[1] = 0.0f; v->weights[2] = 0.0f; v->weights[3] = 0.0f;
+        r100_store_vec4(v->pos, r100_u32_to_f32(dw[0]), r100_u32_to_f32(dw[1]), r100_u32_to_f32(dw[2]), 1.0f);
+        r100_store_vec4(v->norm, r100_u32_to_f32(dw[3]), r100_u32_to_f32(dw[4]), r100_u32_to_f32(dw[5]), 0.0f);
+        r100_store_vec4(v->diffuse, 1.0f, 1.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->spec, 0.0f, 0.0f, 0.0f, 1.0f);
+        r100_store_vec4(v->tc0, r100_u32_to_f32(dw[6]), r100_u32_to_f32(dw[7]), 1.0f, 1.0f);
+        r100_store_vec4(v->tc1, 0.0f, 0.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->tc2, 0.0f, 0.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->weights, 1.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1) && n_dw >= 8u) {
+        /* XYZ + PKCOLOR + ST0 + ST1 (multi-textured road/track) */
+        r100_store_vec4(v->pos, r100_u32_to_f32(dw[0]), r100_u32_to_f32(dw[1]), r100_u32_to_f32(dw[2]), 1.0f);
+        r100_store_vec4(v->norm, 0.0f, 0.0f, 1.0f, 0.0f);
+        r100_store_pkcolor(v->diffuse, dw[3], is_rgba);
+        r100_store_vec4(v->spec, 0.0f, 0.0f, 0.0f, 1.0f);
+        r100_store_vec4(v->tc0, r100_u32_to_f32(dw[4]), r100_u32_to_f32(dw[5]), 1.0f, 1.0f);
+        r100_store_vec4(v->tc1, r100_u32_to_f32(dw[6]), r100_u32_to_f32(dw[7]), 1.0f, 1.0f);
+        r100_store_vec4(v->tc2, 0.0f, 0.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->weights, 1.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1) && n_dw >= 10u) {
+        /* XYZ + N0 + ST0 + ST1 (lit multi-textured/env-mapped car) */
+        r100_store_vec4(v->pos, r100_u32_to_f32(dw[0]), r100_u32_to_f32(dw[1]), r100_u32_to_f32(dw[2]), 1.0f);
+        r100_store_vec4(v->norm, r100_u32_to_f32(dw[3]), r100_u32_to_f32(dw[4]), r100_u32_to_f32(dw[5]), 0.0f);
+        r100_store_vec4(v->diffuse, 1.0f, 1.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->spec, 0.0f, 0.0f, 0.0f, 1.0f);
+        r100_store_vec4(v->tc0, r100_u32_to_f32(dw[6]), r100_u32_to_f32(dw[7]), 1.0f, 1.0f);
+        r100_store_vec4(v->tc1, r100_u32_to_f32(dw[8]), r100_u32_to_f32(dw[9]), 1.0f, 1.0f);
+        r100_store_vec4(v->tc2, 0.0f, 0.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->weights, 1.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0) && n_dw >= 7u) {
+        /* XYZ + PKCOLOR + PKSPEC + ST0 */
+        r100_store_vec4(v->pos, r100_u32_to_f32(dw[0]), r100_u32_to_f32(dw[1]), r100_u32_to_f32(dw[2]), 1.0f);
+        r100_store_vec4(v->norm, 0.0f, 0.0f, 1.0f, 0.0f);
+        r100_store_pkcolor(v->diffuse, dw[3], is_rgba);
+        r100_store_pkcolor(v->spec, dw[4], is_rgba);
+        r100_store_vec4(v->tc0, r100_u32_to_f32(dw[5]), r100_u32_to_f32(dw[6]), 1.0f, 1.0f);
+        r100_store_vec4(v->tc1, 0.0f, 0.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->tc2, 0.0f, 0.0f, 1.0f, 1.0f);
+        r100_store_vec4(v->weights, 1.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
     r100_unpack_vertex(vtx_fmt, vf_cntl, dw, n_dw, v);
@@ -911,12 +972,20 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
         : nverts;
     uint32_t max_inds  = max_verts * 3u + 6u;
 
-    if (max_verts > dev->r3d.scratch_verts_cap) {
-        void *nv = realloc(dev->r3d.scratch_verts, max_verts * sizeof(radeon_vk_vertex_t));
-        if (!nv)
-            return;
-        dev->r3d.scratch_verts     = nv;
-        dev->r3d.scratch_verts_cap = max_verts;
+    /* Unpack directly into mapped Vulkan VB for normal primitives (zero double-copy!).
+       RECTANGLE_LIST reads back verts[0..2] to synthesize v3, so keep it on cached scratch_verts. */
+    radeon_vk_vertex_t *verts = NULL;
+    if (prim_type != RADEON_VF_PRIM_TYPE_RECTANGLE_LIST)
+        verts = radeon_vk_vb_map(dev, max_verts, max_inds);
+    if (!verts) {
+        if (max_verts > dev->r3d.scratch_verts_cap) {
+            void *nv = realloc(dev->r3d.scratch_verts, max_verts * sizeof(radeon_vk_vertex_t));
+            if (!nv)
+                return;
+            dev->r3d.scratch_verts     = nv;
+            dev->r3d.scratch_verts_cap = max_verts;
+        }
+        verts = (radeon_vk_vertex_t *) dev->r3d.scratch_verts;
     }
     if (max_inds > dev->r3d.scratch_inds_cap) {
         uint32_t *ni = realloc(dev->r3d.scratch_inds, max_inds * sizeof(uint32_t));
@@ -926,8 +995,7 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
         dev->r3d.scratch_inds_cap = max_inds;
     }
 
-    radeon_vk_vertex_t *verts = (radeon_vk_vertex_t *) dev->r3d.scratch_verts;
-    uint32_t           *inds  = dev->r3d.scratch_inds;
+    uint32_t *inds = dev->r3d.scratch_inds;
 
     uint32_t unpacked    = 0;
     uint32_t pre_inds    = 0;
