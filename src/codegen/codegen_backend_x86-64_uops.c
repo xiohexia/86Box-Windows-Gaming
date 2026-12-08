@@ -2081,13 +2081,14 @@ enum {
     MEM_L,
     MEM_Q,
     MEM_SINGLE,
-    MEM_DOUBLE
+    MEM_DOUBLE,
+    MEM_X
 };
 
 static inline int
 mem_access_size(int kind)
 {
-    static const int sizes[] = { 1, 2, 4, 8, 4, 8 };
+    static const int sizes[] = { 1, 2, 4, 8, 4, 8, 16 };
 
     return sizes[kind];
 }
@@ -2345,6 +2346,9 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
                 case MEM_L:
                     host_x86_MOV32_REG_REG(block, REG_ECX, slow->src_reg);
                     break;
+                case MEM_X:
+                    host_x86_MOVAPS_XREG_XREG(block, REG_XMM_TEMP, slow->src_reg);
+                    break;
                 default:
                     host_x86_MOVQ_XREG_XREG(block, REG_XMM_TEMP, slow->src_reg);
                     break;
@@ -2381,6 +2385,9 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
                 break;
             case MEM_L:
                 host_x86_MOV32_REG_REG(block, slow->dest_reg, REG_ECX);
+                break;
+            case MEM_X:
+                host_x86_MOVAPS_XREG_XREG(block, slow->dest_reg, REG_XMM_TEMP);
                 break;
             default:
                 host_x86_MOVQ_XREG_XREG(block, slow->dest_reg, REG_XMM_TEMP);
@@ -2451,7 +2458,13 @@ codegen_mem_load_tail(codeblock_t *block, uop_t *uop, int kind, int dest_reg, in
     if (!const_aligned) {
         host_x86_SHR32_IMM(block, REG_ESI, 12);
         host_x86_MOV64_REG_TABLE_INDEX(block, REG_RSI, REG_RDI, readlookup2, REG_RSI);
-        if (mem_access_size(kind) == 8) {
+        if (mem_access_size(kind) == 16) {
+            /* Only bail on a true 4 KB page crossing (((addr + 15) ^ addr) & 0x1000). */
+            host_x86_LEA_REG_IMM(block, REG_EDI, idx_reg, 15);
+            host_x86_XOR32_REG_REG(block, REG_EDI, idx_reg);
+            host_x86_TEST32_REG_IMM(block, REG_EDI, 0x1000);
+            misaligned_p = host_x86_JNZ_long(block);
+        } else if (mem_access_size(kind) == 8) {
             /*On 32-bit x86, doubles are commonly 4-byte aligned: only bail on a
               true 4 KB page crossing (((addr + 7) ^ addr) & 0x1000).*/
             host_x86_LEA_REG_IMM(block, REG_EDI, idx_reg, 7);
@@ -2478,6 +2491,9 @@ codegen_mem_load_tail(codeblock_t *block, uop_t *uop, int kind, int dest_reg, in
         case MEM_SINGLE:
             host_x86_CVTSS2SD_XREG_BASE_INDEX(block, dest_reg, REG_RSI, idx_reg);
             break;
+        case MEM_X:
+            host_x86_MOVUPS_XREG_BASE_INDEX(block, dest_reg, REG_RSI, idx_reg);
+            break;
         default:
             host_x86_MOVQ_XREG_BASE_INDEX(block, dest_reg, REG_RSI, idx_reg);
             break;
@@ -2503,7 +2519,12 @@ codegen_mem_store_tail(codeblock_t *block, uop_t *uop, int kind, int idx_reg, in
     if (!const_aligned) {
         host_x86_SHR32_IMM(block, REG_ESI, 12);
         host_x86_MOV64_REG_TABLE_INDEX(block, REG_RSI, REG_R8, writelookup2, REG_RSI);
-        if (mem_access_size(kind) == 8) {
+        if (mem_access_size(kind) == 16) {
+            host_x86_LEA_REG_IMM(block, REG_R8, idx_reg, 15);
+            host_x86_XOR32_REG_REG(block, REG_R8, idx_reg);
+            host_x86_TEST32_REG_IMM(block, REG_R8, 0x1000);
+            misaligned_p = host_x86_JNZ_long(block);
+        } else if (mem_access_size(kind) == 8) {
             host_x86_LEA_REG_IMM(block, REG_R8, idx_reg, 7);
             host_x86_XOR32_REG_REG(block, REG_R8, idx_reg);
             host_x86_TEST32_REG_IMM(block, REG_R8, 0x1000);
@@ -2527,6 +2548,9 @@ codegen_mem_store_tail(codeblock_t *block, uop_t *uop, int kind, int idx_reg, in
             break;
         case MEM_SINGLE:
             host_x86_MOVD_BASE_INDEX_XREG(block, REG_RSI, idx_reg, REG_XMM_TEMP);
+            break;
+        case MEM_X:
+            host_x86_MOVUPS_BASE_INDEX_XREG(block, REG_RSI, idx_reg, val_reg);
             break;
         default:
             host_x86_MOVQ_BASE_INDEX_XREG(block, REG_RSI, idx_reg, val_reg);
@@ -2658,6 +2682,9 @@ codegen_MEM_LOAD_REG(codeblock_t *block, uop_t *uop)
     } else if (REG_IS_Q(dest_size)) {
         kind = MEM_Q;
         rout = codegen_mem_load_quad;
+    } else if (REG_IS_X(dest_size)) {
+        kind = MEM_X;
+        rout = codegen_mem_load_xmm;
     } else {
 #    ifdef RECOMPILER_DEBUG
         fatal("MEM_LOAD_REG - %02x\n", uop->dest_reg_a_real);
@@ -2846,6 +2873,9 @@ codegen_MEM_STORE_REG(codeblock_t *block, uop_t *uop)
     } else if (REG_IS_Q(src_size)) {
         kind = MEM_Q;
         rout = codegen_mem_store_quad;
+    } else if (REG_IS_X(src_size)) {
+        kind = MEM_X;
+        rout = codegen_mem_store_xmm;
     } else {
 #    ifdef RECOMPILER_DEBUG
         fatal("MEM_STORE_REG - %02x\n", uop->src_reg_b_real);

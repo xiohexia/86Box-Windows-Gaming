@@ -63,6 +63,7 @@ extern void *codegen_mem_load_long;
 extern void *codegen_mem_load_word_ea;
 extern void *codegen_mem_load_long_ea;
 extern void *codegen_mem_load_quad;
+extern void *codegen_mem_load_xmm;
 extern void *codegen_mem_load_single;
 extern void *codegen_mem_load_double;
 /*Direct slow-path entries behind the readlookup2 test in build_load_routine,
@@ -89,6 +90,7 @@ extern void *codegen_mem_store_byte_tracked;
 extern void *codegen_mem_store_word_tracked;
 extern void *codegen_mem_store_long_tracked;
 extern void *codegen_mem_store_quad;
+extern void *codegen_mem_store_xmm;
 extern void *codegen_mem_store_single;
 extern void *codegen_mem_store_double;
 

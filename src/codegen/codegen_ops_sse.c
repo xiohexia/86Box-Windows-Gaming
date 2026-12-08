@@ -52,10 +52,7 @@ sse_load_128(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_3
         sse_check_align16(ir);
     codegen_check_seg_read(block, ir, target_seg);
     CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 15);
-    uop_MEM_LOAD_REG(ir, IREG_temp0_Q, ireg_seg_base(target_seg), IREG_eaaddr);
-    uop_ADD_IMM(ir, IREG_ea_tmp, IREG_eaaddr, 8);
-    uop_MEM_LOAD_REG(ir, IREG_temp1_Q, ireg_seg_base(target_seg), IREG_ea_tmp);
-    uop_SSE_PACK64(ir, dst_xmm, IREG_temp0_Q, IREG_temp1_Q);
+    uop_MEM_LOAD_REG(ir, dst_xmm, ireg_seg_base(target_seg), IREG_eaaddr);
 }
 
 static inline void
@@ -68,11 +65,7 @@ sse_store_128_aligned(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint
     sse_check_align16(ir);
     codegen_check_seg_write(block, ir, target_seg);
     CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 15);
-    uop_SSE_LANE1(ir, IREG_temp0_Q, src_xmm, SSE_LANE_EXTRACT_LO64);
-    uop_SSE_LANE1(ir, IREG_temp1_Q, src_xmm, SSE_LANE_EXTRACT_HI64);
-    uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_temp0_Q);
-    uop_ADD_IMM(ir, IREG_ea_tmp, IREG_eaaddr, 8);
-    uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_ea_tmp, IREG_temp1_Q);
+    uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, src_xmm);
 }
 
 static inline void
@@ -202,39 +195,12 @@ ropSSE_MOVUPS_rm_xmm(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), 
             uop_MOV(ir, IREG_XMM(dest_reg), IREG_XMM(src_reg));
     } else {
         x86seg *target_seg;
-        int     lin_reg;
-        int     skip;
 
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
         target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
         codegen_check_seg_write(block, ir, target_seg);
         CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 15);
-        if ((target_seg == &cpu_state.seg_ds && codegen_flat_ds && !(cpu_cur_status & CPU_STATUS_NOTFLATDS))
-            || (target_seg == &cpu_state.seg_ss && codegen_flat_ss && !(cpu_cur_status & CPU_STATUS_NOTFLATSS))
-            || (target_seg == &cpu_state.seg_es && codegen_flat_es && !(cpu_cur_status & CPU_STATUS_NOTFLATES))) {
-            lin_reg = IREG_eaaddr;
-        } else {
-            uop_ADD(ir, IREG_temp2, ireg_seg_base(target_seg), IREG_eaaddr);
-            lin_reg = IREG_temp2;
-        }
-        /* Cold-path upper-byte probe only when address is within 16 bytes of a 4 KB page end. */
-        uop_AND_IMM(ir, IREG_temp0, lin_reg, 0xff0);
-#ifdef CODEGEN_BACKEND_HAS_COLD_REGION
-        skip = uop_CMP_IMM_JNZ_DEST_COLD(ir, IREG_temp0, 0xff0);
-#else
-        skip = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp0, 0xff0);
-#endif
-        uop_ADD_IMM(ir, IREG_temp0, lin_reg, 15);
-        uop_LOAD_FUNC_ARG_REG(ir, 0, IREG_temp0);
-        uop_CALL_FUNC_RESULT(ir, IREG_temp0, codegen_sse_probe_write_byte);
-        codegen_exit_on_one(ir, IREG_temp0);
-        uop_set_jump_dest(ir, skip);
-
-        uop_SSE_LANE1(ir, IREG_temp0_Q, IREG_XMM(src_reg), SSE_LANE_EXTRACT_LO64);
-        uop_SSE_LANE1(ir, IREG_temp1_Q, IREG_XMM(src_reg), SSE_LANE_EXTRACT_HI64);
-        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_temp0_Q);
-        uop_ADD_IMM(ir, IREG_ea_tmp, IREG_eaaddr, 8);
-        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_ea_tmp, IREG_temp1_Q);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_XMM(src_reg));
     }
     return op_pc + 1;
 }

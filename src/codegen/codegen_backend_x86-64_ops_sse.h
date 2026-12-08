@@ -118,6 +118,8 @@ void host_x86_UNPCKLPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
 /* SSE1 native JIT emitters */
 void host_x86_MOVUPS_XREG_ABS(codeblock_t *block, int dst_reg, void *p);
 void host_x86_MOVUPS_ABS_XREG(codeblock_t *block, void *p, int src_reg);
+void host_x86_MOVUPS_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int idx_reg);
+void host_x86_MOVUPS_BASE_INDEX_XREG(codeblock_t *block, int base_reg, int idx_reg, int src_reg);
 void host_x86_MOVAPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_MOVSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_MOVSD_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);

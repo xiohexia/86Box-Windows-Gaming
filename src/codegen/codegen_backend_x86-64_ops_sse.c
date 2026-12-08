@@ -557,6 +557,18 @@ host_x86_MOVUPS_ABS_XREG(codeblock_t *block, void *p, int src_reg)
     }
 }
 void
+host_x86_MOVUPS_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int idx_reg)
+{
+    emit_mem(block, 0, 0, 0, 2, 0x0f10, dst_reg, base_reg, idx_reg, 0, 0, DISP_AUTO, 0, 0);
+}
+
+void
+host_x86_MOVUPS_BASE_INDEX_XREG(codeblock_t *block, int base_reg, int idx_reg, int src_reg)
+{
+    emit_mem(block, 0, 0, 0, 2, 0x0f11, src_reg, base_reg, idx_reg, 0, 0, DISP_AUTO, 0, 0);
+}
+
+void
 host_x86_MOVAPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
 {
     emit_rr(block, 0, 0, 0, 2, 0x0f28, dst_reg, src_reg); /*MOVAPS dst_reg, src_reg*/

@@ -41,6 +41,7 @@ void *codegen_mem_load_byte;
 void *codegen_mem_load_word;
 void *codegen_mem_load_long;
 void *codegen_mem_load_quad;
+void *codegen_mem_load_xmm;
 void *codegen_mem_load_single;
 void *codegen_mem_load_double;
 void *codegen_mem_load_byte_miss;
@@ -65,6 +66,7 @@ void *codegen_mem_load_word_ea;
 void *codegen_mem_load_long_ea;
 
 void *codegen_mem_store_quad;
+void *codegen_mem_store_xmm;
 void *codegen_mem_store_single;
 void *codegen_mem_store_double;
 
@@ -962,6 +964,109 @@ routine_start(codeblock_t *block, int size)
     return &block_write_data[block_pos];
 }
 
+static uint64_t codegen_xmm_slow_buf[2];
+
+static void
+codegen_read_xmm_c(uint32_t addr)
+{
+    uint64_t lo = readmemql(addr);
+    if (cpu_state.abrt)
+        return;
+    uint64_t hi = readmemql(addr + 8u);
+    if (cpu_state.abrt)
+        return;
+    codegen_xmm_slow_buf[0] = lo;
+    codegen_xmm_slow_buf[1] = hi;
+}
+
+static void
+codegen_write_xmm_c(uint32_t addr)
+{
+    /* For 4 KB page-crossing 128-bit stores under paging, probe page 1 then page 2
+       before writing page 1 so a page-2 #PF never partially corrupts page 1. */
+    if ((((addr + 15u) ^ addr) & 0x1000u) && (cr0 & 1u)) {
+        if (writelookup2[addr >> 12] == (uintptr_t) -1) {
+            if (mmutranslatereal(addr, 1) == 0xffffffffu)
+                return;
+        }
+        uint32_t hi_addr = addr + 15u;
+        if (writelookup2[hi_addr >> 12] == (uintptr_t) -1) {
+            if (mmutranslatereal(hi_addr, 1) == 0xffffffffu)
+                return;
+        }
+    }
+    writememql(addr, codegen_xmm_slow_buf[0]);
+    if (cpu_state.abrt)
+        return;
+    writememql(addr + 8u, codegen_xmm_slow_buf[1]);
+}
+
+static void
+build_xmm_load_routine(codeblock_t *block)
+{
+    /* In: ESI = linear address. Out: REG_XMM_TEMP = 128-bit value, ESI = abrt. */
+    host_x86_PUSH(block, REG_RAX);
+    host_x86_PUSH(block, REG_RDX);
+    host_x86_PUSH(block, REG_R10);
+    host_x86_PUSH(block, REG_R11);
+#    if _WIN64
+    host_x86_SUB64_REG_IMM(block, REG_RSP, 0x28);
+    host_x86_MOV32_REG_REG(block, REG_ECX, REG_ESI);
+#    else
+    host_x86_SUB64_REG_IMM(block, REG_RSP, 0x8);
+    host_x86_MOV32_REG_REG(block, REG_EDI, REG_ESI);
+#    endif
+    host_x86_CALL(block, (void *) codegen_read_xmm_c);
+#    if _WIN64
+    host_x86_ADD64_REG_IMM(block, REG_RSP, 0x28);
+#    else
+    host_x86_ADD64_REG_IMM(block, REG_RSP, 0x8);
+#    endif
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    host_x86_CALL(block, codegen_disarm_if_events_rout);
+#    endif
+    host_x86_MOVUPS_XREG_ABS(block, REG_XMM_TEMP, codegen_xmm_slow_buf);
+    host_x86_POP(block, REG_R11);
+    host_x86_POP(block, REG_R10);
+    host_x86_POP(block, REG_RDX);
+    host_x86_POP(block, REG_RAX);
+    host_x86_MOVZX_REG_ABS_32_8(block, REG_ESI, &cpu_state.abrt);
+    host_x86_RET(block);
+}
+
+static void
+build_xmm_store_routine(codeblock_t *block)
+{
+    /* In: ESI = linear address, REG_XMM_TEMP = 128-bit value. Out: ESI = abrt. */
+    host_x86_PUSH(block, REG_RAX);
+    host_x86_PUSH(block, REG_RDX);
+    host_x86_PUSH(block, REG_R10);
+    host_x86_PUSH(block, REG_R11);
+    host_x86_MOVUPS_ABS_XREG(block, codegen_xmm_slow_buf, REG_XMM_TEMP);
+#    if _WIN64
+    host_x86_SUB64_REG_IMM(block, REG_RSP, 0x28);
+    host_x86_MOV32_REG_REG(block, REG_ECX, REG_ESI);
+#    else
+    host_x86_SUB64_REG_IMM(block, REG_RSP, 0x8);
+    host_x86_MOV32_REG_REG(block, REG_EDI, REG_ESI);
+#    endif
+    host_x86_CALL(block, (void *) codegen_write_xmm_c);
+#    if _WIN64
+    host_x86_ADD64_REG_IMM(block, REG_RSP, 0x28);
+#    else
+    host_x86_ADD64_REG_IMM(block, REG_RSP, 0x8);
+#    endif
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    host_x86_CALL(block, codegen_disarm_if_events_rout);
+#    endif
+    host_x86_POP(block, REG_R11);
+    host_x86_POP(block, REG_R10);
+    host_x86_POP(block, REG_RDX);
+    host_x86_POP(block, REG_RAX);
+    host_x86_MOVZX_REG_ABS_32_8(block, REG_ESI, &cpu_state.abrt);
+    host_x86_RET(block);
+}
+
 static void
 build_loadstore_routines(codeblock_t *block)
 {
@@ -973,6 +1078,8 @@ build_loadstore_routines(codeblock_t *block)
     build_load_routine(block, 4, 0, 0, &codegen_mem_load_long_miss, &codegen_mem_load_long_misaligned);
     codegen_mem_load_quad = routine_start(block, 0x100);
     build_load_routine(block, 8, 0, 0, &codegen_mem_load_quad_miss, &codegen_mem_load_quad_misaligned);
+    codegen_mem_load_xmm = routine_start(block, 0x80);
+    build_xmm_load_routine(block);
     codegen_mem_load_single = routine_start(block, 0x100);
     build_load_routine(block, 4, 1, 0, &codegen_mem_load_single_miss, &codegen_mem_load_single_misaligned);
     codegen_mem_load_double = routine_start(block, 0x100);
@@ -990,6 +1097,8 @@ build_loadstore_routines(codeblock_t *block)
     build_store_routine(block, 4, 0);
     codegen_mem_store_quad = routine_start(block, 0x140);
     build_store_routine(block, 8, 0);
+    codegen_mem_store_xmm = routine_start(block, 0x80);
+    build_xmm_store_routine(block);
     codegen_mem_store_single = routine_start(block, 0x140);
     build_store_routine(block, 4, 1);
     codegen_mem_store_double = routine_start(block, 0x140);
@@ -3593,6 +3702,7 @@ codegen_stub_name_at(const void *p)
         {     &codegen_mem_load_word,    "mem_load_word" },
         {     &codegen_mem_load_long,    "mem_load_long" },
         {     &codegen_mem_load_quad,    "mem_load_quad" },
+        {      &codegen_mem_load_xmm,     "mem_load_xmm" },
         {   &codegen_mem_load_single,  "mem_load_single" },
         {   &codegen_mem_load_double,  "mem_load_double" },
         {  &codegen_mem_load_word_ea, "mem_load_word_ea" },
@@ -3601,6 +3711,7 @@ codegen_stub_name_at(const void *p)
         {    &codegen_mem_store_word,   "mem_store_word" },
         {    &codegen_mem_store_long,   "mem_store_long" },
         {    &codegen_mem_store_quad,   "mem_store_quad" },
+        {     &codegen_mem_store_xmm,    "mem_store_xmm" },
         {  &codegen_mem_store_single, "mem_store_single" },
         {  &codegen_mem_store_double, "mem_store_double" },
         {          &codegen_gpf_rout,         "gpf_rout" },
