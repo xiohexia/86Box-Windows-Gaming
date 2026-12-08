@@ -56,6 +56,11 @@ host_x86_CVTPS2DQ_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
 {
     emit_rr(block, 0x66, 0, 0, 2, 0x0f5b, dst_reg, src_reg); /*CVTPS2DQ dst_reg, src_reg*/
 }
+void
+host_x86_CVTTPS2DQ_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
+{
+    emit_rr(block, 0xf3, 0, 0, 2, 0x0f5b, dst_reg, src_reg); /*CVTTPS2DQ dst_reg, src_reg*/
+}
 
 void
 host_x86_CVTSD2SI_REG_XREG(codeblock_t *block, int dst_reg, int src_reg)

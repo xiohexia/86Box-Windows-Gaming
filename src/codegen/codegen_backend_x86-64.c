@@ -3574,6 +3574,7 @@ codegen_backend_init(void)
         "stmxcsr %0\n"
         : "=m"(cpu_state.old_fp_control));
     cpu_state.trunc_fp_control = cpu_state.old_fp_control | 0x6000;
+    cpu_state.sse_fp_control   = (cpu_state.old_fp_control & ~0xe000u) | (cpu_state.mxcsr & 0xe000u);
 }
 
 /*

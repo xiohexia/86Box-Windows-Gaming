@@ -1571,9 +1571,23 @@ codegen_backend_mxcsr_flush(codeblock_t *block)
 static inline void
 codegen_mxcsr_use_new(codeblock_t *block)
 {
-    if ((block->status & CPU_STATUS_FPU_RC_NZ) && !codegen_mxcsr_is_new) {
-        host_x86_LDMXCSR(block, &cpu_state.new_fp_control);
-        codegen_mxcsr_is_new = 1;
+    if (block->status & CPU_STATUS_FPU_RC_NZ) {
+        if (codegen_mxcsr_is_new != 1) {
+            host_x86_LDMXCSR(block, &cpu_state.new_fp_control);
+            codegen_mxcsr_is_new = 1;
+        }
+    } else if (codegen_mxcsr_is_new == 2) {
+        host_x86_LDMXCSR(block, &cpu_state.old_fp_control);
+        codegen_mxcsr_is_new = 0;
+    }
+}
+
+static inline void
+codegen_mxcsr_use_sse(codeblock_t *block)
+{
+    if (codegen_mxcsr_is_new != 2) {
+        host_x86_LDMXCSR(block, &cpu_state.sse_fp_control);
+        codegen_mxcsr_is_new = 2;
     }
 }
 
@@ -1584,10 +1598,15 @@ codegen_backend_mxcsr_uop_preserves(uint32_t type)
         return 0;
     if (((type & UOP_MASK) == (UOP_MEM_STORE_SINGLE & UOP_MASK))
         || ((type & UOP_MASK) == (UOP_MOV_INT_DOUBLE & UOP_MASK)))
-        return 1; /* flushes right after conversion */
+        return codegen_mxcsr_is_new != 2; /* x87 flushes right after conversion */
     if (type & UOP_TYPE_ORDER_BARRIER)
         return 0;
     switch (type & UOP_MASK) {
+        case UOP_SSE_BINOP & UOP_MASK:
+        case UOP_SSE_UNOP & UOP_MASK:
+        case UOP_SSE_PACK64 & UOP_MASK:
+        case UOP_SSE_LANE & UOP_MASK:
+            return codegen_mxcsr_is_new == 2;
         case UOP_FADD & UOP_MASK:
         case UOP_FMUL & UOP_MASK:
         case UOP_FSUB & UOP_MASK:
@@ -3155,16 +3174,16 @@ codegen_SSE_BINOP(codeblock_t *block, uop_t *uop)
     }
 
     switch (op) {
-        case SSE_BINOP_ADDPS:    host_x86_ADDPS_XREG_XREG(block, dest_reg, rhs); break;
-        case SSE_BINOP_SUBPS:    host_x86_SUBPS_XREG_XREG(block, dest_reg, rhs); break;
-        case SSE_BINOP_MULPS:    host_x86_MULPS_XREG_XREG(block, dest_reg, rhs); break;
-        case SSE_BINOP_DIVPS:    host_x86_DIVPS_XREG_XREG(block, dest_reg, rhs); break;
+        case SSE_BINOP_ADDPS:    codegen_mxcsr_use_sse(block); host_x86_ADDPS_XREG_XREG(block, dest_reg, rhs); break;
+        case SSE_BINOP_SUBPS:    codegen_mxcsr_use_sse(block); host_x86_SUBPS_XREG_XREG(block, dest_reg, rhs); break;
+        case SSE_BINOP_MULPS:    codegen_mxcsr_use_sse(block); host_x86_MULPS_XREG_XREG(block, dest_reg, rhs); break;
+        case SSE_BINOP_DIVPS:    codegen_mxcsr_use_sse(block); host_x86_DIVPS_XREG_XREG(block, dest_reg, rhs); break;
         case SSE_BINOP_MINPS:    host_x86_MINPS_XREG_XREG(block, dest_reg, rhs); break;
         case SSE_BINOP_MAXPS:    host_x86_MAXPS_XREG_XREG(block, dest_reg, rhs); break;
-        case SSE_BINOP_ADDSS:    host_x86_ADDSS_XREG_XREG(block, dest_reg, rhs); break;
-        case SSE_BINOP_SUBSS:    host_x86_SUBSS_XREG_XREG(block, dest_reg, rhs); break;
-        case SSE_BINOP_MULSS:    host_x86_MULSS_XREG_XREG(block, dest_reg, rhs); break;
-        case SSE_BINOP_DIVSS:    host_x86_DIVSS_XREG_XREG(block, dest_reg, rhs); break;
+        case SSE_BINOP_ADDSS:    codegen_mxcsr_use_sse(block); host_x86_ADDSS_XREG_XREG(block, dest_reg, rhs); break;
+        case SSE_BINOP_SUBSS:    codegen_mxcsr_use_sse(block); host_x86_SUBSS_XREG_XREG(block, dest_reg, rhs); break;
+        case SSE_BINOP_MULSS:    codegen_mxcsr_use_sse(block); host_x86_MULSS_XREG_XREG(block, dest_reg, rhs); break;
+        case SSE_BINOP_DIVSS:    codegen_mxcsr_use_sse(block); host_x86_DIVSS_XREG_XREG(block, dest_reg, rhs); break;
         case SSE_BINOP_MINSS:    host_x86_MINSS_XREG_XREG(block, dest_reg, rhs); break;
         case SSE_BINOP_MAXSS:    host_x86_MAXSS_XREG_XREG(block, dest_reg, rhs); break;
         case SSE_BINOP_ANDPS:    host_x86_ANDPS_XREG_XREG(block, dest_reg, rhs); break;
@@ -3176,7 +3195,7 @@ codegen_SSE_BINOP(codeblock_t *block, uop_t *uop)
         case SSE_BINOP_MOVLHPS:  host_x86_MOVLHPS_XREG_XREG(block, dest_reg, rhs); break;
         case SSE_BINOP_UNPCKLPS: host_x86_UNPCKLPS_XREG_XREG(block, dest_reg, rhs); break;
         case SSE_BINOP_UNPCKHPS: host_x86_UNPCKHPS_XREG_XREG(block, dest_reg, rhs); break;
-        case SSE_BINOP_SQRTSS:   host_x86_SQRTSS_XREG_XREG(block, dest_reg, rhs); break;
+        case SSE_BINOP_SQRTSS:   codegen_mxcsr_use_sse(block); host_x86_SQRTSS_XREG_XREG(block, dest_reg, rhs); break;
         case SSE_BINOP_RSQRTSS:  host_x86_RSQRTSS_XREG_XREG(block, dest_reg, rhs); break;
         case SSE_BINOP_RCPSS:    host_x86_RCPSS_XREG_XREG(block, dest_reg, rhs); break;
         case SSE_BINOP_CMPPS:    host_x86_CMPPS_XREG_XREG(block, dest_reg, rhs, imm8 & 7u); break;
@@ -3205,7 +3224,7 @@ codegen_SSE_UNOP(codeblock_t *block, uop_t *uop)
     uint8_t imm8      = (uint8_t) ((uop->imm_data >> 8) & 0xffu);
 
     switch (op) {
-        case SSE_UNOP_SQRTPS:  host_x86_SQRTPS_XREG_XREG(block, dest_reg, src_reg_a); break;
+        case SSE_UNOP_SQRTPS:  codegen_mxcsr_use_sse(block); host_x86_SQRTPS_XREG_XREG(block, dest_reg, src_reg_a); break;
         case SSE_UNOP_RSQRTPS: host_x86_RSQRTPS_XREG_XREG(block, dest_reg, src_reg_a); break;
         case SSE_UNOP_RCPPS:   host_x86_RCPPS_XREG_XREG(block, dest_reg, src_reg_a); break;
         case SSE_UNOP_PSHUFW:  host_x86_PSHUFLW_XREG_XREG(block, dest_reg, src_reg_a, imm8); break;
@@ -3286,12 +3305,14 @@ codegen_SSE_LANE(codeblock_t *block, uop_t *uop)
             break;
         case SSE_LANE_CVTSI2SS: {
             int src_reg_b = HOST_REG_GET(uop->src_reg_b_real);
+            codegen_mxcsr_use_sse(block);
             if (dest_reg != src_reg_a)
                 host_x86_MOVAPS_XREG_XREG(block, dest_reg, src_reg_a);
             host_x86_CVTSI2SS_XREG_REG(block, dest_reg, src_reg_b);
             break;
         }
         case SSE_LANE_CVTSS2SI:
+            codegen_mxcsr_use_sse(block);
             host_x86_CVTSS2SI_REG_XREG(block, dest_reg, src_reg_a);
             break;
         case SSE_LANE_CVTTSS2SI:
@@ -3338,6 +3359,22 @@ codegen_SSE_LANE(codeblock_t *block, uop_t *uop)
             host_x86_PINSRW_XREG_REG(block, dest_reg, src_reg_b, imm8 & 3u);
             break;
         }
+        case SSE_LANE_CVTPI2PS: {
+            int src_reg_b = HOST_REG_GET(uop->src_reg_b_real);
+            codegen_mxcsr_use_sse(block);
+            host_x86_CVTDQ2PS_XREG_XREG(block, REG_XMM_TEMP, src_reg_b);
+            if (dest_reg != src_reg_a)
+                host_x86_MOVAPS_XREG_XREG(block, dest_reg, src_reg_a);
+            host_x86_MOVSD_XREG_XREG(block, dest_reg, REG_XMM_TEMP);
+            break;
+        }
+        case SSE_LANE_CVTTPS2PI:
+            host_x86_CVTTPS2DQ_XREG_XREG(block, dest_reg, src_reg_a);
+            break;
+        case SSE_LANE_CVTPS2PI:
+            codegen_mxcsr_use_sse(block);
+            host_x86_CVTPS2DQ_XREG_XREG(block, dest_reg, src_reg_a);
+            break;
         default:
             fatal("codegen_SSE_LANE: unknown op %u\n", op);
     }

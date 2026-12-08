@@ -817,6 +817,74 @@ ropSSE_CVTSS2SI(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint3
 }
 
 uint32_t
+ropSSE_CVTPI2PS(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    int dest_reg = (fetchdat >> 3) & 7;
+
+    if (!cpu_has_feature(CPU_FEATURE_SSE))
+        return 0;
+    if (cpu_cur_status & CPU_STATUS_SSE_NONDEF)
+        return 0;
+
+    uop_SSE_ENTER(ir);
+    uop_MMX_ENTER(ir);
+    codegen_mark_code_present(block, cs + op_pc, 1);
+    if ((fetchdat & 0xc0) == 0xc0) {
+        int src_reg = fetchdat & 7;
+        uop_SSE_LANE2(ir, IREG_XMM(dest_reg), IREG_XMM(dest_reg), IREG_MM(src_reg), SSE_LANE_CVTPI2PS);
+    } else {
+        x86seg *target_seg;
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
+        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        codegen_check_seg_read(block, ir, target_seg);
+        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 7);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_Q, ireg_seg_base(target_seg), IREG_eaaddr);
+        uop_SSE_LANE2(ir, IREG_XMM(dest_reg), IREG_XMM(dest_reg), IREG_temp0_Q, SSE_LANE_CVTPI2PS);
+    }
+    return op_pc + 1;
+}
+
+static uint32_t
+sse_cvtps2pi_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32_t op_pc, uint32_t lane_op)
+{
+    int dest_reg = (fetchdat >> 3) & 7;
+
+    if (!cpu_has_feature(CPU_FEATURE_SSE))
+        return 0;
+    if (cpu_cur_status & CPU_STATUS_SSE_NONDEF)
+        return 0;
+
+    uop_SSE_ENTER(ir);
+    uop_MMX_ENTER(ir);
+    codegen_mark_code_present(block, cs + op_pc, 1);
+    if ((fetchdat & 0xc0) == 0xc0) {
+        int src_reg = fetchdat & 7;
+        uop_SSE_LANE1(ir, IREG_MM(dest_reg), IREG_XMM(src_reg), lane_op);
+    } else {
+        x86seg *target_seg;
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
+        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        codegen_check_seg_read(block, ir, target_seg);
+        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 7);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_Q, ireg_seg_base(target_seg), IREG_eaaddr);
+        uop_SSE_LANE1(ir, IREG_MM(dest_reg), IREG_temp0_Q, lane_op);
+    }
+    return op_pc + 1;
+}
+
+uint32_t
+ropSSE_CVTTPS2PI(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return sse_cvtps2pi_common(block, ir, fetchdat, op_32, op_pc, SSE_LANE_CVTTPS2PI);
+}
+
+uint32_t
+ropSSE_CVTPS2PI(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return sse_cvtps2pi_common(block, ir, fetchdat, op_32, op_pc, SSE_LANE_CVTPS2PI);
+}
+
+uint32_t
 ropSSE_0FAE(codeblock_t *block, UNUSED(ir_data_t *ir), UNUSED(uint8_t opcode), uint32_t fetchdat, UNUSED(uint32_t op_32), uint32_t op_pc)
 {
     /* Compile SFENCE (0F AE /7 mod=3) as a zero-overhead no-op; leave
@@ -1071,6 +1139,9 @@ SSE_STUB(ropSSE_UCOMISS)
 SSE_STUB(ropSSE_COMISS)
 SSE_STUB(ropSSE_CVTTSS2SI)
 SSE_STUB(ropSSE_CVTSS2SI)
+SSE_STUB(ropSSE_CVTPI2PS)
+SSE_STUB(ropSSE_CVTTPS2PI)
+SSE_STUB(ropSSE_CVTPS2PI)
 SSE_STUB(ropSSE_0FAE)
 SSE_STUB(ropSSE_PSHUFW)
 SSE_STUB(ropSSE_PINSRW)

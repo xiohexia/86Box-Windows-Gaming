@@ -532,7 +532,10 @@ enum {
     SSE_LANE_UCOMISS,          /* dest_L = (ZF|PF|CF) from ucomiss(src_a_X, src_b_X) */
     SSE_LANE_PMOVMSKB,         /* dest_L = pmovmskb(src_a_Q) & 0xff */
     SSE_LANE_PEXTRW,           /* dest_L = pextrw(src_a_Q, imm8 & 3) */
-    SSE_LANE_PINSRW            /* dest_Q = pinsrw(src_a_Q, src_b_L, imm8 & 3) */
+    SSE_LANE_PINSRW,           /* dest_Q = pinsrw(src_a_Q, src_b_L, imm8 & 3) */
+    SSE_LANE_CVTPI2PS,         /* dest_X = { (float)src_b_Q[0..1], src_a_X[2..3] } */
+    SSE_LANE_CVTTPS2PI,        /* dest_Q = cvttps2dq(src_a_X/Q) */
+    SSE_LANE_CVTPS2PI          /* dest_Q = cvtps2dq(src_a_X/Q) */
 };
 
 #define UOP_INVALID 0xff

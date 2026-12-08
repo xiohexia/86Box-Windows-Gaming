@@ -75,8 +75,11 @@ sse_0fae_extra(uint32_t fetchdat, int bits, uint8_t fxinst, uint8_t mod)
                 return 1;
             }
             cpu_state.mxcsr = val;
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64))
+            cpu_state.sse_fp_control = (cpu_state.old_fp_control & ~0xe000u) | (val & 0xe000u);
+#endif
             {
-                uint16_t sse_nondef = ((val & 0xff80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0;
+                uint16_t sse_nondef = ((val & 0x1f80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0;
                 if ((cpu_cur_status & CPU_STATUS_SSE_NONDEF) != sse_nondef) {
                     cpu_cur_status = (cpu_cur_status & ~CPU_STATUS_SSE_NONDEF) | sse_nondef;
                     CPU_BLOCK_END();
@@ -199,8 +202,11 @@ sf_fx_save_stor_common(uint32_t fetchdat, int bits)
 
         if (cpu_has_feature(CPU_FEATURE_SSE)) {
             cpu_state.mxcsr = new_mxcsr;
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64))
+            cpu_state.sse_fp_control = (cpu_state.old_fp_control & ~0xe000u) | (new_mxcsr & 0xe000u);
+#endif
             {
-                uint16_t sse_nondef = ((new_mxcsr & 0xff80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0;
+                uint16_t sse_nondef = ((new_mxcsr & 0x1f80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0;
                 if ((cpu_cur_status & CPU_STATUS_SSE_NONDEF) != sse_nondef) {
                     cpu_cur_status = (cpu_cur_status & ~CPU_STATUS_SSE_NONDEF) | sse_nondef;
                     CPU_BLOCK_END();
@@ -549,8 +555,11 @@ fx_save_stor_common(uint32_t fetchdat, int bits)
 
         if (cpu_has_feature(CPU_FEATURE_SSE)) {
             cpu_state.mxcsr = new_mxcsr;
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64))
+            cpu_state.sse_fp_control = (cpu_state.old_fp_control & ~0xe000u) | (new_mxcsr & 0xe000u);
+#endif
             {
-                uint16_t sse_nondef = ((new_mxcsr & 0xff80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0;
+                uint16_t sse_nondef = ((new_mxcsr & 0x1f80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0;
                 if ((cpu_cur_status & CPU_STATUS_SSE_NONDEF) != sse_nondef) {
                     cpu_cur_status = (cpu_cur_status & ~CPU_STATUS_SSE_NONDEF) | sse_nondef;
                     CPU_BLOCK_END();

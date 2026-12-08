@@ -636,6 +636,9 @@ reset_common(int hard, int src)
         cpu_car_invalidate();
         /* RESET initializes MXCSR to 1F80h and clears XMM0..XMM7 (SDM Vol. 3). */
         cpu_state.mxcsr = MXCSR_DEFAULT;
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64))
+        cpu_state.sse_fp_control = cpu_state.old_fp_control & ~0xe000u;
+#endif
         memset(cpu_state.XMM, 0, sizeof(cpu_state.XMM));
         cpu_cur_status &= ~CPU_STATUS_SSE_NONDEF;
     }

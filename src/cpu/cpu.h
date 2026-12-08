@@ -373,6 +373,7 @@ typedef struct {
     /* SSE state placed at the end of cpu_state_t so existing cpu_state_offset()
        displacements remain unchanged. */
     uint32_t mxcsr;
+    uint32_t sse_fp_control;
 #ifdef __cplusplus
     alignas(16) XMM_REG XMM[8];
     alignas(16) XMM_REG XMM_tmp[2];
@@ -405,10 +406,10 @@ typedef struct {
    bails to the interpreter for it (other FPU arith always rounds to
    nearest); such blocks must not be reused once RC changes. */
 #define CPU_STATUS_FPU_RC_NZ (1 << 6)
-/* SSE MXCSR has non-default control/mask bits ((mxcsr & 0xff80) != 0x1f80):
-   unmasked exceptions, non-nearest rounding, or FTZ enabled. Blocks compiled
-   under this bit hand SSE FP arithmetic to the interpreter for exact MXCSR
-   control and #XF delivery. */
+/* SSE MXCSR has at least one unmasked exception ((mxcsr & 0x1f80) != 0x1f80).
+   Blocks compiled under this bit hand SSE FP arithmetic to the interpreter
+   for exact #XF (vector 19) delivery. Masked FTZ/RC modes stay natively JIT'd
+   via cpu_state.sse_fp_control. */
 #define CPU_STATUS_SSE_NONDEF (1 << 7)
 #define CPU_STATUS_FLAGS 0xff
 
