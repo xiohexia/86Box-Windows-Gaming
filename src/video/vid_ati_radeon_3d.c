@@ -328,13 +328,14 @@ radeon_3d_read(radeon_t *dev, uint32_t addr, int *handled)
     return 0;
 }
 
-static int
-radeon_3d_write_inner(radeon_t *dev, uint32_t addr, uint32_t val)
+int
+radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
 {
+#define SET_UBO(field, v) do { if ((field) != (v)) { (field) = (v); dev->r3d.ubo_gen++; } } while (0)
     switch (addr) {
-        case RADEON_PP_MISC:             dev->r3d.pp_misc = val; return 1;
-        case RADEON_PP_FOG_COLOR:        dev->r3d.pp_fog_color = val; return 1;
-        case RADEON_RE_SOLID_COLOR:      dev->r3d.re_solid_color = val; return 1;
+        case RADEON_PP_MISC:             SET_UBO(dev->r3d.pp_misc, val); return 1;
+        case RADEON_PP_FOG_COLOR:        SET_UBO(dev->r3d.pp_fog_color, val); return 1;
+        case RADEON_RE_SOLID_COLOR:      SET_UBO(dev->r3d.re_solid_color, val); return 1;
         case RADEON_RB3D_BLENDCNTL:      dev->r3d.rb3d_blendcntl = val; return 1;
         case RADEON_RB3D_DEPTHOFFSET:
             if (dev->r3d.rb3d_depthoffset != val) {
@@ -356,7 +357,7 @@ radeon_3d_write_inner(radeon_t *dev, uint32_t addr, uint32_t val)
             return 1;
         case RADEON_RB3D_DEPTHXY_OFFSET: dev->r3d.rb3d_depthxy_offset = val; return 1;
         case RADEON_RB3D_CLRCMP_CNTL:    dev->r3d.rb3d_clrcmp_cntl = val; return 1;
-        case RADEON_PP_CNTL:             dev->r3d.pp_cntl = val; return 1;
+        case RADEON_PP_CNTL:             SET_UBO(dev->r3d.pp_cntl, val); return 1;
         case RADEON_RB3D_CNTL:
             dev->r3d.rb3d_cntl = val;
             radeon_3d_update_rt_bounds(dev);
@@ -383,8 +384,8 @@ radeon_3d_write_inner(radeon_t *dev, uint32_t addr, uint32_t val)
                 radeon_3d_update_rt_bounds(dev);
             }
             return 1;
-        case RADEON_SE_CNTL:             dev->r3d.se_cntl = val; return 1;
-        case RADEON_SE_COORD_FMT:        dev->r3d.se_coord_fmt = val; return 1;
+        case RADEON_SE_CNTL:             SET_UBO(dev->r3d.se_cntl, val); return 1;
+        case RADEON_SE_COORD_FMT:        SET_UBO(dev->r3d.se_coord_fmt, val); return 1;
         case 0x1cc8:
         case 0x1ccc:                     return 1; /* RE aux clip/misc */
         case RADEON_RE_LINE_PATTERN:     dev->r3d.re_line_pattern = val; return 1;
@@ -399,17 +400,17 @@ radeon_3d_write_inner(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_RB3D_STENCILREFMASK: dev->r3d.rb3d_stencilrefmask = val; return 1;
         case RADEON_RB3D_ROPCNTL:        dev->r3d.rb3d_ropcntl = val; return 1;
         case RADEON_RB3D_PLANEMASK:      dev->r3d.rb3d_planemask = val; return 1;
-        case RADEON_SE_VPORT_XSCALE:     dev->r3d.se_vport_xscale = val; return 1;
-        case RADEON_SE_VPORT_XOFFSET:    dev->r3d.se_vport_xoffset = val; return 1;
-        case RADEON_SE_VPORT_YSCALE:     dev->r3d.se_vport_yscale = val; return 1;
-        case RADEON_SE_VPORT_YOFFSET:    dev->r3d.se_vport_yoffset = val; return 1;
-        case RADEON_SE_VPORT_ZSCALE:     dev->r3d.se_vport_zscale = val; return 1;
-        case RADEON_SE_VPORT_ZOFFSET:    dev->r3d.se_vport_zoffset = val; return 1;
+        case RADEON_SE_VPORT_XSCALE:     SET_UBO(dev->r3d.se_vport_xscale, val); return 1;
+        case RADEON_SE_VPORT_XOFFSET:    SET_UBO(dev->r3d.se_vport_xoffset, val); return 1;
+        case RADEON_SE_VPORT_YSCALE:     SET_UBO(dev->r3d.se_vport_yscale, val); return 1;
+        case RADEON_SE_VPORT_YOFFSET:    SET_UBO(dev->r3d.se_vport_yoffset, val); return 1;
+        case RADEON_SE_VPORT_ZSCALE:     SET_UBO(dev->r3d.se_vport_zscale, val); return 1;
+        case RADEON_SE_VPORT_ZOFFSET:    SET_UBO(dev->r3d.se_vport_zoffset, val); return 1;
         case RADEON_SE_ZBIAS_FACTOR:     dev->r3d.se_zbias_factor = val; return 1;
         case RADEON_SE_ZBIAS_CONSTANT:   dev->r3d.se_zbias_constant = val; return 1;
         case RADEON_SE_LINE_WIDTH:       dev->r3d.se_line_width = val; return 1;
         case RADEON_SE_TCL_STATE_FLUSH:  return 1;
-        case RADEON_SE_VTX_FMT:          dev->r3d.se_vtx_fmt = val; return 1;
+        case RADEON_SE_VTX_FMT:          SET_UBO(dev->r3d.se_vtx_fmt, val); return 1;
         case RADEON_SE_VF_CNTL:          dev->r3d.se_vf_cntl = val; return 1;
 
         /* Hardware TCL Vector RAM (128 x vec4) */
@@ -421,7 +422,8 @@ radeon_3d_write_inner(radeon_t *dev, uint32_t addr, uint32_t val)
             uint32_t idx    = dev->r3d.tcl_vec_indx & 0x7fu;
             uint32_t stride = (dev->r3d.tcl_vec_indx >> 16) & 0xffu;
             uint32_t comp   = dev->r3d.tcl_vec_comp & 3u;
-            dev->r3d.tcl_vec[idx][comp] = r100_u32_to_f32(val);
+            float    f      = r100_u32_to_f32(val);
+            SET_UBO(dev->r3d.tcl_vec[idx][comp], f);
             dev->r3d.tcl_vec_comp++;
             if (dev->r3d.tcl_vec_comp >= 4u) {
                 dev->r3d.tcl_vec_comp = 0;
@@ -436,30 +438,31 @@ radeon_3d_write_inner(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->r3d.tcl_scl_indx = val;
             return 1;
         case RADEON_SE_TCL_SCALAR_DATA_REG: {
-            uint32_t idx          = dev->r3d.tcl_scl_indx & 0x3fu;
-            uint32_t stride       = (dev->r3d.tcl_scl_indx >> 16) & 0xffu;
-            dev->r3d.tcl_scl[idx] = r100_u32_to_f32(val);
+            uint32_t idx    = dev->r3d.tcl_scl_indx & 0x3fu;
+            uint32_t stride = (dev->r3d.tcl_scl_indx >> 16) & 0xffu;
+            float    f      = r100_u32_to_f32(val);
+            SET_UBO(dev->r3d.tcl_scl[idx], f);
             idx                   = (idx + stride) & 0x3fu;
             dev->r3d.tcl_scl_indx = (dev->r3d.tcl_scl_indx & ~0x3fu) | idx;
             return 1;
         }
 
-        case RADEON_SE_TCL_SHININESS:          dev->r3d.tcl_shininess = r100_u32_to_f32(val); return 1;
+        case RADEON_SE_TCL_SHININESS:          { float f = r100_u32_to_f32(val); SET_UBO(dev->r3d.tcl_shininess, f); return 1; }
         case RADEON_SE_TCL_OUTPUT_VTX_FMT:     dev->r3d.tcl_output_vtx_fmt = val; return 1;
-        case RADEON_SE_TCL_OUTPUT_VTX_SEL:     dev->r3d.tcl_output_vtx_sel = val; return 1;
-        case RADEON_SE_TCL_MATRIX_SELECT_0:    dev->r3d.tcl_matrix_select[0] = val; return 1;
-        case RADEON_SE_TCL_MATRIX_SELECT_1:    dev->r3d.tcl_matrix_select[1] = val; return 1;
-        case RADEON_SE_TCL_UCP_VERT_BLEND_CTL: dev->r3d.tcl_ucp_vert_blend_ctl = val; return 1;
-        case RADEON_SE_TCL_TEXTURE_PROC_CTL:   dev->r3d.tcl_texture_proc_ctl = val; return 1;
-        case RADEON_SE_TCL_LIGHT_MODEL_CTL:    dev->r3d.tcl_light_model_ctl = val; return 1;
-        case RADEON_SE_TCL_PER_LIGHT_CTL_0:    dev->r3d.tcl_per_light_ctl[0] = val; return 1;
-        case RADEON_SE_TCL_PER_LIGHT_CTL_1:    dev->r3d.tcl_per_light_ctl[1] = val; return 1;
-        case RADEON_SE_TCL_PER_LIGHT_CTL_2:    dev->r3d.tcl_per_light_ctl[2] = val; return 1;
-        case RADEON_SE_TCL_PER_LIGHT_CTL_3:    dev->r3d.tcl_per_light_ctl[3] = val; return 1;
+        case RADEON_SE_TCL_OUTPUT_VTX_SEL:     SET_UBO(dev->r3d.tcl_output_vtx_sel, val); return 1;
+        case RADEON_SE_TCL_MATRIX_SELECT_0:    SET_UBO(dev->r3d.tcl_matrix_select[0], val); return 1;
+        case RADEON_SE_TCL_MATRIX_SELECT_1:    SET_UBO(dev->r3d.tcl_matrix_select[1], val); return 1;
+        case RADEON_SE_TCL_UCP_VERT_BLEND_CTL: SET_UBO(dev->r3d.tcl_ucp_vert_blend_ctl, val); return 1;
+        case RADEON_SE_TCL_TEXTURE_PROC_CTL:   SET_UBO(dev->r3d.tcl_texture_proc_ctl, val); return 1;
+        case RADEON_SE_TCL_LIGHT_MODEL_CTL:    SET_UBO(dev->r3d.tcl_light_model_ctl, val); return 1;
+        case RADEON_SE_TCL_PER_LIGHT_CTL_0:    SET_UBO(dev->r3d.tcl_per_light_ctl[0], val); return 1;
+        case RADEON_SE_TCL_PER_LIGHT_CTL_1:    SET_UBO(dev->r3d.tcl_per_light_ctl[1], val); return 1;
+        case RADEON_SE_TCL_PER_LIGHT_CTL_2:    SET_UBO(dev->r3d.tcl_per_light_ctl[2], val); return 1;
+        case RADEON_SE_TCL_PER_LIGHT_CTL_3:    SET_UBO(dev->r3d.tcl_per_light_ctl[3], val); return 1;
 
         case RADEON_RE_TOP_LEFT:               dev->r3d.re_top_left = val; return 1;
         case RADEON_RE_MISC:                   dev->r3d.re_misc = val; return 1;
-        case RADEON_RE_POINTSIZE:              dev->r3d.re_pointsize = val; return 1;
+        case RADEON_RE_POINTSIZE:              SET_UBO(dev->r3d.re_pointsize, val); return 1;
 
         default:
             break;
@@ -470,10 +473,10 @@ radeon_3d_write_inner(radeon_t *dev, uint32_t addr, uint32_t val)
         uint32_t grp  = (addr - RADEON_SE_TCL_MATERIAL_EMMISSIVE_RED) >> 4;
         uint32_t comp = ((addr - RADEON_SE_TCL_MATERIAL_EMMISSIVE_RED) >> 2) & 3u;
         float    f    = r100_u32_to_f32(val);
-        if (grp == 0u)      dev->r3d.tcl_mat_emissive[comp] = f;
-        else if (grp == 1u) dev->r3d.tcl_mat_ambient[comp]  = f;
-        else if (grp == 2u) dev->r3d.tcl_mat_diffuse[comp]  = f;
-        else if (grp == 3u) dev->r3d.tcl_mat_specular[comp] = f;
+        if (grp == 0u)      SET_UBO(dev->r3d.tcl_mat_emissive[comp], f);
+        else if (grp == 1u) SET_UBO(dev->r3d.tcl_mat_ambient[comp], f);
+        else if (grp == 2u) SET_UBO(dev->r3d.tcl_mat_diffuse[comp], f);
+        else if (grp == 3u) SET_UBO(dev->r3d.tcl_mat_specular[comp], f);
         return 1;
     }
 
@@ -485,11 +488,11 @@ radeon_3d_write_inner(radeon_t *dev, uint32_t addr, uint32_t val)
         if (unit < 3u) {
             switch (sub) {
                 case 0x00: dev->r3d.tex[unit].filter  = val; return 1;
-                case 0x04: dev->r3d.tex[unit].format  = val; return 1;
+                case 0x04: SET_UBO(dev->r3d.tex[unit].format, val); return 1;
                 case 0x08: dev->r3d.tex[unit].offset  = val; return 1;
-                case 0x0c: dev->r3d.tex[unit].cblend  = val; return 1;
-                case 0x10: dev->r3d.tex[unit].ablend  = val; return 1;
-                case 0x14: dev->r3d.tex[unit].tfactor = val; return 1;
+                case 0x0c: SET_UBO(dev->r3d.tex[unit].cblend, val); return 1;
+                case 0x10: SET_UBO(dev->r3d.tex[unit].ablend, val); return 1;
+                case 0x14: SET_UBO(dev->r3d.tex[unit].tfactor, val); return 1;
             }
         }
     }
@@ -526,16 +529,8 @@ radeon_3d_write_inner(radeon_t *dev, uint32_t addr, uint32_t val)
         return 1;
     }
 
+#undef SET_UBO
     return 0;
-}
-
-int
-radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
-{
-    int handled = radeon_3d_write_inner(dev, addr, val);
-    if (handled)
-        dev->r3d.ubo_gen++;
-    return handled;
 }
 
 /* ------------------------------------------------------------------ */
@@ -836,7 +831,13 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
              const uint32_t *inline_dw, uint32_t inline_cnt,
              int use_gen_vb, uint32_t gen_vb_addr)
 {
-    dev->r3d.se_vtx_fmt = vtx_fmt;
+    if (dev->r3d.se_vtx_fmt != vtx_fmt) {
+        uint32_t ubo_mask = RADEON_SE_VTX_FMT_BLND_MASK | RADEON_SE_VTX_FMT_N0
+                          | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_FPCOLOR;
+        if ((dev->r3d.se_vtx_fmt & ubo_mask) != (vtx_fmt & ubo_mask))
+            dev->r3d.ubo_gen++;
+        dev->r3d.se_vtx_fmt = vtx_fmt;
+    }
     dev->r3d.se_vf_cntl = vf_cntl;
 
     uint32_t prim_type = vf_cntl & RADEON_VF_PRIM_TYPE_MASK;
@@ -1001,37 +1002,26 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
 
         case RADEON_VF_PRIM_TYPE_TRIANGLE_LIST:
         case RADEON_VF_PRIM_TYPE_TRIANGLE_FLAG:
-            vk_prim = RADEON_VF_PRIM_TYPE_TRIANGLE_LIST;
-            for (uint32_t i = 0; i + 2u < unpacked; i += 3u) {
-                inds[num_inds++] = i;
-                inds[num_inds++] = i + 1u;
-                inds[num_inds++] = i + 2u;
-            }
+            vk_prim   = RADEON_VF_PRIM_TYPE_TRIANGLE_LIST;
+            out_verts = unpacked - (unpacked % 3u);
+            num_inds  = 0;
+            if (out_verts < 3u)
+                return;
             break;
 
         case RADEON_VF_PRIM_TYPE_TRIANGLE_FAN:
         case RADEON_VF_PRIM_TYPE_POLYGON:
-            vk_prim = RADEON_VF_PRIM_TYPE_TRIANGLE_LIST;
-            for (uint32_t i = 1u; i + 1u < unpacked; i++) {
-                inds[num_inds++] = 0u;
-                inds[num_inds++] = i;
-                inds[num_inds++] = i + 1u;
-            }
+            vk_prim  = RADEON_VF_PRIM_TYPE_TRIANGLE_FAN;
+            num_inds = 0;
+            if (out_verts < 3u)
+                return;
             break;
 
         case RADEON_VF_PRIM_TYPE_TRIANGLE_STRIP:
-            vk_prim = RADEON_VF_PRIM_TYPE_TRIANGLE_LIST;
-            for (uint32_t i = 0; i + 2u < unpacked; i++) {
-                if ((i & 1u) == 0u) {
-                    inds[num_inds++] = i;
-                    inds[num_inds++] = i + 1u;
-                    inds[num_inds++] = i + 2u;
-                } else {
-                    inds[num_inds++] = i + 1u;
-                    inds[num_inds++] = i;
-                    inds[num_inds++] = i + 2u;
-                }
-            }
+            vk_prim  = RADEON_VF_PRIM_TYPE_TRIANGLE_STRIP;
+            num_inds = 0;
+            if (out_verts < 3u)
+                return;
             break;
 
         case RADEON_VF_PRIM_TYPE_QUAD_LIST:
@@ -1225,9 +1215,7 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
         }
     }
 
-    if (num_inds > 0u || prim_type <= RADEON_VF_PRIM_TYPE_LINE_STRIP
-        || prim_type == RADEON_VF_PRIM_TYPE_POINT_LIST_3
-        || prim_type == RADEON_VF_PRIM_TYPE_LINE_LIST_3) {
+    if (num_inds > 0u || out_verts > 0u) {
         radeon_vk_draw(dev, vk_prim, tcl_en, verts, out_verts,
                        num_inds > 0u ? inds : NULL, num_inds);
     }

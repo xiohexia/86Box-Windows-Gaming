@@ -1889,13 +1889,22 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
         case RADEON_VF_PRIM_TYPE_LINE_STRIP:
             pkey.topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
             break;
+        case RADEON_VF_PRIM_TYPE_TRIANGLE_STRIP:
+            pkey.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+            break;
+        case RADEON_VF_PRIM_TYPE_TRIANGLE_FAN:
+            pkey.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+            break;
         default:
             pkey.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
             break;
     }
 
     /* Culling: RECT_LIST is never culled. Otherwise SE_CNTL / TCL cull settings. */
-    if (prim_type == RADEON_VF_PRIM_TYPE_RECTANGLE_LIST || pkey.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
+    int is_tri = (pkey.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+                  || pkey.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+                  || pkey.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN);
+    if (prim_type == RADEON_VF_PRIM_TYPE_RECTANGLE_LIST || !is_tri) {
         pkey.cull_mode  = VK_CULL_MODE_NONE;
         pkey.front_face = VK_FRONT_FACE_CLOCKWISE;
     } else {
@@ -2029,9 +2038,10 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
             memcpy(u->mat_specular, dev->r3d.tcl_mat_specular, 3 * sizeof(float));
             u->mat_specular[3] = dev->r3d.tcl_shininess;
 
-            memcpy(u->tcl_vec, dev->r3d.tcl_vec, sizeof(u->tcl_vec));
-            memcpy(u->tcl_scl, dev->r3d.tcl_scl, sizeof(u->tcl_scl));
-            memcpy(dst_u, u, sizeof(rvk_ubo_t));
+            /* Burst-copy header + materials from stack, then TCL vec/scl directly (no double-copy). */
+            memcpy(dst_u, u, offsetof(rvk_ubo_t, tcl_vec));
+            memcpy(dst_u + offsetof(rvk_ubo_t, tcl_vec), dev->r3d.tcl_vec, sizeof(u->tcl_vec));
+            memcpy(dst_u + offsetof(rvk_ubo_t, tcl_scl), dev->r3d.tcl_scl, sizeof(u->tcl_scl));
         } else {
             memcpy(dst_u, u, offsetof(rvk_ubo_t, mat_emissive));
         }
