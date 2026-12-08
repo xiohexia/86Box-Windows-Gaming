@@ -19,6 +19,7 @@
 #include <86box/dma.h>
 #include <86box/mem.h>
 #include <86box/pci.h>
+#include <86box/plat.h>
 #include <86box/timer.h>
 #include <86box/video.h>
 #include <86box/vid_svga.h>
@@ -493,6 +494,7 @@ radeon_cp_ring_drain(radeon_t *dev)
     dev->cp_wait_pflip = 0;
 
     dev->cp_in_ring = 1;
+    uint64_t t_cp0   = radeon_do_log ? plat_get_ns() : 0u;
     uint32_t rb_base = dev->cp_rb_base & ~3u;
     uint32_t rb_chunk[256];
     while (rptr != wptr && guard < ring_dwords) {
@@ -519,6 +521,8 @@ radeon_cp_ring_drain(radeon_t *dev)
             break;
     }
     dev->cp_in_ring = 0;
+    if (radeon_do_log)
+        dev->r3d.perf_cp_us += (plat_get_ns() - t_cp0) / 1000u;
 
     if (radeon_do_log && guard > 0) {
         static uint32_t drain_logs = 0;

@@ -19,6 +19,7 @@
 #include <86box/86box.h>
 #include <86box/device.h>
 #include <86box/mem.h>
+#include <86box/plat.h>
 #include <86box/timer.h>
 #include <86box/video.h>
 #include <86box/vid_svga.h>
@@ -881,6 +882,7 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
 
     uint32_t unpacked = 0;
 
+    uint64_t t_upk0 = radeon_do_log ? plat_get_ns() : 0u;
     if (prim_walk == RADEON_VF_PRIM_WALK_RING) {
         /* Inline vertex stream in packet (or streamed from INDX_BUFFER) */
         uint32_t vsz = r100_vtx_dwords(vtx_fmt);
@@ -1214,6 +1216,9 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                        verts[0].pos[0], verts[0].pos[1], verts[0].pos[2]);
         }
     }
+
+    if (radeon_do_log)
+        dev->r3d.perf_unpack_us += (plat_get_ns() - t_upk0) / 1000u;
 
     if (num_inds > 0u || out_verts > 0u) {
         radeon_vk_draw(dev, vk_prim, tcl_en, verts, out_verts,

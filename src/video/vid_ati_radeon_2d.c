@@ -1242,7 +1242,8 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
                forcing a mid-frame GPU submit + VRAM readback. */
             return 1;
         case RADEON_WAIT_UNTIL:
-            if ((val & (1u << 0)) && dev->crtc_pflip_pending && dev->cp_ib_depth <= 1) {
+            if ((val & (1u << 0)) && dev->crtc_pflip_pending
+                && dev->crtc_flips_this_vsync >= 2 && dev->cp_ib_depth <= 1) {
                 radeon_3d_flush(dev);
                 dev->cp_wait_pflip = 1;
             }

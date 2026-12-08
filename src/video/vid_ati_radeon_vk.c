@@ -2650,14 +2650,16 @@ radeon_vk_perf_vsync(radeon_t *dev)
         return;
 
     if (vk->perf_flushes > 0u || dev->r3d.perf_hostdata_bytes > 0u || dev->perf_pflips > 0u) {
-        radeon_log("RADEON PERF(60v): pf=%u fl=%u dr=%u tup=%u upc=%u fcc=%u upz=%u fcz=%u vk=%.1fms rb=%.1fms rec=%.1fms draw=%.1fms tex=%.1fms hd=%uKB\n",
+        radeon_log("RADEON PERF(60v): pf=%u fl=%u dr=%u tup=%u upc=%u fcc=%u upz=%u fcz=%u vk=%.1fms rb=%.1fms rec=%.1fms draw=%.1fms upk=%.1fms cp=%.1fms mmr=%u(0x%04x) hd=%uKB\n",
                    dev->perf_pflips, vk->perf_flushes, vk->perf_draws, vk->perf_tex_up,
                    vk->perf_up_col, vk->perf_fc_col, vk->perf_up_zb, vk->perf_fc_zb,
                    (double) vk->perf_vk_us / 1000.0,
                    (double) vk->perf_rb_us / 1000.0,
                    (double) vk->perf_rec_us / 1000.0,
                    (double) vk->perf_draw_us / 1000.0,
-                   (double) vk->perf_tex_us / 1000.0,
+                   (double) dev->r3d.perf_unpack_us / 1000.0,
+                   (double) dev->r3d.perf_cp_us / 1000.0,
+                   dev->r3d.perf_mmio_reads, dev->r3d.perf_top_rd_reg,
                    dev->r3d.perf_hostdata_bytes >> 10);
     }
     dev->perf_pflips             = 0;
@@ -2675,6 +2677,9 @@ radeon_vk_perf_vsync(radeon_t *dev)
     vk->perf_draw_us             = 0;
     vk->perf_tex_us              = 0;
     dev->r3d.perf_hostdata_bytes = 0;
+    dev->r3d.perf_mmio_reads     = 0;
+    dev->r3d.perf_unpack_us      = 0;
+    dev->r3d.perf_cp_us          = 0;
 }
 
 /* ------------------------------------------------------------------ */

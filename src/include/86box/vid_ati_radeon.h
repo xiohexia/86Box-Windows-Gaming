@@ -412,6 +412,10 @@ typedef struct radeon_t {
 
         /* Per-second perf telemetry accumulator (RADEON_LOG=1) */
         uint32_t perf_hostdata_bytes;
+        uint32_t perf_mmio_reads;
+        uint32_t perf_top_rd_reg;
+        uint64_t perf_unpack_us;
+        uint64_t perf_cp_us;
 
         /* Opaque native Vulkan backend context */
         struct radeon_vk_t *vk;

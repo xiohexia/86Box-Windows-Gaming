@@ -282,6 +282,8 @@ radeon_reg_readl(radeon_t *dev, uint32_t addr)
         static uint32_t rd_cnt[16384];
         uint32_t        slot = (reg >> 2) & 16383u;
         uint32_t        c    = ++rd_cnt[slot];
+        dev->r3d.perf_mmio_reads++;
+        dev->r3d.perf_top_rd_reg = reg;
         if (c == 50000u || c == 500000u || c == 5000000u)
             radeon_log("RADEON POLL: RD [0x%04x] x%u -> 0x%08x\n", reg, c, val);
     }
