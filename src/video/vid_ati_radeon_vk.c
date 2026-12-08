@@ -3370,6 +3370,10 @@ radeon_vk_flush_target_vram(radeon_t *dev, uint32_t target_mc)
         rvk_finish_inflight(dev);
     if (vk->num_draws > 0u && vk->batch_color_offset == target_mc)
         radeon_vk_flush_ex(dev, 1, 1, 0);
+    if (dev->r3d.direct_fb_valid && dev->r3d.direct_fb_mc == target_mc) {
+        radeon_vk_materialize_direct_fb(dev);
+        return;
+    }
     rvk_save_cur_rt(vk);
     for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
         if (vk->rt_slots[i].vram_dirty && vk->rt_slots[i].gpu_color_off == target_mc)
@@ -3387,6 +3391,8 @@ radeon_vk_flush_target_vram_async(radeon_t *dev, uint32_t target_mc)
         radeon_vk_flush_ex(dev, 1, 1, 1);
         return;
     }
+    if (dev->r3d.direct_fb_valid && dev->r3d.direct_fb_mc == target_mc)
+        return;
     rvk_save_cur_rt(vk);
     for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
         if (vk->rt_slots[i].vram_dirty && vk->rt_slots[i].gpu_color_off == target_mc) {

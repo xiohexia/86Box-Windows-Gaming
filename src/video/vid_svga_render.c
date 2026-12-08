@@ -2223,7 +2223,7 @@ svga_render_32bpp_highres(svga_t *svga)
                     static uint32_t        lut_g[256];
                     static uint32_t        lut_b[256];
                     const uint32_t        *pallook = svga->pallook;
-                    if (cached_pal_ptr != pallook || svga->displine == 0 || svga->fullchange) {
+                    if (cached_pal_ptr != pallook || svga->displine == 0) {
                         if (cached_pal_ptr != pallook || memcmp(cached_pal, pallook, sizeof(cached_pal)) != 0) {
                             memcpy(cached_pal, pallook, sizeof(cached_pal));
                             for (int i = 0; i < 256; i++) {

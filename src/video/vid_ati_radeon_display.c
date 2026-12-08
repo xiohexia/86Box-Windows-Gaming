@@ -367,7 +367,8 @@ radeon_vsync_callback(svga_t *svga)
        currently displayed scanout buffer (single-buffered / windowed apps).
        Double-buffered fullscreen 3D flushes cleanly on CRTC_OFFSET page-flip. */
     uint32_t scanout_mc = radeon_mc_fb_start(dev) + radeon_scanout_vram_off(dev);
-    if ((dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK) == scanout_mc)
+    if ((dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK) == scanout_mc
+        && !(dev->r3d.direct_fb_valid && dev->r3d.direct_fb_mc == scanout_mc))
         radeon_3d_flush_target_vram(dev, scanout_mc);
     if (dev->r3d.rt_fast_clear && dev->r3d.rt_fast_clear_off == scanout_mc)
         radeon_2d_materialize_fast_clear(dev);
@@ -432,7 +433,7 @@ radeon_render_32bpp_ext(svga_t *svga)
                         static uint32_t        lut_g[256];
                         static uint32_t        lut_b[256];
                         const uint32_t        *pallook = svga->pallook;
-                        if (cached_pal_ptr != pallook || y == 0 || svga->fullchange) {
+                        if (cached_pal_ptr != pallook || y == 0) {
                             if (cached_pal_ptr != pallook || memcmp(cached_pal, pallook, sizeof(cached_pal)) != 0) {
                                 memcpy(cached_pal, pallook, sizeof(cached_pal));
                                 for (int i = 0; i < 256; i++) {
@@ -446,6 +447,10 @@ radeon_render_32bpp_ext(svga_t *svga)
                         }
                         int n4 = n & ~3;
                         for (; x < n4; x += 4) {
+#ifdef RADEON_DISP_SSE2
+                            if ((x & 15) == 0 && x + 16 < n)
+                                _mm_prefetch((const char *) (src + x + 16), _MM_HINT_T0);
+#endif
                             uint32_t c0 = src[x];
                             uint32_t c1 = src[x + 1];
                             uint32_t c2 = src[x + 2];

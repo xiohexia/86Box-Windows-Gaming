@@ -373,10 +373,20 @@ r100_2d_sync_3d(radeon_t *dev, int skip_fc_materialize_dst, int uses_src)
             radeon_2d_materialize_fast_clear(dev);
     }
 
-    if (dev->r3d.async_rb_pending)
-        radeon_3d_finish_async(dev);
-    if (dev->r3d.direct_fb_valid)
-        radeon_3d_materialize_direct_fb(dev);
+    if (dev->r3d.async_rb_pending) {
+        uint32_t arb_mc = radeon_mc_fb_start(dev) + dev->r3d.async_rb_vram;
+        uint32_t arb_sz = dev->r3d.async_rb_size;
+        if ((d_off >= arb_mc && d_off < arb_mc + arb_sz)
+            || (uses_src && s_off >= arb_mc && s_off < arb_mc + arb_sz))
+            radeon_3d_finish_async(dev);
+    }
+    if (dev->r3d.direct_fb_valid) {
+        uint32_t dfb_mc = dev->r3d.direct_fb_mc;
+        uint32_t dfb_sz = dev->r3d.direct_fb_size;
+        if ((d_off >= dfb_mc && d_off < dfb_mc + dfb_sz)
+            || (uses_src && s_off >= dfb_mc && s_off < dfb_mc + dfb_sz))
+            radeon_3d_materialize_direct_fb(dev);
+    }
 
     /* Flush pending 3D draws if 2D reads or writes the active 3D color/depth RT. */
     int touch_col = (d_off >= col_off && d_off < col_off + col_sz)
