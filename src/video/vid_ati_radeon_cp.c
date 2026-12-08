@@ -582,6 +582,72 @@ radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
             uint32_t avail = n - i;
             uint32_t take  = (st->remain < avail) ? st->remain : avail;
             int      one   = st->one_reg;
+            if (one && st->reg == RADEON_SE_TCL_VECTOR_DATA_REG) {
+                /* Bulk TCL Vector RAM upload (4x4 matrices / lights): skip per-float register dispatch */
+                uint32_t idx     = dev->r3d.tcl_vec_indx & 0x7fu;
+                uint32_t stride  = (dev->r3d.tcl_vec_indx >> 16) & 0xffu;
+                uint32_t comp    = dev->r3d.tcl_vec_comp & 3u;
+                int      changed = 0;
+                for (uint32_t k = 0; k < take; k++) {
+                    float f;
+                    uint32_t u = dws[i++];
+                    memcpy(&f, &u, sizeof(f));
+                    if (dev->r3d.tcl_vec[idx][comp] != f) {
+                        dev->r3d.tcl_vec[idx][comp] = f;
+                        changed                     = 1;
+                    }
+                    comp++;
+                    if (comp >= 4u) {
+                        comp = 0u;
+                        idx  = (idx + stride) & 0x7fu;
+                    }
+                }
+                dev->r3d.tcl_vec_comp = comp;
+                dev->r3d.tcl_vec_indx = (dev->r3d.tcl_vec_indx & ~0x7fu) | idx;
+                if (changed)
+                    dev->r3d.ubo_gen++;
+                st->remain -= take;
+                if (st->remain == 0u)
+                    st->state = 0;
+                continue;
+            }
+            if (one && st->reg == RADEON_SE_TCL_SCALAR_DATA_REG) {
+                /* Bulk TCL Scalar RAM upload */
+                uint32_t idx     = dev->r3d.tcl_scl_indx & 0x3fu;
+                uint32_t stride  = (dev->r3d.tcl_scl_indx >> 16) & 0xffu;
+                int      changed = 0;
+                for (uint32_t k = 0; k < take; k++) {
+                    float f;
+                    uint32_t u = dws[i++];
+                    memcpy(&f, &u, sizeof(f));
+                    if (dev->r3d.tcl_scl[idx] != f) {
+                        dev->r3d.tcl_scl[idx] = f;
+                        changed               = 1;
+                    }
+                    idx = (idx + stride) & 0x3fu;
+                }
+                dev->r3d.tcl_scl_indx = (dev->r3d.tcl_scl_indx & ~0x3fu) | idx;
+                if (changed)
+                    dev->r3d.ubo_gen++;
+                st->remain -= take;
+                if (st->remain == 0u)
+                    st->state = 0;
+                continue;
+            }
+            if (!one && st->reg >= 0x1c00u && (st->reg + take * 4u) <= 0x2400u) {
+                /* Direct 3D register burst: bypass outer display/2D/CP MMIO dispatch */
+                uint32_t reg = st->reg;
+                st->reg      = (reg + take * 4u) & 0xfffcu;
+                st->remain  -= take;
+                if (st->remain == 0u)
+                    st->state = 0;
+                for (uint32_t k = 0; k < take; k++, reg += 4u) {
+                    uint32_t v = dws[i++];
+                    if (!radeon_3d_write(dev, reg, v))
+                        radeon_reg_writel(dev, reg, v);
+                }
+                continue;
+            }
             for (uint32_t k = 0; k < take; k++) {
                 uint32_t reg = st->reg;
                 if (!one)

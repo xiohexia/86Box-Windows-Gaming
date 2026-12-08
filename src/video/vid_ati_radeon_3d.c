@@ -375,17 +375,25 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
                 radeon_3d_update_rt_bounds(dev);
             }
             return 1;
-        case RADEON_RB3D_ZSTENCILCNTL:
+        case RADEON_RB3D_ZSTENCILCNTL: {
+            uint32_t prev = dev->r3d.rb3d_zstencilcntl;
             dev->r3d.rb3d_zstencilcntl = val;
-            radeon_3d_update_rt_bounds(dev);
+            if ((prev & RADEON_DEPTH_FORMAT_MASK) != (val & RADEON_DEPTH_FORMAT_MASK))
+                radeon_3d_update_rt_bounds(dev);
             return 1;
+        }
         case RADEON_RB3D_DEPTHXY_OFFSET: dev->r3d.rb3d_depthxy_offset = val; return 1;
         case RADEON_RB3D_CLRCMP_CNTL:    dev->r3d.rb3d_clrcmp_cntl = val; return 1;
         case RADEON_PP_CNTL:             SET_UBO(dev->r3d.pp_cntl, val); return 1;
-        case RADEON_RB3D_CNTL:
+        case RADEON_RB3D_CNTL: {
+            uint32_t prev = dev->r3d.rb3d_cntl;
             dev->r3d.rb3d_cntl = val;
-            radeon_3d_update_rt_bounds(dev);
+            uint32_t rt_mask = RADEON_Z_ENABLE | RADEON_STENCIL_ENABLE
+                | (0x0fu << RADEON_RB3D_COLOR_FORMAT_SHIFT);
+            if ((prev & rt_mask) != (val & rt_mask))
+                radeon_3d_update_rt_bounds(dev);
             return 1;
+        }
         case RADEON_RB3D_COLOROFFSET:
             if (dev->r3d.rb3d_coloroffset != val) {
                 radeon_3d_flush(dev);
