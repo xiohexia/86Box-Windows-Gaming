@@ -344,7 +344,7 @@ radeon_2d_materialize_fast_clear(radeon_t *dev)
 }
 
 static void
-r100_2d_sync_3d(radeon_t *dev, int skip_fc_materialize_dst)
+r100_2d_sync_3d(radeon_t *dev, int skip_fc_materialize_dst, int uses_src)
 {
     if (!dev->r3d.vk)
         return;
@@ -365,14 +365,14 @@ r100_2d_sync_3d(radeon_t *dev, int skip_fc_materialize_dst)
         uint32_t fc_off = dev->r3d.rt_fast_clear_off;
         uint32_t fc_sz  = dev->r3d.rt_fast_clear_pitch * (uint32_t) dev->r3d.rt_fast_clear_h;
         int      hit_d  = (!skip_fc_materialize_dst) && (d_off >= fc_off && d_off < fc_off + fc_sz);
-        int      hit_s  = (s_off >= fc_off && s_off < fc_off + fc_sz);
+        int      hit_s  = uses_src && (s_off >= fc_off && s_off < fc_off + fc_sz);
         if (hit_d || hit_s)
             radeon_2d_materialize_fast_clear(dev);
     }
 
     /* Flush pending 3D draws if 2D reads or writes the active 3D color/depth RT. */
     int touch_col = (d_off >= col_off && d_off < col_off + col_sz)
-        || (s_off >= col_off && s_off < col_off + col_sz);
+        || (uses_src && (s_off >= col_off && s_off < col_off + col_sz));
     int touch_zb  = (zb_off != 0u && d_off >= zb_off && d_off < zb_off + zb_sz);
 
     if (touch_col || touch_zb) {
@@ -399,11 +399,72 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
     int     bdt    = r100_brush_dt(dev);
     int     wmsk_on = !(dev->dp_gui_master_cntl & RADEON_GMC_WR_MSK_DIS);
     int     cmp_on  = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 7u);
+    int     uses_src = r100_rop3_uses_src(rop)
+        && src_op != RADEON_SRC_SOURCE_HOST_DATA
+        && src_op != RADEON_SRC_SOURCE_HOST_DATA_ALIGN;
     int     is_solid_fill = (rop == 0xf0 && (bdt == RADEON_BRUSH_SOLID_COLOR || bdt == RADEON_BRUSH_NONE)
                              && !cmp_on && (!wmsk_on || dev->dp_write_mask == 0xffffffffu)
                              && radeon_mc_is_vram(dev, dev->dst_offset));
 
-    r100_2d_sync_3d(dev, is_solid_fill);
+    /* Hardware fast-clear interception for full-RT 3D color/depth clears BEFORE
+       forcing a VRAM readback sync: a full Z-clear only needs a GPU-side flush
+       (no 3 MB color readback), and a full color clear does not need to read back
+       the pixels it is about to completely overwrite. */
+    if (is_solid_fill && dev->r3d.vk && bpp > 0 && w > 0 && h > 0 && dev->dst_pitch != 0) {
+        int x0 = (xdir > 0) ? dev->dst_x : (dev->dst_x - w + 1);
+        int x1 = x0 + w - 1;
+        int y0 = (ydir > 0) ? dev->dst_y : (dev->dst_y - h + 1);
+        int y1 = y0 + h - 1;
+
+        if (x0 < dev->sc_left) x0 = dev->sc_left;
+        if (x1 > dev->sc_right) x1 = dev->sc_right;
+        if (y0 < dev->sc_top) y0 = dev->sc_top;
+        if (y1 > dev->sc_bottom) y1 = dev->sc_bottom;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x0 <= x1 && y0 <= y1 && x0 == 0 && y0 == 0) {
+            uint32_t rt_w = 0u, rt_h = 0u;
+            uint32_t cp   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
+            radeon_3d_rt_dims(dev, &rt_w, &rt_h);
+            if (rt_w >= 320u && rt_h >= 200u && (uint32_t) (x1 + 1) >= rt_w && (uint32_t) (y1 + 1) >= rt_h) {
+                uint32_t clr     = dev->dp_brush_frgd_clr;
+                uint32_t zb_off  = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
+                uint32_t col_off = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
+                if (zb_off != 0u && dev->dst_offset == zb_off) {
+                    /* Finish prior draws on GPU (keeping color hot on GPU without VRAM readback). */
+                    radeon_3d_flush(dev);
+                    dev->r3d.zb_fast_clear      = 1;
+                    dev->r3d.zb_fast_clear_off  = zb_off;
+                    dev->r3d.zb_fast_clear_val  = clr;
+                    dev->r3d.zb_dirty_from_vram = 0;
+                    return;
+                }
+                if (dev->r3d.draw_count > 0u
+                    && (dev->dst_offset == col_off
+                        || (dev->r3d.prev_col_off != 0u && dev->dst_offset == dev->r3d.prev_col_off)
+                        || (cp != 0u && dev->dst_pitch == cp * (uint32_t) bpp))) {
+                    if (dev->dst_offset == col_off)
+                        radeon_3d_flush(dev);
+                    if (dev->r3d.rt_fast_clear && dev->r3d.rt_fast_clear_off != dev->dst_offset)
+                        radeon_2d_materialize_fast_clear(dev);
+                    radeon_vk_invalidate_mc(dev, dev->dst_offset,
+                                            dev->dst_offset + dev->dst_pitch * (uint32_t) (y1 + 1));
+                    dev->r3d.rt_fast_clear       = 1;
+                    dev->r3d.rt_fast_clear_off   = dev->dst_offset;
+                    dev->r3d.rt_fast_clear_pitch = dev->dst_pitch;
+                    dev->r3d.rt_fast_clear_bpp   = bpp;
+                    dev->r3d.rt_fast_clear_w     = x1 + 1;
+                    dev->r3d.rt_fast_clear_h     = y1 + 1;
+                    dev->r3d.rt_fast_clear_val   = clr;
+                    if (dev->dst_offset == col_off)
+                        dev->r3d.rt_dirty_from_vram = 0;
+                    return;
+                }
+            }
+        }
+    }
+
+    r100_2d_sync_3d(dev, is_solid_fill, uses_src);
 
     if (bpp == 0 || w <= 0 || h <= 0)
         return;
@@ -459,40 +520,6 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
 
         uint32_t clr = dev->dp_brush_frgd_clr;
 
-        /* Hardware fast-clear interception for full-RT 3D color/depth clears. */
-        if (dev->r3d.vk && x0 == 0 && y0 == 0) {
-            uint32_t rt_w = 0u, rt_h = 0u;
-            uint32_t cp   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
-            radeon_3d_rt_dims(dev, &rt_w, &rt_h);
-            if (rt_w >= 320u && rt_h >= 200u && (uint32_t) (x1 + 1) >= rt_w && (uint32_t) (y1 + 1) >= rt_h) {
-                uint32_t zb_off  = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
-                uint32_t col_off = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
-                if (zb_off != 0u && dev->dst_offset == zb_off) {
-                    dev->r3d.zb_fast_clear      = 1;
-                    dev->r3d.zb_fast_clear_off  = zb_off;
-                    dev->r3d.zb_fast_clear_val  = clr;
-                    dev->r3d.zb_dirty_from_vram = 0;
-                    return;
-                }
-                if (dev->r3d.draw_count > 0u
-                    && (dev->dst_offset == col_off
-                        || (dev->r3d.prev_col_off != 0u && dev->dst_offset == dev->r3d.prev_col_off)
-                        || (cp != 0u && dst_pitch == cp * (uint32_t) bpp))) {
-                    if (dev->r3d.rt_fast_clear && dev->r3d.rt_fast_clear_off != dev->dst_offset)
-                        radeon_2d_materialize_fast_clear(dev);
-                    dev->r3d.rt_fast_clear       = 1;
-                    dev->r3d.rt_fast_clear_off   = dev->dst_offset;
-                    dev->r3d.rt_fast_clear_pitch = dst_pitch;
-                    dev->r3d.rt_fast_clear_bpp   = bpp;
-                    dev->r3d.rt_fast_clear_w     = x1 + 1;
-                    dev->r3d.rt_fast_clear_h     = y1 + 1;
-                    dev->r3d.rt_fast_clear_val   = clr;
-                    if (dev->dst_offset == col_off)
-                        dev->r3d.rt_dirty_from_vram = 0;
-                    return;
-                }
-            }
-        }
         /* If a partial solid fill hits a pending fast-cleared RT, materialize it first. */
         if (dev->r3d.rt_fast_clear && dev->dst_offset == dev->r3d.rt_fast_clear_off)
             radeon_2d_materialize_fast_clear(dev);
@@ -1449,7 +1476,7 @@ static void
 r100_2d_color_rect(radeon_t *dev, int x, int y, int w, int h,
                    const uint8_t *data, uint32_t data_bytes)
 {
-    r100_2d_sync_3d(dev, 0);
+    r100_2d_sync_3d(dev, 0, 0);
     dev->r3d.perf_hostdata_bytes += data_bytes;
     int bpp = r100_dst_bpp(dev);
     if (bpp == 0 || w <= 0 || h <= 0 || dev->dst_pitch == 0)

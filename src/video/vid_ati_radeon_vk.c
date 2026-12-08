@@ -49,7 +49,7 @@
 #    define RVK_DSET_HASH_SIZE    512u
 #    define RVK_MAX_RT_W          2048u
 #    define RVK_MAX_RT_H          2048u
-#    define RVK_MAX_RT_SLOTS      4u
+#    define RVK_MAX_RT_SLOTS      6u
 
 typedef struct rvk_rt_slot_t {
     uint32_t       w;
@@ -679,8 +679,10 @@ rvk_destroy_rt(radeon_vk_t *vk)
     vk->depth_layout_ready = 0;
 }
 
+static void rvk_sync_slot_vram(radeon_t *dev, int slot_idx);
+
 static int
-rvk_ensure_rt(radeon_vk_t *vk, uint32_t w, uint32_t h)
+rvk_ensure_rt(radeon_t *dev, radeon_vk_t *vk, uint32_t w, uint32_t h, uint32_t color_off)
 {
     if (w < 1u)
         w = 1u;
@@ -691,34 +693,65 @@ rvk_ensure_rt(radeon_vk_t *vk, uint32_t w, uint32_t h)
     if (h > RVK_MAX_RT_H)
         h = RVK_MAX_RT_H;
 
-    if (vk->rt_w == w && vk->rt_h == h && vk->fb != VK_NULL_HANDLE)
+    if (vk->rt_w == w && vk->rt_h == h && vk->fb != VK_NULL_HANDLE
+        && (!vk->gpu_color_valid || vk->gpu_color_off == color_off))
         return 1;
 
     rvk_save_cur_rt(vk);
 
-    /* Fast path: reuse an already-allocated RT slot of matching dimensions */
+    /* Fast path 1: exact slot match for (w, h, color_off) already hot on GPU */
     for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
-        if (vk->rt_slots[i].fb != VK_NULL_HANDLE && vk->rt_slots[i].w == w && vk->rt_slots[i].h == h) {
+        rvk_rt_slot_t *s = &vk->rt_slots[i];
+        if (s->fb != VK_NULL_HANDLE && s->w == w && s->h == h
+            && s->gpu_color_valid && s->gpu_color_off == color_off) {
             rvk_load_cur_rt(vk, i);
             return 1;
         }
     }
 
-    /* Pick a free or LRU slot */
-    int      slot     = 0;
-    uint64_t best_lru = UINT64_MAX;
+    /* Fast path 2: reuse a matching-dimension slot whose GPU contents are invalid/clean */
+    int      reuse_same = -1;
+    uint64_t reuse_lru  = UINT64_MAX;
+    int      free_slot  = -1;
     for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
-        if (vk->rt_slots[i].fb == VK_NULL_HANDLE) {
-            slot = i;
-            break;
+        rvk_rt_slot_t *s = &vk->rt_slots[i];
+        if (s->fb == VK_NULL_HANDLE) {
+            if (free_slot < 0)
+                free_slot = i;
+            continue;
         }
-        if (vk->rt_slots[i].last_used < best_lru) {
-            best_lru = vk->rt_slots[i].last_used;
-            slot     = i;
+        if (s->w == w && s->h == h && !s->gpu_color_valid) {
+            rvk_load_cur_rt(vk, i);
+            return 1;
+        }
+        if (s->w == w && s->h == h && s->last_used < reuse_lru) {
+            reuse_lru  = s->last_used;
+            reuse_same = i;
+        }
+    }
+
+    /* Prefer allocating a free slot over clobbering another active RT of the same size */
+    if (free_slot < 0 && reuse_same >= 0) {
+        rvk_load_cur_rt(vk, reuse_same);
+        return 1;
+    }
+
+    /* Pick free slot or oldest LRU slot */
+    int slot = free_slot;
+    if (slot < 0) {
+        slot              = 0;
+        uint64_t best_lru = UINT64_MAX;
+        for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
+            if (vk->rt_slots[i].last_used < best_lru) {
+                best_lru = vk->rt_slots[i].last_used;
+                slot     = i;
+            }
         }
     }
 
     if (vk->rt_slots[slot].fb != VK_NULL_HANDLE) {
+        if (vk->rt_slots[slot].vram_dirty)
+            rvk_sync_slot_vram(dev, slot);
         vk->vkDeviceWaitIdle(vk->device);
         rvk_destroy_rt_slot(vk, &vk->rt_slots[slot]);
     }
@@ -1823,7 +1856,7 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
         radeon_vk_flush(dev);
     }
 
-    if (!rvk_ensure_rt(vk, rt_w, rt_h))
+    if (!rvk_ensure_rt(dev, vk, rt_w, rt_h, color_off))
         return;
 
     uint32_t vb_bytes = num_verts * (uint32_t) sizeof(radeon_vk_vertex_t);
@@ -2662,6 +2695,13 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback)
             vk->gpu_depth_off   = vk->batch_depth_offset;
             vk->gpu_depth_pitch = vk->batch_depth_pitch;
             vk->gpu_depth_fmt   = vk->batch_depth_fmt;
+            if (vk->batch_writes_depth && vk->batch_depth_offset != 0u) {
+                for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
+                    if (i != vk->cur_rt_idx && vk->rt_slots[i].gpu_depth_valid
+                        && vk->rt_slots[i].gpu_depth_off == vk->batch_depth_offset)
+                        vk->rt_slots[i].gpu_depth_valid = 0;
+                }
+            }
         }
         rvk_save_cur_rt(vk);
     }

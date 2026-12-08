@@ -2201,11 +2201,41 @@ svga_render_32bpp_highres(svga_t *svga)
             svga->lastline_draw = svga->displine;
 
             if (!svga->remap_required) {
-                for (x = 0; x <= (svga->hdisp + svga->scrollcache); x++) {
-                    dat  = *(uint32_t *) (&svga->vram[(svga->memaddr + (x << 2)) & svga->vram_display_mask]);
-                    *p++ = lookup_lut(dat & 0xffffff);
+                int      count   = svga->hdisp + svga->scrollcache + 1;
+                uint32_t mem_off = svga->memaddr & svga->vram_display_mask;
+                int      contig  = (mem_off + ((uint32_t) count << 2)) <= (svga->vram_display_mask + 1u);
+
+                if (!svga->lut_map) {
+                    if (contig) {
+                        const uint32_t *src = (const uint32_t *) &svga->vram[mem_off];
+                        for (x = 0; x < count; x++)
+                            p[x] = src[x] & 0xffffffu;
+                    } else {
+                        for (x = 0; x < count; x++) {
+                            dat  = *(uint32_t *) (&svga->vram[(svga->memaddr + (x << 2)) & svga->vram_display_mask]);
+                            p[x] = dat & 0xffffffu;
+                        }
+                    }
+                } else {
+                    const uint32_t *pallook = svga->pallook;
+                    if (contig) {
+                        const uint32_t *src = (const uint32_t *) &svga->vram[mem_off];
+                        for (x = 0; x < count; x++) {
+                            dat  = src[x];
+                            p[x] = makecol32(getcolr(pallook[getcolr(dat)]),
+                                             getcolg(pallook[getcolg(dat)]),
+                                             getcolb(pallook[getcolb(dat)]));
+                        }
+                    } else {
+                        for (x = 0; x < count; x++) {
+                            dat  = *(uint32_t *) (&svga->vram[(svga->memaddr + (x << 2)) & svga->vram_display_mask]);
+                            p[x] = makecol32(getcolr(pallook[getcolr(dat)]),
+                                             getcolg(pallook[getcolg(dat)]),
+                                             getcolb(pallook[getcolb(dat)]));
+                        }
+                    }
                 }
-                svga->memaddr += (x * 4);
+                svga->memaddr += (uint32_t) count * 4u;
             } else {
                 for (x = 0; x <= (svga->hdisp + svga->scrollcache); x++) {
                     addr = svga->remap_func(svga, svga->memaddr);

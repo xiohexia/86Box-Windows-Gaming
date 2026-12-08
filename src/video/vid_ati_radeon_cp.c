@@ -87,7 +87,6 @@ radeon_mc_writel(radeon_t *dev, uint32_t mc_addr, uint32_t val)
         if (off + 3u < dev->vram_size) {
             *(uint32_t *) &dev->svga.vram[off] = val;
             dev->svga.changedvram[off >> 12]   = changeframecount;
-            dev->r3d.tex_gen++;
         }
         return;
     }
@@ -179,6 +178,9 @@ radeon_scratch_write(radeon_t *dev, int idx, uint32_t val)
 static void radeon_pm4_stream_reset(radeon_pm4_stream_t *st);
 static void radeon_pm4_push(radeon_t *dev, radeon_pm4_stream_t *st, uint32_t dw);
 
+static uint32_t radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
+                                      const uint32_t *dws, uint32_t n, int stop_on_pflip);
+
 static void
 radeon_cp_ib_exec(radeon_t *dev, uint32_t ib_base, uint32_t count_dw)
 {
@@ -215,17 +217,15 @@ radeon_cp_ib_exec(radeon_t *dev, uint32_t ib_base, uint32_t count_dw)
         if (n > 1024u)
             n = 1024u;
         radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, n * 4u);
-        for (uint32_t i = 0; i < n; i++) {
-            addr += 4u;
-            rem--;
-            radeon_pm4_push(dev, st, chunk_buf[i]);
-            if (dev->cp_ib_depth == 1 && dev->cp_wait_pflip && dev->crtc_pflip_pending) {
-                dev->cp_paused_ib_addr = addr;
-                dev->cp_paused_ib_rem  = rem;
-                dev->cp_ib_depth--;
-                radeon_3d_flush(dev);
-                return;
-            }
+        uint32_t consumed = radeon_pm4_push_slice(dev, st, chunk_buf, n, dev->cp_ib_depth == 1);
+        addr += consumed * 4u;
+        rem  -= consumed;
+        if (dev->cp_ib_depth == 1 && dev->cp_wait_pflip && dev->crtc_pflip_pending) {
+            dev->cp_paused_ib_addr = addr;
+            dev->cp_paused_ib_rem  = rem;
+            dev->cp_ib_depth--;
+            radeon_3d_flush(dev);
+            return;
         }
     }
     dev->cp_ib_depth--;
@@ -254,17 +254,15 @@ radeon_cp_ib_resume(radeon_t *dev)
         if (n > 1024u)
             n = 1024u;
         radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, n * 4u);
-        for (uint32_t i = 0; i < n; i++) {
-            addr += 4u;
-            rem--;
-            radeon_pm4_push(dev, &dev->cp_ib_stream, chunk_buf[i]);
-            if (dev->cp_ib_depth == 1 && dev->cp_wait_pflip && dev->crtc_pflip_pending) {
-                dev->cp_paused_ib_addr = addr;
-                dev->cp_paused_ib_rem  = rem;
-                dev->cp_ib_depth--;
-                radeon_3d_flush(dev);
-                return;
-            }
+        uint32_t consumed = radeon_pm4_push_slice(dev, &dev->cp_ib_stream, chunk_buf, n, dev->cp_ib_depth == 1);
+        addr += consumed * 4u;
+        rem  -= consumed;
+        if (dev->cp_ib_depth == 1 && dev->cp_wait_pflip && dev->crtc_pflip_pending) {
+            dev->cp_paused_ib_addr = addr;
+            dev->cp_paused_ib_rem  = rem;
+            dev->cp_ib_depth--;
+            radeon_3d_flush(dev);
+            return;
         }
     }
     dev->cp_ib_depth--;
@@ -321,9 +319,9 @@ radeon_pm4_dispatch_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_
             int ok = radeon_3d_pkt3(dev, op, pl, count);
             if (!ok)
                 ok = radeon_2d_pkt3(dev, op, pl, count);
-            if (radeon_do_log) {
+            static uint32_t seen_cnt = 0;
+            if (radeon_do_log && seen_cnt < 64u) {
                 static uint64_t seen_sig[64];
-                static uint32_t seen_cnt = 0;
                 uint32_t        gmc      = count > 0 ? pl[0] : 0u;
                 uint32_t        dst_tag  = (dev->dst_offset == dev->default_offset) ? 1u : (dev->dst_offset >> 12);
                 uint64_t        sig      = ((uint64_t) (op & 0xffu) << 56)
@@ -459,6 +457,108 @@ radeon_pm4_push(radeon_t *dev, radeon_pm4_stream_t *st, uint32_t dw)
     }
 }
 
+static uint32_t
+radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
+                      const uint32_t *dws, uint32_t n, int stop_on_pflip)
+{
+    uint32_t i = 0;
+    while (i < n) {
+        if (st->state == 0) {
+            uint32_t dw   = dws[i++];
+            uint32_t type = (dw >> 30) & 3u;
+            if (type == 2u) {
+                /* Type-2: 1-dword filler NOP. */
+                continue;
+            }
+            if (type == 3u) {
+                /* Type-3: opcode + (count + 1) payload dwords. */
+                uint32_t op  = (dw >> 8) & 0xffu;
+                uint32_t cnt = ((dw >> 16) & 0x3fffu) + 1u;
+                if (cnt <= n - i) {
+                    /* Fast zero-copy path: full packet sits contiguously in dws[]. */
+                    uint32_t dcnt = (cnt <= RADEON_PM4_MAX_PAYLOAD) ? cnt : RADEON_PM4_MAX_PAYLOAD;
+                    radeon_pm4_dispatch_pkt3(dev, op, &dws[i], dcnt);
+                    i += cnt;
+                    if (stop_on_pflip && dev->cp_wait_pflip && dev->crtc_pflip_pending)
+                        return i;
+                    continue;
+                }
+                st->state  = 3;
+                st->opcode = op;
+                st->count  = cnt;
+                st->remain = cnt;
+                st->idx    = 0;
+                /* Fall through to state == 3 bulk copy below. */
+            } else if (type == 0u) {
+                st->state   = 1;
+                st->reg     = (dw & 0x1fffu) << 2;
+                st->one_reg = (int) ((dw >> 15) & 1u);
+                st->remain  = ((dw >> 16) & 0x3fffu) + 1u;
+            } else {
+                st->state  = 2;
+                st->reg    = (dw & 0x7ffu) << 2;
+                st->reg1   = ((dw >> 11) & 0x7ffu) << 2;
+                st->remain = 2u;
+            }
+            if (i >= n)
+                break;
+        }
+
+        if (st->state == 3) {
+            uint32_t avail = n - i;
+            uint32_t take  = (st->remain < avail) ? st->remain : avail;
+            if (st->buf && st->idx < RADEON_PM4_MAX_PAYLOAD) {
+                uint32_t room = RADEON_PM4_MAX_PAYLOAD - st->idx;
+                uint32_t copy = (take < room) ? take : room;
+                memcpy(&st->buf[st->idx], &dws[i], copy * sizeof(uint32_t));
+            }
+            st->idx    += take;
+            st->remain -= take;
+            i          += take;
+            if (st->remain == 0) {
+                uint32_t op  = st->opcode;
+                uint32_t cnt = (st->count <= RADEON_PM4_MAX_PAYLOAD) ? st->count : RADEON_PM4_MAX_PAYLOAD;
+                st->state    = 0;
+                if (st->buf)
+                    radeon_pm4_dispatch_pkt3(dev, op, st->buf, cnt);
+                if (stop_on_pflip && dev->cp_wait_pflip && dev->crtc_pflip_pending)
+                    return i;
+            }
+            continue;
+        }
+
+        if (st->state == 1) {
+            uint32_t avail = n - i;
+            uint32_t take  = (st->remain < avail) ? st->remain : avail;
+            int      one   = st->one_reg;
+            for (uint32_t k = 0; k < take; k++) {
+                uint32_t reg = st->reg;
+                if (!one)
+                    st->reg = (st->reg + 4u) & 0xfffcu;
+                st->remain--;
+                if (st->remain == 0)
+                    st->state = 0;
+                radeon_reg_writel(dev, reg, dws[i++]);
+                if (stop_on_pflip && dev->cp_wait_pflip && dev->crtc_pflip_pending)
+                    return i;
+            }
+            continue;
+        }
+
+        /* state == 2: Type-1 two independent register writes */
+        while (st->state == 2 && i < n) {
+            uint32_t reg = (st->remain == 2u) ? st->reg : st->reg1;
+            st->remain--;
+            if (st->remain == 0)
+                st->state = 0;
+            radeon_reg_writel(dev, reg, dws[i++]);
+            if (stop_on_pflip && dev->cp_wait_pflip && dev->crtc_pflip_pending)
+                return i;
+        }
+    }
+    return i;
+}
+
 /* ------------------------------------------------------------------ */
 /* Ring Buffer Drain.                                                  */
 /* ------------------------------------------------------------------ */
@@ -509,14 +609,10 @@ radeon_cp_ring_drain(radeon_t *dev)
         if (guard + n > ring_dwords)
             n = ring_dwords - guard;
         radeon_mc_read_bytes(dev, addr, (uint8_t *) rb_chunk, n * 4u);
-        for (uint32_t i = 0; i < n; i++) {
-            rptr            = (rptr + 1u) & ring_mask;
-            dev->cp_rb_rptr = rptr;
-            guard++;
-            radeon_pm4_push(dev, &dev->cp_ring_stream, rb_chunk[i]);
-            if (dev->cp_wait_pflip && dev->crtc_pflip_pending)
-                break;
-        }
+        uint32_t consumed = radeon_pm4_push_slice(dev, &dev->cp_ring_stream, rb_chunk, n, 1);
+        rptr              = (rptr + consumed) & ring_mask;
+        dev->cp_rb_rptr   = rptr;
+        guard            += consumed;
         if (dev->cp_wait_pflip && dev->crtc_pflip_pending)
             break;
     }

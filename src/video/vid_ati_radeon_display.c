@@ -273,6 +273,17 @@ radeon_render_4bpp_ext(svga_t *svga)
     }
 }
 
+static int
+radeon_lut_is_identity(const svga_t *svga)
+{
+    for (uint32_t i = 0; i < 256u; i++) {
+        uint32_t expected = i | (i << 8) | (i << 16);
+        if ((svga->pallook[i] & 0x00ffffffu) != expected)
+            return 0;
+    }
+    return 1;
+}
+
 static void
 radeon_palette_data_write(radeon_t *dev, uint32_t val, int is_30bit)
 {
@@ -299,6 +310,8 @@ radeon_palette_data_write(radeon_t *dev, uint32_t val, int is_30bit)
     svga->vgapal[idx].b = b;
     svga->pallook[idx]  = makecol32(r, g, b);
     dev->palette_index  = (dev->palette_index & ~0xffu) | ((uint32_t) (idx + 1) & 0xffu);
+    if (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
+        svga->lut_map = !radeon_lut_is_identity(svga);
     svga->fullchange    = svga->monitor->mon_changeframecount;
 }
 
@@ -332,6 +345,8 @@ radeon_vsync_callback(svga_t *svga)
         if (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
             svga->memaddr_latch = radeon_scanout_vram_off(dev) >> 2;
     }
+    if (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
+        svga->lut_map = !radeon_lut_is_identity(svga);
     radeon_cp_vsync_resume(dev);
     /* Only flush 3D / materialize fast-clear on VSync if 3D is targeting the
        currently displayed scanout buffer (single-buffered / windowed apps).
@@ -420,7 +435,7 @@ radeon_recalctimings(svga_t *svga)
     }
     svga->vblankstart = svga->dispend;
 
-    svga->lut_map       = 1;
+    svga->lut_map       = !radeon_lut_is_identity(svga);
     svga->memaddr_latch = radeon_scanout_vram_off(dev) >> 2;
 
     dot_hz = radeon_dot_clock_hz(dev);
