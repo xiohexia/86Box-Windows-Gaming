@@ -411,7 +411,11 @@ typedef struct {
    for exact #XF (vector 19) delivery. Masked FTZ/RC modes stay natively JIT'd
    via cpu_state.sse_fp_control. */
 #define CPU_STATUS_SSE_NONDEF (1 << 7)
-#define CPU_STATUS_FLAGS 0xff
+/* SSE MXCSR has non-default rounding control or Flush-To-Zero ((mxcsr & 0xe000) != 0).
+   Blocks compiled with this bit clear skip LDMXCSR completely because host MXCSR
+   already matches guest RC=RN, FTZ=0. */
+#define CPU_STATUS_SSE_RC_FTZ (1 << 15)
+#define CPU_STATUS_FLAGS      0x80ff
 
 /*If the cpu_state.flags below are set in cpu_cur_status, they must be set in block->status.
   Otherwise they are ignored*/
@@ -438,7 +442,7 @@ typedef struct {
    the value from before the switch. */
 #define CPU_STATUS_NOT64K    (1 << 13)
 #define CPU_STATUS_NOTWIDEES (1 << 14)
-#define CPU_STATUS_MASK      0xff00
+#define CPU_STATUS_MASK      0x7f00
 
 
 #ifdef EXTREME_DEBUG

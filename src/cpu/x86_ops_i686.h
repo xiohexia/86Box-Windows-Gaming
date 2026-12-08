@@ -79,9 +79,10 @@ sse_0fae_extra(uint32_t fetchdat, int bits, uint8_t fxinst, uint8_t mod)
             cpu_state.sse_fp_control = (cpu_state.old_fp_control & ~0xe000u) | (val & 0xe000u);
 #endif
             {
-                uint16_t sse_nondef = ((val & 0x1f80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0;
-                if ((cpu_cur_status & CPU_STATUS_SSE_NONDEF) != sse_nondef) {
-                    cpu_cur_status = (cpu_cur_status & ~CPU_STATUS_SSE_NONDEF) | sse_nondef;
+                uint16_t sse_bits = (((val & 0x1f80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0)
+                    | ((val & 0xe000u) ? CPU_STATUS_SSE_RC_FTZ : 0);
+                if ((cpu_cur_status & (CPU_STATUS_SSE_NONDEF | CPU_STATUS_SSE_RC_FTZ)) != sse_bits) {
+                    cpu_cur_status = (cpu_cur_status & ~(CPU_STATUS_SSE_NONDEF | CPU_STATUS_SSE_RC_FTZ)) | sse_bits;
                     CPU_BLOCK_END();
                 }
             }
@@ -206,9 +207,10 @@ sf_fx_save_stor_common(uint32_t fetchdat, int bits)
             cpu_state.sse_fp_control = (cpu_state.old_fp_control & ~0xe000u) | (new_mxcsr & 0xe000u);
 #endif
             {
-                uint16_t sse_nondef = ((new_mxcsr & 0x1f80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0;
-                if ((cpu_cur_status & CPU_STATUS_SSE_NONDEF) != sse_nondef) {
-                    cpu_cur_status = (cpu_cur_status & ~CPU_STATUS_SSE_NONDEF) | sse_nondef;
+                uint16_t sse_bits = (((new_mxcsr & 0x1f80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0)
+                    | ((new_mxcsr & 0xe000u) ? CPU_STATUS_SSE_RC_FTZ : 0);
+                if ((cpu_cur_status & (CPU_STATUS_SSE_NONDEF | CPU_STATUS_SSE_RC_FTZ)) != sse_bits) {
+                    cpu_cur_status = (cpu_cur_status & ~(CPU_STATUS_SSE_NONDEF | CPU_STATUS_SSE_RC_FTZ)) | sse_bits;
                     CPU_BLOCK_END();
                 }
             }
@@ -559,9 +561,10 @@ fx_save_stor_common(uint32_t fetchdat, int bits)
             cpu_state.sse_fp_control = (cpu_state.old_fp_control & ~0xe000u) | (new_mxcsr & 0xe000u);
 #endif
             {
-                uint16_t sse_nondef = ((new_mxcsr & 0x1f80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0;
-                if ((cpu_cur_status & CPU_STATUS_SSE_NONDEF) != sse_nondef) {
-                    cpu_cur_status = (cpu_cur_status & ~CPU_STATUS_SSE_NONDEF) | sse_nondef;
+                uint16_t sse_bits = (((new_mxcsr & 0x1f80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0)
+                    | ((new_mxcsr & 0xe000u) ? CPU_STATUS_SSE_RC_FTZ : 0);
+                if ((cpu_cur_status & (CPU_STATUS_SSE_NONDEF | CPU_STATUS_SSE_RC_FTZ)) != sse_bits) {
+                    cpu_cur_status = (cpu_cur_status & ~(CPU_STATUS_SSE_NONDEF | CPU_STATUS_SSE_RC_FTZ)) | sse_bits;
                     CPU_BLOCK_END();
                 }
             }

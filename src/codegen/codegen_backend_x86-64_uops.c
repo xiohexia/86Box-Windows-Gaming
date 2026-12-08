@@ -1585,9 +1585,14 @@ codegen_mxcsr_use_new(codeblock_t *block)
 static inline void
 codegen_mxcsr_use_sse(codeblock_t *block)
 {
-    if (codegen_mxcsr_is_new != 2) {
-        host_x86_LDMXCSR(block, &cpu_state.sse_fp_control);
-        codegen_mxcsr_is_new = 2;
+    if (block->status & CPU_STATUS_SSE_RC_FTZ) {
+        if (codegen_mxcsr_is_new != 2) {
+            host_x86_LDMXCSR(block, &cpu_state.sse_fp_control);
+            codegen_mxcsr_is_new = 2;
+        }
+    } else if (codegen_mxcsr_is_new == 1) {
+        host_x86_LDMXCSR(block, &cpu_state.old_fp_control);
+        codegen_mxcsr_is_new = 0;
     }
 }
 
@@ -1599,8 +1604,23 @@ codegen_backend_mxcsr_uop_preserves(uint32_t type)
     if (((type & UOP_MASK) == (UOP_MEM_STORE_SINGLE & UOP_MASK))
         || ((type & UOP_MASK) == (UOP_MOV_INT_DOUBLE & UOP_MASK)))
         return codegen_mxcsr_is_new != 2; /* x87 flushes right after conversion */
-    if (type & UOP_TYPE_ORDER_BARRIER)
+    if (type & UOP_TYPE_ORDER_BARRIER) {
+        if (codegen_mxcsr_is_new == 2) {
+            /* Fast-path RAM loads/stores never touch MXCSR; cold slow paths save/restore it. */
+            switch (type & UOP_MASK) {
+                case UOP_MEM_LOAD_ABS & UOP_MASK:
+                case UOP_MEM_LOAD_REG & UOP_MASK:
+                case UOP_MEM_LOAD_REG_EA & UOP_MASK:
+                case UOP_MEM_LOAD_DOUBLE & UOP_MASK:
+                case UOP_MEM_STORE_ABS & UOP_MASK:
+                case UOP_MEM_STORE_REG & UOP_MASK:
+                    return 1;
+                default:
+                    return 0;
+            }
+        }
         return 0;
+    }
     switch (type & UOP_MASK) {
         case UOP_SSE_BINOP & UOP_MASK:
         case UOP_SSE_UNOP & UOP_MASK:
@@ -1626,8 +1646,11 @@ codegen_backend_mxcsr_uop_preserves(uint32_t type)
         case UOP_OR_IMM & UOP_MASK:
         case UOP_XOR & UOP_MASK:
         case UOP_XOR_IMM & UOP_MASK:
+        case UOP_SHL & UOP_MASK:
         case UOP_SHL_IMM & UOP_MASK:
+        case UOP_SHR & UOP_MASK:
         case UOP_SHR_IMM & UOP_MASK:
+        case UOP_SAR & UOP_MASK:
         case UOP_SAR_IMM & UOP_MASK:
         case UOP_FABS & UOP_MASK:
         case UOP_FCHS & UOP_MASK:
@@ -2176,6 +2199,7 @@ typedef struct mem_slow_t {
     int                  store;
     int                  add;
     uint8_t              mem_guard;
+    uint8_t              mxcsr_state;
 } mem_slow_t;
 
 static mem_slow_t mem_slow[MEM_SLOW_MAX];
@@ -2265,12 +2289,16 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
                 void     *guard_exit;
 
                 jump_here(slow->misaligned_p);
+                if (slow->mxcsr_state == 2)
+                    host_x86_LDMXCSR(block, &cpu_state.old_fp_control);
                 guard_exit = codegen_mem_slow_guard(block, slow, check_reg, 0, NULL);
                 if (slow->addr_reg >= 0)
                     host_x86_MOV32_REG_REG(block, REG_ECX, slow->addr_reg);
                 host_x86_CALL(block, misal_rout);
                 done_call = host_x86_JMP_long(block);
                 jump_here(slow->miss_p);
+                if (slow->mxcsr_state == 2)
+                    host_x86_LDMXCSR(block, &cpu_state.old_fp_control);
                 codegen_mem_slow_guard(block, slow, check_reg, 1, guard_exit);
                 if (slow->addr_reg >= 0)
                     host_x86_MOV32_REG_REG(block, REG_ECX, slow->addr_reg);
@@ -2280,6 +2308,8 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
                 if (slow->misaligned_p)
                     jump_here(slow->misaligned_p);
                 jump_here(slow->miss_p);
+                if (slow->mxcsr_state == 2)
+                    host_x86_LDMXCSR(block, &cpu_state.old_fp_control);
                 codegen_mem_slow_guard(block, slow, check_reg, 0, NULL);
                 if (slow->addr_reg >= 0)
                     host_x86_MOV32_REG_REG(block, REG_ECX, slow->addr_reg);
@@ -2289,6 +2319,8 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
             if (slow->misaligned_p)
                 jump_here(slow->misaligned_p);
             jump_here(slow->miss_p);
+            if (slow->mxcsr_state == 2)
+                host_x86_LDMXCSR(block, &cpu_state.old_fp_control);
             codegen_mem_slow_guard(block, slow, check_reg, 0, NULL);
             host_x86_MOV32_REG_REG(block, REG_ESI, (slow->addr_reg >= 0) ? slow->addr_reg : REG_ECX);
             host_x86_CALL(block, slow->rout);
@@ -2299,6 +2331,8 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
         if (slow->misaligned_p)
             jump_here(slow->misaligned_p);
         jump_here(slow->miss_p);
+        if (slow->mxcsr_state == 2)
+            host_x86_LDMXCSR(block, &cpu_state.old_fp_control);
         codegen_mem_slow_guard(block, slow, check_reg, 0, NULL);
         if (slow->src_reg >= 0) {
             switch (slow->kind) {
@@ -2353,6 +2387,8 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
                 break;
         }
     }
+    if (slow->mxcsr_state == 2)
+        host_x86_LDMXCSR(block, &cpu_state.sse_fp_control);
 }
 
 /*The fast path ends here: the slow path goes behind the block, or inline
@@ -2373,6 +2409,7 @@ codegen_mem_slow_add(codeblock_t *block, uop_t *uop, uint32_t *misaligned_p, uin
     slow->addr_reg     = addr_reg;
     slow->src_reg      = src_reg;
     slow->store        = store;
+    slow->mxcsr_state  = (uint8_t) codegen_mxcsr_is_new;
     slow->add          = uop->imm_data2;
     slow->mem_guard    = uop->mem_guard;
     if (slow != &inline_slow) {

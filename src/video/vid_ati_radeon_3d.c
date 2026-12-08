@@ -1045,8 +1045,15 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
 
             uint32_t span = (max_vi >= min_vi) ? (max_vi - min_vi + 1u) : 0u;
             if (span > 0u && span <= 4096u) {
-                uint16_t remap[4096];
-                memset(remap, 0xff, span * sizeof(uint16_t));
+                /* Generation-stamped dense remap table: zero per-draw memset! */
+                static uint16_t remap_gen[4096];
+                static uint16_t remap_val[4096];
+                static uint16_t cur_gen = 0u;
+                cur_gen++;
+                if (cur_gen == 0u) {
+                    memset(remap_gen, 0, sizeof(remap_gen));
+                    cur_gen = 1u;
+                }
                 const uint16_t *ib16  = (const uint16_t *) ib_src;
                 uint32_t        max16 = ib_dw * 2u;
                 for (uint32_t i = 0; i < eff_n; i++) {
@@ -1057,11 +1064,12 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                         uint32_t idx16 = i + skip;
                         vi             = (idx16 < max16) ? ib16[idx16] : 0u;
                     }
-                    uint32_t k  = vi - min_vi;
-                    uint16_t rv = remap[k];
-                    if (rv == 0xffffu) {
-                        rv       = (uint16_t) unpacked;
-                        remap[k] = rv;
+                    uint32_t k = vi - min_vi;
+                    uint16_t rv;
+                    if (remap_gen[k] != cur_gen) {
+                        rv           = (uint16_t) unpacked;
+                        remap_gen[k] = cur_gen;
+                        remap_val[k] = rv;
                         if (fast_vram1) {
                             uint32_t off = (vbase + vi * sbytes) & dev->vram_mask;
                             if (off + abytes <= dev->vram_size)
@@ -1072,6 +1080,8 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                             r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, vi, use_gen_vb, gen_vb_addr, &verts[unpacked]);
                         }
                         unpacked++;
+                    } else {
+                        rv = remap_val[k];
                     }
                     inds[i] = (uint32_t) rv;
                 }

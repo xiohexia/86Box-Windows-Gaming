@@ -640,7 +640,7 @@ reset_common(int hard, int src)
         cpu_state.sse_fp_control = cpu_state.old_fp_control & ~0xe000u;
 #endif
         memset(cpu_state.XMM, 0, sizeof(cpu_state.XMM));
-        cpu_cur_status &= ~CPU_STATUS_SSE_NONDEF;
+        cpu_cur_status &= ~(CPU_STATUS_SSE_NONDEF | CPU_STATUS_SSE_RC_FTZ);
     }
     /* The local APIC goes through INIT at the INIT pin, and after RESET's
        vendor reset as well, which sets its registers but not what it holds
