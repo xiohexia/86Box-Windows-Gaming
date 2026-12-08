@@ -3567,6 +3567,43 @@ do_mmutranslate(uint32_t addr, uint32_t *a64, int num, int write)
         return;
     }
 
+    /* Fast-path MMIO/LFB TLB lookup (e.g., REP MOVS/STOS on framebuffer pages):
+       avoids walking the guest page tables on every iteration within the same 4 KB page. */
+#ifndef USE_GDBSTUB
+    if (LIKELY((cr0 >> 31) && !cpu_dr_armed && !cpu_state.abrt && !cpl_override
+               && !mem_a20_reset_line_fetch && (((addr & 0xfffu) + (uint32_t) num) <= 0x1000u))) {
+        const uint32_t va_pg = addr >> 12;
+        const uint32_t mslot = va_pg & (MEM_MMIO_ENTRIES - 1);
+        if (!write) {
+            if (UNLIKELY((mem_mmio_r_present[mslot >> 6] >> (mslot & 63)) & 1u)) {
+                const mem_mmio_r_entry_t *mr = &mem_mmio_r[mslot];
+                if ((mr->tag == (va_pg | MEM_MMIO_VALID)) &&
+                    (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed)) &&
+                    (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+                    ((CPL != 3) || mr->ring3_ok)) {
+                    const uint32_t pa = mr->phys_base | (addr & 0xfffu);
+                    for (i = 0; i < num; i++)
+                        a64[i] = pa + (uint32_t) i;
+                    return;
+                }
+            }
+        } else {
+            if (UNLIKELY((mem_mmio_w_present[mslot >> 6] >> (mslot & 63)) & 1u)) {
+                const mem_mmio_w_entry_t *mw = &mem_mmio_w[mslot];
+                if ((mw->tag == (va_pg | MEM_MMIO_VALID)) &&
+                    (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed)) &&
+                    (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+                    ((CPL != 3) || mw->ring3_ok)) {
+                    const uint32_t pa = mw->phys_base | (addr & 0xfffu);
+                    for (i = 0; i < num; i++)
+                        a64[i] = pa + (uint32_t) i;
+                    return;
+                }
+            }
+        }
+    }
+#endif
+
     for (i = 0; i < num; i++)
         a64[i] = (uint64_t) (addr + i);
     if (cpu_dr_armed)
@@ -3589,6 +3626,21 @@ do_mmutranslate(uint32_t addr, uint32_t *a64, int num, int write)
                 a64[i] = (uint32_t) a;
 
                 high_page = high_page || (!cpu_state.abrt && (a > 0xffffffffULL));
+#ifndef USE_GDBSTUB
+                if (LIKELY(!cpu_state.abrt && (a <= 0xffffffffULL) && !cpu_dr_armed && !cpl_override
+                           && !mem_a20_reset_line_fetch && (mmu_walk_page == (addr >> 12)))) {
+                    if (!write) {
+                        const mem_mapping_t *rmap = read_mapping[(uint32_t) a >> MEM_GRANULARITY_BITS];
+                        if (rmap && (rmap->flags & MEM_MAPPING_EXTERNAL) && !agpgart_is_aperture(rmap))
+                            mem_mmio_r_fill(addr, (uint32_t) a, rmap, (mmu_walk_flags & 4) == 4);
+                    } else {
+                        const mem_mapping_t *wmap = write_mapping[(uint32_t) a >> MEM_GRANULARITY_BITS];
+                        if (wmap && (wmap->flags & MEM_MAPPING_EXTERNAL) && !agpgart_is_aperture(wmap)
+                            && (mmu_walk_flags & 2) && !mmu_walk_wp_exempted(addr))
+                            mem_mmio_w_fill(addr, (uint32_t) a, wmap, (mmu_walk_flags & 6) == 6);
+                    }
+                }
+#endif
             } else if (!(addr & 0xfff)) {
                 a      = mmutranslatereal(last_addr, write);
                 a64[i] = (uint32_t) a;
