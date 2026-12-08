@@ -845,10 +845,9 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
                 dev->crtc_pflip_pending = 1;
                 dev->crtc_flips_this_vsync++;
                 dev->perf_pflips++;
-                /* Pace runaway un-vsynced loops (>1 flip in the same VSync) without
-                   stalling normal <=60 FPS 3D frames waiting on the next VSync. */
-                if (dev->crtc_flips_this_vsync >= 2
-                    && (dev->cp_in_ring || dev->cp_ib_depth == 1) && dev->cp_ib_depth <= 1
+                /* Pace fullscreen 3D page-flips submitted via CP to VSync so Frame N+1
+                   cannot clear the active frontbuffer before CRTC scanout flips away. */
+                if ((dev->cp_in_ring || dev->cp_ib_depth == 1) && dev->cp_ib_depth <= 1
                     && dev->r3d.draw_count > 0u) {
                     dev->cp_wait_pflip = 1;
                 }
