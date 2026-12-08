@@ -86,6 +86,7 @@ radeon_mc_writel(radeon_t *dev, uint32_t mc_addr, uint32_t val)
         if (off + 3u < dev->vram_size) {
             *(uint32_t *) &dev->svga.vram[off] = val;
             dev->svga.changedvram[off >> 12]   = changeframecount;
+            dev->r3d.tex_gen++;
         }
         return;
     }
@@ -141,6 +142,7 @@ radeon_mc_write_bytes(radeon_t *dev, uint32_t mc_addr, const uint8_t *src, uint3
             uint32_t end_pg = (off + chunk - 1u) >> 12;
             for (uint32_t pg = off >> 12; pg <= end_pg; pg++)
                 dev->svga.changedvram[pg] = changeframecount;
+            dev->r3d.tex_gen++;
             src += chunk;
             mc_addr += chunk;
             len -= chunk;

@@ -328,8 +328,8 @@ radeon_3d_read(radeon_t *dev, uint32_t addr, int *handled)
     return 0;
 }
 
-int
-radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
+static int
+radeon_3d_write_inner(radeon_t *dev, uint32_t addr, uint32_t val)
 {
     switch (addr) {
         case RADEON_PP_MISC:             dev->r3d.pp_misc = val; return 1;
@@ -529,6 +529,15 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
     return 0;
 }
 
+int
+radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
+{
+    int handled = radeon_3d_write_inner(dev, addr, val);
+    if (handled)
+        dev->r3d.ubo_gen++;
+    return handled;
+}
+
 /* ------------------------------------------------------------------ */
 /* Vertex Stream Unpacking & Primitive Assembly.                       */
 /* ------------------------------------------------------------------ */
@@ -675,6 +684,87 @@ r100_unpack_vertex(uint32_t vtx_fmt, uint32_t vf_cntl,
 #undef NEXT_U
 }
 
+static inline void
+r100_unpack_vertex_fast(uint32_t vtx_fmt, uint32_t vf_cntl,
+                        const uint32_t *dw, uint32_t n_dw, radeon_vk_vertex_t *v)
+{
+    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0) && n_dw >= 6u) {
+        /* 0x80000088: XYZ + PKCOLOR + ST0 (primary 3D mesh format) */
+        v->pos[0] = r100_u32_to_f32(dw[0]);
+        v->pos[1] = r100_u32_to_f32(dw[1]);
+        v->pos[2] = r100_u32_to_f32(dw[2]);
+        v->pos[3] = 1.0f;
+        v->norm[0] = 0.0f; v->norm[1] = 0.0f; v->norm[2] = 1.0f; v->norm[3] = 0.0f;
+        r100_unpack_pkcolor(dw[3], !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA), v->diffuse);
+        v->spec[0] = 0.0f; v->spec[1] = 0.0f; v->spec[2] = 0.0f; v->spec[3] = 1.0f;
+        v->tc0[0]  = r100_u32_to_f32(dw[4]);
+        v->tc0[1]  = r100_u32_to_f32(dw[5]);
+        v->tc0[2]  = 1.0f; v->tc0[3] = 1.0f;
+        v->tc1[0]  = 0.0f; v->tc1[1] = 0.0f; v->tc1[2] = 1.0f; v->tc1[3] = 1.0f;
+        v->tc2[0]  = 0.0f; v->tc2[1] = 0.0f; v->tc2[2] = 1.0f; v->tc2[3] = 1.0f;
+        v->weights[0] = 1.0f; v->weights[1] = 0.0f; v->weights[2] = 0.0f; v->weights[3] = 0.0f;
+        return;
+    }
+    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0) && n_dw >= 7u) {
+        /* 0x80000089: XYZW + PKCOLOR + ST0 (primary UI/HUD format) */
+        v->pos[0] = r100_u32_to_f32(dw[0]);
+        v->pos[1] = r100_u32_to_f32(dw[1]);
+        v->pos[2] = r100_u32_to_f32(dw[2]);
+        v->pos[3] = r100_u32_to_f32(dw[3]);
+        v->norm[0] = 0.0f; v->norm[1] = 0.0f; v->norm[2] = 1.0f; v->norm[3] = 0.0f;
+        r100_unpack_pkcolor(dw[4], !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA), v->diffuse);
+        v->spec[0] = 0.0f; v->spec[1] = 0.0f; v->spec[2] = 0.0f; v->spec[3] = 1.0f;
+        v->tc0[0]  = r100_u32_to_f32(dw[5]);
+        v->tc0[1]  = r100_u32_to_f32(dw[6]);
+        v->tc0[2]  = 1.0f; v->tc0[3] = 1.0f;
+        v->tc1[0]  = 0.0f; v->tc1[1] = 0.0f; v->tc1[2] = 1.0f; v->tc1[3] = 1.0f;
+        v->tc2[0]  = 0.0f; v->tc2[1] = 0.0f; v->tc2[2] = 1.0f; v->tc2[3] = 1.0f;
+        v->weights[0] = 1.0f; v->weights[1] = 0.0f; v->weights[2] = 0.0f; v->weights[3] = 0.0f;
+        return;
+    }
+    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0) && n_dw >= 9u) {
+        /* 0x80040088: XYZ + N0 + PKCOLOR + ST0 */
+        v->pos[0]  = r100_u32_to_f32(dw[0]);
+        v->pos[1]  = r100_u32_to_f32(dw[1]);
+        v->pos[2]  = r100_u32_to_f32(dw[2]);
+        v->pos[3]  = 1.0f;
+        v->norm[0] = r100_u32_to_f32(dw[3]);
+        v->norm[1] = r100_u32_to_f32(dw[4]);
+        v->norm[2] = r100_u32_to_f32(dw[5]);
+        v->norm[3] = 0.0f;
+        r100_unpack_pkcolor(dw[6], !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA), v->diffuse);
+        v->spec[0] = 0.0f; v->spec[1] = 0.0f; v->spec[2] = 0.0f; v->spec[3] = 1.0f;
+        v->tc0[0]  = r100_u32_to_f32(dw[7]);
+        v->tc0[1]  = r100_u32_to_f32(dw[8]);
+        v->tc0[2]  = 1.0f; v->tc0[3] = 1.0f;
+        v->tc1[0]  = 0.0f; v->tc1[1] = 0.0f; v->tc1[2] = 1.0f; v->tc1[3] = 1.0f;
+        v->tc2[0]  = 0.0f; v->tc2[1] = 0.0f; v->tc2[2] = 1.0f; v->tc2[3] = 1.0f;
+        v->weights[0] = 1.0f; v->weights[1] = 0.0f; v->weights[2] = 0.0f; v->weights[3] = 0.0f;
+        return;
+    }
+    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_ST0) && n_dw >= 8u) {
+        /* 0x80040080: XYZ + N0 + ST0 */
+        v->pos[0]  = r100_u32_to_f32(dw[0]);
+        v->pos[1]  = r100_u32_to_f32(dw[1]);
+        v->pos[2]  = r100_u32_to_f32(dw[2]);
+        v->pos[3]  = 1.0f;
+        v->norm[0] = r100_u32_to_f32(dw[3]);
+        v->norm[1] = r100_u32_to_f32(dw[4]);
+        v->norm[2] = r100_u32_to_f32(dw[5]);
+        v->norm[3] = 0.0f;
+        v->diffuse[0] = 1.0f; v->diffuse[1] = 1.0f; v->diffuse[2] = 1.0f; v->diffuse[3] = 1.0f;
+        v->spec[0] = 0.0f; v->spec[1] = 0.0f; v->spec[2] = 0.0f; v->spec[3] = 1.0f;
+        v->tc0[0]  = r100_u32_to_f32(dw[6]);
+        v->tc0[1]  = r100_u32_to_f32(dw[7]);
+        v->tc0[2]  = 1.0f; v->tc0[3] = 1.0f;
+        v->tc1[0]  = 0.0f; v->tc1[1] = 0.0f; v->tc1[2] = 1.0f; v->tc1[3] = 1.0f;
+        v->tc2[0]  = 0.0f; v->tc2[1] = 0.0f; v->tc2[2] = 1.0f; v->tc2[3] = 1.0f;
+        v->weights[0] = 1.0f; v->weights[1] = 0.0f; v->weights[2] = 0.0f; v->weights[3] = 0.0f;
+        return;
+    }
+    r100_unpack_vertex(vtx_fmt, vf_cntl, dw, n_dw, v);
+}
+
 static void
 r100_fetch_vb_vertex(radeon_t *dev, uint32_t vtx_fmt, uint32_t vf_cntl,
                      uint32_t vtx_idx, int use_gen_vb, uint32_t gen_vb_addr,
@@ -798,14 +888,33 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
             if (nverts > avail)
                 nverts = avail;
             for (uint32_t i = 0; i < nverts; i++) {
-                r100_unpack_vertex(vtx_fmt, vf_cntl, &inline_dw[i * vsz], vsz, &verts[i]);
+                r100_unpack_vertex_fast(vtx_fmt, vf_cntl, &inline_dw[i * vsz], vsz, &verts[i]);
             }
             unpacked = nverts;
         }
     } else if (prim_walk == RADEON_VF_PRIM_WALK_LIST) {
         /* Sequential vertices from VBPNTR (or gen_vb) */
-        for (uint32_t i = 0; i < nverts; i++) {
-            r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, i, use_gen_vb, gen_vb_addr, &verts[i]);
+        uint32_t fb_start = radeon_mc_fb_start(dev);
+        uint32_t fb_end   = radeon_mc_fb_end(dev);
+        if (!use_gen_vb && dev->r3d.num_vb_arrays == 1u
+            && dev->r3d.vb_arrays[0].asize > 0u
+            && dev->r3d.vb_arrays[0].addr >= fb_start
+            && dev->r3d.vb_arrays[0].addr <= fb_end) {
+            uint32_t vbase  = (dev->r3d.vb_arrays[0].addr - fb_start) & dev->vram_mask;
+            uint32_t asize  = dev->r3d.vb_arrays[0].asize;
+            uint32_t sbytes = dev->r3d.vb_arrays[0].stride * 4u;
+            uint32_t abytes = asize * 4u;
+            for (uint32_t i = 0; i < nverts; i++) {
+                uint32_t off = (vbase + i * sbytes) & dev->vram_mask;
+                if (off + abytes <= dev->vram_size)
+                    r100_unpack_vertex_fast(vtx_fmt, vf_cntl, (const uint32_t *) &dev->svga.vram[off], asize, &verts[i]);
+                else
+                    r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, i, 0, 0, &verts[i]);
+            }
+        } else {
+            for (uint32_t i = 0; i < nverts; i++) {
+                r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, i, use_gen_vb, gen_vb_addr, &verts[i]);
+            }
         }
         unpacked = nverts;
     } else if (prim_walk == RADEON_VF_PRIM_WALK_IND) {
@@ -829,6 +938,16 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
             ib_src = dev->r3d.scratch_ib_dw;
             ib_dw  = need_dw;
         }
+        uint32_t fb_start    = radeon_mc_fb_start(dev);
+        uint32_t fb_end      = radeon_mc_fb_end(dev);
+        int      fast_vram1  = !use_gen_vb && dev->r3d.num_vb_arrays == 1u
+            && dev->r3d.vb_arrays[0].asize > 0u
+            && dev->r3d.vb_arrays[0].addr >= fb_start
+            && dev->r3d.vb_arrays[0].addr <= fb_end;
+        uint32_t vbase  = fast_vram1 ? ((dev->r3d.vb_arrays[0].addr - fb_start) & dev->vram_mask) : 0u;
+        uint32_t asize  = fast_vram1 ? dev->r3d.vb_arrays[0].asize : 0u;
+        uint32_t sbytes = fast_vram1 ? (dev->r3d.vb_arrays[0].stride * 4u) : 0u;
+        uint32_t abytes = asize * 4u;
         for (uint32_t i = 0; i < nverts; i++) {
             uint32_t vi = 0;
             if (ib_dw > 0u) {
@@ -841,7 +960,15 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                     vi             = (idx16 & 1u) ? (word >> 16) : (word & 0xffffu);
                 }
             }
-            r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, vi, use_gen_vb, gen_vb_addr, &verts[i]);
+            if (fast_vram1) {
+                uint32_t off = (vbase + vi * sbytes) & dev->vram_mask;
+                if (off + abytes <= dev->vram_size)
+                    r100_unpack_vertex_fast(vtx_fmt, vf_cntl, (const uint32_t *) &dev->svga.vram[off], asize, &verts[i]);
+                else
+                    r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, vi, 0, 0, &verts[i]);
+            } else {
+                r100_fetch_vb_vertex(dev, vtx_fmt, vf_cntl, vi, use_gen_vb, gen_vb_addr, &verts[i]);
+            }
         }
         unpacked = nverts;
     }

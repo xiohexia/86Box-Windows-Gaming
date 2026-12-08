@@ -390,6 +390,7 @@ typedef struct radeon_t {
         uint32_t rt_dirty_from_vram;
         uint32_t zb_dirty_from_vram;
         uint32_t tex_gen;
+        uint32_t ubo_gen;
         uint64_t draw_count;
         uint32_t prev_col_off;
         uint32_t col_vram_start;

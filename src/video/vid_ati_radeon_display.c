@@ -333,8 +333,13 @@ radeon_vsync_callback(svga_t *svga)
             svga->memaddr_latch = radeon_scanout_vram_off(dev) >> 2;
     }
     radeon_cp_vsync_resume(dev);
-    radeon_3d_flush(dev);
-    if (dev->r3d.rt_fast_clear)
+    /* Only flush 3D / materialize fast-clear on VSync if 3D is targeting the
+       currently displayed scanout buffer (single-buffered / windowed apps).
+       Double-buffered fullscreen 3D flushes cleanly on CRTC_OFFSET page-flip. */
+    uint32_t scanout_mc = radeon_mc_fb_start(dev) + radeon_scanout_vram_off(dev);
+    if ((dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK) == scanout_mc)
+        radeon_3d_flush(dev);
+    if (dev->r3d.rt_fast_clear && dev->r3d.rt_fast_clear_off == scanout_mc)
         radeon_2d_materialize_fast_clear(dev);
     radeon_vk_perf_vsync(dev);
     radeon_gen_int_raise(dev, RADEON_CRTC_VSYNC_MASK);

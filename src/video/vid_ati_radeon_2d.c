@@ -427,6 +427,7 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
         dev->host2d.src_dt    = r100_src_dt(dev);
         dev->host2d.lsb_first = r100_lsb_first(dev);
         dev->host2d.byte_cnt  = 0;
+        dev->r3d.tex_gen++;
         return;
     }
 
@@ -497,6 +498,7 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
             radeon_2d_materialize_fast_clear(dev);
         if (dev->r3d.vk)
             radeon_vk_invalidate_mc(dev, dev->dst_offset, dev->dst_offset + dst_pitch * (uint32_t) (y1 + 1));
+        dev->r3d.tex_gen++;
         for (int y = y0; y <= y1; y++) {
             uint32_t row_off = (dst_base + (uint32_t) y * dst_pitch + (uint32_t) x0 * (uint32_t) bpp) & dev->vram_mask;
             int      cnt     = x1 - x0 + 1;
@@ -533,6 +535,8 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
         if (y_hi > 0)
             radeon_vk_invalidate_mc(dev, dev->dst_offset, dev->dst_offset + dst_pitch * (uint32_t) y_hi);
     }
+    if (dst_vram)
+        dev->r3d.tex_gen++;
 
     /* Fast path: screen-to-screen or PCI-GART SRCCOPY with no color compare or write mask. */
     if (rop == 0xcc && src_op == RADEON_SRC_SOURCE_MEMORY && src_pitch > 0
@@ -716,8 +720,10 @@ r100_2d_hostdata_dword(radeon_t *dev, uint32_t dw, int is_last)
                         hd->cur_x = 0;
                         hd->cur_y++;
                     }
-                    if (is_last || hd->cur_y >= hd->height)
+                    if (is_last || hd->cur_y >= hd->height) {
                         hd->active = 0;
+                        dev->r3d.tex_gen++;
+                    }
                     return;
                 }
             }
@@ -744,8 +750,10 @@ r100_2d_hostdata_dword(radeon_t *dev, uint32_t dw, int is_last)
         }
     }
 
-    if (is_last || hd->cur_y >= hd->height)
+    if (is_last || hd->cur_y >= hd->height) {
         hd->active = 0;
+        dev->r3d.tex_gen++;
+    }
 }
 
 static void
@@ -1911,6 +1919,7 @@ radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
             if (src_dt == RADEON_SRC_DATATYPE_COLOR) {
                 r100_2d_color_rect(dev, x, y, w, h,
                                    (const uint8_t *) &pl[p], (count - p) * 4u);
+                dev->r3d.tex_gen++;
             } else if ((g & 0x08000000u) && src_dt == RADEON_SRC_DATATYPE_MONO_FG_LA
                        && src_src == RADEON_SRC_SOURCE_HOST_DATA_ALIGN) {
                 /* 8-bit palettized host-data upload expanded through the 2D CLUT
