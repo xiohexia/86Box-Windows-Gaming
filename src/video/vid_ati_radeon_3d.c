@@ -79,19 +79,21 @@ radeon_3d_close(radeon_t *dev)
 void
 radeon_3d_reset(radeon_t *dev)
 {
-    struct radeon_vk_t *vk       = dev->r3d.vk;
-    void               *sv       = dev->r3d.scratch_verts;
-    uint32_t            sv_cap   = dev->r3d.scratch_verts_cap;
-    uint16_t           *si       = dev->r3d.scratch_inds;
-    uint32_t            si_cap   = dev->r3d.scratch_inds_cap;
-    uint32_t           *sib      = dev->r3d.scratch_ib_dw;
-    uint32_t            sib_cap  = dev->r3d.scratch_ib_cap;
+    struct radeon_vk_t *vk          = dev->r3d.vk;
+    int                 vk_bgra_vtx = dev->r3d.vk_bgra_vtx;
+    void               *sv          = dev->r3d.scratch_verts;
+    uint32_t            sv_cap      = dev->r3d.scratch_verts_cap;
+    uint16_t           *si          = dev->r3d.scratch_inds;
+    uint32_t            si_cap      = dev->r3d.scratch_inds_cap;
+    uint32_t           *sib         = dev->r3d.scratch_ib_dw;
+    uint32_t            sib_cap     = dev->r3d.scratch_ib_cap;
 
     if (vk)
         radeon_vk_reset(vk);
 
     memset(&dev->r3d, 0, sizeof(dev->r3d));
     dev->r3d.vk                = vk;
+    dev->r3d.vk_bgra_vtx       = vk_bgra_vtx;
     dev->r3d.scratch_verts     = sv;
     dev->r3d.scratch_verts_cap = sv_cap;
     dev->r3d.scratch_inds      = si;
@@ -384,6 +386,33 @@ int
 radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
 {
 #define SET_UBO(field, v) do { if ((field) != (v)) { (field) = (v); dev->r3d.ubo_gen++; } } while (0)
+    /* Hot path: texture unit registers (0x1c54 - 0x1c98) & sizes/pitches (0x1d04 - 0x1d18)
+       are written on nearly every material change; check before the large 3D switch. */
+    if (addr >= RADEON_PP_TXFILTER_0 && addr <= RADEON_PP_TFACTOR_2) {
+        uint32_t off  = addr - RADEON_PP_TXFILTER_0;
+        uint32_t unit = (off >= 0x30u) ? 2u : ((off >= 0x18u) ? 1u : 0u);
+        uint32_t sub  = off - unit * 0x18u;
+        switch (sub) {
+            case 0x00: dev->r3d.tex[unit].filter  = val; return 1;
+            case 0x04: SET_UBO(dev->r3d.tex[unit].format, val); return 1;
+            case 0x08: dev->r3d.tex[unit].offset  = val; return 1;
+            case 0x0c: SET_UBO(dev->r3d.tex[unit].cblend, val); return 1;
+            case 0x10: SET_UBO(dev->r3d.tex[unit].ablend, val); return 1;
+            case 0x14: SET_UBO(dev->r3d.tex[unit].tfactor, val); return 1;
+        }
+    }
+    if (addr >= RADEON_PP_TEX_SIZE_0 && addr <= RADEON_PP_TEX_PITCH_2) {
+        uint32_t off  = addr - RADEON_PP_TEX_SIZE_0;
+        uint32_t unit = off >> 3;
+        if (unit < 3u) {
+            if (off & 4u)
+                dev->r3d.tex[unit].tex_pitch = val;
+            else
+                dev->r3d.tex[unit].tex_size = val;
+            return 1;
+        }
+    }
+
     switch (addr) {
         case RADEON_PP_MISC:             SET_UBO(dev->r3d.pp_misc, val); return 1;
         case RADEON_PP_FOG_COLOR:        SET_UBO(dev->r3d.pp_fog_color, val); return 1;
@@ -545,35 +574,6 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
         else if (grp == 2u) SET_UBO(dev->r3d.tcl_mat_diffuse[comp], f);
         else if (grp == 3u) SET_UBO(dev->r3d.tcl_mat_specular[comp], f);
         return 1;
-    }
-
-    /* Texture unit registers (0x1c54 - 0x1c98) */
-    if (addr >= RADEON_PP_TXFILTER_0 && addr <= RADEON_PP_TFACTOR_2) {
-        uint32_t off  = addr - RADEON_PP_TXFILTER_0;
-        uint32_t unit = off / 0x18u;
-        uint32_t sub  = off % 0x18u;
-        if (unit < 3u) {
-            switch (sub) {
-                case 0x00: dev->r3d.tex[unit].filter  = val; return 1;
-                case 0x04: SET_UBO(dev->r3d.tex[unit].format, val); return 1;
-                case 0x08: dev->r3d.tex[unit].offset  = val; return 1;
-                case 0x0c: SET_UBO(dev->r3d.tex[unit].cblend, val); return 1;
-                case 0x10: SET_UBO(dev->r3d.tex[unit].ablend, val); return 1;
-                case 0x14: SET_UBO(dev->r3d.tex[unit].tfactor, val); return 1;
-            }
-        }
-    }
-
-    if (addr >= RADEON_PP_TEX_SIZE_0 && addr <= RADEON_PP_TEX_PITCH_2) {
-        uint32_t off  = addr - RADEON_PP_TEX_SIZE_0;
-        uint32_t unit = off >> 3;
-        if (unit < 3u) {
-            if (off & 4u)
-                dev->r3d.tex[unit].tex_pitch = val;
-            else
-                dev->r3d.tex[unit].tex_size = val;
-            return 1;
-        }
     }
 
     if (addr >= RADEON_PP_BORDER_COLOR_0 && addr <= RADEON_PP_BORDER_COLOR_2) {
@@ -1585,6 +1585,14 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                         direct_iptr  = ibp;
                         direct_vbias = (int32_t) min_vi;
                         unpacked     = span;
+                        if (radeon_do_log) {
+                            static int logged_direct = 0;
+                            if (!logged_direct) {
+                                logged_direct = 1;
+                                radeon_log("RADEON 3D: zero-unpack direct BGRA vtx%u active (span=%u eff_n=%u min=%u)\n",
+                                           want_v24 ? 24u : 32u, span, eff_n, min_vi);
+                            }
+                        }
                     }
                 }
 
