@@ -207,19 +207,37 @@ radeon_cp_ib_exec(radeon_t *dev, uint32_t ib_base, uint32_t count_dw)
     }
 
     dev->cp_ib_depth++;
-    uint32_t addr = ib_base & ~3u;
-    uint32_t rem  = count_dw;
+    uint32_t addr     = ib_base & ~3u;
+    uint32_t rem      = count_dw;
+    uint32_t fb_start = radeon_mc_fb_start(dev);
+    uint32_t fb_end   = radeon_mc_fb_end(dev);
     uint32_t chunk_buf[1024];
     while (rem > 0u) {
-        /* Bulk-read up to one 4 KB page at a time to avoid per-dword GART PTE lookups. */
-        uint32_t page_dw = (0x1000u - (addr & 0x0fffu)) >> 2;
-        if (page_dw == 0u)
-            page_dw = 1024u;
-        uint32_t n = (rem < page_dw) ? rem : page_dw;
-        if (n > 1024u)
-            n = 1024u;
-        radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, n * 4u);
-        uint32_t consumed = radeon_pm4_push_slice(dev, st, chunk_buf, n, dev->cp_ib_depth == 1);
+        const uint32_t *slice;
+        uint32_t        n;
+        if (addr >= fb_start && addr <= fb_end) {
+            uint32_t off   = (addr - fb_start) & dev->vram_mask;
+            uint32_t avail = (dev->vram_size - off) >> 2;
+            n              = (rem < avail) ? rem : avail;
+            if (n > 0u) {
+                slice = (const uint32_t *) &dev->svga.vram[off];
+            } else {
+                n = 1u;
+                radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, 4u);
+                slice = chunk_buf;
+            }
+        } else {
+            /* Bulk-read up to one 4 KB page at a time to avoid per-dword GART PTE lookups. */
+            uint32_t page_dw = (0x1000u - (addr & 0x0fffu)) >> 2;
+            if (page_dw == 0u)
+                page_dw = 1024u;
+            n = (rem < page_dw) ? rem : page_dw;
+            if (n > 1024u)
+                n = 1024u;
+            radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, n * 4u);
+            slice = chunk_buf;
+        }
+        uint32_t consumed = radeon_pm4_push_slice(dev, st, slice, n, dev->cp_ib_depth == 1);
         addr += consumed * 4u;
         rem  -= consumed;
         if (dev->cp_ib_depth == 1 && dev->cp_wait_pflip && dev->crtc_pflip_pending) {
@@ -247,16 +265,34 @@ radeon_cp_ib_resume(radeon_t *dev)
     dev->cp_paused_ib_rem  = 0;
 
     dev->cp_ib_depth++;
+    uint32_t fb_start = radeon_mc_fb_start(dev);
+    uint32_t fb_end   = radeon_mc_fb_end(dev);
     uint32_t chunk_buf[1024];
     while (rem > 0u) {
-        uint32_t page_dw = (0x1000u - (addr & 0x0fffu)) >> 2;
-        if (page_dw == 0u)
-            page_dw = 1024u;
-        uint32_t n = (rem < page_dw) ? rem : page_dw;
-        if (n > 1024u)
-            n = 1024u;
-        radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, n * 4u);
-        uint32_t consumed = radeon_pm4_push_slice(dev, &dev->cp_ib_stream, chunk_buf, n, dev->cp_ib_depth == 1);
+        const uint32_t *slice;
+        uint32_t        n;
+        if (addr >= fb_start && addr <= fb_end) {
+            uint32_t off   = (addr - fb_start) & dev->vram_mask;
+            uint32_t avail = (dev->vram_size - off) >> 2;
+            n              = (rem < avail) ? rem : avail;
+            if (n > 0u) {
+                slice = (const uint32_t *) &dev->svga.vram[off];
+            } else {
+                n = 1u;
+                radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, 4u);
+                slice = chunk_buf;
+            }
+        } else {
+            uint32_t page_dw = (0x1000u - (addr & 0x0fffu)) >> 2;
+            if (page_dw == 0u)
+                page_dw = 1024u;
+            n = (rem < page_dw) ? rem : page_dw;
+            if (n > 1024u)
+                n = 1024u;
+            radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, n * 4u);
+            slice = chunk_buf;
+        }
+        uint32_t consumed = radeon_pm4_push_slice(dev, &dev->cp_ib_stream, slice, n, dev->cp_ib_depth == 1);
         addr += consumed * 4u;
         rem  -= consumed;
         if (dev->cp_ib_depth == 1 && dev->cp_wait_pflip && dev->crtc_pflip_pending) {
@@ -508,6 +544,19 @@ radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
 
         if (st->state == 3) {
             uint32_t avail = n - i;
+            if (st->idx == 0u && st->remain <= avail) {
+                /* Zero-copy fast path: entire Type-3 payload is contiguous in dws[]. */
+                uint32_t        op  = st->opcode;
+                uint32_t        cnt = st->remain;
+                const uint32_t *pl  = &dws[i];
+                i += cnt;
+                st->remain = 0u;
+                st->state  = 0;
+                radeon_pm4_dispatch_pkt3(dev, op, pl, cnt);
+                if (stop_on_pflip && dev->cp_wait_pflip && dev->crtc_pflip_pending)
+                    return i;
+                continue;
+            }
             uint32_t take  = (st->remain < avail) ? st->remain : avail;
             if (st->buf && st->idx < RADEON_PM4_MAX_PAYLOAD) {
                 uint32_t room = RADEON_PM4_MAX_PAYLOAD - st->idx;

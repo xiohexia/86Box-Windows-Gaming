@@ -379,12 +379,12 @@ typedef struct radeon_t {
         uint32_t pending_indx_vf_cntl;
 
         /* Reusable scratch buffers for vertex/index unpacking */
-        void    *scratch_verts;
-        uint32_t scratch_verts_cap;
-        uint32_t *scratch_inds;
-        uint32_t scratch_inds_cap;
+        void     *scratch_verts;
+        uint32_t  scratch_verts_cap;
+        uint16_t *scratch_inds;
+        uint32_t  scratch_inds_cap;
         uint32_t *scratch_ib_dw;
-        uint32_t scratch_ib_cap;
+        uint32_t  scratch_ib_cap;
 
         /* Render-target coherency tracking */
         uint32_t rt_dirty_from_vram;
@@ -434,15 +434,15 @@ typedef struct radeon_vk_vertex_t {
     float weights[4]; /* blend weights 0..3 */
 } radeon_vk_vertex_t;
 
-/* Compact 64-byte (1 cache line) Vulkan vertex for common non-skinned, 2D-TC, PKCOLOR draws */
+/* Compact 64-byte (1 cache line, 4x16B SSE2 aligned) Vulkan vertex for common non-skinned, 2D-TC, PKCOLOR draws */
 typedef struct radeon_vk_vtx64_t {
     float    pos[4];  /*  0..15: R32G32B32A32_SFLOAT -> (x, y, z, w) */
-    float    norm[3]; /* 16..27: R32G32B32_SFLOAT    -> (nx, ny, nz, 1.0) */
-    uint32_t diffuse; /* 28..31: R8G8B8A8_UNORM      -> (r, g, b, a) */
-    uint32_t spec;    /* 32..35: R8G8B8A8_UNORM      -> (sr, sg, sb, fog) */
-    float    tc0[2];  /* 36..43: R32G32_SFLOAT       -> (s0, t0, 0, 1) */
-    float    tc1[2];  /* 44..51: R32G32_SFLOAT       -> (s1, t1, 0, 1) */
-    float    tc2[2];  /* 52..59: R32G32_SFLOAT       -> (s2, t2, 0, 1) */
+    float    tc0[2];  /* 16..23: R32G32_SFLOAT       -> (s0, t0, 0, 1) */
+    float    tc1[2];  /* 24..31: R32G32_SFLOAT       -> (s1, t1, 0, 1) */
+    float    tc2[2];  /* 32..39: R32G32_SFLOAT       -> (s2, t2, 0, 1) */
+    uint32_t diffuse; /* 40..43: R8G8B8A8_UNORM      -> (r, g, b, a) */
+    uint32_t spec;    /* 44..47: R8G8B8A8_UNORM      -> (sr, sg, sb, fog) */
+    float    norm[3]; /* 48..59: R32G32B32_SFLOAT    -> (nx, ny, nz, 1.0) */
     uint32_t weights; /* 60..63: R8G8B8A8_UNORM      -> (1, 0, 0, 0) */
 } radeon_vk_vtx64_t;
 
@@ -570,7 +570,7 @@ void                radeon_vk_close(struct radeon_vk_t *vk);
 void                radeon_vk_reset(struct radeon_vk_t *vk);
 void                radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                                    const void *verts, uint32_t num_verts,
-                                   const uint32_t *indices, uint32_t num_indices);
+                                   const uint16_t *indices, uint32_t num_indices);
 void                radeon_vk_flush(radeon_t *dev);
 void                radeon_vk_flush_vram(radeon_t *dev);
 void                radeon_vk_flush_target_vram(radeon_t *dev, uint32_t target_mc);

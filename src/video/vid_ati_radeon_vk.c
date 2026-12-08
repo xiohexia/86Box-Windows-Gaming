@@ -44,6 +44,27 @@ rvk_copy_wc(void *dst, const void *src, size_t bytes)
 #    ifdef RVK_HAVE_SSE2
     uint8_t       *d = (uint8_t *) dst;
     const uint8_t *s = (const uint8_t *) src;
+    while (bytes >= 128u) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *) (s + 0));
+        __m128i v1 = _mm_loadu_si128((const __m128i *) (s + 16));
+        __m128i v2 = _mm_loadu_si128((const __m128i *) (s + 32));
+        __m128i v3 = _mm_loadu_si128((const __m128i *) (s + 48));
+        __m128i v4 = _mm_loadu_si128((const __m128i *) (s + 64));
+        __m128i v5 = _mm_loadu_si128((const __m128i *) (s + 80));
+        __m128i v6 = _mm_loadu_si128((const __m128i *) (s + 96));
+        __m128i v7 = _mm_loadu_si128((const __m128i *) (s + 112));
+        _mm_storeu_si128((__m128i *) (d + 0), v0);
+        _mm_storeu_si128((__m128i *) (d + 16), v1);
+        _mm_storeu_si128((__m128i *) (d + 32), v2);
+        _mm_storeu_si128((__m128i *) (d + 48), v3);
+        _mm_storeu_si128((__m128i *) (d + 64), v4);
+        _mm_storeu_si128((__m128i *) (d + 80), v5);
+        _mm_storeu_si128((__m128i *) (d + 96), v6);
+        _mm_storeu_si128((__m128i *) (d + 112), v7);
+        s += 128;
+        d += 128;
+        bytes -= 128u;
+    }
     while (bytes >= 64u) {
         __m128i v0 = _mm_loadu_si128((const __m128i *) (s + 0));
         __m128i v1 = _mm_loadu_si128((const __m128i *) (s + 16));
@@ -1828,7 +1849,18 @@ rvk_readback_color_to_vram(radeon_t *dev, uint32_t w, uint32_t h,
 
     if (fmt == RADEON_COLOR_FORMAT_ARGB8888 && stride == w * 4u
         && vram_off + h * stride <= dev->vram_size) {
-        memcpy(&dev->svga.vram[vram_off], src_base, (size_t) h * (size_t) stride);
+        /* Copy in <=256 KB temporal chunks so CRT memcpy stays on temporal AVX2 stores
+           and keeps the framebuffer hot in L3 cache for svga_render_32bpp_highres. */
+        size_t         rem = (size_t) h * (size_t) stride;
+        const uint8_t *sp  = (const uint8_t *) src_base;
+        uint8_t       *dp  = &dev->svga.vram[vram_off];
+        while (rem > 0u) {
+            size_t chunk = (rem > 262144u) ? 262144u : rem;
+            memcpy(dp, sp, chunk);
+            dp += chunk;
+            sp += chunk;
+            rem -= chunk;
+        }
     } else for (uint32_t y = 0; y < h; y++) {
         uint32_t off = vram_off + y * stride;
         if (off + w * cpp > dev->vram_size)
@@ -1947,7 +1979,7 @@ rvk_u32_to_f32(uint32_t u)
 void
 radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                const void *verts, uint32_t num_verts,
-               const uint32_t *indices, uint32_t num_indices)
+               const uint16_t *indices, uint32_t num_indices)
 {
     radeon_vk_t *vk = dev->r3d.vk;
     if (!vk || !vk->ready || num_verts == 0u)
@@ -1993,15 +2025,16 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
 
     uint32_t vtx_stride = compact_vtx ? (uint32_t) sizeof(radeon_vk_vtx64_t) : (uint32_t) sizeof(radeon_vk_vertex_t);
     uint32_t vb_bytes   = num_verts * vtx_stride;
-    uint32_t ib_bytes   = num_indices * (uint32_t) sizeof(uint32_t);
+    uint32_t ib_bytes   = num_indices * (uint32_t) sizeof(uint16_t);
+    uint32_t ib_alloc   = rvk_align_up(ib_bytes, 16u);
     if (vk->vb_used + vb_bytes > vk->vb.size
-        || vk->ib_used + ib_bytes > vk->ib.size
+        || vk->ib_used + ib_alloc > vk->ib.size
         || vk->ubo_used + vk->ubo_stride > vk->ubo.size) {
         radeon_vk_flush_ex(dev, 0, 1);
     } else if (vk->num_draws >= RVK_MAX_DRAWS) {
         radeon_vk_flush_ex(dev, 0, 0);
     }
-    if (vb_bytes > vk->vb.size || ib_bytes > vk->ib.size)
+    if (vb_bytes > vk->vb.size || ib_alloc > vk->ib.size)
         return;
 
     if (vk->num_draws == 0u) {
@@ -2251,7 +2284,7 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     uint32_t ib_off = vk->ib_used;
     if (num_indices > 0u) {
         rvk_copy_wc((uint8_t *) vk->ib.mapped + ib_off, indices, ib_bytes);
-        vk->ib_used += ib_bytes;
+        vk->ib_used += ib_alloc;
     }
 
     /* On R100, PP_CNTL.SCISSOR_ENABLE (bit 1) enables the RE_TOP_LEFT..RE_WIDTH_HEIGHT
@@ -2841,7 +2874,7 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit)
         vk->vkCmdBindVertexBuffers(vk->cmd_buf, 0, 1, &vk->vb.buf, &vbo);
 
         if (dc->num_indices > 0u) {
-            vk->vkCmdBindIndexBuffer(vk->cmd_buf, vk->ib.buf, dc->ib_offset, VK_INDEX_TYPE_UINT32);
+            vk->vkCmdBindIndexBuffer(vk->cmd_buf, vk->ib.buf, dc->ib_offset, VK_INDEX_TYPE_UINT16);
             vk->vkCmdDrawIndexed(vk->cmd_buf, dc->num_indices, 1, 0, 0, 0);
         } else {
             vk->vkCmdDraw(vk->cmd_buf, dc->num_verts, 1, 0, 0);
@@ -3649,7 +3682,7 @@ radeon_vk_reset(UNUSED(struct radeon_vk_t *vk))
 void
 radeon_vk_draw(UNUSED(radeon_t *dev), UNUSED(uint32_t prim_type), UNUSED(int tcl_en),
                UNUSED(int compact_vtx), UNUSED(const void *verts), UNUSED(uint32_t num_verts),
-               UNUSED(const uint32_t *indices), UNUSED(uint32_t num_indices))
+               UNUSED(const uint16_t *indices), UNUSED(uint32_t num_indices))
 {
 }
 
