@@ -18,7 +18,8 @@
    the same 16-byte cache line without dereferencing 25 MB codeblock[]. */
 #define HASH_BASE(phys, status)                                                                 \
     (((((uint32_t) (phys)) ^ (((uint32_t) (phys)) >> 16)                                        \
-       ^ (((uint32_t) ((status) & CPU_STATUS_FLAGS)) << 8))                                     \
+       ^ (((uint32_t) ((status) & CPU_STATUS_FLAGS)) << 8)                                      \
+       ^ (((uint32_t) ((status) & CPU_STATUS_FLAGS)) >> 8))                                     \
       & HASH_SET_MASK)                                                                          \
      << 1)
 #define HASH_TAG(phys, status)                                                                  \
