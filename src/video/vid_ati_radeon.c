@@ -145,10 +145,12 @@ radeon_lfb_sync_rt(radeon_t *dev, uint32_t off, int is_write)
         && off < dev->r3d.async_rb_vram + dev->r3d.async_rb_size) {
         radeon_3d_finish_async(dev);
     }
-    if (dev->r3d.direct_fb_valid
-        && off >= dev->r3d.direct_fb_vram
-        && off < dev->r3d.direct_fb_vram + dev->r3d.direct_fb_size) {
-        radeon_3d_materialize_direct_fb(dev);
+    for (int s = 0; s < 2; s++) {
+        if (dev->r3d.direct_fb[s].valid
+            && off >= dev->r3d.direct_fb[s].vram
+            && off < dev->r3d.direct_fb[s].vram + dev->r3d.direct_fb[s].size) {
+            radeon_3d_materialize_direct_fb_slot(dev, s);
+        }
     }
     if (dev->r3d.rt_fast_clear) {
         uint32_t fc_start = radeon_mc_to_vram(dev, dev->r3d.rt_fast_clear_off);
@@ -239,6 +241,57 @@ radeon_lfb_writel(uint32_t addr, uint32_t val, void *priv)
     radeon_lfb_sync_rt(dev, off, 1);
     *(uint32_t *) &dev->svga.vram[off] = val;
     dev->svga.changedvram[off >> 12]   = changeframecount;
+}
+
+static uint32_t
+radeon_lfb_write_l_run(uint32_t addr, const uint32_t *src, uint32_t n, void *priv)
+{
+    radeon_t *dev = (radeon_t *) priv;
+    uint32_t  off = addr - dev->lfb_base;
+
+    if (off >= dev->vram_size || n == 0u)
+        return 0u;
+    uint32_t avail_dw = (dev->vram_size - off) >> 2;
+    if (n > avail_dw)
+        n = avail_dw;
+    if (n == 0u)
+        return 0u;
+
+    uint32_t len = n << 2;
+    uint32_t end = off + len;
+
+    if (dev->r3d.async_rb_pending
+        && off < dev->r3d.async_rb_vram + dev->r3d.async_rb_size
+        && end > dev->r3d.async_rb_vram)
+        radeon_3d_finish_async(dev);
+    for (int s = 0; s < 2; s++) {
+        if (dev->r3d.direct_fb[s].valid
+            && off < dev->r3d.direct_fb[s].vram + dev->r3d.direct_fb[s].size
+            && end > dev->r3d.direct_fb[s].vram)
+            radeon_3d_materialize_direct_fb_slot(dev, s);
+    }
+    if (dev->r3d.rt_fast_clear) {
+        uint32_t fc_start = radeon_mc_to_vram(dev, dev->r3d.rt_fast_clear_off);
+        uint32_t fc_end   = fc_start + dev->r3d.rt_fast_clear_pitch * (uint32_t) dev->r3d.rt_fast_clear_h;
+        if (off < fc_end && end > fc_start)
+            radeon_2d_materialize_fast_clear(dev);
+    }
+    if (off < dev->r3d.col_vram_end && end > dev->r3d.col_vram_start) {
+        radeon_3d_flush_vram(dev);
+        dev->r3d.rt_dirty_from_vram = 1;
+    } else if (off < dev->r3d.zb_vram_end && end > dev->r3d.zb_vram_start) {
+        dev->r3d.zb_dirty_from_vram = 1;
+        dev->r3d.zb_fast_clear      = 0;
+    }
+
+    memcpy(&dev->svga.vram[off], src, len);
+    uint32_t p0 = off >> 12;
+    uint32_t p1 = (end - 1u) >> 12;
+    for (uint32_t p = p0; p <= p1; p++)
+        dev->svga.changedvram[p] = changeframecount;
+    radeon_mark_vram_dirty_blocks(dev, off, len);
+    dev->r3d.tex_gen++;
+    return n;
 }
 
 /* ------------------------------------------------------------------ */
@@ -504,6 +557,10 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
 {
     addr &= 0xfffcu;
 
+    /* Ultra-hot path: 3D/TCL/RB3D/PP/SE/RE registers all live at >= 0x1c00. */
+    if (addr >= 0x1c00u && radeon_3d_write(dev, addr, val))
+        return;
+
     if (radeon_do_log) {
         static uint32_t trace_wr = 0;
         if (trace_wr < 120u && addr != RADEON_CP_ME_RAM_DATAH && addr != RADEON_CP_ME_RAM_DATAL
@@ -731,10 +788,6 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->surf_info[idx] = val;
         return;
     }
-
-    /* Hot path: 3D/TCL/RB3D/PP/SE/RE registers all live at >= 0x1c00. */
-    if (addr >= 0x1c00u && radeon_3d_write(dev, addr, val))
-        return;
 
     if (radeon_cp_write(dev, addr, val))
         return;
@@ -1283,6 +1336,7 @@ radeon_init(const device_t *info)
                     radeon_lfb_readb, radeon_lfb_readw, radeon_lfb_readl,
                     radeon_lfb_writeb, radeon_lfb_writew, radeon_lfb_writel,
                     NULL, MEM_MAPPING_EXTERNAL, dev);
+    mem_mapping_set_write_l_run(&dev->lfb_mapping, radeon_lfb_write_l_run);
     mem_mapping_add(&dev->mmio_mapping, 0, 0,
                     radeon_mmio_readb, radeon_mmio_readw, radeon_mmio_readl,
                     radeon_mmio_writeb, radeon_mmio_writew, radeon_mmio_writel,

@@ -380,12 +380,14 @@ r100_2d_sync_3d(radeon_t *dev, int skip_fc_materialize_dst, int uses_src)
             || (uses_src && s_off >= arb_mc && s_off < arb_mc + arb_sz))
             radeon_3d_finish_async(dev);
     }
-    if (dev->r3d.direct_fb_valid) {
-        uint32_t dfb_mc = dev->r3d.direct_fb_mc;
-        uint32_t dfb_sz = dev->r3d.direct_fb_size;
-        if ((d_off >= dfb_mc && d_off < dfb_mc + dfb_sz)
-            || (uses_src && s_off >= dfb_mc && s_off < dfb_mc + dfb_sz))
-            radeon_3d_materialize_direct_fb(dev);
+    for (int s = 0; s < 2; s++) {
+        if (dev->r3d.direct_fb[s].valid) {
+            uint32_t dfb_mc = dev->r3d.direct_fb[s].mc;
+            uint32_t dfb_sz = dev->r3d.direct_fb[s].size;
+            if ((d_off >= dfb_mc && d_off < dfb_mc + dfb_sz)
+                || (uses_src && s_off >= dfb_mc && s_off < dfb_mc + dfb_sz))
+                radeon_3d_materialize_direct_fb_slot(dev, s);
+        }
     }
 
     /* Flush pending 3D draws if 2D reads or writes the active 3D color/depth RT. */

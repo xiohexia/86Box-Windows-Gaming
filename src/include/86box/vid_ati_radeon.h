@@ -51,6 +51,17 @@ typedef struct radeon_2d_host_t {
     int      byte_cnt;
 } radeon_2d_host_t;
 
+typedef struct radeon_direct_fb_t {
+    int             valid;
+    const uint32_t *ptr;
+    uint32_t        mc;
+    uint32_t        vram;
+    uint32_t        w;
+    uint32_t        h;
+    uint32_t        stride;
+    uint32_t        size;
+} radeon_direct_fb_t;
+
 typedef struct radeon_t {
     svga_t svga;
     rom_t  bios_rom;
@@ -419,19 +430,11 @@ typedef struct radeon_t {
         uint64_t perf_unpack_us;
         uint64_t perf_cp_us;
 
-        /* Async readback & zero-copy direct scanout state (owned by Vulkan backend) */
-        int             async_rb_pending;
-        uint32_t        async_rb_vram;
-        uint32_t        async_rb_size;
-        int             direct_fb_valid;
-        int             direct_fb_slot;
-        const uint32_t *direct_fb_ptr;
-        uint32_t        direct_fb_mc;
-        uint32_t        direct_fb_vram;
-        uint32_t        direct_fb_w;
-        uint32_t        direct_fb_h;
-        uint32_t        direct_fb_stride;
-        uint32_t        direct_fb_size;
+        /* Async readback & 2-slot zero-copy direct scanout state (owned by Vulkan backend) */
+        int                async_rb_pending;
+        uint32_t           async_rb_vram;
+        uint32_t           async_rb_size;
+        radeon_direct_fb_t direct_fb[2];
 
         /* Opaque native Vulkan backend context */
         struct radeon_vk_t *vk;
@@ -583,6 +586,7 @@ void     radeon_3d_flush_target_vram(radeon_t *dev, uint32_t target_mc);
 void     radeon_3d_flush_target_vram_async(radeon_t *dev, uint32_t target_mc);
 void     radeon_3d_finish_async(radeon_t *dev);
 void     radeon_3d_materialize_direct_fb(radeon_t *dev);
+void     radeon_3d_materialize_direct_fb_slot(radeon_t *dev, int slot);
 void     radeon_3d_rt_dims(const radeon_t *dev, uint32_t *out_w, uint32_t *out_h);
 void     radeon_3d_update_rt_bounds(radeon_t *dev);
 void     radeon_3d_notify_vram_write(radeon_t *dev, uint32_t vram_off, uint32_t len);
@@ -603,6 +607,7 @@ void                radeon_vk_flush_target_vram(radeon_t *dev, uint32_t target_m
 void                radeon_vk_flush_target_vram_async(radeon_t *dev, uint32_t target_mc);
 void                radeon_vk_finish_async(radeon_t *dev);
 void                radeon_vk_materialize_direct_fb(radeon_t *dev);
+void                radeon_vk_materialize_direct_fb_slot(radeon_t *dev, int slot);
 void                radeon_vk_invalidate_mc(radeon_t *dev, uint32_t mc_start, uint32_t mc_end);
 void                radeon_vk_perf_vsync(radeon_t *dev);
 

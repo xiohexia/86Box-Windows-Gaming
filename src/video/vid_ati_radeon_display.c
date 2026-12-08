@@ -367,8 +367,9 @@ radeon_vsync_callback(svga_t *svga)
        currently displayed scanout buffer (single-buffered / windowed apps).
        Double-buffered fullscreen 3D flushes cleanly on CRTC_OFFSET page-flip. */
     uint32_t scanout_mc = radeon_mc_fb_start(dev) + radeon_scanout_vram_off(dev);
-    if ((dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK) == scanout_mc
-        && !(dev->r3d.direct_fb_valid && dev->r3d.direct_fb_mc == scanout_mc))
+    int      dfb_ready  = (dev->r3d.direct_fb[0].valid && dev->r3d.direct_fb[0].mc == scanout_mc)
+        || (dev->r3d.direct_fb[1].valid && dev->r3d.direct_fb[1].mc == scanout_mc);
+    if ((dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK) == scanout_mc && !dfb_ready)
         radeon_3d_flush_target_vram(dev, scanout_mc);
     if (dev->r3d.rt_fast_clear && dev->r3d.rt_fast_clear_off == scanout_mc)
         radeon_2d_materialize_fast_clear(dev);
@@ -397,19 +398,28 @@ radeon_render_32bpp_ext(svga_t *svga)
 {
     radeon_t *dev = (radeon_t *) svga->priv;
 
-    if (dev->r3d.direct_fb_valid && !svga->force_old_addr && !svga->remap_required) {
-        int      y       = svga->displine;
-        int      count   = svga->hdisp + svga->scrollcache + 1;
-        uint32_t mem_off = svga->memaddr & svga->vram_display_mask;
-        if (y >= 0 && (uint32_t) y < dev->r3d.direct_fb_h
-            && mem_off == dev->r3d.direct_fb_vram + (uint32_t) y * dev->r3d.direct_fb_stride) {
+    if ((dev->r3d.direct_fb[0].valid || dev->r3d.direct_fb[1].valid)
+        && !svga->force_old_addr && !svga->remap_required) {
+        int                       y       = svga->displine;
+        int                       count   = svga->hdisp + svga->scrollcache + 1;
+        uint32_t                  mem_off = svga->memaddr & svga->vram_display_mask;
+        const radeon_direct_fb_t *dfb     = NULL;
+        for (int s = 0; s < 2; s++) {
+            const radeon_direct_fb_t *cand = &dev->r3d.direct_fb[s];
+            if (cand->valid && y >= 0 && (uint32_t) y < cand->h
+                && mem_off == cand->vram + (uint32_t) y * cand->stride) {
+                dfb = cand;
+                break;
+            }
+        }
+        if (dfb != NULL) {
             if (svga->fullchange || svga->changedvram[mem_off >> 12] || svga->changedvram[(mem_off >> 12) + 1]) {
                 if (((y + svga->y_add) >= 0)
                     && (svga->monitor->target_buffer != NULL)
                     && (svga->monitor->target_buffer->line[y + svga->y_add] != NULL)) {
                     uint32_t       *p   = &svga->monitor->target_buffer->line[y + svga->y_add][svga->x_add];
-                    const uint32_t *src = dev->r3d.direct_fb_ptr + (uint32_t) y * dev->r3d.direct_fb_w;
-                    int             n   = (count <= (int) dev->r3d.direct_fb_w) ? count : (int) dev->r3d.direct_fb_w;
+                    const uint32_t *src = dfb->ptr + (uint32_t) y * dfb->w;
+                    int             n   = (count <= (int) dfb->w) ? count : (int) dfb->w;
                     int             x   = 0;
 
                     if (svga->firstline_draw == 2000)
@@ -639,10 +649,11 @@ radeon_display_reset(radeon_t *dev)
     dev->crtc_offset           = 0;
     dev->crtc_offset_latched   = 0;
     dev->crtc_offset_cntl      = 0;
-    dev->crtc_pflip_pending    = 0;
-    dev->crtc_flip_fullchange  = 0;
-    dev->r3d.direct_fb_valid   = 0;
-    dev->cp_wait_pflip         = 0;
+    dev->crtc_pflip_pending      = 0;
+    dev->crtc_flip_fullchange    = 0;
+    dev->r3d.direct_fb[0].valid  = 0;
+    dev->r3d.direct_fb[1].valid  = 0;
+    dev->cp_wait_pflip           = 0;
     dev->crtc_pitch            = 0;
     dev->display_base_addr     = 0;
     dev->ovr_clr               = 0;

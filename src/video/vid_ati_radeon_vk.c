@@ -1626,9 +1626,11 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
         if (mc_addr >= vk->inflight_rb_mc && mc_addr < vk->inflight_rb_mc + col_sz)
             rvk_finish_inflight(dev);
     }
-    if (dev->r3d.direct_fb_valid) {
-        if (mc_addr >= dev->r3d.direct_fb_mc && mc_addr < dev->r3d.direct_fb_mc + dev->r3d.direct_fb_size)
-            radeon_vk_materialize_direct_fb(dev);
+    for (int s = 0; s < 2; s++) {
+        if (dev->r3d.direct_fb[s].valid
+            && mc_addr >= dev->r3d.direct_fb[s].mc
+            && mc_addr < dev->r3d.direct_fb[s].mc + dev->r3d.direct_fb[s].size)
+            radeon_vk_materialize_direct_fb_slot(dev, s);
     }
     if (vk->num_draws > 0u && vk->batch_color_offset) {
         uint32_t col_sz = (vk->batch_color_pitch >= vk->rt_w ? vk->batch_color_pitch : vk->rt_w) * 4u * vk->rt_h;
@@ -1935,13 +1937,16 @@ rvk_depth_cpp(uint32_t fmt)
 static void
 rvk_release_staging_slot(radeon_t *dev, uint32_t slot)
 {
-    if (!dev->r3d.direct_fb_valid || dev->r3d.direct_fb_slot != (int) slot)
+    radeon_direct_fb_t *dfb = &dev->r3d.direct_fb[slot];
+    if (!dfb->valid)
         return;
     uint32_t scanout_mc = radeon_mc_fb_start(dev) + radeon_mc_to_vram(dev, dev->display_base_addr + (dev->crtc_offset_latched & 0x07fffff8u));
-    if (scanout_mc == dev->r3d.direct_fb_mc)
-        radeon_vk_materialize_direct_fb(dev);
+    uint32_t cur_scan   = dev->svga.memaddr & dev->svga.vram_display_mask;
+    if (scanout_mc == dfb->mc
+        || (dev->svga.vc < dev->svga.dispend && cur_scan >= dfb->vram && cur_scan < dfb->vram + dfb->size))
+        radeon_vk_materialize_direct_fb_slot(dev, (int) slot);
     else
-        dev->r3d.direct_fb_valid = 0;
+        dfb->valid = 0;
 }
 
 static void
@@ -2588,21 +2593,23 @@ rvk_reset_ring_for_slot(radeon_vk_t *vk, uint32_t slot)
 }
 
 void
-radeon_vk_materialize_direct_fb(radeon_t *dev)
+radeon_vk_materialize_direct_fb_slot(radeon_t *dev, int slot)
 {
     radeon_vk_t *vk = dev->r3d.vk;
-    if (!vk || !dev->r3d.direct_fb_valid)
+    if (!vk || slot < 0 || slot > 1)
+        return;
+    radeon_direct_fb_t *dfb = &dev->r3d.direct_fb[slot];
+    if (!dfb->valid)
         return;
 
-    uint32_t slot = (uint32_t) dev->r3d.direct_fb_slot;
-    uint32_t w    = dev->r3d.direct_fb_w;
-    uint32_t h    = dev->r3d.direct_fb_h;
-    uint32_t mc   = dev->r3d.direct_fb_mc;
-    uint32_t p_px = dev->r3d.direct_fb_stride >> 2;
-    dev->r3d.direct_fb_valid = 0;
+    uint32_t w    = dfb->w;
+    uint32_t h    = dfb->h;
+    uint32_t mc   = dfb->mc;
+    uint32_t p_px = dfb->stride >> 2;
+    dfb->valid    = 0;
 
     uint64_t t_rb0 = radeon_do_log ? rvk_now_us() : 0u;
-    rvk_readback_color_to_vram(dev, slot, w, h, mc, p_px, RADEON_COLOR_FORMAT_ARGB8888);
+    rvk_readback_color_to_vram(dev, (uint32_t) slot, w, h, mc, p_px, RADEON_COLOR_FORMAT_ARGB8888);
     if (radeon_do_log)
         vk->perf_rb_us += rvk_now_us() - t_rb0;
 
@@ -2614,6 +2621,13 @@ radeon_vk_materialize_direct_fb(radeon_t *dev)
                 vk->vram_dirty = 0;
         }
     }
+}
+
+void
+radeon_vk_materialize_direct_fb(radeon_t *dev)
+{
+    radeon_vk_materialize_direct_fb_slot(dev, 0);
+    radeon_vk_materialize_direct_fb_slot(dev, 1);
 }
 
 static void
@@ -2628,7 +2642,7 @@ rvk_finish_inflight(radeon_t *dev)
     vk->vkWaitForFences(vk->device, 1, &vk->fences[slot], VK_TRUE, UINT64_MAX);
     if (radeon_do_log)
         vk->perf_vk_us += rvk_now_us() - t_vk0;
-    vk->inflight             = 0;
+    vk->inflight              = 0;
     dev->r3d.async_rb_pending = 0;
 
     if (vk->inflight_has_rb) {
@@ -2644,17 +2658,19 @@ rvk_finish_inflight(radeon_t *dev)
             && (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
             && dev->svga.bpp == 32) {
             /* Zero-copy direct scanout from HOST_CACHED rt_color_staging[slot]!
-               Skip the 3.14 MB memcpy to svga->vram; leave the GPU RT slot vram_dirty = 1
-               so any later LFB/2D/texture readback remains 100% coherent. */
-            dev->r3d.direct_fb_valid  = 1;
-            dev->r3d.direct_fb_slot   = (int) slot;
-            dev->r3d.direct_fb_ptr    = (const uint32_t *) vk->rt_color_staging[slot].mapped;
-            dev->r3d.direct_fb_mc     = vk->inflight_rb_mc;
-            dev->r3d.direct_fb_vram   = rb_vram;
-            dev->r3d.direct_fb_w      = vk->inflight_rb_w;
-            dev->r3d.direct_fb_h      = vk->inflight_rb_h;
-            dev->r3d.direct_fb_stride = rb_stride;
-            dev->r3d.direct_fb_size   = vk->inflight_rb_h * rb_stride;
+               Keep BOTH slots independently tracked in direct_fb[0..1] so mid-frame
+               flips / fast-clears never expose stale svga->vram frames. */
+            radeon_direct_fb_t *dfb = &dev->r3d.direct_fb[slot];
+            dfb->valid              = 1;
+            dfb->ptr                = (const uint32_t *) vk->rt_color_staging[slot].mapped;
+            dfb->mc                 = vk->inflight_rb_mc;
+            dfb->vram               = rb_vram;
+            dfb->w                  = vk->inflight_rb_w;
+            dfb->h                  = vk->inflight_rb_h;
+            dfb->stride             = rb_stride;
+            dfb->size               = vk->inflight_rb_h * rb_stride;
+            if (dev->r3d.direct_fb[slot ^ 1u].valid && dev->r3d.direct_fb[slot ^ 1u].mc == dfb->mc)
+                dev->r3d.direct_fb[slot ^ 1u].valid = 0;
             rvk_save_cur_rt(vk);
             for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
                 if (vk->rt_slots[i].gpu_color_valid && vk->rt_slots[i].gpu_color_off == vk->inflight_rb_mc) {
@@ -3347,7 +3363,7 @@ radeon_vk_flush_vram(radeon_t *dev)
         return;
     if (vk->inflight)
         rvk_finish_inflight(dev);
-    if (dev->r3d.direct_fb_valid)
+    if (dev->r3d.direct_fb[0].valid || dev->r3d.direct_fb[1].valid)
         radeon_vk_materialize_direct_fb(dev);
     if (vk->num_draws > 0u)
         radeon_vk_flush_ex(dev, 1, 1, 0);
@@ -3370,9 +3386,11 @@ radeon_vk_flush_target_vram(radeon_t *dev, uint32_t target_mc)
         rvk_finish_inflight(dev);
     if (vk->num_draws > 0u && vk->batch_color_offset == target_mc)
         radeon_vk_flush_ex(dev, 1, 1, 0);
-    if (dev->r3d.direct_fb_valid && dev->r3d.direct_fb_mc == target_mc) {
-        radeon_vk_materialize_direct_fb(dev);
-        return;
+    for (int s = 0; s < 2; s++) {
+        if (dev->r3d.direct_fb[s].valid && dev->r3d.direct_fb[s].mc == target_mc) {
+            radeon_vk_materialize_direct_fb_slot(dev, s);
+            return;
+        }
     }
     rvk_save_cur_rt(vk);
     for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
@@ -3391,7 +3409,8 @@ radeon_vk_flush_target_vram_async(radeon_t *dev, uint32_t target_mc)
         radeon_vk_flush_ex(dev, 1, 1, 1);
         return;
     }
-    if (dev->r3d.direct_fb_valid && dev->r3d.direct_fb_mc == target_mc)
+    if ((dev->r3d.direct_fb[0].valid && dev->r3d.direct_fb[0].mc == target_mc)
+        || (dev->r3d.direct_fb[1].valid && dev->r3d.direct_fb[1].mc == target_mc))
         return;
     rvk_save_cur_rt(vk);
     for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
@@ -3421,11 +3440,9 @@ radeon_vk_invalidate_mc(radeon_t *dev, uint32_t mc_start, uint32_t mc_end)
         if (mc_start < vk->inflight_rb_mc + col_sz && mc_end > vk->inflight_rb_mc)
             rvk_finish_inflight(dev);
     }
-    if (dev->r3d.direct_fb_valid
-        && mc_start < dev->r3d.direct_fb_mc + dev->r3d.direct_fb_size
-        && mc_end > dev->r3d.direct_fb_mc) {
-        dev->r3d.direct_fb_valid = 0;
-    }
+    /* Note: do NOT clear direct_fb[s].valid here; GPU fast-clears do not overwrite
+       rt_color_staging[s], so keeping direct_fb[s] intact prevents mid-frame fallback
+       to stale svga->vram pixels! Direct CPU/2D writes materialize via LFB/2D sync. */
 
     rvk_save_cur_rt(vk);
     for (uint32_t i = 0; i < RVK_MAX_RT_SLOTS; i++) {
@@ -4009,8 +4026,9 @@ radeon_vk_reset(radeon_vk_t *vk)
     vk->inflight           = 0;
     vk->inflight_has_rb    = 0;
     if (vk->dev) {
-        vk->dev->r3d.async_rb_pending = 0;
-        vk->dev->r3d.direct_fb_valid  = 0;
+        vk->dev->r3d.async_rb_pending    = 0;
+        vk->dev->r3d.direct_fb[0].valid  = 0;
+        vk->dev->r3d.direct_fb[1].valid  = 0;
     }
     vk->dset_dirty         = 1;
     memset(vk->dset_cache, 0, sizeof(vk->dset_cache));
@@ -4047,8 +4065,9 @@ radeon_vk_close(radeon_vk_t *vk)
         return;
 
     if (vk->dev) {
-        vk->dev->r3d.async_rb_pending = 0;
-        vk->dev->r3d.direct_fb_valid  = 0;
+        vk->dev->r3d.async_rb_pending    = 0;
+        vk->dev->r3d.direct_fb[0].valid  = 0;
+        vk->dev->r3d.direct_fb[1].valid  = 0;
     }
     if (vk->device) {
         if (vk->vkDeviceWaitIdle)
@@ -4170,6 +4189,11 @@ radeon_vk_finish_async(UNUSED(radeon_t *dev))
 
 void
 radeon_vk_materialize_direct_fb(UNUSED(radeon_t *dev))
+{
+}
+
+void
+radeon_vk_materialize_direct_fb_slot(UNUSED(radeon_t *dev), UNUSED(int slot))
 {
 }
 

@@ -151,6 +151,13 @@ radeon_3d_materialize_direct_fb(radeon_t *dev)
 }
 
 void
+radeon_3d_materialize_direct_fb_slot(radeon_t *dev, int slot)
+{
+    if (dev->r3d.vk)
+        radeon_vk_materialize_direct_fb_slot(dev, slot);
+}
+
+void
 radeon_3d_rt_dims(const radeon_t *dev, uint32_t *out_w, uint32_t *out_h)
 {
     uint32_t cp   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;

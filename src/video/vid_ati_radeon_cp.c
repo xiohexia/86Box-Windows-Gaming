@@ -634,7 +634,7 @@ radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
                     st->state = 0;
                 continue;
             }
-            if (!one && st->reg >= 0x1c00u && (st->reg + take * 4u) <= 0x2400u) {
+            if (!one && st->reg >= 0x1c00u && (st->reg + take * 4u) <= 0x3000u) {
                 /* Direct 3D register burst: bypass outer display/2D/CP MMIO dispatch */
                 uint32_t reg = st->reg;
                 st->reg      = (reg + take * 4u) & 0xfffcu;
