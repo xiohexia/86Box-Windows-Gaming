@@ -402,6 +402,7 @@ typedef struct radeon_vk_t {
     uint64_t perf_tex_us;
     uint64_t perf_draw_us;
     uint64_t perf_rec_us;
+    uint64_t perf_flush_nested_us;
 } radeon_vk_t;
 
 static uint32_t rvk_lut_rgb565[65536];
@@ -1771,7 +1772,8 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
     if (!vk || !vk->ready || num_verts == 0u)
         return;
 
-    uint64_t t_draw0 = radeon_do_log ? rvk_now_us() : 0u;
+    uint64_t t_draw0  = radeon_do_log ? rvk_now_us() : 0u;
+    uint64_t t_flush0 = vk->perf_flush_nested_us;
 
     uint32_t rt_w        = 0u;
     uint32_t rt_h        = 0u;
@@ -1955,8 +1957,10 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
         && vk->last_ubo_tex_w[2] == tex_w[2] && vk->last_ubo_tex_h[2] == tex_h[2]) {
         ubo_off = vk->last_ubo_off;
     } else {
-        ubo_off      = vk->ubo_used;
-        rvk_ubo_t *u = (rvk_ubo_t *) ((uint8_t *) vk->ubo.mapped + ubo_off);
+        ubo_off = vk->ubo_used;
+        /* Assemble UBO in cached stack memory, then burst-copy sequentially to WC/ReBAR GPU memory. */
+        rvk_ubo_t tmp;
+        rvk_ubo_t *u = &tmp;
 
         u->rt_size[0] = (float) vk->rt_w;
         u->rt_size[1] = (float) vk->rt_h;
@@ -2017,6 +2021,7 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
         u->txablend[3] = 0u;
         u->txformat[3] = 0u;
 
+        uint8_t *dst_u = (uint8_t *) vk->ubo.mapped + ubo_off;
         if (tcl_en) {
             memcpy(u->mat_emissive, dev->r3d.tcl_mat_emissive, sizeof(u->mat_emissive));
             memcpy(u->mat_ambient, dev->r3d.tcl_mat_ambient, sizeof(u->mat_ambient));
@@ -2026,6 +2031,9 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
 
             memcpy(u->tcl_vec, dev->r3d.tcl_vec, sizeof(u->tcl_vec));
             memcpy(u->tcl_scl, dev->r3d.tcl_scl, sizeof(u->tcl_scl));
+            memcpy(dst_u, u, sizeof(rvk_ubo_t));
+        } else {
+            memcpy(dst_u, u, offsetof(rvk_ubo_t, mat_emissive));
         }
 
         vk->ubo_used         += vk->ubo_stride;
@@ -2112,8 +2120,12 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
     dc->stencil_ref   = dev->r3d.rb3d_stencilrefmask & 0xffu;
     dc->stencil_mask  = (dev->r3d.rb3d_stencilrefmask >> 16) & 0xffu;
     dc->stencil_wmask = (dev->r3d.rb3d_stencilrefmask >> 24) & 0xffu;
-    if (radeon_do_log)
-        vk->perf_draw_us += rvk_now_us() - t_draw0;
+    if (radeon_do_log) {
+        uint64_t elapsed = rvk_now_us() - t_draw0;
+        uint64_t nested  = vk->perf_flush_nested_us - t_flush0;
+        if (elapsed > nested)
+            vk->perf_draw_us += elapsed - nested;
+    }
 }
 
 void
@@ -2122,6 +2134,8 @@ radeon_vk_flush(radeon_t *dev)
     radeon_vk_t *vk = dev->r3d.vk;
     if (!vk || !vk->ready || vk->num_draws == 0u)
         return;
+
+    uint64_t t_flush_start = radeon_do_log ? rvk_now_us() : 0u;
 
     uint32_t w = vk->rt_w;
     uint32_t h = vk->rt_h;
@@ -2579,6 +2593,8 @@ radeon_vk_flush(radeon_t *dev)
     vk->batch_writes_depth      = 0;
     dev->r3d.rt_dirty_from_vram = 0;
     dev->r3d.zb_dirty_from_vram = 0;
+    if (radeon_do_log)
+        vk->perf_flush_nested_us += rvk_now_us() - t_flush_start;
 }
 
 void
@@ -3073,15 +3089,20 @@ radeon_vk_init(UNUSED(radeon_t *dev))
     }
 
     /* Streaming & staging buffers:
-       Prefer HOST_CACHED for RT readback buffers so CPU readback runs at full
-       system RAM bandwidth instead of uncached PCIe write-combined speed. */
+       - Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (ReBAR VRAM) for
+         CPU-write / GPU-read streaming buffers (vb, ib, ubo, tex_staging) so
+         the GPU reads geometry & uniforms at full VRAM bandwidth.
+       - Prefer HOST_CACHED for RT readback buffers so CPU readback runs at
+         full system RAM bandwidth. */
     VkMemoryPropertyFlags host_coh    = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkMemoryPropertyFlags host_rebar  = host_coh | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     VkMemoryPropertyFlags host_cached = host_coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     int                   rt_cached   = 0;
-    if (!rvk_create_buf(vk, RVK_VB_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_cached, host_coh, &vk->vb, NULL)
-        || !rvk_create_buf(vk, RVK_IB_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_cached, host_coh, &vk->ib, NULL)
-        || !rvk_create_buf(vk, RVK_UBO_SIZE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_cached, host_coh, &vk->ubo, NULL)
-        || !rvk_create_buf(vk, RVK_TEX_STAGING_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_cached, host_coh, &vk->tex_staging, NULL)
+    int                   vb_rebar    = 0;
+    if (!rvk_create_buf(vk, RVK_VB_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_rebar, host_coh, &vk->vb, &vb_rebar)
+        || !rvk_create_buf(vk, RVK_IB_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_rebar, host_coh, &vk->ib, NULL)
+        || !rvk_create_buf(vk, RVK_UBO_SIZE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_rebar, host_coh, &vk->ubo, NULL)
+        || !rvk_create_buf(vk, RVK_TEX_STAGING_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_rebar, host_coh, &vk->tex_staging, NULL)
         || !rvk_create_buf(vk, RVK_MAX_RT_W * RVK_MAX_RT_H * 4u,
                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                            host_cached, host_coh, &vk->rt_color_staging, &rt_cached)
@@ -3109,12 +3130,12 @@ radeon_vk_init(UNUSED(radeon_t *dev))
     vk->batch_id   = 1u;
     vk->cur_rt_idx = -1;
     vk->ready      = 1;
-    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, cached_rb=%d, ubo_stride=%u)\n",
+    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, rebar=%d, cached_rb=%d, ubo_stride=%u)\n",
           vk->phys_props.deviceName,
           VK_VERSION_MAJOR(vk->phys_props.apiVersion),
           VK_VERSION_MINOR(vk->phys_props.apiVersion),
           VK_VERSION_PATCH(vk->phys_props.apiVersion),
-          vk->bc_supported, vk->aniso_supported, rt_cached, vk->ubo_stride);
+          vk->bc_supported, vk->aniso_supported, vb_rebar, rt_cached, vk->ubo_stride);
     return vk;
 }
 

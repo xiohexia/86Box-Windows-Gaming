@@ -203,16 +203,28 @@ radeon_cp_ib_exec(radeon_t *dev, uint32_t ib_base, uint32_t count_dw)
 
     dev->cp_ib_depth++;
     uint32_t addr = ib_base & ~3u;
-    for (uint32_t i = 0; i < count_dw; i++) {
-        uint32_t dw = radeon_mc_readl(dev, addr);
-        addr += 4u;
-        radeon_pm4_push(dev, st, dw);
-        if (dev->cp_ib_depth == 1 && dev->cp_wait_pflip && dev->crtc_pflip_pending) {
-            dev->cp_paused_ib_addr = addr;
-            dev->cp_paused_ib_rem  = count_dw - i - 1u;
-            dev->cp_ib_depth--;
-            radeon_3d_flush(dev);
-            return;
+    uint32_t rem  = count_dw;
+    uint32_t chunk_buf[1024];
+    while (rem > 0u) {
+        /* Bulk-read up to one 4 KB page at a time to avoid per-dword GART PTE lookups. */
+        uint32_t page_dw = (0x1000u - (addr & 0x0fffu)) >> 2;
+        if (page_dw == 0u)
+            page_dw = 1024u;
+        uint32_t n = (rem < page_dw) ? rem : page_dw;
+        if (n > 1024u)
+            n = 1024u;
+        radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, n * 4u);
+        for (uint32_t i = 0; i < n; i++) {
+            addr += 4u;
+            rem--;
+            radeon_pm4_push(dev, st, chunk_buf[i]);
+            if (dev->cp_ib_depth == 1 && dev->cp_wait_pflip && dev->crtc_pflip_pending) {
+                dev->cp_paused_ib_addr = addr;
+                dev->cp_paused_ib_rem  = rem;
+                dev->cp_ib_depth--;
+                radeon_3d_flush(dev);
+                return;
+            }
         }
     }
     dev->cp_ib_depth--;
@@ -232,16 +244,26 @@ radeon_cp_ib_resume(radeon_t *dev)
     dev->cp_paused_ib_rem  = 0;
 
     dev->cp_ib_depth++;
-    for (uint32_t i = 0; i < rem; i++) {
-        uint32_t dw = radeon_mc_readl(dev, addr);
-        addr += 4u;
-        radeon_pm4_push(dev, &dev->cp_ib_stream, dw);
-        if (dev->cp_ib_depth == 1 && dev->cp_wait_pflip && dev->crtc_pflip_pending) {
-            dev->cp_paused_ib_addr = addr;
-            dev->cp_paused_ib_rem  = rem - i - 1u;
-            dev->cp_ib_depth--;
-            radeon_3d_flush(dev);
-            return;
+    uint32_t chunk_buf[1024];
+    while (rem > 0u) {
+        uint32_t page_dw = (0x1000u - (addr & 0x0fffu)) >> 2;
+        if (page_dw == 0u)
+            page_dw = 1024u;
+        uint32_t n = (rem < page_dw) ? rem : page_dw;
+        if (n > 1024u)
+            n = 1024u;
+        radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, n * 4u);
+        for (uint32_t i = 0; i < n; i++) {
+            addr += 4u;
+            rem--;
+            radeon_pm4_push(dev, &dev->cp_ib_stream, chunk_buf[i]);
+            if (dev->cp_ib_depth == 1 && dev->cp_wait_pflip && dev->crtc_pflip_pending) {
+                dev->cp_paused_ib_addr = addr;
+                dev->cp_paused_ib_rem  = rem;
+                dev->cp_ib_depth--;
+                radeon_3d_flush(dev);
+                return;
+            }
         }
     }
     dev->cp_ib_depth--;
@@ -471,12 +493,28 @@ radeon_cp_ring_drain(radeon_t *dev)
     dev->cp_wait_pflip = 0;
 
     dev->cp_in_ring = 1;
+    uint32_t rb_base = dev->cp_rb_base & ~3u;
+    uint32_t rb_chunk[256];
     while (rptr != wptr && guard < ring_dwords) {
-        uint32_t dw = radeon_mc_readl(dev, (dev->cp_rb_base & ~3u) + (rptr << 2));
-        rptr        = (rptr + 1u) & ring_mask;
-        dev->cp_rb_rptr = rptr;
-        guard++;
-        radeon_pm4_push(dev, &dev->cp_ring_stream, dw);
+        uint32_t avail = (wptr >= rptr) ? (wptr - rptr) : (ring_dwords - rptr);
+        uint32_t addr  = rb_base + (rptr << 2);
+        uint32_t pg_dw = (0x1000u - (addr & 0x0fffu)) >> 2;
+        uint32_t n     = avail;
+        if (pg_dw > 0u && n > pg_dw)
+            n = pg_dw;
+        if (n > 256u)
+            n = 256u;
+        if (guard + n > ring_dwords)
+            n = ring_dwords - guard;
+        radeon_mc_read_bytes(dev, addr, (uint8_t *) rb_chunk, n * 4u);
+        for (uint32_t i = 0; i < n; i++) {
+            rptr            = (rptr + 1u) & ring_mask;
+            dev->cp_rb_rptr = rptr;
+            guard++;
+            radeon_pm4_push(dev, &dev->cp_ring_stream, rb_chunk[i]);
+            if (dev->cp_wait_pflip && dev->crtc_pflip_pending)
+                break;
+        }
         if (dev->cp_wait_pflip && dev->crtc_pflip_pending)
             break;
     }
