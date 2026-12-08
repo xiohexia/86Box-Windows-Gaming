@@ -876,7 +876,7 @@ opFYL2X(UNUSED(uint32_t fetchdat))
     cpu_state.pc++;
     X87_CHECK_UNDERFLOW(X87_ST_EMPTY2(0, 1), 1, 1, fyl2x);
     X87_CHECK_DENORMAL(X87_ST_DENORMAL2(0, 1), sf_FYL2X);
-    ST(1) = ST(1) * (log(ST(0)) / log(2.0));
+    ST(1) = ST(1) * log2(ST(0));
     FP_TAG_VALID_N;
     x87_pop();
     CLOCK_CYCLES_FPU((fpu_type >= FPU_487SX) ? (x87_timings.fyl2x) : (x87_timings.fyl2x * cpu_multi));
@@ -891,7 +891,7 @@ opFYL2XP1(UNUSED(uint32_t fetchdat))
     cpu_state.pc++;
     X87_CHECK_UNDERFLOW(X87_ST_EMPTY2(0, 1), 1, 1, fyl2xp1);
     X87_CHECK_DENORMAL(X87_ST_DENORMAL2(0, 1), sf_FYL2XP1);
-    ST(1) = ST(1) * (log1p(ST(0)) / log(2.0));
+    ST(1) = ST(1) * (log1p(ST(0)) * 1.44269504088896340736);
     FP_TAG_VALID_N;
     x87_pop();
     CLOCK_CYCLES_FPU((fpu_type >= FPU_487SX) ? (x87_timings.fyl2xp1) : (x87_timings.fyl2xp1 * cpu_multi));

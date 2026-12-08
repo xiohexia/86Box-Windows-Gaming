@@ -14,6 +14,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#    include <emmintrin.h>
+#    define RADEON_DISP_SSE2 1
+#endif
 #include <86box/86box.h>
 #include <86box/device.h>
 #include <86box/io.h>
@@ -387,6 +391,87 @@ radeon_vline_timer(void *priv)
     radeon_gen_int_raise(dev, RADEON_CRTC_VLINE_MASK);
 }
 
+static void
+radeon_render_32bpp_ext(svga_t *svga)
+{
+    radeon_t *dev = (radeon_t *) svga->priv;
+
+    if (dev->r3d.direct_fb_valid && !svga->force_old_addr && !svga->remap_required) {
+        int      y       = svga->displine;
+        int      count   = svga->hdisp + svga->scrollcache + 1;
+        uint32_t mem_off = svga->memaddr & svga->vram_display_mask;
+        if (y >= 0 && (uint32_t) y < dev->r3d.direct_fb_h
+            && mem_off == dev->r3d.direct_fb_vram + (uint32_t) y * dev->r3d.direct_fb_stride) {
+            if (svga->fullchange || svga->changedvram[mem_off >> 12] || svga->changedvram[(mem_off >> 12) + 1]) {
+                if (((y + svga->y_add) >= 0)
+                    && (svga->monitor->target_buffer != NULL)
+                    && (svga->monitor->target_buffer->line[y + svga->y_add] != NULL)) {
+                    uint32_t       *p   = &svga->monitor->target_buffer->line[y + svga->y_add][svga->x_add];
+                    const uint32_t *src = dev->r3d.direct_fb_ptr + (uint32_t) y * dev->r3d.direct_fb_w;
+                    int             n   = (count <= (int) dev->r3d.direct_fb_w) ? count : (int) dev->r3d.direct_fb_w;
+                    int             x   = 0;
+
+                    if (svga->firstline_draw == 2000)
+                        svga->firstline_draw = y;
+                    svga->lastline_draw = y;
+
+                    if (!svga->lut_map) {
+#ifdef RADEON_DISP_SSE2
+                        __m128i mask = _mm_set1_epi32(0x00ffffff);
+                        int     n4   = n & ~3;
+                        for (; x < n4; x += 4)
+                            _mm_storeu_si128((__m128i *) (p + x),
+                                             _mm_and_si128(_mm_loadu_si128((const __m128i *) (src + x)), mask));
+#endif
+                        for (; x < n; x++)
+                            p[x] = src[x] & 0xffffffu;
+                    } else {
+                        static const uint32_t *cached_pal_ptr = NULL;
+                        static uint32_t        cached_pal[256];
+                        static uint32_t        lut_r[256];
+                        static uint32_t        lut_g[256];
+                        static uint32_t        lut_b[256];
+                        const uint32_t        *pallook = svga->pallook;
+                        if (cached_pal_ptr != pallook || y == 0 || svga->fullchange) {
+                            if (cached_pal_ptr != pallook || memcmp(cached_pal, pallook, sizeof(cached_pal)) != 0) {
+                                memcpy(cached_pal, pallook, sizeof(cached_pal));
+                                for (int i = 0; i < 256; i++) {
+                                    uint32_t v = pallook[i];
+                                    lut_r[i]   = (v & 0x00ff0000u) | 0xff000000u;
+                                    lut_g[i]   = v & 0x0000ff00u;
+                                    lut_b[i]   = v & 0x000000ffu;
+                                }
+                                cached_pal_ptr = pallook;
+                            }
+                        }
+                        int n4 = n & ~3;
+                        for (; x < n4; x += 4) {
+                            uint32_t c0 = src[x];
+                            uint32_t c1 = src[x + 1];
+                            uint32_t c2 = src[x + 2];
+                            uint32_t c3 = src[x + 3];
+                            p[x]        = lut_r[(c0 >> 16) & 0xffu] | lut_g[(c0 >> 8) & 0xffu] | lut_b[c0 & 0xffu];
+                            p[x + 1]    = lut_r[(c1 >> 16) & 0xffu] | lut_g[(c1 >> 8) & 0xffu] | lut_b[c1 & 0xffu];
+                            p[x + 2]    = lut_r[(c2 >> 16) & 0xffu] | lut_g[(c2 >> 8) & 0xffu] | lut_b[c2 & 0xffu];
+                            p[x + 3]    = lut_r[(c3 >> 16) & 0xffu] | lut_g[(c3 >> 8) & 0xffu] | lut_b[c3 & 0xffu];
+                        }
+                        for (; x < n; x++) {
+                            uint32_t c = src[x];
+                            p[x]       = lut_r[(c >> 16) & 0xffu] | lut_g[(c >> 8) & 0xffu] | lut_b[c & 0xffu];
+                        }
+                    }
+                    for (; x < count; x++)
+                        p[x] = p[n > 0 ? n - 1 : 0];
+                }
+            }
+            svga->memaddr = (svga->memaddr + (uint32_t) count * 4u) & svga->vram_display_mask;
+            return;
+        }
+    }
+
+    svga_render_32bpp_highres(svga);
+}
+
 void
 radeon_recalctimings(svga_t *svga)
 {
@@ -491,7 +576,7 @@ radeon_recalctimings(svga_t *svga)
             break;
         case 6: /* 32 bpp */
         default:
-            svga->render    = svga_render_32bpp_highres;
+            svga->render    = radeon_render_32bpp_ext;
             svga->bpp       = 32;
             svga->rowoffset = (int) (pitch8 * 4u);
             break;
@@ -551,6 +636,7 @@ radeon_display_reset(radeon_t *dev)
     dev->crtc_offset_cntl      = 0;
     dev->crtc_pflip_pending    = 0;
     dev->crtc_flip_fullchange  = 0;
+    dev->r3d.direct_fb_valid   = 0;
     dev->cp_wait_pflip         = 0;
     dev->crtc_pitch            = 0;
     dev->display_base_addr     = 0;

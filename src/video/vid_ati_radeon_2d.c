@@ -373,6 +373,11 @@ r100_2d_sync_3d(radeon_t *dev, int skip_fc_materialize_dst, int uses_src)
             radeon_2d_materialize_fast_clear(dev);
     }
 
+    if (dev->r3d.async_rb_pending)
+        radeon_3d_finish_async(dev);
+    if (dev->r3d.direct_fb_valid)
+        radeon_3d_materialize_direct_fb(dev);
+
     /* Flush pending 3D draws if 2D reads or writes the active 3D color/depth RT. */
     int touch_col = (d_off >= col_off && d_off < col_off + col_sz)
         || (uses_src && (s_off >= col_off && s_off < col_off + col_sz));

@@ -140,6 +140,16 @@ radeon_lfb_sync_rt(radeon_t *dev, uint32_t off, int is_write)
         dev->r3d.vram_block_gen[(off >> 16) & 1023u]++;
         dev->r3d.tex_gen++;
     }
+    if (dev->r3d.async_rb_pending
+        && off >= dev->r3d.async_rb_vram
+        && off < dev->r3d.async_rb_vram + dev->r3d.async_rb_size) {
+        radeon_3d_finish_async(dev);
+    }
+    if (dev->r3d.direct_fb_valid
+        && off >= dev->r3d.direct_fb_vram
+        && off < dev->r3d.direct_fb_vram + dev->r3d.direct_fb_size) {
+        radeon_3d_materialize_direct_fb(dev);
+    }
     if (dev->r3d.rt_fast_clear) {
         uint32_t fc_start = radeon_mc_to_vram(dev, dev->r3d.rt_fast_clear_off);
         uint32_t fc_end   = fc_start + dev->r3d.rt_fast_clear_pitch * (uint32_t) dev->r3d.rt_fast_clear_h;
