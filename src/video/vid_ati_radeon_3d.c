@@ -108,6 +108,13 @@ radeon_3d_flush(radeon_t *dev)
 }
 
 void
+radeon_3d_flush_vram(radeon_t *dev)
+{
+    if (dev->r3d.vk)
+        radeon_vk_flush_vram(dev);
+}
+
+void
 radeon_3d_rt_dims(const radeon_t *dev, uint32_t *out_w, uint32_t *out_h)
 {
     uint32_t cp   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
@@ -206,7 +213,7 @@ radeon_3d_notify_vram_write(radeon_t *dev, uint32_t vram_off, uint32_t len)
         uint32_t col_pitch = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
         uint32_t col_sz    = (col_pitch ? col_pitch : rt_w) * 4u * rt_h;
         if (vram_off < col_off + col_sz && w_end > col_off) {
-            radeon_vk_flush(dev);
+            radeon_vk_flush_vram(dev);
             dev->r3d.rt_dirty_from_vram = 1;
         }
 

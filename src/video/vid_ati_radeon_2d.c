@@ -376,7 +376,7 @@ r100_2d_sync_3d(radeon_t *dev, int skip_fc_materialize_dst)
     int touch_zb  = (zb_off != 0u && d_off >= zb_off && d_off < zb_off + zb_sz);
 
     if (touch_col || touch_zb) {
-        radeon_3d_flush(dev);
+        radeon_3d_flush_vram(dev);
         if (d_off >= col_off && d_off < col_off + col_sz)
             dev->r3d.rt_dirty_from_vram = 1;
         if (touch_zb) {

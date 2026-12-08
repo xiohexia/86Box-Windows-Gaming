@@ -145,7 +145,7 @@ radeon_lfb_sync_rt(radeon_t *dev, uint32_t off, int is_write)
             radeon_2d_materialize_fast_clear(dev);
     }
     if (off >= dev->r3d.col_vram_start && off < dev->r3d.col_vram_end) {
-        radeon_3d_flush(dev);
+        radeon_3d_flush_vram(dev);
         if (is_write)
             dev->r3d.rt_dirty_from_vram = 1;
     } else if (is_write && off >= dev->r3d.zb_vram_start && off < dev->r3d.zb_vram_end) {
