@@ -720,6 +720,10 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
         return;
     }
 
+    /* Hot path: 3D/TCL/RB3D/PP/SE/RE registers all live at >= 0x1c00. */
+    if (addr >= 0x1c00u && radeon_3d_write(dev, addr, val))
+        return;
+
     if (radeon_cp_write(dev, addr, val))
         return;
 
@@ -729,7 +733,7 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
     if (radeon_2d_write(dev, addr, val))
         return;
 
-    if (radeon_3d_write(dev, addr, val))
+    if (addr < 0x1c00u && radeon_3d_write(dev, addr, val))
         return;
 
     if (radeon_do_log) {

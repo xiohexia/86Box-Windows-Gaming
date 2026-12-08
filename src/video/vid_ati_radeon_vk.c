@@ -396,6 +396,10 @@ typedef struct radeon_vk_t {
     uint32_t perf_draws;
     uint32_t perf_tex_up;
     uint32_t perf_up_col;
+    uint32_t perf_up_inv;
+    uint32_t perf_up_drt;
+    uint32_t perf_up_off;
+    uint32_t perf_up_pf;
     uint32_t perf_fc_col;
     uint32_t perf_up_zb;
     uint32_t perf_fc_zb;
@@ -2288,6 +2292,25 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback)
         rvk_upload_color_from_vram(dev, w, h, vk->batch_color_offset,
                                    vk->batch_color_pitch, vk->batch_color_fmt);
         vk->perf_up_col++;
+        if (radeon_do_log) {
+            if (!vk->gpu_color_valid)
+                vk->perf_up_inv++;
+            else if (dev->r3d.rt_dirty_from_vram)
+                vk->perf_up_drt++;
+            else if (vk->gpu_color_off != vk->batch_color_offset)
+                vk->perf_up_off++;
+            else
+                vk->perf_up_pf++;
+            static uint32_t upc_trace = 0;
+            if (vk->total_flushes > 200u && upc_trace < 12u) {
+                upc_trace++;
+                radeon_log("RADEON VK UPC[%u]: rt=%ux%u col=0x%08x gpu=0x%08x(v=%d,p=%u/%u,f=%u/%u) drt=%d fcz=%d slot=%d\n",
+                           upc_trace, w, h, vk->batch_color_offset, vk->gpu_color_off,
+                           vk->gpu_color_valid, vk->gpu_color_pitch, vk->batch_color_pitch,
+                           vk->gpu_color_fmt, vk->batch_color_fmt,
+                           dev->r3d.rt_dirty_from_vram, use_fc_depth, vk->cur_rt_idx);
+            }
+        }
     } else if (use_fc_color) {
         vk->perf_fc_col++;
     }
@@ -2799,9 +2822,10 @@ radeon_vk_perf_vsync(radeon_t *dev)
         return;
 
     if (vk->perf_flushes > 0u || dev->r3d.perf_hostdata_bytes > 0u || dev->perf_pflips > 0u) {
-        radeon_log("RADEON PERF(60v): pf=%u fl=%u dr=%u tup=%u upc=%u fcc=%u upz=%u fcz=%u vk=%.1fms rb=%.1fms rec=%.1fms draw=%.1fms upk=%.1fms cp=%.1fms mmr=%u(0x%04x) hd=%uKB\n",
+        radeon_log("RADEON PERF(60v): pf=%u fl=%u dr=%u tup=%u upc=%u(i=%u,d=%u,o=%u,p=%u) fcc=%u upz=%u fcz=%u lut=%d vk=%.1fms rb=%.1fms rec=%.1fms draw=%.1fms upk=%.1fms cp=%.1fms mmr=%u(0x%04x) hd=%uKB\n",
                    dev->perf_pflips, vk->perf_flushes, vk->perf_draws, vk->perf_tex_up,
-                   vk->perf_up_col, vk->perf_fc_col, vk->perf_up_zb, vk->perf_fc_zb,
+                   vk->perf_up_col, vk->perf_up_inv, vk->perf_up_drt, vk->perf_up_off, vk->perf_up_pf,
+                   vk->perf_fc_col, vk->perf_up_zb, vk->perf_fc_zb, dev->svga.lut_map,
                    (double) vk->perf_vk_us / 1000.0,
                    (double) vk->perf_rb_us / 1000.0,
                    (double) vk->perf_rec_us / 1000.0,
@@ -2817,6 +2841,10 @@ radeon_vk_perf_vsync(radeon_t *dev)
     vk->perf_draws               = 0;
     vk->perf_tex_up              = 0;
     vk->perf_up_col              = 0;
+    vk->perf_up_inv              = 0;
+    vk->perf_up_drt              = 0;
+    vk->perf_up_off              = 0;
+    vk->perf_up_pf               = 0;
     vk->perf_fc_col              = 0;
     vk->perf_up_zb               = 0;
     vk->perf_fc_zb               = 0;

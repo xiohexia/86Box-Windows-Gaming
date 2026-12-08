@@ -2219,19 +2219,26 @@ svga_render_32bpp_highres(svga_t *svga)
                 } else {
                     const uint32_t *pallook = svga->pallook;
                     if (contig) {
-                        const uint32_t *src = (const uint32_t *) &svga->vram[mem_off];
-                        for (x = 0; x < count; x++) {
-                            dat  = src[x];
-                            p[x] = makecol32(getcolr(pallook[getcolr(dat)]),
-                                             getcolg(pallook[getcolg(dat)]),
-                                             getcolb(pallook[getcolb(dat)]));
+                        const uint8_t *s8 = &svga->vram[mem_off];
+                        int            x4 = count & ~3;
+                        for (x = 0; x < x4; x += 4) {
+                            p[x]     = (pallook[s8[2]] & 0x00ff0000u) | (pallook[s8[1]] & 0x0000ff00u) | (pallook[s8[0]] & 0x000000ffu) | 0xff000000u;
+                            p[x + 1] = (pallook[s8[6]] & 0x00ff0000u) | (pallook[s8[5]] & 0x0000ff00u) | (pallook[s8[4]] & 0x000000ffu) | 0xff000000u;
+                            p[x + 2] = (pallook[s8[10]] & 0x00ff0000u) | (pallook[s8[9]] & 0x0000ff00u) | (pallook[s8[8]] & 0x000000ffu) | 0xff000000u;
+                            p[x + 3] = (pallook[s8[14]] & 0x00ff0000u) | (pallook[s8[13]] & 0x0000ff00u) | (pallook[s8[12]] & 0x000000ffu) | 0xff000000u;
+                            s8 += 16;
+                        }
+                        for (; x < count; x++) {
+                            p[x] = (pallook[s8[2]] & 0x00ff0000u) | (pallook[s8[1]] & 0x0000ff00u) | (pallook[s8[0]] & 0x000000ffu) | 0xff000000u;
+                            s8 += 4;
                         }
                     } else {
                         for (x = 0; x < count; x++) {
                             dat  = *(uint32_t *) (&svga->vram[(svga->memaddr + (x << 2)) & svga->vram_display_mask]);
-                            p[x] = makecol32(getcolr(pallook[getcolr(dat)]),
-                                             getcolg(pallook[getcolg(dat)]),
-                                             getcolb(pallook[getcolb(dat)]));
+                            p[x] = (pallook[(dat >> 16) & 0xffu] & 0x00ff0000u)
+                                | (pallook[(dat >> 8) & 0xffu] & 0x0000ff00u)
+                                | (pallook[dat & 0xffu] & 0x000000ffu)
+                                | 0xff000000u;
                         }
                     }
                 }
