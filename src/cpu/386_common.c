@@ -1929,9 +1929,9 @@ void
 x86_int(int num)
 {
     uint32_t addr;
-    /* #DE, #BR, #UD, #NM and #MF are faults: as for those x86_doabrt()
+    /* #DE, #BR, #UD, #NM, #MF and #XF are faults: as for those x86_doabrt()
        delivers, the EFLAGS image the handler gets has RF set */
-    const int fault = !x86_int_external && ((num == 0) || (num == 5) || (num == 6) || (num == 7) || (num == 16));
+    const int fault = !x86_int_external && ((num == 0) || (num == 5) || (num == 6) || (num == 7) || (num == 16) || (num == 19));
 
     /* A fault did not retire the instruction being stepped. Drop its
        pending debug trap before entering the handler; a task switch may

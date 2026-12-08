@@ -36,14 +36,87 @@ opSYSEXIT(uint32_t fetchdat)
 }
 
 static int
+sse_0fae_extra(uint32_t fetchdat, int bits, uint8_t fxinst, uint8_t mod)
+{
+    if (fxinst == 7 && mod == 3) {
+        /* SFENCE (0F AE F8..FF): requires SSE, ignores CR0.EM/TS and CR4.OSFXSR. */
+        if (!cpu_has_feature(CPU_FEATURE_SSE))
+            return ILLEGAL(fetchdat);
+        cpu_state.pc++;
+        CLOCK_CYCLES(1);
+        return 0;
+    }
+
+    if (fxinst == 2 || fxinst == 3) {
+        /* LDMXCSR (/2) and STMXCSR (/3): require SSE, !CR0.EM, CR4.OSFXSR, mem operand. */
+        if (!cpu_has_feature(CPU_FEATURE_SSE) || (cr0 & 0x4) || !(cr4 & CR4_OSFXSR))
+            return ILLEGAL(fetchdat);
+        if (cr0 & 0x8) {
+            x86_int(7);
+            return 1;
+        }
+        if (mod == 3)
+            return ILLEGAL(fetchdat);
+
+        if (bits == 32) {
+            fetch_ea_32(fetchdat);
+        } else {
+            fetch_ea_16(fetchdat);
+        }
+
+        if (fxinst == 2) {
+            SEG_CHECK_READ(cpu_state.ea_seg);
+            CHECK_READ_EA(4);
+            uint32_t val = readmeml(easeg, cpu_state.eaaddr);
+            if (cpu_state.abrt)
+                return 1;
+            if (val & ~MXCSR_MASK_P3) {
+                x86gpf(NULL, 0);
+                return 1;
+            }
+            cpu_state.mxcsr = val;
+            {
+                uint16_t sse_nondef = ((val & 0xff80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0;
+                if ((cpu_cur_status & CPU_STATUS_SSE_NONDEF) != sse_nondef) {
+                    cpu_cur_status = (cpu_cur_status & ~CPU_STATUS_SSE_NONDEF) | sse_nondef;
+                    CPU_BLOCK_END();
+                }
+            }
+            CLOCK_CYCLES(4);
+        } else {
+            SEG_CHECK_WRITE(cpu_state.ea_seg);
+            CHECK_WRITE_EA(4);
+            writememl(easeg, cpu_state.eaaddr, cpu_state.mxcsr);
+            if (cpu_state.abrt)
+                return 1;
+            CLOCK_CYCLES(2);
+        }
+        return 0;
+    }
+
+    return -1;
+}
+
+static int
 sf_fx_save_stor_common(uint32_t fetchdat, int bits)
 {
-    uint8_t  fxinst = 0;
+    uint8_t  fxinst = (fetchdat >> 3) & 7;
+    uint8_t  mod    = (fetchdat >> 6) & 3;
     uint32_t tag_byte;
     unsigned index;
     floatx80 reg;
 
     if (CPUID < 0x650)
+        return ILLEGAL(fetchdat);
+
+    if (fxinst >= 2) {
+        int r = sse_0fae_extra(fetchdat, bits, fxinst, mod);
+        if (r >= 0)
+            return r;
+        return ILLEGAL(fetchdat);
+    }
+
+    if (mod == 3)
         return ILLEGAL(fetchdat);
 
     if (bits == 32) {
@@ -58,19 +131,22 @@ sf_fx_save_stor_common(uint32_t fetchdat, int bits)
         return cpu_state.abrt;
     }
 
-    fxinst = (rmdat >> 3) & 7;
-
-    if ((fxinst > 1) || (cpu_mod == 3)) {
-        x86illegal();
-        return cpu_state.abrt;
-    }
-
     FP_ENTER();
 
     if (fxinst == 1) {
         /* FXRSTOR */
         CHECK_READ_EA(512);
         PROBE_READ_EA(512);
+        uint32_t new_mxcsr = MXCSR_DEFAULT;
+        if (cpu_has_feature(CPU_FEATURE_SSE)) {
+            new_mxcsr = readmeml(easeg, cpu_state.eaaddr + 24);
+            if (cpu_state.abrt)
+                return 1;
+            if (new_mxcsr & ~MXCSR_MASK_P3) {
+                x86gpf(NULL, 0);
+                return 1;
+            }
+        }
         const int sf_was_es = fpu_state.swd & FPU_SW_Summary;
 
         fpu_state.cwd = readmemw(easeg, cpu_state.eaaddr);
@@ -119,6 +195,23 @@ sf_fx_save_stor_common(uint32_t fetchdat, int bits)
             else
                 fpu_state.swd &= ~(FPU_SW_Summary | FPU_SW_Backward);
             x87_ferr_loaded(sf_was_es, !!unmasked);
+        }
+
+        if (cpu_has_feature(CPU_FEATURE_SSE)) {
+            cpu_state.mxcsr = new_mxcsr;
+            {
+                uint16_t sse_nondef = ((new_mxcsr & 0xff80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0;
+                if ((cpu_cur_status & CPU_STATUS_SSE_NONDEF) != sse_nondef) {
+                    cpu_cur_status = (cpu_cur_status & ~CPU_STATUS_SSE_NONDEF) | sse_nondef;
+                    CPU_BLOCK_END();
+                }
+            }
+            if (cr4 & CR4_OSFXSR) {
+                for (index = 0; index < 8; index++) {
+                    cpu_state.XMM[index].q[0] = readmemq(easeg, cpu_state.eaaddr + 160 + (index << 4));
+                    cpu_state.XMM[index].q[1] = readmemq(easeg, cpu_state.eaaddr + 168 + (index << 4));
+                }
+            }
         }
 
         CLOCK_CYCLES(1);
@@ -182,6 +275,17 @@ sf_fx_save_stor_common(uint32_t fetchdat, int bits)
 
             writememq(easeg, cpu_state.eaaddr + (index * 16) + 32, fp.signif);
             writememw(easeg, cpu_state.eaaddr + (index * 16) + 40, fp.signExp);
+        }
+
+        if (cpu_has_feature(CPU_FEATURE_SSE)) {
+            writememl(easeg, cpu_state.eaaddr + 24, cpu_state.mxcsr);
+            writememl(easeg, cpu_state.eaaddr + 28, 0);
+            if (cr4 & CR4_OSFXSR) {
+                for (index = 0; index < 8; index++) {
+                    writememq(easeg, cpu_state.eaaddr + 160 + (index << 4), cpu_state.XMM[index].q[0]);
+                    writememq(easeg, cpu_state.eaaddr + 168 + (index << 4), cpu_state.XMM[index].q[1]);
+                }
+            }
         }
 
         CLOCK_CYCLES(1);
@@ -295,6 +399,17 @@ fx_save_stor_common(uint32_t fetchdat, int bits)
     if (CPUID < 0x650)
         return ILLEGAL(fetchdat);
 
+    fxinst = (fetchdat >> 3) & 7;
+    if (fxinst >= 2) {
+        int r = sse_0fae_extra(fetchdat, bits, fxinst, (fetchdat >> 6) & 3);
+        if (r >= 0)
+            return r;
+        return ILLEGAL(fetchdat);
+    }
+
+    if (((fetchdat >> 6) & 3) == 3)
+        return ILLEGAL(fetchdat);
+
     FP_ENTER();
 
     if (bits == 32) {
@@ -309,19 +424,22 @@ fx_save_stor_common(uint32_t fetchdat, int bits)
         return cpu_state.abrt;
     }
 
-    fxinst = (rmdat >> 3) & 7;
-
-    if ((fxinst > 1) || (cpu_mod == 3)) {
-        x86illegal();
-        return cpu_state.abrt;
-    }
-
     old_eaaddr = cpu_state.eaaddr;
 
     if (fxinst == 1) {
         /* FXRSTOR */
         CHECK_READ_EA(512);
         PROBE_READ_EA(512);
+        uint32_t new_mxcsr = MXCSR_DEFAULT;
+        if (cpu_has_feature(CPU_FEATURE_SSE)) {
+            new_mxcsr = readmeml(easeg, old_eaaddr + 24);
+            if (cpu_state.abrt)
+                return 1;
+            if (new_mxcsr & ~MXCSR_MASK_P3) {
+                x86gpf(NULL, 0);
+                return 1;
+            }
+        }
         fpus = readmemw(easeg, cpu_state.eaaddr + 2);
         x87_set_control_word((readmemw(easeg, cpu_state.eaaddr) & ~FPU_CW_Reserved_Bits) | 0x0040);
         cpu_state.TOP = (fpus >> 11) & 7;
@@ -429,6 +547,24 @@ fx_save_stor_common(uint32_t fetchdat, int bits)
                 cpu_state.tag[i] = exact_tag[i];
         }
 
+        if (cpu_has_feature(CPU_FEATURE_SSE)) {
+            cpu_state.mxcsr = new_mxcsr;
+            {
+                uint16_t sse_nondef = ((new_mxcsr & 0xff80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0;
+                if ((cpu_cur_status & CPU_STATUS_SSE_NONDEF) != sse_nondef) {
+                    cpu_cur_status = (cpu_cur_status & ~CPU_STATUS_SSE_NONDEF) | sse_nondef;
+                    CPU_BLOCK_END();
+                }
+            }
+            if (cr4 & CR4_OSFXSR) {
+                for (i = 0; i <= 7; i++) {
+                    cpu_state.XMM[i].q[0] = readmemq(easeg, old_eaaddr + 160 + (i << 4));
+                    cpu_state.XMM[i].q[1] = readmemq(easeg, old_eaaddr + 168 + (i << 4));
+                }
+            }
+        }
+
+        cpu_state.eaaddr = old_eaaddr;
         CLOCK_CYCLES(1);
     } else {
         /* FXSAVE */
@@ -502,6 +638,10 @@ fx_save_stor_common(uint32_t fetchdat, int bits)
 
         writememl(easeg, cpu_state.eaaddr + 12, cpu_state.fpu_CS);
         writememl(easeg, cpu_state.eaaddr + 20, cpu_state.fpu_DS);
+        if (cpu_has_feature(CPU_FEATURE_SSE)) {
+            writememl(easeg, old_eaaddr + 24, cpu_state.mxcsr);
+            writememl(easeg, old_eaaddr + 28, 0);
+        }
 
         if (cpu_state.ismmx) {
             for (i = 0; i <= 7; i++) {
@@ -512,6 +652,13 @@ fx_save_stor_common(uint32_t fetchdat, int bits)
             for (i = 0; i <= 7; i++) {
                 cpu_state.eaaddr = old_eaaddr + 32 + (i << 4);
                 x87_st_fsave(i);
+            }
+        }
+
+        if (cpu_has_feature(CPU_FEATURE_SSE) && (cr4 & CR4_OSFXSR)) {
+            for (i = 0; i <= 7; i++) {
+                writememq(easeg, old_eaaddr + 160 + (i << 4), cpu_state.XMM[i].q[0]);
+                writememq(easeg, old_eaaddr + 168 + (i << 4), cpu_state.XMM[i].q[1]);
             }
         }
 

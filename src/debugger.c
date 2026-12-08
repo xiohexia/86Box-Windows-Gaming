@@ -754,12 +754,12 @@ debugger_opcode_kind(int map, uint8_t op, int opsize)
                        DEBUGGER_OP_LOADALL386 : DEBUGGER_OP_NORMAL;
         case 0x0d:
         case 0x18 ... 0x1f:
-            return ((t == ops_pentiumpro_0f) || (t == ops_pentium2_0f) || (t == ops_pentium2d_0f)) ? DEBUGGER_OP_HINT_NOP :
-                                                                                                    DEBUGGER_OP_NORMAL;
+            return ((t == ops_pentiumpro_0f) || (t == ops_pentium2_0f) || (t == ops_pentium2d_0f) || (t == ops_pentium3_0f)) ? DEBUGGER_OP_HINT_NOP :
+                                                                                                                               DEBUGGER_OP_NORMAL;
         case 0x10 ... 0x13:
-            return DEBUGGER_OP_UMOV;
-        case 0x50 ... 0x5f: /* 86Box has no SSE */
-            return DEBUGGER_OP_EMMI;
+            return (t == ops_pentium3_0f) ? DEBUGGER_OP_NORMAL : DEBUGGER_OP_UMOV;
+        case 0x50 ... 0x5f:
+            return (t == ops_pentium3_0f) ? DEBUGGER_OP_NORMAL : DEBUGGER_OP_EMMI;
         case 0x36:
             return DEBUGGER_OP_RDSHR;
         case 0x37:

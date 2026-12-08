@@ -634,6 +634,10 @@ reset_common(int hard, int src)
         cpu_ven_reset();
         /* RESET empties the caches too. */
         cpu_car_invalidate();
+        /* RESET initializes MXCSR to 1F80h and clears XMM0..XMM7 (SDM Vol. 3). */
+        cpu_state.mxcsr = MXCSR_DEFAULT;
+        memset(cpu_state.XMM, 0, sizeof(cpu_state.XMM));
+        cpu_cur_status &= ~CPU_STATUS_SSE_NONDEF;
     }
     /* The local APIC goes through INIT at the INIT pin, and after RESET's
        vendor reset as well, which sets its registers but not what it holds

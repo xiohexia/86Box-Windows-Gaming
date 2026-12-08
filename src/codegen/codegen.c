@@ -33,6 +33,7 @@ static struct {
     int      fpu_entered;  /*codegen_fpu_entered as the instruction was compiled*/
     int      fpu_es_check; /*codegen_fpu_es_check as the instruction was compiled*/
     int      mmx_entered;  /*codegen_mmx_entered as the instruction was compiled*/
+    int      sse_entered;  /*codegen_sse_entered as the instruction was compiled*/
     uint8_t  tag_valid;    /*codegen_fpu_tag_valid as the instruction was compiled*/
     uint8_t  tag_empty;    /*codegen_fpu_tag_empty as the instruction was compiled*/
     uint8_t  tag_not_i64;  /*codegen_fpu_tag_not_i64 as the instruction was compiled*/
@@ -57,11 +58,12 @@ codegen_get_instruction_uop(codeblock_t *block, uint32_t pc, int *first_instruct
 /*The x87 and MMX entry state instruction number ins of the block was
   compiled with*/
 void
-codegen_get_instruction_entered(int ins, int *fpu_entered, int *fpu_es_check, int *mmx_entered)
+codegen_get_instruction_entered(int ins, int *fpu_entered, int *fpu_es_check, int *mmx_entered, int *sse_entered)
 {
     *fpu_entered  = codegen_instructions[ins].fpu_entered;
     *fpu_es_check = codegen_instructions[ins].fpu_es_check;
     *mmx_entered  = codegen_instructions[ins].mmx_entered;
+    *sse_entered  = codegen_instructions[ins].sse_entered;
 }
 
 /*The x87 tags known valid, empty, and non-UINT64, and whether C1 is known
@@ -804,24 +806,24 @@ static uint8_t opcode_modrm[256] = {
 
 static uint8_t opcode_0f_modrm[256] = {
     1, 1, 1, 1,  0, 0, 0, 0,  0, 0, 0, 0,  0, 1, 0, 1, /*00*/
-    1, 1, 1, 1,  0, 0, 0, 0,  1, 1, 1, 1,  1, 1, 1, 1, /*10*/
-    1, 1, 1, 1,  1, 1, 1, 0,  0, 0, 0, 0,  0, 0, 0, 0, /*20*/
+    1, 1, 1, 1,  1, 1, 1, 1,  1, 1, 1, 1,  1, 1, 1, 1, /*10*/
+    1, 1, 1, 1,  1, 1, 1, 0,  1, 1, 1, 1,  1, 1, 1, 1, /*20*/
     0, 0, 0, 0,  0, 0, 1, 1,  0, 0, 0, 0,  0, 0, 0, 1, /*30*/
 
     1, 1, 1, 1,  1, 1, 1, 1,  1, 1, 1, 1,  1, 1, 1, 1, /*40*/
-    1, 1, 1, 0,  1, 1, 0, 0,  1, 1, 1, 1,  1, 1, 1, 0, /*50*/
+    1, 1, 1, 1,  1, 1, 1, 1,  1, 1, 1, 1,  1, 1, 1, 1, /*50*/
     1, 1, 1, 1,  1, 1, 1, 1,  1, 1, 1, 1,  0, 0, 1, 1, /*60*/
-    0, 1, 1, 1,  1, 1, 1, 0,  1, 1, 1, 1,  1, 1, 1, 1, /*70*/
+    1, 1, 1, 1,  1, 1, 1, 0,  1, 1, 1, 1,  1, 1, 1, 1, /*70*/
 
     0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0, /*80*/
     1, 1, 1, 1,  1, 1, 1, 1,  1, 1, 1, 1,  1, 1, 1, 1, /*90*/
     0, 0, 0, 1,  1, 1, 0, 0,  0, 0, 0, 1,  1, 1, 1, 1, /*a0*/
     1, 1, 1, 1,  1, 1, 1, 1,  0, 0, 1, 1,  1, 1, 1, 1, /*b0*/
 
-    1, 1, 0, 0,  0, 0, 0, 1,  0, 0, 0, 0,  0, 0, 0, 0, /*c0*/
-    0, 1, 1, 1,  0, 1, 0, 0,  1, 1, 0, 1,  1, 1, 0, 1, /*d0*/
-    0, 1, 1, 0,  0, 1, 0, 0,  1, 1, 0, 1,  1, 1, 0, 1, /*e0*/
-    0, 1, 1, 1,  0, 1, 0, 0,  1, 1, 1, 0,  1, 1, 1, 0  /*f0*/
+    1, 1, 1, 0,  1, 1, 1, 1,  0, 0, 0, 0,  0, 0, 0, 0, /*c0*/
+    0, 1, 1, 1,  0, 1, 0, 1,  1, 1, 1, 1,  1, 1, 1, 1, /*d0*/
+    1, 1, 1, 1,  1, 1, 0, 1,  1, 1, 1, 1,  1, 1, 1, 1, /*e0*/
+    0, 1, 1, 1,  0, 1, 1, 1,  1, 1, 1, 0,  1, 1, 1, 0  /*f0*/
 };
 // clang-format on
 
@@ -1522,8 +1524,14 @@ codegen_generate_call(uint8_t opcode, OpFn op, uint32_t fetchdat, uint32_t new_p
 #ifdef DEBUG_EXTRA
                 last_prefix = 0x0f;
 #endif
-                op_table        = x86_dynarec_opcodes_0f;
-                recomp_op_table = fpu_softfloat ? recomp_opcodes_0f_no_mmx : recomp_opcodes_0f;
+                if ((op_table == x86_dynarec_opcodes_REPE) && x86_dynarec_opcodes_0f_f3
+                    && x86_dynarec_opcodes_0f_f3[((fetchdat & 0xff) | op_32) & 0x3ff]) {
+                    op_table        = x86_dynarec_opcodes_0f_f3;
+                    recomp_op_table = recomp_opcodes_0f_f3;
+                } else {
+                    op_table        = x86_dynarec_opcodes_0f;
+                    recomp_op_table = fpu_softfloat ? recomp_opcodes_0f_no_mmx : recomp_opcodes_0f;
+                }
                 over            = 1;
                 is_fpu          = 0;
                 break;
@@ -1865,6 +1873,7 @@ generate_call:
     codegen_instructions[block->ins].fpu_entered  = codegen_fpu_entered;
     codegen_instructions[block->ins].fpu_es_check = codegen_fpu_es_check;
     codegen_instructions[block->ins].mmx_entered  = codegen_mmx_entered;
+    codegen_instructions[block->ins].sse_entered  = codegen_sse_entered;
     codegen_instructions[block->ins].tag_valid    = codegen_fpu_tag_valid;
     codegen_instructions[block->ins].tag_empty    = codegen_fpu_tag_empty;
     codegen_instructions[block->ins].tag_not_i64  = codegen_fpu_tag_not_i64;
@@ -2105,7 +2114,7 @@ codegen_skip:
 
     /*A LOCK the instruction can't take is #UD before anything after the
       bytes opLOCK reads: no EA*/
-    if (!lock_illegal && (!test_modrm || (op_table == x86_dynarec_opcodes && opcode_modrm[opcode]) || (op_table == x86_dynarec_opcodes_0f && opcode_0f_modrm[opcode]) || (op_table == x86_dynarec_opcodes_3DNOW))) {
+    if (!lock_illegal && (!test_modrm || (op_table == x86_dynarec_opcodes && opcode_modrm[opcode]) || ((op_table == x86_dynarec_opcodes_0f || op_table == x86_dynarec_opcodes_0f_f3) && opcode_0f_modrm[opcode] && (op != dynarec_op_illegal)) || (op_table == x86_dynarec_opcodes_3DNOW))) {
         int stack_offset = 0;
 
         if (op_table == x86_dynarec_opcodes && opcode == 0x8f) /*POP*/
@@ -2214,9 +2223,10 @@ codegen_skip:
       done (FNINIT, FRSTOR, FXRSTOR and FEMMS empty the tags and leave MMX
       mode, CLTS changes CR0): the next compiled FPU or MMX instruction
       checks and enters again. EMMS then MOVQ read a stale tag word before.*/
-    if (is_fpu || (op_table == x86_dynarec_opcodes_0f) || (op_table == x86_dynarec_opcodes_3DNOW)) {
+    if (is_fpu || (op_table == x86_dynarec_opcodes_0f) || (op_table == x86_dynarec_opcodes_0f_f3) || (op_table == x86_dynarec_opcodes_3DNOW)) {
         codegen_fpu_entered = 0;
         codegen_mmx_entered = 0;
+        codegen_sse_entered = 0;
 
         /*It may have loaded another control word (FLDCW, FLDENV, FRSTOR,
           FNINIT, FXRSTOR): the next compiled instruction built for the
@@ -2247,7 +2257,7 @@ codegen_skip:
             (opcode_length[opcode] < 3))
             fetch_len = opcode_length[opcode] - 1;
         /* After 0F the fetch that read it ends at the byte after the ModR/M. */
-        if ((op_table == x86_dynarec_opcodes_0f) || (op_table == x86_dynarec_opcodes_3DNOW))
+        if ((op_table == x86_dynarec_opcodes_0f) || (op_table == x86_dynarec_opcodes_0f_f3) || (op_table == x86_dynarec_opcodes_3DNOW))
             fetch_len = 2;
         /* Behind a LOCK it can't take, only what opLOCK read of them. */
         if (lock_illegal)

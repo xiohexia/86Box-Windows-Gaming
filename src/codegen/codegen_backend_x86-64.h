@@ -28,6 +28,8 @@
 #define BLOCK_MAX   0x3c0
 
 #define CODEGEN_BACKEND_HAS_MOV_IMM
+/* Native x86-64 SSE1 JIT: 128-bit XMM registers (IREG_XMM0..7) and SSE1 uops. */
+#define CODEGEN_BACKEND_HAS_SSE
 /* The integer uops of the SETcc, BSWAP, BSF/BSR, CMPXCHG and multiply
    handlers: CMP_SET, TEST_SET, BSF, BSR, BSWAP, IMUL, IMUL_HI, IMUL_OV and
    MUL_HI. A backend without them leaves those instructions to the

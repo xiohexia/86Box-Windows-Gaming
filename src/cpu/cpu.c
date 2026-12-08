@@ -73,8 +73,10 @@ enum {
     CPUID_CMOV      = (1 << 15), /* Conditional move instructions */
     CPUID_PAT       = (1 << 16), /* Page Attribute Table */
     CPUID_PSE36     = (1 << 17), /* 36-bit Page Size Extension */
+    CPUID_PSN       = (1 << 18), /* Processor Serial Number */
     CPUID_MMX       = (1 << 23), /* MMX technology */
-    CPUID_FXSR      = (1 << 24)  /* FXSAVE and FXRSTOR instructions */
+    CPUID_FXSR      = (1 << 24), /* FXSAVE and FXRSTOR instructions */
+    CPUID_SSE       = (1 << 25)  /* Streaming SIMD Extensions */
 };
 
 /* Additional flags returned by CPUID function 0x80000001 */
@@ -109,6 +111,7 @@ uint32_t abrt_error;
 #ifdef USE_DYNAREC
 const OpFn *x86_dynarec_opcodes;
 const OpFn *x86_dynarec_opcodes_0f;
+const OpFn *x86_dynarec_opcodes_0f_f3;
 const OpFn *x86_dynarec_opcodes_d8_a16;
 const OpFn *x86_dynarec_opcodes_d8_a32;
 const OpFn *x86_dynarec_opcodes_d9_a16;
@@ -132,6 +135,7 @@ const OpFn *x86_dynarec_opcodes_3DNOW;
 
 const OpFn *x86_opcodes;
 const OpFn *x86_opcodes_0f;
+const OpFn *x86_opcodes_0f_f3;
 const OpFn *x86_opcodes_d8_a16;
 const OpFn *x86_opcodes_d8_a32;
 const OpFn *x86_opcodes_d9_a16;
@@ -752,6 +756,7 @@ cpu_set(void)
         case CPU_PENTIUMPRO:
         case CPU_PENTIUM2:
         case CPU_PENTIUM2D:
+        case CPU_PENTIUM3:
             retf_checks_eip_limit = RETF_EIP_TEST_ALL_MODES;
             break;
         case CPU_386SX:
@@ -793,6 +798,7 @@ cpu_set(void)
         case CPU_PENTIUMPRO:
         case CPU_PENTIUM2:
         case CPU_PENTIUM2D:
+        case CPU_PENTIUM3:
             retf_stack_test = RETF_STACK_TEST_CS_FIRST;
             break;
         default:
@@ -830,6 +836,7 @@ cpu_set(void)
         case CPU_PENTIUMPRO:
         case CPU_PENTIUM2:
         case CPU_PENTIUM2D:
+        case CPU_PENTIUM3:
             call_far_stack_test = CALL_FAR_TEST_ALL_MODES;
             break;
         default:
@@ -874,6 +881,7 @@ cpu_set(void)
         case CPU_PENTIUMPRO:
         case CPU_PENTIUM2:
         case CPU_PENTIUM2D:
+        case CPU_PENTIUM3:
             call_far_checks_eip_limit = CALL_FAR_TEST_ALL_MODES;
             break;
         default:
@@ -915,6 +923,7 @@ cpu_set(void)
         case CPU_PENTIUMPRO:
         case CPU_PENTIUM2:
         case CPU_PENTIUM2D:
+        case CPU_PENTIUM3:
             int_frame_fault_restores = 1;
             break;
         case CPU_386SX:
@@ -955,6 +964,7 @@ cpu_set(void)
         case CPU_PENTIUMPRO:
         case CPU_PENTIUM2:
         case CPU_PENTIUM2D:
+        case CPU_PENTIUM3:
             /* Not the Am386, the M6117 or another maker's 286. */
             call_gate_fault_restores = !strcmp(cpu_f->manufacturer, "Intel");
             break;
@@ -1000,6 +1010,7 @@ cpu_set(void)
         case CPU_PENTIUMPRO:
         case CPU_PENTIUM2:
         case CPU_PENTIUM2D:
+        case CPU_PENTIUM3:
             far_load_order = FAR_LOAD_ORDER_IA;
             break;
         default:
@@ -1025,6 +1036,7 @@ cpu_set(void)
         case CPU_PENTIUMPRO:
         case CPU_PENTIUM2:
         case CPU_PENTIUM2D:
+        case CPU_PENTIUM3:
             task_busy_undo = 1;
             break;
         default:
@@ -1074,6 +1086,7 @@ cpu_set(void)
         case CPU_PENTIUMPRO:
         case CPU_PENTIUM2:
         case CPU_PENTIUM2D:
+        case CPU_PENTIUM3:
             cpl_override_wp_exempt = CPL_OVERRIDE_TSS_WRITE | CPL_OVERRIDE_TSS_BUSY;
             break;
         default:
@@ -2319,10 +2332,15 @@ cpu_set(void)
         case CPU_PENTIUMPRO:
         case CPU_PENTIUM2:
         case CPU_PENTIUM2D:
+        case CPU_PENTIUM3:
 #ifdef USE_DYNAREC
             /* TODO: Perhaps merge the three opcode tables with some instructions UD#'ing depending on
                      CPU type. */
-            if (cpu_s->cpu_type == CPU_PENTIUM2D)
+            if (cpu_s->cpu_type == CPU_PENTIUM3) {
+                x86_setopcodes(ops_386, ops_pentium3_0f, dynarec_ops_386, dynarec_ops_pentium3_0f);
+                x86_opcodes_0f_f3         = ops_pentium3_0f_f3;
+                x86_dynarec_opcodes_0f_f3 = dynarec_ops_pentium3_0f_f3;
+            } else if (cpu_s->cpu_type == CPU_PENTIUM2D)
                 x86_setopcodes(ops_386, ops_pentium2d_0f, dynarec_ops_386, dynarec_ops_pentium2d_0f);
             else if (cpu_s->cpu_type == CPU_PENTIUM2)
                 x86_setopcodes(ops_386, ops_pentium2_0f, dynarec_ops_386, dynarec_ops_pentium2_0f);
@@ -2344,7 +2362,10 @@ cpu_set(void)
                 x86_dynarec_opcodes_df_a32 = dynarec_ops_fpu_686_df_a32;
             }
 #else
-            if (cpu_s->cpu_type == CPU_PENTIUM2D)
+            if (cpu_s->cpu_type == CPU_PENTIUM3) {
+                x86_setopcodes(ops_386, ops_pentium3_0f);
+                x86_opcodes_0f_f3 = ops_pentium3_0f_f3;
+            } else if (cpu_s->cpu_type == CPU_PENTIUM2D)
                 x86_setopcodes(ops_386, ops_pentium2d_0f);
             else
                 x86_setopcodes(ops_386, ops_pentium2_0f);
@@ -2401,9 +2422,14 @@ cpu_set(void)
             if (cpu_s->cpu_type >= CPU_PENTIUM2)
                 cpu_features |= CPU_FEATURE_MMX;
             cpu_CR4_mask = CR4_VME | CR4_PVI | CR4_TSD | CR4_DE | CR4_PSE | CR4_MCE | CR4_PAE | CR4_PCE | CR4_PGE;
-            if (cpu_s->cpu_type == CPU_PENTIUM2D) {
+            if (cpu_s->cpu_type >= CPU_PENTIUM2D) {
                 cpu_CR4_mask |= CR4_OSFXSR;
                 cpu_features |= CPU_FEATURE_PSE36;
+            }
+            if (cpu_s->cpu_type >= CPU_PENTIUM3) {
+                cpu_CR4_mask |= CR4_OSXMMEXCPT;
+                cpu_features |= CPU_FEATURE_SSE;
+                cpu_state.mxcsr = MXCSR_DEFAULT;
             }
 
 #ifdef USE_DYNAREC
@@ -3306,6 +3332,35 @@ cpu_CPUID(void)
                 EAX = EBX = ECX = EDX = 0;
             break;
 
+        case CPU_PENTIUM3:
+            if (!EAX) {
+                EAX = 0x00000002;
+                EBX = 0x756e6547; /* GenuineIntel */
+                EDX = 0x49656e69;
+                ECX = 0x6c65746e;
+            } else if (EAX == 1) {
+                EAX = CPUID;
+                EBX = cpu_cpuid_apic_id_ebx() | ((CPUID >= 0x680) ? 2u : 0u);
+                ECX = 0;
+                EDX = CPUID_FPU | CPUID_VME | CPUID_DE | CPUID_PSE | CPUID_TSC | CPUID_MSR | CPUID_PAE | CPUID_MCE
+                    | CPUID_CMPXCHG8B | CPUID_MMX | CPUID_MTRR | CPUID_PGE | CPUID_MCA | CPUID_SEP | CPUID_FXSR
+                    | CPUID_CMOV | CPUID_PAT | CPUID_PSE36 | CPUID_SSE;
+                EDX = cpu_cpuid_apic_probe_flags(EDX);
+                msr.bbl_cr_dx[3] = 0xffffffff00000000ULL;
+            } else if (EAX == 2) {
+                EAX = 0x03020101;
+                EBX = ECX = 0;
+                if (CPUID >= 0x680) {
+                    /* Coppermine: 256 KB on-die 8-way L2 cache (descriptor 0x82) */
+                    EDX = 0x0c040882;
+                } else {
+                    /* Katmai: 512 KB 4-way L2 cache (descriptor 0x43) */
+                    EDX = 0x0c040843;
+                }
+            } else
+                EAX = EBX = ECX = EDX = 0;
+            break;
+
         case CPU_CYRIX3S:
             switch (EAX) {
                 case 0:
@@ -3435,6 +3490,7 @@ cpu_ven_reset(void)
         case CPU_PENTIUMPRO:
         case CPU_PENTIUM2:
         case CPU_PENTIUM2D:
+        case CPU_PENTIUM3:
             msr.mtrr_cap = 0x00000508ULL;
             msr.ebl_cr_poweron = 0x04000000; /* Low Power Mode Enable */
 
@@ -4045,6 +4101,7 @@ pentium_invalid_rdmsr:
         case CPU_PENTIUMPRO:
         case CPU_PENTIUM2:
         case CPU_PENTIUM2D:
+        case CPU_PENTIUM3:
             EAX = EDX = 0;
             /* Per RichardG's probing of a real Deschutes using my RDMSR tool,
                we have discovered that the top 18 bits are filtered out. */
@@ -4927,6 +4984,7 @@ pentium_invalid_wrmsr:
         case CPU_PENTIUMPRO:
         case CPU_PENTIUM2:
         case CPU_PENTIUM2D:
+        case CPU_PENTIUM3:
             /* Per RichardG's probing of a real Deschutes using my RDMSR tool,
                we have discovered that the top 18 bits are filtered out. */
             switch (p6_msr) {
@@ -5605,16 +5663,19 @@ void
 x86_setopcodes(const OpFn *opcodes, const OpFn *opcodes_0f,
                const OpFn *dynarec_opcodes, const OpFn *dynarec_opcodes_0f)
 {
-    x86_opcodes            = opcodes;
-    x86_opcodes_0f         = opcodes_0f;
-    x86_dynarec_opcodes    = dynarec_opcodes;
-    x86_dynarec_opcodes_0f = dynarec_opcodes_0f;
+    x86_opcodes               = opcodes;
+    x86_opcodes_0f            = opcodes_0f;
+    x86_opcodes_0f_f3         = NULL;
+    x86_dynarec_opcodes       = dynarec_opcodes;
+    x86_dynarec_opcodes_0f    = dynarec_opcodes_0f;
+    x86_dynarec_opcodes_0f_f3 = NULL;
 }
 #else
 x86_setopcodes(const OpFn *opcodes, const OpFn *opcodes_0f)
 {
-    x86_opcodes    = opcodes;
-    x86_opcodes_0f = opcodes_0f;
+    x86_opcodes       = opcodes;
+    x86_opcodes_0f    = opcodes_0f;
+    x86_opcodes_0f_f3 = NULL;
 }
 #endif /* USE_DYNAREC */
 

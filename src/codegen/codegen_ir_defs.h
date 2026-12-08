@@ -459,7 +459,65 @@
   UOP_FCOM_SIGNED_ZERO*/
 #define UOP_FCOM_CHKCOP (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | 0xd4)
 
-#define UOP_MAX     0xd8
+/*UOP_SSE_ENTER - check !CR0.EM, !CR0.TS, CR4.OSFXSR once per block*/
+#define UOP_SSE_ENTER  (UOP_TYPE_PARAMS_IMM | 0xd8 | UOP_TYPE_ORDER_BARRIER)
+/*UOP_SSE_BINOP - dest_X = src_a_X <op> src_b_X (imm = SSE_BINOP_* | (imm8 << 8))*/
+#define UOP_SSE_BINOP  (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | 0xd9)
+/*UOP_SSE_UNOP - dest_X = <op>(src_a_X) (imm = SSE_UNOP_*)*/
+#define UOP_SSE_UNOP   (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | 0xda)
+/*UOP_SSE_PACK64 - dest_X = { lo64: src_a_Q, hi64: src_b_Q }*/
+#define UOP_SSE_PACK64 (UOP_TYPE_PARAMS_REGS | 0xdb)
+/*UOP_SSE_LANE - extract/insert/convert/movmsk between XMM and Q/L registers*/
+#define UOP_SSE_LANE   (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | 0xdc)
+
+#define UOP_MAX        0xdd
+
+enum {
+    SSE_BINOP_ADDPS = 0,
+    SSE_BINOP_SUBPS,
+    SSE_BINOP_MULPS,
+    SSE_BINOP_DIVPS,
+    SSE_BINOP_MINPS,
+    SSE_BINOP_MAXPS,
+    SSE_BINOP_ADDSS,
+    SSE_BINOP_SUBSS,
+    SSE_BINOP_MULSS,
+    SSE_BINOP_DIVSS,
+    SSE_BINOP_MINSS,
+    SSE_BINOP_MAXSS,
+    SSE_BINOP_ANDPS,
+    SSE_BINOP_ANDNPS,
+    SSE_BINOP_ORPS,
+    SSE_BINOP_XORPS,
+    SSE_BINOP_MOVSS,
+    SSE_BINOP_MOVHLPS,
+    SSE_BINOP_MOVLHPS,
+    SSE_BINOP_UNPCKLPS,
+    SSE_BINOP_UNPCKHPS,
+    SSE_BINOP_SQRTSS,
+    SSE_BINOP_RSQRTSS,
+    SSE_BINOP_RCPSS,
+    SSE_BINOP_CMPPS,
+    SSE_BINOP_CMPSS,
+    SSE_BINOP_SHUFPS
+};
+
+enum {
+    SSE_UNOP_SQRTPS = 0,
+    SSE_UNOP_RSQRTPS,
+    SSE_UNOP_RCPPS
+};
+
+enum {
+    SSE_LANE_EXTRACT_LO64 = 0, /* dest_Q = lo64(src_a_X) */
+    SSE_LANE_EXTRACT_HI64,     /* dest_Q = hi64(src_a_X) */
+    SSE_LANE_INSERT_LO64,      /* dest_X = { lo64(src_b_Q), hi64(src_a_X) } */
+    SSE_LANE_INSERT_HI64,      /* dest_X = { lo64(src_a_X), lo64(src_b_Q) } */
+    SSE_LANE_LOAD_LO32_ZERO,   /* dest_X = { src_a_L, 0, 0, 0 } */
+    SSE_LANE_EXTRACT_LO32,     /* dest_L = lane0(src_a_X) */
+    SSE_LANE_MOVMSKPS,         /* dest_L = movmskps(src_a_X) */
+    SSE_LANE_CVTSI2SS          /* dest_X = { (float)(int32_t)src_b_L, lane1..3(src_a_X) } */
+};
 
 #define UOP_INVALID 0xff
 
@@ -1237,6 +1295,26 @@ extern void codegen_fpu_record_pointers(ir_data_t *ir);
     } while (0)
 #endif
 
+#ifdef CODEGEN_BACKEND_HAS_SSE
+#    define uop_SSE_ENTER(ir)                                                        \
+        do {                                                                         \
+            if (!codegen_sse_entered)                                                \
+                uop_gen_imm2(UOP_SSE_ENTER, ir, cpu_state.oldpc,                     \
+                             codegen_exit_cycles(EXIT_FAULT_HELD));                  \
+            codegen_sse_entered = 1;                                                 \
+        } while (0)
+#    define uop_SSE_BINOP(ir, dst, src_a, src_b, op) \
+        uop_gen_reg_dst_src2_imm(UOP_SSE_BINOP, ir, dst, src_a, src_b, (uint32_t) (op))
+#    define uop_SSE_UNOP(ir, dst, src_a, op) \
+        uop_gen_reg_dst_src1_imm(UOP_SSE_UNOP, ir, dst, src_a, (uint32_t) (op))
+#    define uop_SSE_PACK64(ir, dst, lo_q, hi_q) \
+        uop_gen_reg_dst_src2(UOP_SSE_PACK64, ir, dst, lo_q, hi_q)
+#    define uop_SSE_LANE1(ir, dst, src_a, op) \
+        uop_gen_reg_dst_src1_imm(UOP_SSE_LANE, ir, dst, src_a, (uint32_t) (op))
+#    define uop_SSE_LANE2(ir, dst, src_a, src_b, op) \
+        uop_gen_reg_dst_src2_imm(UOP_SSE_LANE, ir, dst, src_a, src_b, (uint32_t) (op))
+#endif
+
 #define uop_JMP(ir, p)                                                   uop_gen_pointer(UOP_JMP, ir, p)
 #define uop_JMP_DEST(ir)                                                 uop_gen(UOP_JMP_DEST, ir)
 
@@ -1458,6 +1536,9 @@ void codegen_direct_read_8(codeblock_t *block, int host_reg, void *p);
 void codegen_direct_read_16(codeblock_t *block, int host_reg, void *p);
 void codegen_direct_read_32(codeblock_t *block, int host_reg, void *p);
 void codegen_direct_read_64(codeblock_t *block, int host_reg, void *p);
+#ifdef CODEGEN_BACKEND_HAS_SSE
+void codegen_direct_read_128(codeblock_t *block, int host_reg, void *p);
+#endif
 void codegen_direct_read_pointer(codeblock_t *block, int host_reg, void *p);
 void codegen_direct_read_double(codeblock_t *block, int host_reg, void *p);
 void codegen_direct_read_st_8(codeblock_t *block, int host_reg, void *base, int reg_idx);
@@ -1468,6 +1549,9 @@ void codegen_direct_write_8(codeblock_t *block, void *p, int host_reg);
 void codegen_direct_write_16(codeblock_t *block, void *p, int host_reg);
 void codegen_direct_write_32(codeblock_t *block, void *p, int host_reg);
 void codegen_direct_write_64(codeblock_t *block, void *p, int host_reg);
+#ifdef CODEGEN_BACKEND_HAS_SSE
+void codegen_direct_write_128(codeblock_t *block, void *p, int host_reg);
+#endif
 void codegen_direct_write_pointer(codeblock_t *block, void *p, int host_reg);
 void codegen_direct_write_ptr(codeblock_t *block, void *p, int host_reg);
 void codegen_direct_write_double(codeblock_t *block, void *p, int host_reg);

@@ -69,8 +69,32 @@
 #define CR4_PAE    (1 << 5) /* Physical Address Extension */
 #define CR4_MCE    (1 << 6) /* Machine Check Exception */
 #define CR4_PGE    (1 << 7) /* Page Global Enabled */
-#define CR4_PCE    (1 << 8) /* Performance-Monitoring Counter enable */
-#define CR4_OSFXSR (1 << 9) /* Operating system support for FXSAVE and FXRSTOR instructions */
+#define CR4_PCE        (1 << 8)  /* Performance-Monitoring Counter enable */
+#define CR4_OSFXSR     (1 << 9)  /* Operating system support for FXSAVE and FXRSTOR instructions */
+#define CR4_OSXMMEXCPT (1 << 10) /* Operating system support for unmasked SIMD FP exceptions */
+
+#define MXCSR_IE       (1u << 0)
+#define MXCSR_DE       (1u << 1)
+#define MXCSR_ZE       (1u << 2)
+#define MXCSR_OE       (1u << 3)
+#define MXCSR_UE       (1u << 4)
+#define MXCSR_PE       (1u << 5)
+#define MXCSR_EXC_MASK 0x003fu
+#define MXCSR_IM       (1u << 7)
+#define MXCSR_DM       (1u << 8)
+#define MXCSR_ZM       (1u << 9)
+#define MXCSR_OM       (1u << 10)
+#define MXCSR_UM       (1u << 11)
+#define MXCSR_PM       (1u << 12)
+#define MXCSR_RC_SHIFT 13
+#define MXCSR_RC_MASK  (3u << 13)
+#define MXCSR_RC_NEAR  0u
+#define MXCSR_RC_DOWN  1u
+#define MXCSR_RC_UP    2u
+#define MXCSR_RC_ZERO  3u
+#define MXCSR_FTZ      (1u << 15)
+#define MXCSR_MASK_P3  0x0000ffbfu
+#define MXCSR_DEFAULT  0x00001f80u
 
 #define CPL        ((cpu_state.seg_cs.access >> 5) & 3)
 
@@ -109,6 +133,19 @@ typedef union {
     int8_t   sb[8];
     float    f[2];
 } MMX_REG;
+
+typedef union {
+    uint64_t q[2];
+    int64_t  sq[2];
+    uint32_t l[4];
+    int32_t  sl[4];
+    uint16_t w[8];
+    int16_t  sw[8];
+    uint8_t  b[16];
+    int8_t   sb[16];
+    float    f[4];
+    double   d[2];
+} XMM_REG;
 
 typedef struct {
     /* IBM 386SLC/486SLC/486BL MSRs */
@@ -332,6 +369,17 @@ typedef struct {
        disarmed by an event, slow-path C call, dirty store, or timer update). */
     int32_t chain_stop;
 #endif
+
+    /* SSE state placed at the end of cpu_state_t so existing cpu_state_offset()
+       displacements remain unchanged. */
+    uint32_t mxcsr;
+#ifdef __cplusplus
+    alignas(16) XMM_REG XMM[8];
+    alignas(16) XMM_REG XMM_tmp[2];
+#else
+    _Alignas(16) XMM_REG XMM[8];
+    _Alignas(16) XMM_REG XMM_tmp[2];
+#endif
 } cpu_state_t;
 
 #define in_smm   cpu_state._in_smm
@@ -357,6 +405,11 @@ typedef struct {
    bails to the interpreter for it (other FPU arith always rounds to
    nearest); such blocks must not be reused once RC changes. */
 #define CPU_STATUS_FPU_RC_NZ (1 << 6)
+/* SSE MXCSR has non-default control/mask bits ((mxcsr & 0xff80) != 0x1f80):
+   unmasked exceptions, non-nearest rounding, or FTZ enabled. Blocks compiled
+   under this bit hand SSE FP arithmetic to the interpreter for exact MXCSR
+   control and #XF delivery. */
+#define CPU_STATUS_SSE_NONDEF (1 << 7)
 #define CPU_STATUS_FLAGS 0xff
 
 /*If the cpu_state.flags below are set in cpu_cur_status, they must be set in block->status.
@@ -514,6 +567,7 @@ extern int hasfpu;
 #define CPU_FEATURE_SYSCALL (1 << 7)
 #define CPU_FEATURE_3DNOWE  (1 << 8)
 #define CPU_FEATURE_PSE36   (1 << 9)
+#define CPU_FEATURE_SSE     (1 << 10)
 
 extern uint32_t cpu_features;
 

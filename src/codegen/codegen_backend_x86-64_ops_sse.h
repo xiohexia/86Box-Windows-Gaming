@@ -113,3 +113,30 @@ void host_x86_SUBPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_SUBSD_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
 
 void host_x86_UNPCKLPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+
+/* SSE1 native JIT emitters */
+void host_x86_MOVUPS_XREG_ABS(codeblock_t *block, int dst_reg, void *p);
+void host_x86_MOVUPS_ABS_XREG(codeblock_t *block, void *p, int src_reg);
+void host_x86_MOVAPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_MOVSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_MOVSD_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_MOVHLPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_MOVLHPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_UNPCKHPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_SHUFPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg, uint8_t imm);
+void host_x86_MOVMSKPS_REG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_ANDPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_ANDNPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_ORPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_XORPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_SQRTPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_RSQRTPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_RCPPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_DIVPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_RSQRTSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_RCPSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_ADDSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_SUBSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_MINSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_MAXSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_CMPSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg, int type);

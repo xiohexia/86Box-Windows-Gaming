@@ -82,7 +82,8 @@ enum {
     CPU_CYRIX3S,
     CPU_PENTIUMPRO, /* 686 class CPUs */
     CPU_PENTIUM2,
-    CPU_PENTIUM2D
+    CPU_PENTIUM2D,
+    CPU_PENTIUM3
 };
 
 enum {

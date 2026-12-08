@@ -14,6 +14,7 @@
 #define IREG_SIZE_BH       (3 << IREG_SIZE_SHIFT)
 #define IREG_SIZE_D        (4 << IREG_SIZE_SHIFT)
 #define IREG_SIZE_Q        (5 << IREG_SIZE_SHIFT)
+#define IREG_SIZE_X        (6 << IREG_SIZE_SHIFT)
 
 enum {
     IREG_EAX,
@@ -147,6 +148,17 @@ enum {
 
     IREG_x87_operandx,
 
+    IREG_XMM0x,
+    IREG_XMM1x,
+    IREG_XMM2x,
+    IREG_XMM3x,
+    IREG_XMM4x,
+    IREG_XMM5x,
+    IREG_XMM6x,
+    IREG_XMM7x,
+    IREG_temp0x,
+    IREG_temp1x,
+
     IREG_USED_COUNT,
     IREG_COUNT = (IREG_USED_COUNT + 7) & ~7,
 
@@ -218,6 +230,17 @@ enum {
     IREG_MM6 = IREG_MM6x + IREG_SIZE_Q,
     IREG_MM7 = IREG_MM7x + IREG_SIZE_Q,
 
+    IREG_XMM0    = IREG_XMM0x + IREG_SIZE_X,
+    IREG_XMM1    = IREG_XMM1x + IREG_SIZE_X,
+    IREG_XMM2    = IREG_XMM2x + IREG_SIZE_X,
+    IREG_XMM3    = IREG_XMM3x + IREG_SIZE_X,
+    IREG_XMM4    = IREG_XMM4x + IREG_SIZE_X,
+    IREG_XMM5    = IREG_XMM5x + IREG_SIZE_X,
+    IREG_XMM6    = IREG_XMM6x + IREG_SIZE_X,
+    IREG_XMM7    = IREG_XMM7x + IREG_SIZE_X,
+    IREG_temp0_X = IREG_temp0x + IREG_SIZE_X,
+    IREG_temp1_X = IREG_temp1x + IREG_SIZE_X,
+
     IREG_NPXC = IREG_NPXCx + IREG_SIZE_W,
     IREG_NPXS = IREG_NPXSx + IREG_SIZE_W,
 
@@ -243,6 +266,7 @@ enum {
 #define IREG_tag_B(r)              (IREG_tag0 + ((cpu_state.TOP + (r)) & 7) + IREG_SIZE_B)
 
 #define IREG_MM(reg)               ((reg) + IREG_MM0)
+#define IREG_XMM(reg)              ((reg) + IREG_XMM0)
 
 /*Where the block temporaries start on the stack: above the 32 bytes of home
   space on Windows x64, whose callees may store their arguments there (the

@@ -43,6 +43,7 @@ int      codegen_flags_changed = 0;
 int      codegen_fpu_entered   = 0;
 int      codegen_fpu_es_check  = 0;
 int      codegen_mmx_entered   = 0;
+int      codegen_sse_entered   = 0;
 uint8_t  codegen_fpu_tag_valid   = 0;
 uint8_t  codegen_fpu_tag_empty   = 0;
 uint8_t  codegen_fpu_tag_not_i64 = 0;
@@ -1833,6 +1834,7 @@ codegen_block_start_recompile(codeblock_t *block)
     codegen_fpu_entered   = 0;
     codegen_fpu_es_check  = 0;
     codegen_mmx_entered   = 0;
+    codegen_sse_entered   = 0;
     codegen_fpu_class_dirty = 0;
     codegen_fpu_c1_clear    = 0;
 

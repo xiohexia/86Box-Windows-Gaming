@@ -398,6 +398,17 @@ codegen_mmx_unavailable(void)
     x86_int((cr0 & 0x4) ? 6 : 7);
 }
 
+void
+codegen_sse_unavailable(void)
+{
+    if (!cpu_has_feature(CPU_FEATURE_SSE) || (cr0 & 0x4) || !(cr4 & CR4_OSFXSR)) {
+        cpu_state.pc = cpu_state.oldpc;
+        x86illegal();
+    } else {
+        x86_int(7);
+    }
+}
+
 /* Before the compiled MMX_ENTER: a pending x87 exception is taken ahead of
    an MMX instruction (SDM 1999, 11.5.1). #UD and #NM come first, from
    the MMX_ENTER uop. */
@@ -921,9 +932,9 @@ exec386_dynarec_dyn(const int dbg)
        still takes its key from cpu_cur_status. Stored only when the bits
        differ from npxc's PC and RC fields. ES flatness needs no refresh:
        every write to the ES base or limits sets NOTFLATES as it loads. */
-    uint16_t fpu_status = ((cpu_state.npxc & 0x300) ? 0 : CPU_STATUS_FPU_PC24) | ((cpu_state.npxc & 0xc00) ? CPU_STATUS_FPU_RC_NZ : 0);
-    if ((cpu_cur_status & (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ)) != fpu_status)
-        cpu_cur_status = (cpu_cur_status & ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ)) | fpu_status;
+    uint16_t fpu_status = ((cpu_state.npxc & 0x300) ? 0 : CPU_STATUS_FPU_PC24) | ((cpu_state.npxc & 0xc00) ? CPU_STATUS_FPU_RC_NZ : 0) | (((cpu_state.mxcsr & 0xff80u) != 0x1f80u) ? CPU_STATUS_SSE_NONDEF : 0);
+    if ((cpu_cur_status & (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ | CPU_STATUS_SSE_NONDEF)) != fpu_status)
+        cpu_cur_status = (cpu_cur_status & ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ | CPU_STATUS_SSE_NONDEF)) | fpu_status;
 
 #    if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && defined(CODEGEN_BACKEND_HAS_DIRECT_CHAIN) && (defined(__amd64__) || defined(_M_X64))
     uintptr_t pre_xval = 0;

@@ -101,8 +101,11 @@ enum {
     REG_DOUBLE,
     REG_FPU_ST_BYTE,
     REG_FPU_ST_DOUBLE,
-    REG_FPU_ST_QWORD
+    REG_FPU_ST_QWORD,
+    REG_OWORD
 };
+
+_Static_assert(IREG_USED_COUNT <= 128, "IREG_USED_COUNT exceeds 128-bit overlap mask");
 
 enum {
     REG_INTEGER,
@@ -248,9 +251,20 @@ struct
     [IREG_temp0d] = { REG_DOUBLE,        (void *) (40 + CODEGEN_TEMP_BASE),  REG_FP,      REG_VOLATILE },
     [IREG_temp1d] = { REG_DOUBLE,        (void *) (48 + CODEGEN_TEMP_BASE),  REG_FP,      REG_VOLATILE },
     [IREG_temp2d] = { REG_DOUBLE,        (void *) (56 + CODEGEN_TEMP_BASE),  REG_FP,      REG_VOLATILE },
+
+    [IREG_XMM0x]  = { REG_OWORD,         &cpu_state.XMM[0],                  REG_FP,      REG_PERMANENT},
+    [IREG_XMM1x]  = { REG_OWORD,         &cpu_state.XMM[1],                  REG_FP,      REG_PERMANENT},
+    [IREG_XMM2x]  = { REG_OWORD,         &cpu_state.XMM[2],                  REG_FP,      REG_PERMANENT},
+    [IREG_XMM3x]  = { REG_OWORD,         &cpu_state.XMM[3],                  REG_FP,      REG_PERMANENT},
+    [IREG_XMM4x]  = { REG_OWORD,         &cpu_state.XMM[4],                  REG_FP,      REG_PERMANENT},
+    [IREG_XMM5x]  = { REG_OWORD,         &cpu_state.XMM[5],                  REG_FP,      REG_PERMANENT},
+    [IREG_XMM6x]  = { REG_OWORD,         &cpu_state.XMM[6],                  REG_FP,      REG_PERMANENT},
+    [IREG_XMM7x]  = { REG_OWORD,         &cpu_state.XMM[7],                  REG_FP,      REG_PERMANENT},
+    [IREG_temp0x] = { REG_OWORD,         &cpu_state.XMM_tmp[0],              REG_FP,      REG_VOLATILE },
+    [IREG_temp1x] = { REG_OWORD,         &cpu_state.XMM_tmp[1],              REG_FP,      REG_VOLATILE },
 };
 
-static const uint8_t native_requested_sizes[9][8] = 
+static const uint8_t native_requested_sizes[10][8] = 
 {
     [REG_BYTE][IREG_SIZE_B >> IREG_SIZE_SHIFT]          = 1,
     [REG_FPU_ST_BYTE][IREG_SIZE_B >> IREG_SIZE_SHIFT]   = 1,
@@ -265,6 +279,7 @@ static const uint8_t native_requested_sizes[9][8] =
     [REG_FPU_ST_QWORD][IREG_SIZE_Q >> IREG_SIZE_SHIFT]  = 1,
     [REG_DOUBLE][IREG_SIZE_Q >> IREG_SIZE_SHIFT]        = 1,
     [REG_FPU_ST_DOUBLE][IREG_SIZE_Q >> IREG_SIZE_SHIFT] = 1,
+    [REG_OWORD][IREG_SIZE_X >> IREG_SIZE_SHIFT]         = 1,
 
 #if defined __ARM_EABI__ || defined _ARM_ || defined _M_ARM || defined __aarch64__ || defined _M_ARM64 || defined __loongarch_lp64
     [REG_POINTER][IREG_SIZE_Q >> IREG_SIZE_SHIFT] = 1
@@ -498,6 +513,16 @@ codegen_reg_load(host_reg_set_t *reg_set, codeblock_t *block, int c, ir_reg_t ir
                 codegen_direct_read_64(block, reg_set->reg_list[c].reg, ireg_data[IREG_GET_REG(ir_reg.reg)].p);
             break;
 
+#ifdef CODEGEN_BACKEND_HAS_SSE
+        case REG_OWORD:
+#    ifndef RELEASE_BUILD
+            if (ireg_data[IREG_GET_REG(ir_reg.reg)].type != REG_FP)
+                fatal("codegen_reg_load - REG_OWORD !REG_FP\n");
+#    endif
+            codegen_direct_read_128(block, reg_set->reg_list[c].reg, ireg_data[IREG_GET_REG(ir_reg.reg)].p);
+            break;
+#endif
+
         case REG_POINTER:
 #ifndef RELEASE_BUILD
             if (ireg_data[IREG_GET_REG(ir_reg.reg)].type != REG_INTEGER)
@@ -635,6 +660,16 @@ codegen_reg_writeback(host_reg_set_t *reg_set, codeblock_t *block, int c, int in
                 codegen_direct_write_64(block, p, reg_set->reg_list[c].reg);
             break;
 
+#ifdef CODEGEN_BACKEND_HAS_SSE
+        case REG_OWORD:
+#    ifndef RELEASE_BUILD
+            if (ireg_data[ir_reg].type != REG_FP)
+                fatal("codegen_reg_writeback - REG_OWORD !REG_FP\n");
+#    endif
+            codegen_direct_write_128(block, p, reg_set->reg_list[c].reg);
+            break;
+#endif
+
         case REG_POINTER:
 #ifndef RELEASE_BUILD
             if (ireg_data[ir_reg].type != REG_INTEGER)
@@ -756,6 +791,7 @@ codegen_reg_write_imm(codeblock_t *block, ir_reg_t ir_reg, uint32_t imm_data)
 
         case REG_POINTER:
         case REG_QWORD:
+        case REG_OWORD:
         case REG_DOUBLE:
         case REG_FPU_ST_QWORD:
         case REG_FPU_ST_DOUBLE:
@@ -778,6 +814,8 @@ ireg_mem_size(int ireg)
             return 4;
         case REG_POINTER:
             return sizeof(void *);
+        case REG_OWORD:
+            return 16;
         case REG_FPU_ST_BYTE:
             return 8;
         case REG_FPU_ST_QWORD:

@@ -1199,6 +1199,7 @@ codegen_can_unroll_full(codeblock_t *block, ir_data_t *ir, UNUSED(uint32_t next_
     int head_fpu_entered;
     int head_fpu_es_check;
     int head_mmx_entered;
+    int head_sse_entered;
     uint8_t head_tag_valid;
     uint8_t head_tag_empty;
     uint8_t head_tag_not_i64;
@@ -1231,8 +1232,8 @@ codegen_can_unroll_full(codeblock_t *block, ir_data_t *ir, UNUSED(uint32_t next_
       out there must be one the branch can leave out too: not after a compiled
       instruction that can set ES and go on (codegen_fpu_es_check). Not found,
       first_instruction is this instruction, whose state is the current one*/
-    codegen_get_instruction_entered(first_instruction, &head_fpu_entered, &head_fpu_es_check, &head_mmx_entered);
-    if ((head_mmx_entered && !codegen_mmx_entered) || (head_fpu_entered && !codegen_fpu_entered))
+    codegen_get_instruction_entered(first_instruction, &head_fpu_entered, &head_fpu_es_check, &head_mmx_entered, &head_sse_entered);
+    if ((head_mmx_entered && !codegen_mmx_entered) || (head_fpu_entered && !codegen_fpu_entered) || (head_sse_entered && !codegen_sse_entered))
         return 0;
     if (head_fpu_entered && !head_fpu_es_check && codegen_fpu_es_check)
         return 0;
