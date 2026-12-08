@@ -49,7 +49,7 @@
 #    define RVK_DSET_HASH_SIZE    512u
 #    define RVK_MAX_RT_W          2048u
 #    define RVK_MAX_RT_H          2048u
-#    define RVK_MAX_RT_SLOTS      6u
+#    define RVK_MAX_RT_SLOTS      12u
 
 typedef struct rvk_rt_slot_t {
     uint32_t       w;
@@ -773,7 +773,8 @@ rvk_ensure_rt(radeon_t *dev, radeon_vk_t *vk, uint32_t w, uint32_t h, uint32_t c
     ici.arrayLayers       = 1;
     ici.samples           = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling            = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage             = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ici.usage             = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+        | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     ici.sharingMode       = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -1367,20 +1368,36 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
     if (!mc_addr)
         return vk->dummy_view;
 
-    /* Render-to-texture coherency: if sampling from the active uncommitted RT
-       or a deferred-readback RT slot, sync it to VRAM first. */
+    /* Render-to-texture coherency:
+       1. If sampling the exact RT currently accumulating draws, flush it on GPU first.
+       2. Fast path: if sampling an exact GPU-resident RT slot (e.g. 128x128 cubemap
+          face or offscreen RT), sample its VkImageView directly on GPU with ZERO
+          VRAM readback, ZERO hashing, and ZERO texture re-upload!
+       3. Fallback: if sampling a sub-region or mismatched format of a vram_dirty RT,
+          sync that slot to VRAM and proceed with the normal texture path. */
     if (vk->num_draws > 0u && vk->batch_color_offset) {
         uint32_t col_sz = (vk->batch_color_pitch >= vk->rt_w ? vk->batch_color_pitch : vk->rt_w) * 4u * vk->rt_h;
         if (mc_addr >= vk->batch_color_offset && mc_addr < vk->batch_color_offset + col_sz)
-            radeon_vk_flush_vram(dev);
+            radeon_vk_flush(dev);
     }
     rvk_save_cur_rt(vk);
     for (uint32_t i = 0; i < RVK_MAX_RT_SLOTS; i++) {
         rvk_rt_slot_t *s = &vk->rt_slots[i];
-        if (s->vram_dirty && s->gpu_color_valid && s->gpu_color_off) {
+        if (!s->gpu_color_valid || !s->gpu_color_off || s->color_view == VK_NULL_HANDLE)
+            continue;
+        if (s->gpu_color_off == mc_addr && s->w == w && s->h == h && num_mips == 1u
+            && (int) i != vk->cur_rt_idx
+            && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)
+                || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_RGB565 && fmt == RADEON_TXFORMAT_RGB565)
+                || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB1555 && fmt == RADEON_TXFORMAT_ARGB1555)
+                || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB4444 && fmt == RADEON_TXFORMAT_ARGB4444))) {
+            s->last_used = ++vk->rt_lru_tick;
+            return s->color_view;
+        }
+        if (s->vram_dirty) {
             uint32_t col_sz = (s->gpu_color_pitch >= s->w ? s->gpu_color_pitch : s->w) * 4u * s->h;
             if (mc_addr >= s->gpu_color_off && mc_addr < s->gpu_color_off + col_sz)
-                radeon_vk_flush_vram(dev);
+                rvk_sync_slot_vram(dev, (int) i);
         }
     }
 
@@ -2020,9 +2037,8 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
         ubo_off = vk->last_ubo_off;
     } else {
         ubo_off = vk->ubo_used;
-        /* Assemble UBO in cached stack memory, then burst-copy sequentially to WC/ReBAR GPU memory. */
-        rvk_ubo_t tmp;
-        rvk_ubo_t *u = &tmp;
+        /* vk->ubo is HOST_CACHED coherent RAM; assemble directly in-place (no double-copy). */
+        rvk_ubo_t *u = (rvk_ubo_t *) ((uint8_t *) vk->ubo.mapped + ubo_off);
 
         u->rt_size[0] = (float) vk->rt_w;
         u->rt_size[1] = (float) vk->rt_h;
@@ -2083,20 +2099,14 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en,
         u->txablend[3] = 0u;
         u->txformat[3] = 0u;
 
-        uint8_t *dst_u = (uint8_t *) vk->ubo.mapped + ubo_off;
         if (tcl_en) {
             memcpy(u->mat_emissive, dev->r3d.tcl_mat_emissive, sizeof(u->mat_emissive));
             memcpy(u->mat_ambient, dev->r3d.tcl_mat_ambient, sizeof(u->mat_ambient));
             memcpy(u->mat_diffuse, dev->r3d.tcl_mat_diffuse, sizeof(u->mat_diffuse));
             memcpy(u->mat_specular, dev->r3d.tcl_mat_specular, 3 * sizeof(float));
             u->mat_specular[3] = dev->r3d.tcl_shininess;
-
-            /* Burst-copy header + materials from stack, then TCL vec/scl directly (no double-copy). */
-            memcpy(dst_u, u, offsetof(rvk_ubo_t, tcl_vec));
-            memcpy(dst_u + offsetof(rvk_ubo_t, tcl_vec), dev->r3d.tcl_vec, sizeof(u->tcl_vec));
-            memcpy(dst_u + offsetof(rvk_ubo_t, tcl_scl), dev->r3d.tcl_scl, sizeof(u->tcl_scl));
-        } else {
-            memcpy(dst_u, u, offsetof(rvk_ubo_t, mat_emissive));
+            memcpy(u->tcl_vec, dev->r3d.tcl_vec, sizeof(u->tcl_vec));
+            memcpy(u->tcl_scl, dev->r3d.tcl_scl, sizeof(u->tcl_scl));
         }
 
         vk->ubo_used         += vk->ubo_stride;
@@ -2212,6 +2222,10 @@ rvk_sync_slot_vram(radeon_t *dev, int slot_idx)
     cbi.flags                    = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk->vkBeginCommandBuffer(vk->cmd_buf, &cbi);
 
+    rvk_img_barrier(vk, vk->cmd_buf, s->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkBufferImageCopy creg           = { 0 };
     creg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     creg.imageSubresource.layerCount = 1;
@@ -2220,6 +2234,10 @@ rvk_sync_slot_vram(radeon_t *dev, int slot_idx)
     creg.imageExtent.depth           = 1;
     vk->vkCmdCopyImageToBuffer(vk->cmd_buf, s->color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                vk->rt_color_staging.buf, 1, &creg);
+    rvk_img_barrier(vk, vk->cmd_buf, s->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     vk->vkEndCommandBuffer(vk->cmd_buf);
 
     uint64_t t_vk0 = radeon_do_log ? rvk_now_us() : 0u;
@@ -2262,7 +2280,7 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback)
         rvk_sync_slot_vram(dev, vk->cur_rt_idx);
     }
 
-    int do_readback = need_vram_readback || (w < 320u || h < 200u);
+    int do_readback = need_vram_readback;
 
     int use_fc_color = dev->r3d.rt_fast_clear
         && dev->r3d.rt_fast_clear_off == vk->batch_color_offset
@@ -2423,12 +2441,12 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback)
                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     } else {
-        /* Previous flush left color_img in TRANSFER_SRC_OPTIMAL with valid contents. */
+        /* Previous flush left color_img in SHADER_READ_ONLY_OPTIMAL with valid contents. */
         rvk_img_barrier(vk, vk->cmd_buf, vk->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        VK_ACCESS_SHADER_READ_BIT,
                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     }
 
     VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -2671,16 +2689,24 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback)
 
     vk->vkCmdEndRenderPass(vk->cmd_buf);
 
-    /* 2d. Transition color to TRANSFER_SRC_OPTIMAL; only read back to guest VRAM
-       on present/2D/LFB/RTT (skipping mid-frame main-RT readbacks prevents green
-       clear flashing on active scanout and cuts readback bandwidth). */
-    rvk_img_barrier(vk, vk->cmd_buf, vk->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    /* 2d. Leave color_img in SHADER_READ_ONLY_OPTIMAL so offscreen RTs (e.g. cubemap
+       faces) can be sampled directly on GPU without any VRAM readback or re-upload. */
     if (do_readback) {
+        rvk_img_barrier(vk, vk->cmd_buf, vk->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         vk->vkCmdCopyImageToBuffer(vk->cmd_buf, vk->color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    vk->rt_color_staging.buf, 1, &creg);
+        rvk_img_barrier(vk, vk->cmd_buf, vk->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    } else {
+        rvk_img_barrier(vk, vk->cmd_buf, vk->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     }
 
     vk->vkEndCommandBuffer(vk->cmd_buf);
@@ -2773,6 +2799,21 @@ radeon_vk_flush_vram(radeon_t *dev)
     rvk_save_cur_rt(vk);
     for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
         if (vk->rt_slots[i].vram_dirty)
+            rvk_sync_slot_vram(dev, i);
+    }
+}
+
+void
+radeon_vk_flush_target_vram(radeon_t *dev, uint32_t target_mc)
+{
+    radeon_vk_t *vk = dev->r3d.vk;
+    if (!vk || !vk->ready)
+        return;
+    if (vk->num_draws > 0u)
+        radeon_vk_flush_ex(dev, vk->batch_color_offset == target_mc ? 1 : 0);
+    rvk_save_cur_rt(vk);
+    for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
+        if (vk->rt_slots[i].vram_dirty && vk->rt_slots[i].gpu_color_off == target_mc)
             rvk_sync_slot_vram(dev, i);
     }
 }
@@ -3281,20 +3322,18 @@ radeon_vk_init(UNUSED(radeon_t *dev))
     }
 
     /* Streaming & staging buffers:
-       - Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (ReBAR VRAM) for
-         CPU-write / GPU-read streaming buffers (vb, ib, ubo, tex_staging) so
-         the GPU reads geometry & uniforms at full VRAM bandwidth.
-       - Prefer HOST_CACHED for RT readback buffers so CPU readback runs at
-         full system RAM bandwidth. */
+       - Prefer HOST_VISIBLE | HOST_COHERENT | HOST_CACHED system RAM for CPU-written
+         streaming buffers (vb, ib, ubo, tex_staging) AND RT readback staging: CPU
+         writes hit L1/L2 cache instead of stalling on WC PCIe ReBAR, while the GPU
+         reads each streaming draw buffer once over PCIe DMA. */
     VkMemoryPropertyFlags host_coh    = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    VkMemoryPropertyFlags host_rebar  = host_coh | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     VkMemoryPropertyFlags host_cached = host_coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     int                   rt_cached   = 0;
-    int                   vb_rebar    = 0;
-    if (!rvk_create_buf(vk, RVK_VB_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_rebar, host_coh, &vk->vb, &vb_rebar)
-        || !rvk_create_buf(vk, RVK_IB_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_rebar, host_coh, &vk->ib, NULL)
-        || !rvk_create_buf(vk, RVK_UBO_SIZE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_rebar, host_coh, &vk->ubo, NULL)
-        || !rvk_create_buf(vk, RVK_TEX_STAGING_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_rebar, host_coh, &vk->tex_staging, NULL)
+    int                   vb_cached   = 0;
+    if (!rvk_create_buf(vk, RVK_VB_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_cached, host_coh, &vk->vb, &vb_cached)
+        || !rvk_create_buf(vk, RVK_IB_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_cached, host_coh, &vk->ib, NULL)
+        || !rvk_create_buf(vk, RVK_UBO_SIZE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_cached, host_coh, &vk->ubo, NULL)
+        || !rvk_create_buf(vk, RVK_TEX_STAGING_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_cached, host_coh, &vk->tex_staging, NULL)
         || !rvk_create_buf(vk, RVK_MAX_RT_W * RVK_MAX_RT_H * 4u,
                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                            host_cached, host_coh, &vk->rt_color_staging, &rt_cached)
@@ -3322,12 +3361,12 @@ radeon_vk_init(UNUSED(radeon_t *dev))
     vk->batch_id   = 1u;
     vk->cur_rt_idx = -1;
     vk->ready      = 1;
-    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, rebar=%d, cached_rb=%d, ubo_stride=%u)\n",
+    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, cached_vb=%d, cached_rb=%d, ubo_stride=%u)\n",
           vk->phys_props.deviceName,
           VK_VERSION_MAJOR(vk->phys_props.apiVersion),
           VK_VERSION_MINOR(vk->phys_props.apiVersion),
           VK_VERSION_PATCH(vk->phys_props.apiVersion),
-          vk->bc_supported, vk->aniso_supported, vb_rebar, rt_cached, vk->ubo_stride);
+          vk->bc_supported, vk->aniso_supported, vb_cached, rt_cached, vk->ubo_stride);
     return vk;
 }
 
@@ -3468,6 +3507,11 @@ radeon_vk_flush(UNUSED(radeon_t *dev))
 
 void
 radeon_vk_flush_vram(UNUSED(radeon_t *dev))
+{
+}
+
+void
+radeon_vk_flush_target_vram(UNUSED(radeon_t *dev), UNUSED(uint32_t target_mc))
 {
 }
 

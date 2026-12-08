@@ -426,10 +426,11 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
             uint32_t rt_w = 0u, rt_h = 0u;
             uint32_t cp   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
             radeon_3d_rt_dims(dev, &rt_w, &rt_h);
-            if (rt_w >= 320u && rt_h >= 200u && (uint32_t) (x1 + 1) >= rt_w && (uint32_t) (y1 + 1) >= rt_h) {
-                uint32_t clr     = dev->dp_brush_frgd_clr;
-                uint32_t zb_off  = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
-                uint32_t col_off = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
+            if (rt_w >= 64u && rt_h >= 64u && (uint32_t) (x1 + 1) >= rt_w && (uint32_t) (y1 + 1) >= rt_h) {
+                uint32_t clr      = dev->dp_brush_frgd_clr;
+                uint32_t zb_off   = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
+                uint32_t col_off  = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
+                int      large_rt = (rt_w >= 320u && rt_h >= 200u);
                 if (zb_off != 0u && dev->dst_offset == zb_off) {
                     /* Finish prior draws on GPU (keeping color hot on GPU without VRAM readback). */
                     radeon_3d_flush(dev);
@@ -441,8 +442,8 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
                 }
                 if (dev->r3d.draw_count > 0u
                     && (dev->dst_offset == col_off
-                        || (dev->r3d.prev_col_off != 0u && dev->dst_offset == dev->r3d.prev_col_off)
-                        || (cp != 0u && dev->dst_pitch == cp * (uint32_t) bpp))) {
+                        || (large_rt && dev->r3d.prev_col_off != 0u && dev->dst_offset == dev->r3d.prev_col_off)
+                        || (large_rt && cp != 0u && dev->dst_pitch == cp * (uint32_t) bpp))) {
                     if (dev->dst_offset == col_off)
                         radeon_3d_flush(dev);
                     if (dev->r3d.rt_fast_clear && dev->r3d.rt_fast_clear_off != dev->dst_offset)
@@ -1270,7 +1271,8 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             return 1;
         case RADEON_WAIT_UNTIL:
             if ((val & (1u << 0)) && dev->crtc_pflip_pending && dev->cp_ib_depth <= 1) {
-                radeon_3d_flush_vram(dev);
+                uint32_t flip_mc = dev->display_base_addr + (dev->crtc_offset & 0x07fffff8u);
+                radeon_3d_flush_target_vram(dev, flip_mc);
                 dev->cp_wait_pflip = 1;
             }
             if (radeon_do_log && (val & 0x0fu)) {

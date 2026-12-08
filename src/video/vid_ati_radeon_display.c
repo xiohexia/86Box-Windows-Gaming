@@ -353,7 +353,7 @@ radeon_vsync_callback(svga_t *svga)
        Double-buffered fullscreen 3D flushes cleanly on CRTC_OFFSET page-flip. */
     uint32_t scanout_mc = radeon_mc_fb_start(dev) + radeon_scanout_vram_off(dev);
     if ((dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK) == scanout_mc)
-        radeon_3d_flush_vram(dev);
+        radeon_3d_flush_target_vram(dev, scanout_mc);
     if (dev->r3d.rt_fast_clear && dev->r3d.rt_fast_clear_off == scanout_mc)
         radeon_2d_materialize_fast_clear(dev);
     radeon_vk_perf_vsync(dev);
@@ -838,13 +838,11 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_CRTC_GUI_TRIG_VLINE:
             dev->crtc_gui_trig_vline = val;
             return 1;
-        case RADEON_CRTC_OFFSET:
-            radeon_3d_flush_vram(dev);
-            if (dev->r3d.rt_fast_clear) {
-                uint32_t flip_mc = dev->display_base_addr + (val & 0x07fffff8u);
-                if (flip_mc == dev->r3d.rt_fast_clear_off)
-                    radeon_2d_materialize_fast_clear(dev);
-            }
+        case RADEON_CRTC_OFFSET: {
+            uint32_t flip_mc = dev->display_base_addr + (val & 0x07fffff8u);
+            radeon_3d_flush_target_vram(dev, flip_mc);
+            if (dev->r3d.rt_fast_clear && flip_mc == dev->r3d.rt_fast_clear_off)
+                radeon_2d_materialize_fast_clear(dev);
             if (radeon_do_log) {
                 static uint32_t co_logs = 0;
                 if (co_logs < 16u) {
@@ -875,6 +873,7 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
             }
             svga->fullchange = 3;
             return 1;
+        }
         case RADEON_CRTC_OFFSET_CNTL:
             if (radeon_do_log) {
                 static uint32_t coc_logs = 0;

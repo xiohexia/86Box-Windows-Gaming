@@ -115,6 +115,13 @@ radeon_3d_flush_vram(radeon_t *dev)
 }
 
 void
+radeon_3d_flush_target_vram(radeon_t *dev, uint32_t target_mc)
+{
+    if (dev->r3d.vk)
+        radeon_vk_flush_target_vram(dev, target_mc);
+}
+
+void
 radeon_3d_rt_dims(const radeon_t *dev, uint32_t *out_w, uint32_t *out_h)
 {
     uint32_t cp   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
