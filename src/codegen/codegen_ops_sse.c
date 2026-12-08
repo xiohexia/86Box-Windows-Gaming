@@ -185,22 +185,57 @@ ropSSE_MOVUPS_xmm_rm(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), 
 }
 
 uint32_t
-ropSSE_MOVUPS_rm_xmm(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, UNUSED(uint32_t op_32), uint32_t op_pc)
+ropSSE_MOVUPS_rm_xmm(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
 {
+    int src_reg = (fetchdat >> 3) & 7;
+
     if (!cpu_has_feature(CPU_FEATURE_SSE))
         return 0;
-    /* Unaligned memory store can straddle a page boundary: keep in interpreter
-       for atomic two-page write probing. */
-    if ((fetchdat & 0xc0) != 0xc0)
+    if (((fetchdat & 0xc0) != 0xc0) && !(op_32 & 0x200))
         return 0;
-
-    int src_reg  = (fetchdat >> 3) & 7;
-    int dest_reg = fetchdat & 7;
 
     uop_SSE_ENTER(ir);
     codegen_mark_code_present(block, cs + op_pc, 1);
-    if (dest_reg != src_reg)
-        uop_MOV(ir, IREG_XMM(dest_reg), IREG_XMM(src_reg));
+    if ((fetchdat & 0xc0) == 0xc0) {
+        int dest_reg = fetchdat & 7;
+        if (dest_reg != src_reg)
+            uop_MOV(ir, IREG_XMM(dest_reg), IREG_XMM(src_reg));
+    } else {
+        x86seg *target_seg;
+        int     lin_reg;
+        int     skip;
+
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
+        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        codegen_check_seg_write(block, ir, target_seg);
+        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 15);
+        if ((target_seg == &cpu_state.seg_ds && codegen_flat_ds && !(cpu_cur_status & CPU_STATUS_NOTFLATDS))
+            || (target_seg == &cpu_state.seg_ss && codegen_flat_ss && !(cpu_cur_status & CPU_STATUS_NOTFLATSS))
+            || (target_seg == &cpu_state.seg_es && codegen_flat_es && !(cpu_cur_status & CPU_STATUS_NOTFLATES))) {
+            lin_reg = IREG_eaaddr;
+        } else {
+            uop_ADD(ir, IREG_temp2, ireg_seg_base(target_seg), IREG_eaaddr);
+            lin_reg = IREG_temp2;
+        }
+        /* Cold-path upper-byte probe only when address is within 16 bytes of a 4 KB page end. */
+        uop_AND_IMM(ir, IREG_temp0, lin_reg, 0xff0);
+#ifdef CODEGEN_BACKEND_HAS_COLD_REGION
+        skip = uop_CMP_IMM_JNZ_DEST_COLD(ir, IREG_temp0, 0xff0);
+#else
+        skip = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp0, 0xff0);
+#endif
+        uop_ADD_IMM(ir, IREG_temp0, lin_reg, 15);
+        uop_LOAD_FUNC_ARG_REG(ir, 0, IREG_temp0);
+        uop_CALL_FUNC_RESULT(ir, IREG_temp0, codegen_sse_probe_write_byte);
+        codegen_exit_on_one(ir, IREG_temp0);
+        uop_set_jump_dest(ir, skip);
+
+        uop_SSE_LANE1(ir, IREG_temp0_Q, IREG_XMM(src_reg), SSE_LANE_EXTRACT_LO64);
+        uop_SSE_LANE1(ir, IREG_temp1_Q, IREG_XMM(src_reg), SSE_LANE_EXTRACT_HI64);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_temp0_Q);
+        uop_ADD_IMM(ir, IREG_ea_tmp, IREG_eaaddr, 8);
+        uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_ea_tmp, IREG_temp1_Q);
+    }
     return op_pc + 1;
 }
 
@@ -703,6 +738,289 @@ ropSSE_CMPSS(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t
     return op_pc + 2;
 }
 
+static uint32_t
+sse_comiss_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32_t op_pc, int is_comiss)
+{
+    int dest_reg = (fetchdat >> 3) & 7;
+
+    if (!cpu_has_feature(CPU_FEATURE_SSE))
+        return 0;
+    if (cpu_cur_status & CPU_STATUS_SSE_NONDEF)
+        return 0;
+    if (((fetchdat & 0xc0) != 0xc0) && !(op_32 & 0x200))
+        return 0;
+
+    uop_SSE_ENTER(ir);
+    codegen_mark_code_present(block, cs + op_pc, 1);
+    if ((fetchdat & 0xc0) == 0xc0) {
+        int src_reg = fetchdat & 7;
+        uop_SSE_LANE2(ir, IREG_temp0, IREG_XMM(dest_reg), IREG_XMM(src_reg), is_comiss ? SSE_LANE_COMISS : SSE_LANE_UCOMISS);
+    } else {
+        sse_load_32(block, ir, fetchdat, op_32, &op_pc, IREG_temp0, 0);
+        uop_SSE_LANE1(ir, IREG_temp0_X, IREG_temp0, SSE_LANE_LOAD_LO32_ZERO);
+        uop_SSE_LANE2(ir, IREG_temp0, IREG_XMM(dest_reg), IREG_temp0_X, is_comiss ? SSE_LANE_COMISS : SSE_LANE_UCOMISS);
+    }
+    uop_AND_IMM(ir, IREG_flags, IREG_flags, (uint16_t) ~(V_FLAG | N_FLAG | A_FLAG | Z_FLAG | P_FLAG | C_FLAG));
+    uop_OR(ir, IREG_flags, IREG_flags, IREG_temp0_W);
+    codegen_flags_unknown_from(ir);
+    codegen_flags_changed = 1;
+    return op_pc + 1;
+}
+
+uint32_t
+ropSSE_UCOMISS(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return sse_comiss_common(block, ir, fetchdat, op_32, op_pc, 0);
+}
+
+uint32_t
+ropSSE_COMISS(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return sse_comiss_common(block, ir, fetchdat, op_32, op_pc, 1);
+}
+
+static uint32_t
+sse_cvtss2si_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32_t op_pc, uint32_t lane_op)
+{
+    int dest_reg = (fetchdat >> 3) & 7;
+
+    if (!cpu_has_feature(CPU_FEATURE_SSE))
+        return 0;
+    if (cpu_cur_status & CPU_STATUS_SSE_NONDEF)
+        return 0;
+    if (((fetchdat & 0xc0) != 0xc0) && !(op_32 & 0x200))
+        return 0;
+
+    uop_SSE_ENTER(ir);
+    codegen_mark_code_present(block, cs + op_pc, 1);
+    if ((fetchdat & 0xc0) == 0xc0) {
+        int src_reg = fetchdat & 7;
+        uop_SSE_LANE1(ir, IREG_32(dest_reg), IREG_XMM(src_reg), lane_op);
+    } else {
+        sse_load_32(block, ir, fetchdat, op_32, &op_pc, IREG_temp0, 0);
+        uop_SSE_LANE1(ir, IREG_temp0_X, IREG_temp0, SSE_LANE_LOAD_LO32_ZERO);
+        uop_SSE_LANE1(ir, IREG_32(dest_reg), IREG_temp0_X, lane_op);
+    }
+    return op_pc + 1;
+}
+
+uint32_t
+ropSSE_CVTTSS2SI(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return sse_cvtss2si_common(block, ir, fetchdat, op_32, op_pc, SSE_LANE_CVTTSS2SI);
+}
+
+uint32_t
+ropSSE_CVTSS2SI(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return sse_cvtss2si_common(block, ir, fetchdat, op_32, op_pc, SSE_LANE_CVTSS2SI);
+}
+
+uint32_t
+ropSSE_0FAE(codeblock_t *block, UNUSED(ir_data_t *ir), UNUSED(uint8_t opcode), uint32_t fetchdat, UNUSED(uint32_t op_32), uint32_t op_pc)
+{
+    /* Compile SFENCE (0F AE /7 mod=3) as a zero-overhead no-op; leave
+       FXSAVE/FXRSTOR/LDMXCSR/STMXCSR in the interpreter. */
+    if (!cpu_has_feature(CPU_FEATURE_SSE) || ((fetchdat & 0xf8) != 0xf8))
+        return 0;
+
+    codegen_mark_code_present(block, cs + op_pc, 1);
+    return op_pc + 1;
+}
+
+/* MMX2 integer extensions */
+
+static uint32_t
+mmx2_binop(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32_t op_pc, uint32_t binop)
+{
+    int dest_reg = (fetchdat >> 3) & 7;
+
+    if (!cpu_has_feature(CPU_FEATURE_SSE))
+        return 0;
+
+    uop_MMX_ENTER(ir);
+    codegen_mark_code_present(block, cs + op_pc, 1);
+    if ((fetchdat & 0xc0) == 0xc0) {
+        int src_reg = fetchdat & 7;
+        uop_SSE_BINOP(ir, IREG_MM(dest_reg), IREG_MM(dest_reg), IREG_MM(src_reg), binop);
+    } else {
+        x86seg *target_seg;
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
+        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        codegen_check_seg_read(block, ir, target_seg);
+        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 7);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_Q, ireg_seg_base(target_seg), IREG_eaaddr);
+        uop_SSE_BINOP(ir, IREG_MM(dest_reg), IREG_MM(dest_reg), IREG_temp0_Q, binop);
+    }
+    return op_pc + 1;
+}
+
+uint32_t
+ropSSE_PSHUFW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    int     dest_reg = (fetchdat >> 3) & 7;
+    uint8_t imm;
+
+    if (!cpu_has_feature(CPU_FEATURE_SSE) || (block->flags & CODEBLOCK_NO_IMMEDIATES))
+        return 0;
+
+    uop_MMX_ENTER(ir);
+    codegen_mark_code_present(block, cs + op_pc, 1);
+    if ((fetchdat & 0xc0) == 0xc0) {
+        int src_reg = fetchdat & 7;
+        imm         = fastreadb(cs + op_pc + 1);
+        codegen_mark_code_present(block, cs + op_pc + 1, 1);
+        uop_SSE_UNOP(ir, IREG_MM(dest_reg), IREG_MM(src_reg), SSE_UNOP_PSHUFW | ((uint32_t) imm << 8));
+    } else {
+        x86seg *target_seg;
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
+        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        codegen_fetch_walk_mark(block, cs + op_pc + 1, 1);
+        codegen_check_seg_read(block, ir, target_seg);
+        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 7);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_Q, ireg_seg_base(target_seg), IREG_eaaddr);
+        imm = fastreadb(cs + op_pc + 1);
+        codegen_mark_code_present(block, cs + op_pc + 1, 1);
+        uop_SSE_UNOP(ir, IREG_MM(dest_reg), IREG_temp0_Q, SSE_UNOP_PSHUFW | ((uint32_t) imm << 8));
+    }
+    return op_pc + 2;
+}
+
+uint32_t
+ropSSE_PINSRW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    int     dest_reg = (fetchdat >> 3) & 7;
+    uint8_t imm;
+
+    if (!cpu_has_feature(CPU_FEATURE_SSE) || (block->flags & CODEBLOCK_NO_IMMEDIATES))
+        return 0;
+
+    uop_MMX_ENTER(ir);
+    codegen_mark_code_present(block, cs + op_pc, 1);
+    if ((fetchdat & 0xc0) == 0xc0) {
+        int src_reg = fetchdat & 7;
+        imm         = fastreadb(cs + op_pc + 1);
+        codegen_mark_code_present(block, cs + op_pc + 1, 1);
+        uop_SSE_LANE2(ir, IREG_MM(dest_reg), IREG_MM(dest_reg), IREG_32(src_reg), SSE_LANE_PINSRW | ((uint32_t) (imm & 3u) << 8));
+    } else {
+        x86seg *target_seg;
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
+        target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+        codegen_fetch_walk_mark(block, cs + op_pc + 1, 1);
+        codegen_check_seg_read(block, ir, target_seg);
+        CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 1);
+        uop_MEM_LOAD_REG(ir, IREG_temp0_W, ireg_seg_base(target_seg), IREG_eaaddr);
+        uop_MOVZX(ir, IREG_temp0, IREG_temp0_W);
+        imm = fastreadb(cs + op_pc + 1);
+        codegen_mark_code_present(block, cs + op_pc + 1, 1);
+        uop_SSE_LANE2(ir, IREG_MM(dest_reg), IREG_MM(dest_reg), IREG_temp0, SSE_LANE_PINSRW | ((uint32_t) (imm & 3u) << 8));
+    }
+    return op_pc + 2;
+}
+
+uint32_t
+ropSSE_PEXTRW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, UNUSED(uint32_t op_32), uint32_t op_pc)
+{
+    if (!cpu_has_feature(CPU_FEATURE_SSE) || (block->flags & CODEBLOCK_NO_IMMEDIATES))
+        return 0;
+    if ((fetchdat & 0xc0) != 0xc0)
+        return 0;
+
+    int     dest_reg = (fetchdat >> 3) & 7;
+    int     src_reg  = fetchdat & 7;
+    uint8_t imm      = fastreadb(cs + op_pc + 1);
+
+    uop_MMX_ENTER(ir);
+    codegen_mark_code_present(block, cs + op_pc, 1);
+    codegen_mark_code_present(block, cs + op_pc + 1, 1);
+    uop_SSE_LANE1(ir, IREG_32(dest_reg), IREG_MM(src_reg), SSE_LANE_PEXTRW | ((uint32_t) (imm & 3u) << 8));
+    return op_pc + 2;
+}
+
+uint32_t
+ropSSE_PMOVMSKB(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, UNUSED(uint32_t op_32), uint32_t op_pc)
+{
+    if (!cpu_has_feature(CPU_FEATURE_SSE))
+        return 0;
+    if ((fetchdat & 0xc0) != 0xc0)
+        return 0;
+
+    int dest_reg = (fetchdat >> 3) & 7;
+    int src_reg  = fetchdat & 7;
+
+    uop_MMX_ENTER(ir);
+    codegen_mark_code_present(block, cs + op_pc, 1);
+    uop_SSE_LANE1(ir, IREG_32(dest_reg), IREG_MM(src_reg), SSE_LANE_PMOVMSKB);
+    return op_pc + 1;
+}
+
+uint32_t
+ropSSE_PMINUB(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return mmx2_binop(block, ir, fetchdat, op_32, op_pc, SSE_BINOP_PMINUB);
+}
+
+uint32_t
+ropSSE_PMAXUB(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return mmx2_binop(block, ir, fetchdat, op_32, op_pc, SSE_BINOP_PMAXUB);
+}
+
+uint32_t
+ropSSE_PAVGB(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return mmx2_binop(block, ir, fetchdat, op_32, op_pc, SSE_BINOP_PAVGB);
+}
+
+uint32_t
+ropSSE_PAVGW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return mmx2_binop(block, ir, fetchdat, op_32, op_pc, SSE_BINOP_PAVGW);
+}
+
+uint32_t
+ropSSE_PMULHUW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return mmx2_binop(block, ir, fetchdat, op_32, op_pc, SSE_BINOP_PMULHUW);
+}
+
+uint32_t
+ropSSE_MOVNTQ(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    int     src_reg = (fetchdat >> 3) & 7;
+    x86seg *target_seg;
+
+    if (!cpu_has_feature(CPU_FEATURE_SSE) || ((fetchdat & 0xc0) == 0xc0))
+        return 0;
+
+    uop_MMX_ENTER(ir);
+    codegen_mark_code_present(block, cs + op_pc, 1);
+    uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
+    target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
+    codegen_check_seg_write(block, ir, target_seg);
+    CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 7);
+    uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, IREG_MM(src_reg));
+    return op_pc + 1;
+}
+
+uint32_t
+ropSSE_PMINSW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return mmx2_binop(block, ir, fetchdat, op_32, op_pc, SSE_BINOP_PMINSW);
+}
+
+uint32_t
+ropSSE_PMAXSW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return mmx2_binop(block, ir, fetchdat, op_32, op_pc, SSE_BINOP_PMAXSW);
+}
+
+uint32_t
+ropSSE_PSADBW(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+    return mmx2_binop(block, ir, fetchdat, op_32, op_pc, SSE_BINOP_PSADBW);
+}
+
 #else
 
 #    define SSE_STUB(name) \
@@ -749,5 +1067,23 @@ SSE_STUB(ropSSE_MINSS)
 SSE_STUB(ropSSE_DIVSS)
 SSE_STUB(ropSSE_MAXSS)
 SSE_STUB(ropSSE_CMPSS)
+SSE_STUB(ropSSE_UCOMISS)
+SSE_STUB(ropSSE_COMISS)
+SSE_STUB(ropSSE_CVTTSS2SI)
+SSE_STUB(ropSSE_CVTSS2SI)
+SSE_STUB(ropSSE_0FAE)
+SSE_STUB(ropSSE_PSHUFW)
+SSE_STUB(ropSSE_PINSRW)
+SSE_STUB(ropSSE_PEXTRW)
+SSE_STUB(ropSSE_PMOVMSKB)
+SSE_STUB(ropSSE_PMINUB)
+SSE_STUB(ropSSE_PMAXUB)
+SSE_STUB(ropSSE_PAVGB)
+SSE_STUB(ropSSE_PAVGW)
+SSE_STUB(ropSSE_PMULHUW)
+SSE_STUB(ropSSE_MOVNTQ)
+SSE_STUB(ropSSE_PMINSW)
+SSE_STUB(ropSSE_PMAXSW)
+SSE_STUB(ropSSE_PSADBW)
 
 #endif

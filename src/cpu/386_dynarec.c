@@ -409,6 +409,17 @@ codegen_sse_unavailable(void)
     }
 }
 
+int
+codegen_sse_probe_write_byte(uint32_t addr)
+{
+    if (cr0 >> 31) {
+        mmutranslatereal(addr, 1);
+        if (cpu_state.abrt)
+            return 1;
+    }
+    return 0;
+}
+
 /* Before the compiled MMX_ENTER: a pending x87 exception is taken ahead of
    an MMX instruction (SDM 1999, 11.5.1). #UD and #NM come first, from
    the MMX_ENTER uop. */

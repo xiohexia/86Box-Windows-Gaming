@@ -499,13 +499,22 @@ enum {
     SSE_BINOP_RCPSS,
     SSE_BINOP_CMPPS,
     SSE_BINOP_CMPSS,
-    SSE_BINOP_SHUFPS
+    SSE_BINOP_SHUFPS,
+    SSE_BINOP_PMINUB,
+    SSE_BINOP_PMAXUB,
+    SSE_BINOP_PAVGB,
+    SSE_BINOP_PAVGW,
+    SSE_BINOP_PMULHUW,
+    SSE_BINOP_PMINSW,
+    SSE_BINOP_PMAXSW,
+    SSE_BINOP_PSADBW
 };
 
 enum {
     SSE_UNOP_SQRTPS = 0,
     SSE_UNOP_RSQRTPS,
-    SSE_UNOP_RCPPS
+    SSE_UNOP_RCPPS,
+    SSE_UNOP_PSHUFW
 };
 
 enum {
@@ -516,7 +525,14 @@ enum {
     SSE_LANE_LOAD_LO32_ZERO,   /* dest_X = { src_a_L, 0, 0, 0 } */
     SSE_LANE_EXTRACT_LO32,     /* dest_L = lane0(src_a_X) */
     SSE_LANE_MOVMSKPS,         /* dest_L = movmskps(src_a_X) */
-    SSE_LANE_CVTSI2SS          /* dest_X = { (float)(int32_t)src_b_L, lane1..3(src_a_X) } */
+    SSE_LANE_CVTSI2SS,         /* dest_X = { (float)(int32_t)src_b_L, lane1..3(src_a_X) } */
+    SSE_LANE_CVTSS2SI,         /* dest_L = cvtss2si(src_a_X) */
+    SSE_LANE_CVTTSS2SI,        /* dest_L = cvttss2si(src_a_X) */
+    SSE_LANE_COMISS,           /* dest_L = (ZF|PF|CF) from comiss(src_a_X, src_b_X), sets MXCSR.IE on NaN */
+    SSE_LANE_UCOMISS,          /* dest_L = (ZF|PF|CF) from ucomiss(src_a_X, src_b_X) */
+    SSE_LANE_PMOVMSKB,         /* dest_L = pmovmskb(src_a_Q) & 0xff */
+    SSE_LANE_PEXTRW,           /* dest_L = pextrw(src_a_Q, imm8 & 3) */
+    SSE_LANE_PINSRW            /* dest_Q = pinsrw(src_a_Q, src_b_L, imm8 & 3) */
 };
 
 #define UOP_INVALID 0xff

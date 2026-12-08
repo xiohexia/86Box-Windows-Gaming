@@ -39,6 +39,8 @@ extern const uOpFn uop_handlers[];
 void codegen_mmx_unavailable(void);
 /*SSE_ENTER's fault: #UD with !SSE / CR0.EM / !CR4.OSFXSR, #NM for CR0.TS*/
 void codegen_sse_unavailable(void);
+/*Cold-path upper-page write probe for page-crossing MOVUPS [mem], xmm*/
+int codegen_sse_probe_write_byte(uint32_t addr);
 
 /*Register will not be preserved across function calls*/
 #define HOST_REG_FLAG_VOLATILE (1 << 0)

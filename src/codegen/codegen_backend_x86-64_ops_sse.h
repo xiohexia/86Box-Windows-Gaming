@@ -140,3 +140,21 @@ void host_x86_SUBSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_MINSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_MAXSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_CMPSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg, int type);
+void host_x86_COMISS_XREG_XREG(codeblock_t *block, int src_reg_a, int src_reg_b);
+void host_x86_UCOMISS_XREG_XREG(codeblock_t *block, int src_reg_a, int src_reg_b);
+void host_x86_CVTSS2SI_REG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_CVTTSS2SI_REG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+
+/* MMX2 native JIT emitters (low 64 bits of host XMM registers) */
+void host_x86_PSHUFLW_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg, uint8_t imm);
+void host_x86_PMINUB_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_PMAXUB_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_PAVGB_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_PAVGW_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_PMULHUW_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_PMINSW_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_PMAXSW_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_PSADBW_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_PMOVMSKB_REG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_PEXTRW_REG_XREG(codeblock_t *block, int dst_reg, int src_reg, uint8_t imm);
+void host_x86_PINSRW_XREG_REG(codeblock_t *block, int dst_reg, int src_reg, uint8_t imm);

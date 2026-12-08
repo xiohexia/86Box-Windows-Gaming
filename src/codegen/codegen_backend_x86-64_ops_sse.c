@@ -671,5 +671,87 @@ host_x86_CMPSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg, int type)
 {
     emit_rr_imm8(block, 0xf3, 2, 0x0fc2, dst_reg, src_reg, (uint8_t) type); /*CMPSS dst_reg, src_reg, type*/
 }
+void
+host_x86_COMISS_XREG_XREG(codeblock_t *block, int src_reg_a, int src_reg_b)
+{
+    emit_rr(block, 0, 0, 0, 2, 0x0f2f, src_reg_a, src_reg_b); /*COMISS src_reg_a, src_reg_b*/
+}
+void
+host_x86_UCOMISS_XREG_XREG(codeblock_t *block, int src_reg_a, int src_reg_b)
+{
+    emit_rr(block, 0, 0, 0, 2, 0x0f2e, src_reg_a, src_reg_b); /*UCOMISS src_reg_a, src_reg_b*/
+}
+void
+host_x86_CVTSS2SI_REG_XREG(codeblock_t *block, int dst_reg, int src_reg)
+{
+    emit_rr(block, 0xf3, 0, 0, 2, 0x0f2d, dst_reg, src_reg); /*CVTSS2SI dst_reg, src_reg*/
+}
+void
+host_x86_CVTTSS2SI_REG_XREG(codeblock_t *block, int dst_reg, int src_reg)
+{
+    emit_rr(block, 0xf3, 0, 0, 2, 0x0f2c, dst_reg, src_reg); /*CVTTSS2SI dst_reg, src_reg*/
+}
+
+/* MMX2 native JIT emitters (low 64 bits of host XMM registers) */
+void
+host_x86_PSHUFLW_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg, uint8_t imm)
+{
+    emit_rr_imm8(block, 0xf2, 2, 0x0f70, dst_reg, src_reg, imm); /*PSHUFLW dst_reg, src_reg, imm*/
+}
+void
+host_x86_PMINUB_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
+{
+    emit_rr(block, 0x66, 0, 0, 2, 0x0fda, dst_reg, src_reg); /*PMINUB dst_reg, src_reg*/
+}
+void
+host_x86_PMAXUB_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
+{
+    emit_rr(block, 0x66, 0, 0, 2, 0x0fde, dst_reg, src_reg); /*PMAXUB dst_reg, src_reg*/
+}
+void
+host_x86_PAVGB_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
+{
+    emit_rr(block, 0x66, 0, 0, 2, 0x0fe0, dst_reg, src_reg); /*PAVGB dst_reg, src_reg*/
+}
+void
+host_x86_PAVGW_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
+{
+    emit_rr(block, 0x66, 0, 0, 2, 0x0fe3, dst_reg, src_reg); /*PAVGW dst_reg, src_reg*/
+}
+void
+host_x86_PMULHUW_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
+{
+    emit_rr(block, 0x66, 0, 0, 2, 0x0fe4, dst_reg, src_reg); /*PMULHUW dst_reg, src_reg*/
+}
+void
+host_x86_PMINSW_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
+{
+    emit_rr(block, 0x66, 0, 0, 2, 0x0fea, dst_reg, src_reg); /*PMINSW dst_reg, src_reg*/
+}
+void
+host_x86_PMAXSW_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
+{
+    emit_rr(block, 0x66, 0, 0, 2, 0x0fee, dst_reg, src_reg); /*PMAXSW dst_reg, src_reg*/
+}
+void
+host_x86_PSADBW_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
+{
+    emit_rr(block, 0x66, 0, 0, 2, 0x0ff6, dst_reg, src_reg); /*PSADBW dst_reg, src_reg*/
+}
+void
+host_x86_PMOVMSKB_REG_XREG(codeblock_t *block, int dst_reg, int src_reg)
+{
+    emit_rr(block, 0x66, 0, 0, 2, 0x0fd7, dst_reg, src_reg); /*PMOVMSKB dst_reg, src_reg*/
+}
+void
+host_x86_PEXTRW_REG_XREG(codeblock_t *block, int dst_reg, int src_reg, uint8_t imm)
+{
+    emit_rr_imm8(block, 0x66, 2, 0x0fc5, dst_reg, src_reg, imm); /*PEXTRW dst_reg, src_reg, imm*/
+}
+void
+host_x86_PINSRW_XREG_REG(codeblock_t *block, int dst_reg, int src_reg, uint8_t imm)
+{
+    emit_rr_imm8(block, 0x66, 2, 0x0fc4, dst_reg, src_reg, imm); /*PINSRW dst_reg, src_reg, imm*/
+}
 
 #endif
