@@ -460,6 +460,7 @@ typedef struct radeon_t {
         radeon_direct_fb_t direct_fb[2];
 
         /* Opaque native Vulkan backend context */
+        int                 vk_bgra_vtx;
         struct radeon_vk_t *vk;
     } r3d;
 } radeon_t;
@@ -625,7 +626,7 @@ void                radeon_vk_close(struct radeon_vk_t *vk);
 void                radeon_vk_reset(struct radeon_vk_t *vk);
 void                radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                                    const void *verts, uint32_t num_verts,
-                                   const uint16_t *indices, uint32_t num_indices);
+                                   const uint16_t *indices, uint32_t num_indices, int32_t vtx_bias);
 void                radeon_vk_flush(radeon_t *dev);
 void                radeon_vk_flush_vram(radeon_t *dev);
 void                radeon_vk_flush_target_vram(radeon_t *dev, uint32_t target_mc);

@@ -235,7 +235,7 @@ typedef struct rvk_draw_cmd_t {
     VkImageView tex_view[3];
     VkSampler   tex_sampler[3];
     VkRect2D    scissor;
-    uint32_t    vb_offset;
+    int32_t     vtx_off;
     uint32_t    ib_offset;
     uint32_t    num_verts;
     uint32_t    num_indices;
@@ -244,7 +244,6 @@ typedef struct rvk_draw_cmd_t {
     uint32_t    stencil_ref;
     uint32_t    stencil_mask;
     uint32_t    stencil_wmask;
-    uint8_t     compact_vtx;
 } rvk_draw_cmd_t;
 
 typedef struct rvk_buf_t {
@@ -355,6 +354,7 @@ typedef struct radeon_vk_t {
     VkPhysicalDeviceMemoryProperties mem_props;
     int                              bc_supported;
     int                              aniso_supported;
+    int                              bgra_vtx_supported;
     uint32_t                         queue_family;
     radeon_t                        *dev;
     VkDevice                         device;
@@ -576,6 +576,14 @@ rvk_align_up(uint32_t val, uint32_t align)
     if (align <= 1u)
         return val;
     return (val + align - 1u) & ~(align - 1u);
+}
+
+static inline uint32_t
+rvk_align_vb(uint32_t val, uint32_t stride)
+{
+    if (stride == 24u)
+        return ((val + 47u) / 48u) * 48u; /* lcm(16, 24) = 48: 16B SSE + 24B stride aligned */
+    return rvk_align_up(val, stride);
 }
 
 static uint32_t
@@ -1105,8 +1113,11 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
     uint32_t num_vbinds = 1u;
 
     VkVertexInputAttributeDescription vattrs[8];
-    if (key->compact_vtx == 2u) {
-        vbinds[0].stride    = sizeof(radeon_vk_vtx32_t);
+    if (key->compact_vtx == 2u || key->compact_vtx == 3u || key->compact_vtx == 4u) {
+        int is_v24  = (key->compact_vtx == 3u);
+        int is_bgra = (key->compact_vtx == 3u || key->compact_vtx == 4u);
+
+        vbinds[0].stride    = is_v24 ? 24u : (uint32_t) sizeof(radeon_vk_vtx32_t);
         vbinds[1].binding   = 1;
         vbinds[1].stride    = 0;
         vbinds[1].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
@@ -1122,7 +1133,7 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
         vattrs[1].offset   = 0u;  /* def_norm = (0, 0, 1, 0) */
         vattrs[2].location = 2u;
         vattrs[2].binding  = 0u;
-        vattrs[2].format   = VK_FORMAT_R8G8B8A8_UNORM;
+        vattrs[2].format   = is_bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
         vattrs[2].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, diffuse);
         vattrs[3].location = 3u;
         vattrs[3].binding  = 1u;
@@ -1133,9 +1144,9 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
         vattrs[4].format   = VK_FORMAT_R32G32_SFLOAT;
         vattrs[4].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, tc0);
         vattrs[5].location = 5u;
-        vattrs[5].binding  = 0u;
+        vattrs[5].binding  = is_v24 ? 1u : 0u;
         vattrs[5].format   = VK_FORMAT_R32G32_SFLOAT;
-        vattrs[5].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, tc1);
+        vattrs[5].offset   = is_v24 ? 32u : (uint32_t) offsetof(radeon_vk_vtx32_t, tc1);
         vattrs[6].location = 6u;
         vattrs[6].binding  = 1u;
         vattrs[6].format   = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -2145,7 +2156,7 @@ rvk_u32_to_f32(uint32_t u)
 void
 radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                const void *verts, uint32_t num_verts,
-               const uint16_t *indices, uint32_t num_indices)
+               const uint16_t *indices, uint32_t num_indices, int32_t vtx_bias)
 {
     radeon_vk_t *vk = dev->r3d.vk;
     if (!vk || !vk->ready || num_verts == 0u)
@@ -2189,20 +2200,21 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     if (!rvk_ensure_rt(dev, vk, rt_w, rt_h, color_off))
         return;
 
-    uint32_t vtx_stride = (compact_vtx == 2) ? (uint32_t) sizeof(radeon_vk_vtx32_t)
-        : ((compact_vtx == 1) ? (uint32_t) sizeof(radeon_vk_vtx64_t) : (uint32_t) sizeof(radeon_vk_vertex_t));
-    uint32_t vb_align   = vtx_stride;
+    uint32_t vtx_stride = (compact_vtx == 3) ? 24u
+        : ((compact_vtx == 2 || compact_vtx == 4) ? (uint32_t) sizeof(radeon_vk_vtx32_t)
+           : ((compact_vtx == 1) ? (uint32_t) sizeof(radeon_vk_vtx64_t)
+              : (uint32_t) sizeof(radeon_vk_vertex_t)));
     uint32_t vb_bytes   = num_verts * vtx_stride;
     uint32_t ib_bytes   = num_indices * (uint32_t) sizeof(uint16_t);
     uint32_t ib_alloc   = rvk_align_up(ib_bytes, 16u);
-    if (rvk_align_up(vk->vb_used, vb_align) + vb_bytes > vk->vb_limit
+    if (rvk_align_vb(vk->vb_used, vtx_stride) + vb_bytes > vk->vb_limit
         || vk->ib_used + ib_alloc > vk->ib_limit
         || vk->ubo_used + vk->ubo_stride > vk->ubo_limit) {
         radeon_vk_flush_ex(dev, 0, 1, 1);
     } else if (vk->num_draws >= RVK_MAX_DRAWS) {
         radeon_vk_flush_ex(dev, 0, 0, 0);
     }
-    if (RVK_VB_DEF_BYTES + vb_bytes > (vk->vb.size >> 1) || ib_alloc > (vk->ib.size >> 1))
+    if (RVK_VB_DEF_BYTES + 48u + vb_bytes > (vk->vb.size >> 1) || ib_alloc > (vk->ib.size >> 1))
         return;
 
     if (vk->num_draws == 0u) {
@@ -2489,8 +2501,8 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         vk->last_ubo_off = ubo_off;
     }
 
-    /* Burst-copy cached unpacked vertices & indices sequentially into WC ReBAR buffers */
-    uint32_t vb_off = rvk_align_up(vk->vb_used, vb_align);
+    /* Burst-copy vertices & indices sequentially into WC ReBAR buffers */
+    uint32_t vb_off = rvk_align_vb(vk->vb_used, vtx_stride);
     rvk_copy_wc((uint8_t *) vk->vb.mapped + vb_off, verts, vb_bytes);
     vk->vb_used = vb_off + vb_bytes;
 
@@ -2550,8 +2562,11 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         dc->tex_view[i]    = tex_views[i];
         dc->tex_sampler[i] = tex_samplers[i];
     }
+    uint32_t base_vtx = (vtx_stride == 24u) ? (vb_off / 24u)
+        : ((vtx_stride == 32u) ? (vb_off >> 5)
+           : ((vtx_stride == 64u) ? (vb_off >> 6) : (vb_off >> 7)));
     dc->scissor       = sc;
-    dc->vb_offset     = vb_off;
+    dc->vtx_off       = (int32_t) base_vtx - vtx_bias;
     dc->ib_offset     = ib_off;
     dc->num_verts     = num_verts;
     dc->num_indices   = num_indices;
@@ -2560,7 +2575,6 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     dc->stencil_ref   = dev->r3d.rb3d_stencilrefmask & 0xffu;
     dc->stencil_mask  = (dev->r3d.rb3d_stencilrefmask >> 16) & 0xffu;
     dc->stencil_wmask = (dev->r3d.rb3d_stencilrefmask >> 24) & 0xffu;
-    dc->compact_vtx   = (uint8_t) compact_vtx;
     if (radeon_do_log) {
         uint64_t elapsed = rvk_now_us() - t_draw0;
         uint64_t nested  = vk->perf_flush_nested_us - t_flush0;
@@ -3292,12 +3306,10 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
         }
         have_state = 1;
 
-        int32_t vtx_off = (dc->compact_vtx == 2u) ? (int32_t) (dc->vb_offset >> 5)
-            : ((dc->compact_vtx == 1u) ? (int32_t) (dc->vb_offset >> 6) : (int32_t) (dc->vb_offset >> 7));
         if (dc->num_indices > 0u) {
-            vk->vkCmdDrawIndexed(vk->cmd_buf, dc->num_indices, 1, dc->ib_offset >> 1, vtx_off, 0);
+            vk->vkCmdDrawIndexed(vk->cmd_buf, dc->num_indices, 1, dc->ib_offset >> 1, dc->vtx_off, 0);
         } else {
-            vk->vkCmdDraw(vk->cmd_buf, dc->num_verts, 1, (uint32_t) vtx_off, 0);
+            vk->vkCmdDraw(vk->cmd_buf, dc->num_verts, 1, (uint32_t) dc->vtx_off, 0);
         }
     }
 
@@ -4027,17 +4039,22 @@ radeon_vk_init(radeon_t *dev)
         rvk_reset_ring_for_slot(vk, 0u);
     }
 
+    VkFormatProperties bgra_fp;
+    vk->vkGetPhysicalDeviceFormatProperties(vk->phys_dev, VK_FORMAT_B8G8R8A8_UNORM, &bgra_fp);
+    vk->bgra_vtx_supported = !!(bgra_fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
+    dev->r3d.vk_bgra_vtx   = vk->bgra_vtx_supported;
+
     rvk_init_luts();
     rvk_tex_hash_rebuild(vk);
     vk->batch_id   = 1u;
     vk->cur_rt_idx = -1;
     vk->ready      = 1;
-    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, rebar=%d, cached_rb=%d, ubo_stride=%u)\n",
+    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, bgra_vtx=%d, rebar=%d, cached_rb=%d, ubo_stride=%u)\n",
           vk->phys_props.deviceName,
           VK_VERSION_MAJOR(vk->phys_props.apiVersion),
           VK_VERSION_MINOR(vk->phys_props.apiVersion),
           VK_VERSION_PATCH(vk->phys_props.apiVersion),
-          vk->bc_supported, vk->aniso_supported, vb_rebar, rt_cached, vk->ubo_stride);
+          vk->bc_supported, vk->aniso_supported, vk->bgra_vtx_supported, vb_rebar, rt_cached, vk->ubo_stride);
     return vk;
 }
 
@@ -4188,7 +4205,7 @@ radeon_vk_reset(UNUSED(struct radeon_vk_t *vk))
 void
 radeon_vk_draw(UNUSED(radeon_t *dev), UNUSED(uint32_t prim_type), UNUSED(int tcl_en),
                UNUSED(int compact_vtx), UNUSED(const void *verts), UNUSED(uint32_t num_verts),
-               UNUSED(const uint16_t *indices), UNUSED(uint32_t num_indices))
+               UNUSED(const uint16_t *indices), UNUSED(uint32_t num_indices), UNUSED(int32_t vtx_bias))
 {
 }
 
