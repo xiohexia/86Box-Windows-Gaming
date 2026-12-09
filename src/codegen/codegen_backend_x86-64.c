@@ -2248,9 +2248,6 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
 #    endif
     rx_mov_ri64(block, REG_RAX, (uint64_t) (uintptr_t) run_func);
     rx_rr(block, 0, 0, 0xff, 2, REG_RAX); /*CALL RAX*/
-#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
-#    endif
     /*The call does not keep R8-R11 and has stepped the guest registers and
       the cycle count, so they are read back*/
     rx_load_regs(block, is_stos, a32);

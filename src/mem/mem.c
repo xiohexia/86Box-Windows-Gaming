@@ -3248,7 +3248,7 @@ readmemll_no_mmut_body(uint32_t addr, uint32_t *a64)
 #ifndef ENABLE_MEM_LOG
     {
         const uint32_t g = addr >> MEM_GRANULARITY_BITS;
-        if (LIKELY((mem_ram_read_bitmap[g >> 6] >> (g & 63)) & 1u))
+        if ((mem_ram_read_bitmap[g >> 6] >> (g & 63)) & 1u)
             return *(uint32_t *) &ram[addr];
     }
 #endif

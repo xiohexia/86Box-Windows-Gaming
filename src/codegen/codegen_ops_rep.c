@@ -2,6 +2,8 @@
 #include <86box/86box.h>
 #include "cpu.h"
 #include <86box/mem.h>
+#include <86box/cpu_events.h>
+#include <86box/nmi.h>
 #include <86box/plat_unused.h>
 
 #include "x86.h"
@@ -319,10 +321,33 @@ rep_movsl_block(x86seg *seg, uint32_t src, uint32_t dst, uint32_t n)
             e = *(volatile uintptr_t *) &writelookup2[dst_lin >> 12];
             if (e != (uintptr_t) LOOKUP_INV)
                 return map->read_l_run(phys, (uint32_t *) (e + (uintptr_t) dst_lin), n, map->priv);
+            /* Device-to-device bulk run (e.g., Radeon VRAM -> VRAM REP MOVSD). */
+            if ((mmut_hit_w == (uintptr_t) LOOKUP_INV) && !mem_page_lookup(dst_lin >> 12)) {
+                uint32_t       dphys = (cr0 >> 31)
+                    ? (((addr64a_2[0] & ~0xfff) | (dst_lin & 0xfff)) & rammask)
+                    : (dst_lin & rammask);
+                mem_mapping_t *wmap  = write_mapping[dphys >> MEM_GRANULARITY_BITS];
+                if (wmap && wmap->write_l && wmap->write_l_run) {
+                    uint32_t tmp[1024];
+                    uint32_t chunk = (n > 1024u) ? 1024u : n;
+                    uint32_t got   = map->read_l_run(phys, tmp, chunk, map->priv);
+                    if (got > 0u)
+                        return wmap->write_l_run(dphys, tmp, got, wmap->priv);
+                }
+            }
         }
     }
 
     return 0;
+}
+
+static __inline void
+rep_check_chain_stop(void)
+{
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    if (UNLIKELY(cpu_state.abrt || smi_line || cpu_events.irq || nmi || x86_was_reset || cpu_flush_pending))
+        cpu_state.chain_stop = INT32_MAX;
+#endif
 }
 
 /*Elements the compiled routine does not copy itself, each one as a pass of
@@ -351,31 +376,41 @@ rep_movsl_block(x86seg *seg, uint32_t src, uint32_t dst, uint32_t n)
             uint32_t       left = run ? run : 1;                                                   \
                                                                                                    \
             do {                                                                                   \
-                if (rep_##name##_##size(seg, run != 0, pg))                                        \
+                if (rep_##name##_##size(seg, run != 0, pg)) {                                      \
+                    rep_check_chain_stop();                                                        \
                     return 1;                                                                      \
+                }                                                                                  \
                 if (!(is_stos))                                                                    \
                     SRC_REG += step;                                                               \
                 DEST_REG += step;                                                                  \
                 CNT_REG--;                                                                         \
                 cycles -= elem_cycles;                                                             \
                 if (!CNT_REG || (cycles < cycles_end) || smi_line                                  \
-                    || rep_direct(seg, is_stos, shift, SRC_REG, DEST_REG))                         \
+                    || rep_direct(seg, is_stos, shift, SRC_REG, DEST_REG)) {                       \
+                    rep_check_chain_stop();                                                        \
                     return 0;                                                                      \
-                if (!(is_stos) && ((shift) == 2) && run && (step > 0) && (left > 3)) {             \
+                }                                                                                  \
+                if (!(is_stos) && ((shift) == 2) && run && (step > 0) && (left > 1)) {             \
                     uint32_t more = (uint32_t) (cycles - cycles_end) / elem_cycles + 1;            \
                                                                                                    \
                     if (more > (left - 1))                                                         \
                         more = left - 1;                                                           \
                     if (more > CNT_REG)                                                            \
                         more = CNT_REG;                                                            \
-                    if (more > 2) {                                                                \
-                        const uint32_t k = rep_movsl_block(seg, SRC_REG, DEST_REG, more - 1);      \
+                    if (more >= 1) {                                                               \
+                        const uint32_t k = rep_movsl_block(seg, SRC_REG, DEST_REG, more);          \
                                                                                                    \
-                        SRC_REG += k << 2;                                                         \
-                        DEST_REG += k << 2;                                                        \
-                        CNT_REG -= k;                                                              \
-                        cycles -= (int) k * elem_cycles;                                           \
-                        left -= k;                                                                 \
+                        if (k) {                                                                   \
+                            SRC_REG += k << 2;                                                     \
+                            DEST_REG += k << 2;                                                    \
+                            CNT_REG -= k;                                                          \
+                            cycles -= (int) k * elem_cycles;                                       \
+                            left -= k;                                                             \
+                            if (!CNT_REG || (cycles < cycles_end)) {                               \
+                                rep_check_chain_stop();                                            \
+                                return 0;                                                          \
+                            }                                                                      \
+                        }                                                                          \
                     }                                                                              \
                 }                                                                                  \
             } while (--left);                                                                      \

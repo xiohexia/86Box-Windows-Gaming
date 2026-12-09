@@ -171,16 +171,13 @@ radeon_lfb_sync_rt(radeon_t *dev, uint32_t off, int is_write)
         dev->r3d.vram_block_gen[(off >> 16) & 1023u]++;
         dev->r3d.tex_gen++;
     }
-    /* Fast guard: skip slow sync calls whenever off is outside all active RT/FB ranges. */
+    /* Fast guard: unsigned (off - start) < len halves comparisons per check. */
     if (__builtin_expect(
-            (off >= dev->r3d.col_vram_start && off < dev->r3d.col_vram_end)
-            || (is_write && off >= dev->r3d.zb_vram_start && off < dev->r3d.zb_vram_end)
-            || (dev->r3d.direct_fb[0].valid && off >= dev->r3d.direct_fb[0].vram
-                && off < dev->r3d.direct_fb[0].vram + dev->r3d.direct_fb[0].size)
-            || (dev->r3d.direct_fb[1].valid && off >= dev->r3d.direct_fb[1].vram
-                && off < dev->r3d.direct_fb[1].vram + dev->r3d.direct_fb[1].size)
-            || (dev->r3d.async_rb_pending && off >= dev->r3d.async_rb_vram
-                && off < dev->r3d.async_rb_vram + dev->r3d.async_rb_size)
+            ((off - dev->r3d.col_vram_start) < (dev->r3d.col_vram_end - dev->r3d.col_vram_start))
+            || (is_write && ((off - dev->r3d.zb_vram_start) < (dev->r3d.zb_vram_end - dev->r3d.zb_vram_start)))
+            || (dev->r3d.direct_fb[0].valid && ((off - dev->r3d.direct_fb[0].vram) < dev->r3d.direct_fb[0].size))
+            || (dev->r3d.direct_fb[1].valid && ((off - dev->r3d.direct_fb[1].vram) < dev->r3d.direct_fb[1].size))
+            || (dev->r3d.async_rb_pending && ((off - dev->r3d.async_rb_vram) < dev->r3d.async_rb_size))
             || dev->r3d.rt_fast_clear,
             0)) {
         radeon_lfb_sync_rt_slow(dev, off, is_write);
