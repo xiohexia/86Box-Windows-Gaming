@@ -135,14 +135,20 @@ typedef struct codegen_ras_entry_t {
     uint32_t call_nr; /* 20..23: caller block_nr */
     uint64_t pad;     /* 24..31: pad to 32 bytes (2 entries per cache line, step 32) */
 } codegen_ras_entry_t;
+typedef struct codegen_ras_state_t {
+    codegen_ras_entry_t entries[CODEGEN_RAS_SIZE];
+    uint32_t            tos; /* byte offset into entries[] (0..CODEGEN_RAS_BYTE_MASK, step 32) */
+    uint32_t            pad[15];
+} codegen_ras_state_t;
 extern uint64_t            codegen_direct_eligible[];
 extern uint64_t            codegen_direct_patched[];
-extern codegen_ras_entry_t codegen_ras[CODEGEN_RAS_SIZE];
-extern uint32_t            codegen_ras_tos; /* byte offset into codegen_ras[] (0..CODEGEN_RAS_BYTE_MASK, step 32) */
+extern codegen_ras_state_t codegen_ras_state;
+#    define codegen_ras     (codegen_ras_state.entries)
+#    define codegen_ras_tos (codegen_ras_state.tos)
 static inline codegen_ras_entry_t *
 codegen_ras_top(void)
 {
-    return (codegen_ras_entry_t *) ((uint8_t *) codegen_ras + codegen_ras_tos);
+    return (codegen_ras_entry_t *) ((uint8_t *) codegen_ras_state.entries + codegen_ras_state.tos);
 }
 void codegen_ras_try_bind(codeblock_t *block, uint32_t nr);
 /* 0: blocks end with the plain return and the loop never links them. */

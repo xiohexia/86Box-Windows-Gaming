@@ -199,8 +199,7 @@ static uint16_t                 codegen_xpage_vhash[CODEGEN_XPAGE_VHASH_SZ];
 static uint16_t                 codegen_xpage_free_head   = CODEGEN_XPAGE_PAGE_NONE;
 static uint8_t                *codegen_direct_entry[BLOCK_SIZE];
 static void                   *codegen_disarm_if_events_rout;
-codegen_ras_entry_t            codegen_ras[CODEGEN_RAS_SIZE] __attribute__((aligned(64)));
-uint32_t                       codegen_ras_tos;
+codegen_ras_state_t            codegen_ras_state __attribute__((aligned(64)));
 static codegen_ras_call_link_t codegen_ras_call_links[BLOCK_SIZE];
 static uint32_t                codegen_ras_in_head[BLOCK_SIZE];
 static void                   *codegen_ras_ret_rout;
@@ -3428,9 +3427,12 @@ build_ras_routines(codeblock_t *block)
     rx_rm(block, 0, 0, 0x3b, REG_R9, REG_RBP, rx_state(&cpu_state.chain_stop));
     rx_patch(rx_jcc(block, LX_CC_LE), codegen_link_rout);
 
-    /*R8D = codegen_ras_tos (byte offset); RDI = &codegen_ras[tos]*/
-    lx_abs(block, 0, 0, 0x8b, REG_R8, &codegen_ras_tos);
-    lx_lea_abs_index(block, REG_RDI, codegen_ras, REG_R8);
+    /*R10 = &codegen_ras_state (single base for both tos and entries[], avoiding
+      repeated 10-byte MOVABS loads); R8D = tos; RDI = &entries[tos].*/
+    rx_mov_ri64(block, REG_R10, (uint64_t) (uintptr_t) &codegen_ras_state);
+    rx_rm(block, 0, 0, 0x8b, REG_R8, REG_R10, (int32_t) offsetof(codegen_ras_state_t, tos));
+    rx_rr(block, 0, 1, 0x89, REG_R10, REG_RDI); /*MOV RDI, R10*/
+    rx_rr(block, 0, 1, 0x01, REG_R8, REG_RDI);  /*ADD RDI, R8*/
 
     /*Compare 64-bit return key = (seg_cs.base << 32) | pc, with 1-slot resync
       if a single unmatched CALL (tail-call / PIC / SEH) sits above the return.*/
@@ -3445,10 +3447,11 @@ build_ras_routines(codeblock_t *block)
         key_hit = rx_jcc(block, RX_CC_Z);
         rx_alu_ri(block, 0, 5, REG_R8, CODEGEN_RAS_STEP);
         rx_alu_ri(block, 0, 4, REG_R8, CODEGEN_RAS_BYTE_MASK);
-        lx_lea_abs_index(block, REG_RDI, codegen_ras, REG_R8);
+        rx_rr(block, 0, 1, 0x89, REG_R10, REG_RDI);
+        rx_rr(block, 0, 1, 0x01, REG_R8, REG_RDI);
         rx_rm(block, 0, 1, 0x3b, REG_RSI, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, key));
         rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
-        lx_abs(block, 0, 0, 0x89, REG_R8, &codegen_ras_tos);
+        rx_rm(block, 0, 0, 0x89, REG_R8, REG_R10, (int32_t) offsetof(codegen_ras_state_t, tos));
         rx_patch(key_hit, rx_here());
     }
 
@@ -3473,7 +3476,7 @@ build_ras_routines(codeblock_t *block)
     /*HIT: pop tos = (tos - 32) & CODEGEN_RAS_BYTE_MASK and jump straight into direct_entry*/
     rx_alu_ri(block, 0, 5, REG_R8, CODEGEN_RAS_STEP);
     rx_alu_ri(block, 0, 4, REG_R8, CODEGEN_RAS_BYTE_MASK);
-    lx_abs(block, 0, 0, 0x89, REG_R8, &codegen_ras_tos);
+    rx_rm(block, 0, 0, 0x89, REG_R8, REG_R10, (int32_t) offsetof(codegen_ras_state_t, tos));
     rx_bytes(block, jmp_r15, 3);
 
     /*Cold entry <= 1 split: ZF=1 -> SKIP (link_rout), ZF=0 -> unbound (C bind)*/
@@ -5118,11 +5121,12 @@ codegen_backend_epilogue(codeblock_t *block)
             cl->entry_imm = &block_write_data[block_pos - 8];
             rx_mov_ri64(block, REG_RDX, ((uint64_t) nr << 32));
             cl->status_imm = &block_write_data[block_pos - 8];
-            lx_abs(block, 0, 0, 0x8b, REG_R8, &codegen_ras_tos);
+            rx_mov_ri64(block, REG_R11, (uint64_t) (uintptr_t) &codegen_ras_state);
+            rx_rm(block, 0, 0, 0x8b, REG_R8, REG_R11, (int32_t) offsetof(codegen_ras_state_t, tos));
             rx_alu_ri(block, 0, 0, REG_R8, CODEGEN_RAS_STEP);
             rx_alu_ri(block, 0, 4, REG_R8, CODEGEN_RAS_BYTE_MASK);
-            lx_abs(block, 0, 0, 0x89, REG_R8, &codegen_ras_tos);
-            lx_lea_abs_index(block, REG_R11, codegen_ras, REG_R8);
+            rx_rm(block, 0, 0, 0x89, REG_R8, REG_R11, (int32_t) offsetof(codegen_ras_state_t, tos));
+            rx_rr(block, 0, 1, 0x01, REG_R8, REG_R11); /*ADD R11, R8 (&entries[tos])*/
             rx_rm(block, 0, 1, 0x89, REG_RCX, REG_R11, (int32_t) offsetof(codegen_ras_entry_t, key));
             rx_rm(block, 0, 1, 0x89, REG_RAX, REG_R11, (int32_t) offsetof(codegen_ras_entry_t, entry));
             rx_rm(block, 0, 1, 0x89, REG_RDX, REG_R11, (int32_t) offsetof(codegen_ras_entry_t, status));

@@ -1172,14 +1172,217 @@ rammap_backing_fast(uint32_t phys)
 #define rammap(x)                ((uint32_t *) rammap_backing(x))[((x) >> 2) & MEM_GRANULARITY_QMASK]
 #define rammap64(x)              ((uint64_t *) rammap_backing(x))[((x) >> 3) & MEM_GRANULARITY_PMASK]
 
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
+#define MEM_CR3_KEEP_READ  2048
+#define MEM_CR3_KEEP_WRITE 1024
+
+static uint32_t        mem_cr3_reval_stamp[1024];
+static uint8_t         mem_cr3_reval_fl[1024];
+static const uint32_t *mem_cr3_reval_pt[1024];
+static uint32_t        mem_cr3_reval_gen;
+
+static void
+flushmmucache_cr3_revalidate(void)
+{
+    const uint32_t pd_phys = cr3 & ~0xfffu;
+    uint8_t       *pd_base = mem_exec_ptr_fast(pd_phys);
+
+    if (UNLIKELY((pd_base == NULL) || (readl_used[0] >= MEM_LOOKUP_SIZE) || (writel_used >= MEM_LOOKUP_SIZE))) {
+        flush_read_lookup_body(0);
+        flush_write_lookup();
+        return;
+    }
+
+    const uint32_t *pd = (const uint32_t *) (pd_base + (pd_phys & (MEM_GRANULARITY_SIZE - 1)));
+    uint32_t        cur_gen = ++mem_cr3_reval_gen;
+    if (UNLIKELY(cur_gen == 0u)) {
+        memset(mem_cr3_reval_stamp, 0, sizeof(mem_cr3_reval_stamp));
+        cur_gen = ++mem_cr3_reval_gen;
+    }
+
+#define CR3_GET_PDE(pidx_expr, out_fl, out_pt)                                                     \
+    do {                                                                                           \
+        const uint32_t _pi = (pidx_expr);                                                          \
+        if (LIKELY(mem_cr3_reval_stamp[_pi] == cur_gen)) {                                         \
+            (out_fl) = mem_cr3_reval_fl[_pi];                                                      \
+            (out_pt) = mem_cr3_reval_pt[_pi];                                                      \
+        } else {                                                                                   \
+            const uint32_t  _pde = pd[_pi];                                                        \
+            uint8_t         _fl  = 0u;                                                             \
+            const uint32_t *_pt  = NULL;                                                           \
+            if ((_pde & 0xa1u) == 0x21u) {                                                         \
+                const uint32_t _ptp = _pde & ~0xfffu;                                              \
+                uint8_t       *_b   = mem_exec_ptr_fast(_ptp);                                     \
+                if (_b != NULL) {                                                                  \
+                    _pt = (const uint32_t *) (_b + (_ptp & (MEM_GRANULARITY_SIZE - 1)));           \
+                    _fl = 1u | ((_pde & 0x04u) ? 2u : 0u) | ((_pde & 0x02u) ? 4u : 0u);            \
+                }                                                                                  \
+            }                                                                                      \
+            mem_cr3_reval_stamp[_pi] = cur_gen;                                                    \
+            mem_cr3_reval_fl[_pi]    = _fl;                                                        \
+            mem_cr3_reval_pt[_pi]    = _pt;                                                        \
+            (out_fl)                 = _fl;                                                        \
+            (out_pt)                 = _pt;                                                        \
+        }                                                                                          \
+    } while (0)
+
+    mem_mmio_r_invalidate();
+    mem_mmio_w_invalidate();
+    mem_ap_clear();
+    codegen_ras_flush();
+    mmu_walk_page         = 0xffffffff;
+    mmu_walk_prev_page    = 0xffffffff;
+    readlookup_ring0_num  = 0;
+    writelookup_ring0_num = 0;
+    if (is_cpu_thread) {
+        mmut_hit_r  = (uintptr_t) LOOKUP_INV;
+        mmut_hit_r2 = (uintptr_t) LOOKUP_INV;
+        mmut_hit_w  = (uintptr_t) LOOKUP_INV;
+    }
+
+    const uintptr_t ram_base = (uintptr_t) ram;
+    mem_held_lock_take();
+
+    /* Revalidate the most recent read TLB entries (up to MEM_CR3_KEEP_READ). */
+    {
+        const int old_used = readl_used[0];
+        const int start    = (old_used > MEM_CR3_KEEP_READ) ? (old_used - MEM_CR3_KEEP_READ) : 0;
+        int       kept     = 0;
+
+        for (int c = 0; c < start; c++) {
+            const int pg = readlookup[c];
+            if (pg != (int) 0xffffffff) {
+                readlookup2[pg]      = LOOKUP_INV;
+                readlookup_fetch[pg] = 0;
+                readlookup[c]        = 0xffffffff;
+            }
+        }
+        for (int c = start; c < old_used; c++) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (c + 4 < old_used) {
+                const int npg = readlookup[c + 4];
+                if (npg != (int) 0xffffffff)
+                    __builtin_prefetch(&readlookup2[npg], 0, 1);
+            }
+#endif
+            const int pg = readlookup[c];
+            if (UNLIKELY(pg == (int) 0xffffffff))
+                continue;
+            const uintptr_t ent = readlookup2[pg];
+            if (UNLIKELY(ent == (uintptr_t) LOOKUP_INV))
+                continue;
+            const uint8_t   r3 = readlookup_ring3[c];
+            uint8_t         fl;
+            const uint32_t *pt;
+
+            CR3_GET_PDE((uint32_t) pg >> 10, fl, pt);
+            if (LIKELY((fl & 1u) && (!r3 || (fl & 2u)))) {
+                const uint32_t  pte       = pt[(uint32_t) pg & 0x3ffu];
+                const uint32_t  need_pte  = r3 ? 0x25u : 0x21u;
+                const uintptr_t phys_diff = (ent + ((uintptr_t) (uint32_t) pg << 12)) - ram_base;
+
+                if (LIKELY(((pte & need_pte) == need_pte) && (phys_diff == (uintptr_t) (pte & ~0xfffu)))) {
+                    readlookup[kept]       = pg;
+                    readlookup_ring3[kept] = r3;
+                    if (UNLIKELY(!r3) && (readlookup_ring0_num < MEM_READLOOKUP_SIZE))
+                        readlookup_ring0[readlookup_ring0_num++] = (uint16_t) kept;
+                    kept++;
+                    continue;
+                }
+            }
+            readlookup2[pg]      = LOOKUP_INV;
+            readlookup_fetch[pg] = 0;
+        }
+        for (int c = kept; c < old_used; c++)
+            readlookup[c] = 0xffffffff;
+        readl_used[0] = kept;
+        readlnext[0]  = kept;
+    }
+
+    if (UNLIKELY(readl_used[1] > 0)) {
+        for (int c = MEM_LOOKUP_SIZE; c < (MEM_LOOKUP_SIZE + readl_used[1]); c++) {
+            const int pg = readlookup[c];
+            if (pg != (int) 0xffffffff) {
+                readlookup2[pg | 1048576] = LOOKUP_INV;
+                readlookup[c]             = 0xffffffff;
+            }
+        }
+        readl_used[1] = 0;
+        readlnext[1]  = 0;
+    }
+
+    /* Revalidate the most recent plain untracked RAM write TLB entries (up to MEM_CR3_KEEP_WRITE). */
+    {
+        const int old_used = writel_used;
+        const int start    = (old_used > MEM_CR3_KEEP_WRITE) ? (old_used - MEM_CR3_KEEP_WRITE) : 0;
+        const int wp_on    = ((is486 || isibm486) && (cr0 & WP_FLAG));
+        int       kept     = 0;
+
+        for (int c = 0; c < start; c++) {
+            const int pg = writelookup[c];
+            if (pg != (int) 0xffffffff) {
+                page_lookup[pg]  = NULL;
+                writelookup2[pg] = LOOKUP_INV;
+                writelookup[c]   = 0xffffffff;
+            }
+        }
+        for (int c = start; c < old_used; c++) {
+            const int pg = writelookup[c];
+            if (UNLIKELY(pg == (int) 0xffffffff))
+                continue;
+            if (UNLIKELY(page_lookup[pg] != NULL)) {
+                page_lookup[pg]  = NULL;
+                writelookup2[pg] = LOOKUP_INV;
+                continue;
+            }
+            const uintptr_t ent = writelookup2[pg];
+            if (UNLIKELY(ent == (uintptr_t) LOOKUP_INV))
+                continue;
+            const uint8_t   r3      = writelookup_ring3[c];
+            const uint8_t   need_fl = r3 ? 7u : (wp_on ? 5u : 1u);
+            uint8_t         fl;
+            const uint32_t *pt;
+
+            CR3_GET_PDE((uint32_t) pg >> 10, fl, pt);
+            if (LIKELY((fl & need_fl) == need_fl)) {
+                const uint32_t  pte       = pt[(uint32_t) pg & 0x3ffu];
+                const uint32_t  need_pte  = r3 ? 0x67u : (wp_on ? 0x63u : 0x61u);
+                const uintptr_t phys_diff = (ent + ((uintptr_t) (uint32_t) pg << 12)) - ram_base;
+
+                if (LIKELY(((pte & need_pte) == need_pte) && (phys_diff == (uintptr_t) (pte & ~0xfffu)))) {
+                    writelookup[kept]       = pg;
+                    writelookup_ring3[kept] = r3;
+                    if (UNLIKELY(!r3) && (writelookup_ring0_num < MEM_LOOKUP_SIZE))
+                        writelookup_ring0[writelookup_ring0_num++] = (uint16_t) kept;
+                    kept++;
+                    continue;
+                }
+            }
+            writelookup2[pg] = LOOKUP_INV;
+        }
+        for (int c = kept; c < old_used; c++)
+            writelookup[c] = 0xffffffff;
+        writel_used = kept;
+        writelnext  = kept;
+    }
+
+    mem_held_lock_drop();
+#undef CR3_GET_PDE
+}
+#endif
+
 void
 flushmmucache_cr3(void)
 {
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
     const int can_reval = ((cr0 >> 31) && !(cr4 & (CR4_PSE | CR4_PAE)) && !mem_held_num);
 
-    flush_read_lookup_body(!can_reval);
-    flush_write_lookup();
+    if (LIKELY(can_reval && !cpu_dr_armed && !cpl_override && !mem_a20_reset_line_fetch)) {
+        flushmmucache_cr3_revalidate();
+    } else {
+        flush_read_lookup_body(!can_reval);
+        flush_write_lookup();
+    }
     mmuflush++;
 
     pccache  = (uint32_t) 0xffffffff;
