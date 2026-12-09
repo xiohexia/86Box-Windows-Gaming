@@ -18,6 +18,7 @@
 #include <86box/device.h>
 #include <86box/mem.h>
 #include <86box/plat.h>
+#include <86box/thread.h>
 #include <86box/timer.h>
 #include <86box/video.h>
 #include <86box/vid_svga.h>
@@ -110,6 +111,8 @@ rvk_copy_wc(void *dst, const void *src, size_t bytes)
 #    define RVK_MAX_RT_W          2048u
 #    define RVK_MAX_RT_H          2048u
 #    define RVK_MAX_RT_SLOTS      12u
+#    define RVK_DRAW_BUFS         8u
+#    define RVK_JOB_RING_SIZE     16u
 
 typedef struct rvk_dset_slot_t {
     VkDescriptorSet dset;
@@ -257,6 +260,40 @@ typedef struct rvk_buf_t {
     uint32_t       size;
 } rvk_buf_t;
 
+typedef struct rvk_pass_buf_t {
+    rvk_draw_cmd_t   draws[RVK_MAX_DRAWS];
+    rvk_tex_upload_t tex_uploads[RVK_MAX_TEX_UPLOADS];
+    uint64_t         busy_seq;
+} rvk_pass_buf_t;
+
+typedef enum rvk_job_kind_t {
+    RVK_JOB_PASS = 0,
+    RVK_JOB_SUBMIT_ONLY,
+    RVK_JOB_SYNC_SLOT
+} rvk_job_kind_t;
+
+typedef struct rvk_job_t {
+    rvk_job_kind_t           kind;
+    uint32_t                 slot;
+    int                      pass_buf_idx;
+    uint32_t                 num_draws;
+    uint32_t                 num_tex_uploads;
+    uint32_t                 w;
+    uint32_t                 h;
+    VkImage                  color_img;
+    VkImage                  depth_img;
+    VkFramebuffer            fb;
+    int                      use_fc_color;
+    int                      need_color_upload;
+    VkClearColorValue        clear_color;
+    int                      use_fc_depth;
+    int                      need_depth_upload;
+    int                      clear_depth_init;
+    VkClearDepthStencilValue clear_ds;
+    int                      do_readback;
+    int                      do_submit;
+} rvk_job_t;
+
 /* Function pointer table for dynamic Vulkan loading */
 #    define RVK_GLOBAL_FUNCS(X) \
         X(vkCreateInstance)
@@ -383,7 +420,7 @@ typedef struct radeon_vk_t {
     VkShaderModule        vs_mod;
     VkShaderModule        fs_mod;
     VkDescriptorSetLayout desc_layout;
-    VkDescriptorPool      desc_pool;
+    VkDescriptorPool      desc_pools[2];
     VkPipelineLayout      pipe_layout;
     VkRenderPass          render_pass;
     VkFormat              depth_fmt;
@@ -437,19 +474,21 @@ typedef struct radeon_vk_t {
     uint32_t tex_staging_used;
     uint32_t tex_staging_limit;
 
-    /* Batch State */
-    rvk_draw_cmd_t   draws[RVK_MAX_DRAWS];
-    uint32_t         num_draws;
-    rvk_tex_upload_t tex_uploads[RVK_MAX_TEX_UPLOADS];
-    uint32_t         num_tex_uploads;
-    int              batch_uses_depth;
-    int              batch_writes_depth;
-    uint32_t         batch_color_offset;
-    uint32_t         batch_color_pitch;
-    uint32_t         batch_color_fmt;
-    uint32_t         batch_depth_offset;
-    uint32_t         batch_depth_pitch;
-    uint32_t         batch_depth_fmt;
+    /* Batch State (draws & tex_uploads point into pass_bufs[cur_pass_buf]) */
+    rvk_pass_buf_t   *pass_bufs;
+    uint32_t          cur_pass_buf;
+    rvk_draw_cmd_t   *draws;
+    uint32_t          num_draws;
+    rvk_tex_upload_t *tex_uploads;
+    uint32_t          num_tex_uploads;
+    int               batch_uses_depth;
+    int               batch_writes_depth;
+    uint32_t          batch_color_offset;
+    uint32_t          batch_color_pitch;
+    uint32_t          batch_color_fmt;
+    uint32_t          batch_depth_offset;
+    uint32_t          batch_depth_pitch;
+    uint32_t          batch_depth_fmt;
 
     /* Caches */
     rvk_pipe_entry_t    pipes[RVK_MAX_PIPELINES];
@@ -499,11 +538,25 @@ typedef struct radeon_vk_t {
     uint32_t last_ubo_tex_h[3];
     uint32_t last_ubo_off;
 
-    /* Multi-pass command buffer state (batch multiple passes per single submit) */
+    /* Multi-pass command buffer state (per-slot descriptor pools & background worker) */
     int             cmd_recording;
-    int             dset_dirty;
-    uint32_t        desc_sets_used;
-    rvk_dset_slot_t dset_cache[RVK_DSET_HASH_SIZE];
+    int             w_cmd_recording[2];
+    int             dset_dirty[2];
+    uint32_t        desc_sets_used[2];
+    rvk_dset_slot_t dset_cache[2][RVK_DSET_HASH_SIZE];
+    VkResult        last_submit_result[2];
+    uint64_t        inflight_job_seq;
+
+    /* Background Vulkan record + submit worker thread (SPSC ring queue) */
+    thread_t *worker_thread;
+    event_t  *worker_wake_ev;
+    event_t  *worker_done_ev;
+    int       worker_stop;
+    int       worker_sleeping;
+    int       worker_waiter;
+    uint64_t  job_head;
+    uint64_t  job_tail;
+    rvk_job_t job_ring[RVK_JOB_RING_SIZE];
 
     /* Persistent 1:1 GPU mirror of guest VRAM (lazily synced per 64 KB block via vram_block_gen):
        eliminates per-frame ReBAR re-uploads of static track/car vertex buffers! */
@@ -528,10 +581,12 @@ typedef struct radeon_vk_t {
     uint32_t perf_up_zb;
     uint32_t perf_fc_zb;
     uint64_t perf_vk_us;
+    uint64_t perf_wvk_us;
     uint64_t perf_rb_us;
     uint64_t perf_tex_us;
     uint64_t perf_draw_us;
     uint64_t perf_rec_us;
+    uint64_t perf_wrec_us;
     uint64_t perf_flush_nested_us;
 } radeon_vk_t;
 
@@ -792,7 +847,8 @@ rvk_destroy_rt_slot(radeon_vk_t *vk, rvk_rt_slot_t *s)
         vk->vkFreeMemory(vk->device, s->depth_mem, NULL);
     memset(s, 0, sizeof(*s));
     memset(vk->dset_cache, 0, sizeof(vk->dset_cache));
-    vk->dset_dirty        = 1;
+    vk->dset_dirty[0]     = 1;
+    vk->dset_dirty[1]     = 1;
     vk->last_tex_valid[0] = 0;
     vk->last_tex_valid[1] = 0;
     vk->last_tex_valid[2] = 0;
@@ -820,6 +876,8 @@ rvk_destroy_rt(radeon_vk_t *vk)
     vk->depth_layout_ready = 0;
 }
 
+static void rvk_worker_wait_seq(radeon_vk_t *vk, uint64_t target_seq);
+static void rvk_worker_wait_idle(radeon_vk_t *vk);
 static void rvk_reset_ring_for_slot(radeon_vk_t *vk, uint32_t slot);
 static void rvk_finish_inflight(radeon_t *dev);
 static void rvk_sync_slot_vram_ex(radeon_t *dev, int slot_idx, int async);
@@ -905,6 +963,7 @@ rvk_ensure_rt(radeon_t *dev, radeon_vk_t *vk, uint32_t w, uint32_t h, uint32_t c
             rvk_submit_cmdbuf(dev);
         if (vk->rt_slots[slot].vram_dirty)
             rvk_sync_slot_vram(dev, slot);
+        rvk_worker_wait_idle(vk);
         vk->vkDeviceWaitIdle(vk->device);
         rvk_destroy_rt_slot(vk, &vk->rt_slots[slot]);
     }
@@ -1100,6 +1159,11 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
     }
 
     if (vk->num_pipes >= RVK_MAX_PIPELINES) {
+        if (vk->inflight)
+            rvk_finish_inflight(vk->dev);
+        if (vk->cmd_recording)
+            rvk_submit_cmdbuf(vk->dev);
+        rvk_worker_wait_idle(vk);
         vk->vkDeviceWaitIdle(vk->device);
         for (uint32_t i = 0; i < vk->num_pipes; i++)
             vk->vkDestroyPipeline(vk->device, vk->pipes[i].pipe, NULL);
@@ -1570,7 +1634,8 @@ rvk_free_tex_entry(radeon_vk_t *vk, rvk_tex_entry_t *e)
         vk->vkFreeMemory(vk->device, e->mem, NULL);
     memset(e, 0, sizeof(*e));
     memset(vk->dset_cache, 0, sizeof(vk->dset_cache));
-    vk->dset_dirty        = 1;
+    vk->dset_dirty[0]     = 1;
+    vk->dset_dirty[1]     = 1;
     vk->last_tex_valid[0] = 0;
     vk->last_tex_valid[1] = 0;
     vk->last_tex_valid[2] = 0;
@@ -1804,6 +1869,7 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
                 rvk_finish_inflight(dev);
             if (vk->num_draws > 0u || vk->cmd_recording)
                 radeon_vk_flush_ex(dev, 0, 1, 0);
+            rvk_worker_wait_idle(vk);
             rvk_free_tex_entry(vk, &vk->tex_cache[slot]);
             rvk_tex_hash_rebuild(vk);
         }
@@ -1855,7 +1921,11 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
         ivci.subresourceRange.baseArrayLayer = 0;
         ivci.subresourceRange.layerCount     = 1;
         if (vk->vkCreateImageView(vk->device, &ivci, NULL, &e->view) != VK_SUCCESS) {
-            rvk_free_tex_entry(vk, e);
+            if (e->image)
+                vk->vkDestroyImage(vk->device, e->image, NULL);
+            if (e->mem)
+                vk->vkFreeMemory(vk->device, e->mem, NULL);
+            memset(e, 0, sizeof(*e));
             return vk->dummy_view;
         }
     }
@@ -2719,6 +2789,547 @@ radeon_vk_materialize_direct_fb(radeon_t *dev)
     radeon_vk_materialize_direct_fb_slot(dev, 1);
 }
 
+/* ------------------------------------------------------------------ */
+/* Background Vulkan Command Buffer Record + Submit Worker Thread.     */
+/* ------------------------------------------------------------------ */
+static void
+rvk_worker_ensure_cmdbuf_begin(radeon_vk_t *vk, uint32_t slot)
+{
+    if (vk->w_cmd_recording[slot])
+        return;
+    vk->vkResetCommandPool(vk->device, vk->cmd_pools[slot], 0);
+    if (vk->dset_dirty[slot]) {
+        vk->vkResetDescriptorPool(vk->device, vk->desc_pools[slot], 0);
+        memset(vk->dset_cache[slot], 0, sizeof(vk->dset_cache[slot]));
+        __atomic_store_n(&vk->desc_sets_used[slot], 0u, __ATOMIC_RELEASE);
+        vk->dset_dirty[slot] = 0;
+    }
+    VkCommandBufferBeginInfo cbi = { 0 };
+    cbi.sType                    = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbi.flags                    = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk->vkBeginCommandBuffer(vk->cmd_bufs[slot], &cbi);
+    vk->w_cmd_recording[slot] = 1;
+}
+
+static void
+rvk_worker_submit(radeon_vk_t *vk, uint32_t slot)
+{
+    if (!vk->w_cmd_recording[slot]) {
+        vk->last_submit_result[slot] = VK_ERROR_UNKNOWN;
+        return;
+    }
+
+    VkCommandBuffer cmd = vk->cmd_bufs[slot];
+    vk->vkEndCommandBuffer(cmd);
+
+    uint64_t t_vk0 = radeon_do_log ? rvk_now_us() : 0u;
+    vk->vkResetFences(vk->device, 1, &vk->fences[slot]);
+    VkSubmitInfo si       = { 0 };
+    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers    = &cmd;
+    VkResult sr           = vk->vkQueueSubmit(vk->queue, 1, &si, vk->fences[slot]);
+    if (radeon_do_log)
+        __atomic_fetch_add(&vk->perf_wvk_us, rvk_now_us() - t_vk0, __ATOMIC_RELAXED);
+
+    vk->last_submit_result[slot] = sr;
+    vk->w_cmd_recording[slot]    = 0;
+    if (vk->desc_sets_used[slot] >= RVK_MAX_DESC_SETS - 256u)
+        vk->dset_dirty[slot] = 1;
+}
+
+static void
+rvk_worker_record_pass(radeon_vk_t *vk, const rvk_job_t *job)
+{
+    uint32_t        slot = job->slot;
+    uint32_t        w    = job->w;
+    uint32_t        h    = job->h;
+    rvk_pass_buf_t *pb   = &vk->pass_bufs[job->pass_buf_idx];
+
+    uint64_t t_rec0 = radeon_do_log ? rvk_now_us() : 0u;
+    rvk_worker_ensure_cmdbuf_begin(vk, slot);
+    VkCommandBuffer cmd = vk->cmd_bufs[slot];
+
+    /* 2a. Pending texture uploads */
+    for (uint32_t i = 0; i < job->num_tex_uploads; i++) {
+        const rvk_tex_upload_t *up         = &pb->tex_uploads[i];
+        VkImageMemoryBarrier    bar        = { 0 };
+        bar.sType                          = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.oldLayout                      = VK_IMAGE_LAYOUT_UNDEFINED;
+        bar.newLayout                      = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bar.srcQueueFamilyIndex            = VK_QUEUE_FAMILY_IGNORED;
+        bar.dstQueueFamilyIndex            = VK_QUEUE_FAMILY_IGNORED;
+        bar.image                          = up->image;
+        bar.subresourceRange.aspectMask    = VK_IMAGE_ASPECT_COLOR_BIT;
+        bar.subresourceRange.baseMipLevel  = up->mip_level;
+        bar.subresourceRange.levelCount    = 1;
+        bar.subresourceRange.baseArrayLayer = 0;
+        bar.subresourceRange.layerCount    = 1;
+        bar.srcAccessMask                  = 0;
+        bar.dstAccessMask                  = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
+
+        VkBufferImageCopy reg           = { 0 };
+        reg.bufferOffset                = up->staging_offset;
+        reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        reg.imageSubresource.mipLevel   = up->mip_level;
+        reg.imageSubresource.layerCount = 1;
+        reg.imageExtent.width           = up->w;
+        reg.imageExtent.height          = up->h;
+        reg.imageExtent.depth           = 1;
+        vk->vkCmdCopyBufferToImage(cmd, vk->tex_staging.buf, up->image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+
+        bar.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bar.newLayout     = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
+    }
+
+    /* 2b. Prepare RT color & depth images */
+    VkBufferImageCopy creg           = { 0 };
+    creg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    creg.imageSubresource.layerCount = 1;
+    creg.imageExtent.width           = w;
+    creg.imageExtent.height          = h;
+    creg.imageExtent.depth           = 1;
+
+    if (job->use_fc_color) {
+        VkImageSubresourceRange crng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        rvk_img_barrier(vk, cmd, job->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vk->vkCmdClearColorImage(cmd, job->color_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &job->clear_color, 1, &crng);
+        rvk_img_barrier(vk, cmd, job->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    } else if (job->need_color_upload) {
+        rvk_img_barrier(vk, cmd, job->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vk->vkCmdCopyBufferToImage(cmd, vk->rt_color_staging[slot].buf, job->color_img,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &creg);
+        rvk_img_barrier(vk, cmd, job->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    } else {
+        rvk_img_barrier(vk, cmd, job->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        VK_ACCESS_SHADER_READ_BIT,
+                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    }
+
+    VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    if (job->use_fc_depth) {
+        VkImageSubresourceRange drng = { ds_aspect, 0, 1, 0, 1 };
+        rvk_img_barrier(vk, cmd, job->depth_img, ds_aspect, 1,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vk->vkCmdClearDepthStencilImage(cmd, job->depth_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        &job->clear_ds, 1, &drng);
+        rvk_img_barrier(vk, cmd, job->depth_img, ds_aspect, 1,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    } else if (job->need_depth_upload) {
+        rvk_img_barrier(vk, cmd, job->depth_img, ds_aspect, 1,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+        VkBufferImageCopy dreg           = { 0 };
+        dreg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        dreg.imageSubresource.layerCount = 1;
+        dreg.imageExtent.width           = w;
+        dreg.imageExtent.height          = h;
+        dreg.imageExtent.depth           = 1;
+        vk->vkCmdCopyBufferToImage(cmd, vk->rt_depth_staging.buf, job->depth_img,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &dreg);
+
+        dreg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        vk->vkCmdCopyBufferToImage(cmd, vk->rt_stencil_staging.buf, job->depth_img,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &dreg);
+
+        rvk_img_barrier(vk, cmd, job->depth_img, ds_aspect, 1,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    } else if (job->clear_depth_init) {
+        VkClearDepthStencilValue ds   = { 1.0f, 0u };
+        VkImageSubresourceRange  drng = { ds_aspect, 0, 1, 0, 1 };
+        rvk_img_barrier(vk, cmd, job->depth_img, ds_aspect, 1,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vk->vkCmdClearDepthStencilImage(cmd, job->depth_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        &ds, 1, &drng);
+        rvk_img_barrier(vk, cmd, job->depth_img, ds_aspect, 1,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    }
+
+    /* 2c. Render Pass */
+    VkRenderPassBeginInfo rpbi    = { 0 };
+    rpbi.sType                    = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rpbi.renderPass               = vk->render_pass;
+    rpbi.framebuffer              = job->fb;
+    rpbi.renderArea.extent.width  = w;
+    rpbi.renderArea.extent.height = h;
+    vk->vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+
+    VkViewport vp = { 0.0f, 0.0f, (float) w, (float) h, 0.0f, 1.0f };
+    vk->vkCmdSetViewport(cmd, 0, 1, &vp);
+
+    /* Bind shared streaming VB (binding 0 = per-vertex, binding 1 = static defaults) and 16-bit IB once per render pass! */
+    VkBuffer     vbs[2]    = { vk->vb.buf, vk->vb.buf };
+    VkDeviceSize vboffs[2] = { 0, 0 };
+    vk->vkCmdBindVertexBuffers(cmd, 0, 2, vbs, vboffs);
+    vk->vkCmdBindIndexBuffer(cmd, vk->ib.buf, 0, VK_INDEX_TYPE_UINT16);
+
+    VkBuffer         last_vb       = vk->vb.buf;
+    VkDeviceSize     last_vb_boff  = 0u;
+    VkPipeline       last_pipe     = VK_NULL_HANDLE;
+    VkDescriptorPool dpool         = vk->desc_pools[slot];
+    rvk_dset_slot_t *dset_cache    = vk->dset_cache[slot];
+    VkDescriptorSet  last_dset     = VK_NULL_HANDLE;
+    VkImageView      last_dset_v0  = VK_NULL_HANDLE;
+    VkImageView      last_dset_v1  = VK_NULL_HANDLE;
+    VkImageView      last_dset_v2  = VK_NULL_HANDLE;
+    VkSampler        last_dset_s0  = VK_NULL_HANDLE;
+    VkSampler        last_dset_s1  = VK_NULL_HANDLE;
+    VkSampler        last_dset_s2  = VK_NULL_HANDLE;
+    uint32_t         last_dyn_off  = UINT32_MAX;
+    int              have_state    = 0;
+    VkRect2D         last_scissor  = { { 0, 0 }, { 0, 0 } };
+    float            last_bias_c   = 0.0f;
+    float            last_bias_s   = 0.0f;
+    uint32_t         last_st_ref   = 0u;
+    uint32_t         last_st_mask  = 0u;
+    uint32_t         last_st_wmask = 0u;
+
+    for (uint32_t i = 0; i < job->num_draws; i++) {
+        const rvk_draw_cmd_t *dc = &pb->draws[i];
+
+        if (dc->pipe != last_pipe) {
+            vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dc->pipe);
+            last_pipe = dc->pipe;
+        }
+
+        /* 1-entry MRU descriptor-set fast path before hashing & probing dset_cache */
+        VkDescriptorSet dset = VK_NULL_HANDLE;
+        if (last_dset != VK_NULL_HANDLE
+            && dc->tex_view[0] == last_dset_v0 && dc->tex_view[1] == last_dset_v1
+            && dc->tex_view[2] == last_dset_v2 && dc->tex_sampler[0] == last_dset_s0
+            && dc->tex_sampler[1] == last_dset_s1 && dc->tex_sampler[2] == last_dset_s2) {
+            dset = last_dset;
+        } else {
+            uint64_t h = (uint64_t) (uintptr_t) dc->tex_view[0] * 11400714819323198485ull
+                       ^ (uint64_t) (uintptr_t) dc->tex_view[1] * 14029467366897019727ull
+                       ^ (uint64_t) (uintptr_t) dc->tex_view[2] * 1609587929392839161ull
+                       ^ (uint64_t) (uintptr_t) dc->tex_sampler[0] * 9650029242287828579ull
+                       ^ (uint64_t) (uintptr_t) dc->tex_sampler[1] * 2870177450012600261ull
+                       ^ (uint64_t) (uintptr_t) dc->tex_sampler[2] * 11400714819323198485ull;
+            uint32_t dslot = (uint32_t) ((h ^ (h >> 32)) & (RVK_DSET_HASH_SIZE - 1u));
+            int      hit   = 0;
+            for (uint32_t p = 0; p < 16u; p++) {
+                rvk_dset_slot_t *ds = &dset_cache[(dslot + p) & (RVK_DSET_HASH_SIZE - 1u)];
+                if (ds->dset == VK_NULL_HANDLE) {
+                    dslot = (dslot + p) & (RVK_DSET_HASH_SIZE - 1u);
+                    break;
+                }
+                if (ds->views[0] == dc->tex_view[0] && ds->views[1] == dc->tex_view[1]
+                    && ds->views[2] == dc->tex_view[2] && ds->samplers[0] == dc->tex_sampler[0]
+                    && ds->samplers[1] == dc->tex_sampler[1] && ds->samplers[2] == dc->tex_sampler[2]) {
+                    dset = ds->dset;
+                    hit  = 1;
+                    break;
+                }
+            }
+
+            if (!hit) {
+                VkDescriptorSetAllocateInfo dsai = { 0 };
+                dsai.sType                       = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                dsai.descriptorPool              = dpool;
+                dsai.descriptorSetCount          = 1;
+                dsai.pSetLayouts                 = &vk->desc_layout;
+
+                if (vk->vkAllocateDescriptorSets(vk->device, &dsai, &dset) != VK_SUCCESS)
+                    break;
+                __atomic_store_n(&vk->desc_sets_used[slot], vk->desc_sets_used[slot] + 1u, __ATOMIC_RELEASE);
+
+                VkDescriptorBufferInfo bi = { vk->ubo.buf, 0, sizeof(rvk_ubo_t) };
+                VkDescriptorImageInfo  ii[3];
+                for (int u = 0; u < 3; u++) {
+                    ii[u].sampler     = dc->tex_sampler[u];
+                    ii[u].imageView   = dc->tex_view[u];
+                    ii[u].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                }
+
+                VkWriteDescriptorSet writes[2];
+                memset(writes, 0, sizeof(writes));
+                writes[0].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[0].dstSet          = dset;
+                writes[0].dstBinding      = 0;
+                writes[0].descriptorCount = 1;
+                writes[0].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+                writes[0].pBufferInfo     = &bi;
+
+                writes[1].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[1].dstSet          = dset;
+                writes[1].dstBinding      = 1;
+                writes[1].descriptorCount = 3;
+                writes[1].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[1].pImageInfo      = ii;
+
+                vk->vkUpdateDescriptorSets(vk->device, 2, writes, 0, NULL);
+
+                if (dset_cache[dslot].dset == VK_NULL_HANDLE) {
+                    dset_cache[dslot].dset = dset;
+                    for (int u = 0; u < 3; u++) {
+                        dset_cache[dslot].views[u]    = dc->tex_view[u];
+                        dset_cache[dslot].samplers[u] = dc->tex_sampler[u];
+                    }
+                }
+            }
+            last_dset_v0 = dc->tex_view[0];
+            last_dset_v1 = dc->tex_view[1];
+            last_dset_v2 = dc->tex_view[2];
+            last_dset_s0 = dc->tex_sampler[0];
+            last_dset_s1 = dc->tex_sampler[1];
+            last_dset_s2 = dc->tex_sampler[2];
+        }
+
+        uint32_t dyn_off = dc->ubo_offset;
+        if (dset != last_dset || dyn_off != last_dyn_off) {
+            vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                        vk->pipe_layout, 0, 1, &dset, 1, &dyn_off);
+            last_dset    = dset;
+            last_dyn_off = dyn_off;
+        }
+
+        if (!have_state
+            || dc->scissor.offset.x != last_scissor.offset.x
+            || dc->scissor.offset.y != last_scissor.offset.y
+            || dc->scissor.extent.width != last_scissor.extent.width
+            || dc->scissor.extent.height != last_scissor.extent.height) {
+            vk->vkCmdSetScissor(cmd, 0, 1, &dc->scissor);
+            last_scissor = dc->scissor;
+        }
+        if (!have_state || dc->bias_const != last_bias_c || dc->bias_slope != last_bias_s) {
+            vk->vkCmdSetDepthBias(cmd, dc->bias_const, 0.0f, dc->bias_slope);
+            last_bias_c = dc->bias_const;
+            last_bias_s = dc->bias_slope;
+        }
+        if (!have_state || dc->stencil_ref != last_st_ref) {
+            vk->vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, dc->stencil_ref);
+            last_st_ref = dc->stencil_ref;
+        }
+        if (!have_state || dc->stencil_mask != last_st_mask) {
+            vk->vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, dc->stencil_mask);
+            last_st_mask = dc->stencil_mask;
+        }
+        if (!have_state || dc->stencil_wmask != last_st_wmask) {
+            vk->vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, dc->stencil_wmask);
+            last_st_wmask = dc->stencil_wmask;
+        }
+        have_state = 1;
+
+        VkBuffer     want_vb      = dc->use_vram_vb ? vk->vram_buf.buf : vk->vb.buf;
+        VkDeviceSize want_vb_boff = dc->use_vram_vb ? (VkDeviceSize) dc->vb_bind_off : 0u;
+        if (want_vb != last_vb || want_vb_boff != last_vb_boff) {
+            vk->vkCmdBindVertexBuffers(cmd, 0, 1, &want_vb, &want_vb_boff);
+            last_vb      = want_vb;
+            last_vb_boff = want_vb_boff;
+        }
+
+        if (dc->num_indices > 0u) {
+            vk->vkCmdDrawIndexed(cmd, dc->num_indices, 1, dc->ib_offset >> 1, dc->vtx_off, 0);
+        } else {
+            vk->vkCmdDraw(cmd, dc->num_verts, 1, (uint32_t) dc->vtx_off, 0);
+        }
+    }
+
+    vk->vkCmdEndRenderPass(cmd);
+
+    /* 2d. Leave color_img in SHADER_READ_ONLY_OPTIMAL so offscreen RTs can be sampled on GPU. */
+    if (job->do_readback) {
+        rvk_img_barrier(vk, cmd, job->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vk->vkCmdCopyImageToBuffer(cmd, job->color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   vk->rt_color_staging[slot].buf, 1, &creg);
+        rvk_img_barrier(vk, cmd, job->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    } else {
+        rvk_img_barrier(vk, cmd, job->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    }
+
+    if (radeon_do_log)
+        __atomic_fetch_add(&vk->perf_wrec_us, rvk_now_us() - t_rec0, __ATOMIC_RELAXED);
+
+    if (job->do_submit)
+        rvk_worker_submit(vk, slot);
+}
+
+static void
+rvk_worker_exec_job(radeon_vk_t *vk, const rvk_job_t *job)
+{
+    switch (job->kind) {
+        case RVK_JOB_PASS:
+            rvk_worker_record_pass(vk, job);
+            break;
+        case RVK_JOB_SUBMIT_ONLY:
+            rvk_worker_submit(vk, job->slot);
+            break;
+        case RVK_JOB_SYNC_SLOT: {
+            uint32_t slot = job->slot;
+            rvk_worker_ensure_cmdbuf_begin(vk, slot);
+            VkCommandBuffer cmd = vk->cmd_bufs[slot];
+            rvk_img_barrier(vk, cmd, job->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkBufferImageCopy creg           = { 0 };
+            creg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            creg.imageSubresource.layerCount = 1;
+            creg.imageExtent.width           = job->w;
+            creg.imageExtent.height          = job->h;
+            creg.imageExtent.depth           = 1;
+            vk->vkCmdCopyImageToBuffer(cmd, job->color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       vk->rt_color_staging[slot].buf, 1, &creg);
+            rvk_img_barrier(vk, cmd, job->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            rvk_worker_submit(vk, slot);
+            break;
+        }
+    }
+}
+
+static void
+rvk_worker_main(void *param)
+{
+    radeon_vk_t *vk = (radeon_vk_t *) param;
+
+    for (;;) {
+        uint64_t tail = __atomic_load_n(&vk->job_tail, __ATOMIC_RELAXED);
+        uint64_t head = __atomic_load_n(&vk->job_head, __ATOMIC_ACQUIRE);
+        if (tail == head) {
+            if (__atomic_load_n(&vk->worker_stop, __ATOMIC_ACQUIRE))
+                break;
+            thread_reset_event(vk->worker_wake_ev);
+            __atomic_store_n(&vk->worker_sleeping, 1, __ATOMIC_SEQ_CST);
+            head = __atomic_load_n(&vk->job_head, __ATOMIC_SEQ_CST);
+            if (tail == head && !__atomic_load_n(&vk->worker_stop, __ATOMIC_SEQ_CST))
+                thread_wait_event(vk->worker_wake_ev, 10);
+            __atomic_store_n(&vk->worker_sleeping, 0, __ATOMIC_RELEASE);
+            continue;
+        }
+
+        rvk_worker_exec_job(vk, &vk->job_ring[tail & (RVK_JOB_RING_SIZE - 1u)]);
+
+        __atomic_store_n(&vk->job_tail, tail + 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&vk->worker_waiter, __ATOMIC_SEQ_CST))
+            thread_set_event(vk->worker_done_ev);
+    }
+}
+
+static void
+rvk_worker_wait_seq(radeon_vk_t *vk, uint64_t target_seq)
+{
+    if (!vk || !vk->worker_thread || target_seq == 0u)
+        return;
+    if (__atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE) >= target_seq)
+        return;
+    while (__atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE) < target_seq) {
+        __atomic_store_n(&vk->worker_waiter, 0, __ATOMIC_RELAXED);
+        thread_reset_event(vk->worker_done_ev);
+        __atomic_store_n(&vk->worker_waiter, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&vk->job_tail, __ATOMIC_SEQ_CST) >= target_seq)
+            break;
+        thread_wait_event(vk->worker_done_ev, 1);
+    }
+    __atomic_store_n(&vk->worker_waiter, 0, __ATOMIC_RELEASE);
+}
+
+static void
+rvk_worker_wait_idle(radeon_vk_t *vk)
+{
+    if (!vk || !vk->worker_thread)
+        return;
+    rvk_worker_wait_seq(vk, vk->job_head);
+}
+
+static uint64_t
+rvk_worker_enqueue(radeon_vk_t *vk, const rvk_job_t *job)
+{
+    if (!vk->worker_thread) {
+        rvk_worker_exec_job(vk, job);
+        uint64_t seq = ++vk->job_head;
+        vk->job_tail = seq;
+        return seq;
+    }
+
+    uint64_t head = vk->job_head;
+    if (head - __atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE) >= RVK_JOB_RING_SIZE)
+        rvk_worker_wait_seq(vk, head - RVK_JOB_RING_SIZE + 1u);
+
+    vk->job_ring[head & (RVK_JOB_RING_SIZE - 1u)] = *job;
+    uint64_t seq                                  = head + 1u;
+    __atomic_store_n(&vk->job_head, seq, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&vk->worker_sleeping, __ATOMIC_SEQ_CST))
+        thread_set_event(vk->worker_wake_ev);
+    return seq;
+}
+
+static void
+rvk_worker_destroy(radeon_vk_t *vk)
+{
+    if (!vk)
+        return;
+    if (vk->worker_thread != NULL) {
+        rvk_worker_wait_idle(vk);
+        __atomic_store_n(&vk->worker_stop, 1, __ATOMIC_SEQ_CST);
+        thread_set_event(vk->worker_wake_ev);
+        thread_wait(vk->worker_thread);
+        vk->worker_thread = NULL;
+    }
+    if (vk->worker_wake_ev != NULL) {
+        thread_destroy_event(vk->worker_wake_ev);
+        vk->worker_wake_ev = NULL;
+    }
+    if (vk->worker_done_ev != NULL) {
+        thread_destroy_event(vk->worker_done_ev);
+        vk->worker_done_ev = NULL;
+    }
+    vk->worker_stop     = 0;
+    vk->worker_sleeping = 0;
+    vk->worker_waiter   = 0;
+}
+
 static void
 rvk_finish_inflight(radeon_t *dev)
 {
@@ -2728,11 +3339,14 @@ rvk_finish_inflight(radeon_t *dev)
 
     uint32_t slot  = vk->inflight_slot;
     uint64_t t_vk0 = radeon_do_log ? rvk_now_us() : 0u;
-    vk->vkWaitForFences(vk->device, 1, &vk->fences[slot], VK_TRUE, UINT64_MAX);
+    rvk_worker_wait_seq(vk, vk->inflight_job_seq);
+    if (vk->last_submit_result[slot] == VK_SUCCESS)
+        vk->vkWaitForFences(vk->device, 1, &vk->fences[slot], VK_TRUE, UINT64_MAX);
     if (radeon_do_log)
         vk->perf_vk_us += rvk_now_us() - t_vk0;
     vk->inflight              = 0;
     vk->inflight_batch_id     = 0u;
+    vk->inflight_job_seq      = 0u;
     dev->r3d.async_rb_pending = 0;
 
     if (vk->inflight_has_rb) {
@@ -2793,29 +3407,22 @@ rvk_submit_cmdbuf_ex(radeon_t *dev, int async, int has_rb,
     if (vk->inflight)
         rvk_finish_inflight(dev);
 
-    vk->vkEndCommandBuffer(vk->cmd_buf);
+    uint32_t  slot   = vk->cur_slot;
+    rvk_job_t job    = { 0 };
+    job.kind         = RVK_JOB_SUBMIT_ONLY;
+    job.slot         = slot;
+    job.pass_buf_idx = -1;
+    job.do_submit    = 1;
+    uint64_t seq     = rvk_worker_enqueue(vk, &job);
 
-    uint64_t t_vk0 = radeon_do_log ? rvk_now_us() : 0u;
-    vk->vkResetFences(vk->device, 1, &vk->fence);
-    VkSubmitInfo si       = { 0 };
-    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers    = &vk->cmd_buf;
-    VkResult sr           = vk->vkQueueSubmit(vk->queue, 1, &si, vk->fence);
-    if (!do_async && sr == VK_SUCCESS)
-        vk->vkWaitForFences(vk->device, 1, &vk->fence, VK_TRUE, UINT64_MAX);
-    if (radeon_do_log)
-        vk->perf_vk_us += rvk_now_us() - t_vk0;
     vk->perf_submits++;
-
     vk->cmd_recording = 0;
-    if (vk->desc_sets_used >= RVK_MAX_DESC_SETS - 256u)
-        vk->dset_dirty = 1;
 
-    if (do_async && sr == VK_SUCCESS) {
+    if (do_async) {
         vk->inflight          = 1;
-        vk->inflight_slot     = vk->cur_slot;
+        vk->inflight_slot     = slot;
         vk->inflight_batch_id = vk->batch_id;
+        vk->inflight_job_seq  = seq;
         vk->inflight_has_rb   = has_rb;
         vk->inflight_rb_w     = rb_w;
         vk->inflight_rb_h     = rb_h;
@@ -2823,24 +3430,30 @@ rvk_submit_cmdbuf_ex(radeon_t *dev, int async, int has_rb,
         vk->inflight_rb_pitch = rb_pitch;
         vk->inflight_rb_fmt   = rb_fmt;
         if (has_rb) {
-            uint32_t cpp               = rvk_color_cpp(rb_fmt);
-            uint32_t stride            = (rb_pitch >= rb_w ? rb_pitch : rb_w) * cpp;
-            dev->r3d.async_rb_pending  = 1;
-            dev->r3d.async_rb_vram     = radeon_mc_to_vram(dev, rb_mc);
-            dev->r3d.async_rb_size     = rb_h * stride;
+            uint32_t cpp              = rvk_color_cpp(rb_fmt);
+            uint32_t stride           = (rb_pitch >= rb_w ? rb_pitch : rb_w) * cpp;
+            dev->r3d.async_rb_pending = 1;
+            dev->r3d.async_rb_vram    = radeon_mc_to_vram(dev, rb_mc);
+            dev->r3d.async_rb_size    = rb_h * stride;
         }
-        rvk_reset_ring_for_slot(vk, vk->cur_slot ^ 1u);
+        rvk_reset_ring_for_slot(vk, slot ^ 1u);
         vk->batch_id++;
     } else {
+        uint64_t t_vk0 = radeon_do_log ? rvk_now_us() : 0u;
+        rvk_worker_wait_seq(vk, seq);
+        if (vk->last_submit_result[slot] == VK_SUCCESS)
+            vk->vkWaitForFences(vk->device, 1, &vk->fences[slot], VK_TRUE, UINT64_MAX);
+        if (radeon_do_log)
+            vk->perf_vk_us += rvk_now_us() - t_vk0;
         vk->inflight_batch_id = 0u;
         if (has_rb) {
             uint64_t t_rb0 = radeon_do_log ? rvk_now_us() : 0u;
-            rvk_readback_color_to_vram(dev, vk->cur_slot, rb_w, rb_h, rb_mc, rb_pitch, rb_fmt);
+            rvk_readback_color_to_vram(dev, slot, rb_w, rb_h, rb_mc, rb_pitch, rb_fmt);
             if (radeon_do_log)
                 vk->perf_rb_us += rvk_now_us() - t_rb0;
         }
         if (vk->num_draws == 0u)
-            rvk_reset_ring_for_slot(vk, vk->cur_slot);
+            rvk_reset_ring_for_slot(vk, slot);
         vk->batch_id++;
     }
 }
@@ -2849,28 +3462,6 @@ static void
 rvk_submit_cmdbuf(radeon_t *dev)
 {
     rvk_submit_cmdbuf_ex(dev, 0, 0, 0, 0, 0, 0, 0);
-}
-
-static void
-rvk_ensure_cmdbuf_begin(radeon_t *dev)
-{
-    radeon_vk_t *vk = dev->r3d.vk;
-    if (vk->cmd_recording)
-        return;
-    vk->vkResetCommandPool(vk->device, vk->cmd_pool, 0);
-    if (vk->dset_dirty) {
-        if (vk->inflight)
-            rvk_finish_inflight(dev);
-        vk->vkResetDescriptorPool(vk->device, vk->desc_pool, 0);
-        memset(vk->dset_cache, 0, sizeof(vk->dset_cache));
-        vk->desc_sets_used = 0;
-        vk->dset_dirty     = 0;
-    }
-    VkCommandBufferBeginInfo cbi = { 0 };
-    cbi.sType                    = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    cbi.flags                    = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk->vkBeginCommandBuffer(vk->cmd_buf, &cbi);
-    vk->cmd_recording = 1;
 }
 
 static void
@@ -2890,30 +3481,68 @@ rvk_sync_slot_vram_ex(radeon_t *dev, int slot_idx, int async)
     uint64_t t_start = radeon_do_log ? rvk_now_us() : 0u;
     if (vk->inflight)
         rvk_finish_inflight(dev);
-    rvk_ensure_cmdbuf_begin(dev);
 
-    rvk_img_barrier(vk, vk->cmd_buf, s->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    VkBufferImageCopy creg           = { 0 };
-    creg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    creg.imageSubresource.layerCount = 1;
-    creg.imageExtent.width           = s->w;
-    creg.imageExtent.height          = s->h;
-    creg.imageExtent.depth           = 1;
-    rvk_release_staging_slot(dev, vk->cur_slot);
-    vk->vkCmdCopyImageToBuffer(vk->cmd_buf, s->color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               vk->rt_color_staging[vk->cur_slot].buf, 1, &creg);
-    rvk_img_barrier(vk, vk->cmd_buf, s->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    uint32_t slot      = vk->cur_slot;
+    uint32_t rb_w      = s->w;
+    uint32_t rb_h      = s->h;
+    uint32_t rb_mc     = s->gpu_color_off;
+    uint32_t rb_pitch  = s->gpu_color_pitch;
+    uint32_t rb_fmt    = s->gpu_color_fmt;
+    int      do_async  = async && (vk->num_draws == 0u);
 
+    rvk_release_staging_slot(dev, slot);
     s->vram_dirty = 0;
     if (slot_idx == vk->cur_rt_idx)
         vk->vram_dirty = 0;
-    rvk_submit_cmdbuf_ex(dev, async, 1, s->w, s->h, s->gpu_color_off, s->gpu_color_pitch, s->gpu_color_fmt);
+
+    rvk_job_t job    = { 0 };
+    job.kind         = RVK_JOB_SYNC_SLOT;
+    job.slot         = slot;
+    job.pass_buf_idx = -1;
+    job.w            = rb_w;
+    job.h            = rb_h;
+    job.color_img    = s->color_img;
+    job.do_readback  = 1;
+    job.do_submit    = 1;
+    uint64_t seq     = rvk_worker_enqueue(vk, &job);
+
+    vk->perf_submits++;
+    vk->cmd_recording = 0;
+
+    if (do_async) {
+        vk->inflight          = 1;
+        vk->inflight_slot     = slot;
+        vk->inflight_batch_id = vk->batch_id;
+        vk->inflight_job_seq  = seq;
+        vk->inflight_has_rb   = 1;
+        vk->inflight_rb_w     = rb_w;
+        vk->inflight_rb_h     = rb_h;
+        vk->inflight_rb_mc    = rb_mc;
+        vk->inflight_rb_pitch = rb_pitch;
+        vk->inflight_rb_fmt   = rb_fmt;
+        uint32_t cpp          = rvk_color_cpp(rb_fmt);
+        uint32_t stride       = (rb_pitch >= rb_w ? rb_pitch : rb_w) * cpp;
+        dev->r3d.async_rb_pending = 1;
+        dev->r3d.async_rb_vram    = radeon_mc_to_vram(dev, rb_mc);
+        dev->r3d.async_rb_size    = rb_h * stride;
+        rvk_reset_ring_for_slot(vk, slot ^ 1u);
+        vk->batch_id++;
+    } else {
+        uint64_t t_vk0 = radeon_do_log ? rvk_now_us() : 0u;
+        rvk_worker_wait_seq(vk, seq);
+        if (vk->last_submit_result[slot] == VK_SUCCESS)
+            vk->vkWaitForFences(vk->device, 1, &vk->fences[slot], VK_TRUE, UINT64_MAX);
+        if (radeon_do_log)
+            vk->perf_vk_us += rvk_now_us() - t_vk0;
+        vk->inflight_batch_id = 0u;
+        uint64_t t_rb0 = radeon_do_log ? rvk_now_us() : 0u;
+        rvk_readback_color_to_vram(dev, slot, rb_w, rb_h, rb_mc, rb_pitch, rb_fmt);
+        if (radeon_do_log)
+            vk->perf_rb_us += rvk_now_us() - t_rb0;
+        if (vk->num_draws == 0u)
+            rvk_reset_ring_for_slot(vk, slot);
+        vk->batch_id++;
+    }
 
     if (radeon_do_log)
         vk->perf_flush_nested_us += rvk_now_us() - t_start;
@@ -2980,15 +3609,18 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
             || vk->gpu_depth_pitch != vk->batch_depth_pitch
             || vk->gpu_depth_fmt != vk->batch_depth_fmt);
 
-    /* Finish any prior async submission before reusing shared RT upload/readback staging buffers. */
-    if (vk->inflight && (need_color_upload || need_depth_upload || do_readback))
+    int do_submit = (do_readback || force_submit);
+
+    /* Finish any prior async submission before reusing shared RT upload/readback staging buffers
+       or before swapping command/ring slots on submit. */
+    if (vk->inflight && (need_color_upload || need_depth_upload || do_submit))
         rvk_finish_inflight(dev);
 
     /* Submit any prior recorded passes if we need the shared RT upload staging
        buffer or if descriptor pool headroom is low. */
     if (vk->cmd_recording
         && (need_color_upload || need_depth_upload
-            || vk->desc_sets_used + vk->num_draws >= RVK_MAX_DESC_SETS)) {
+            || __atomic_load_n(&vk->desc_sets_used[vk->cur_slot], __ATOMIC_RELAXED) + vk->num_draws >= RVK_MAX_DESC_SETS)) {
         rvk_submit_cmdbuf(dev);
     }
 
@@ -3027,395 +3659,93 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
         vk->perf_fc_zb++;
     }
 
-    /* 2. Record command buffer (append pass into active cmd_buf when multi-pass batching) */
-    uint64_t t_rec0 = radeon_do_log ? rvk_now_us() : 0u;
-    rvk_ensure_cmdbuf_begin(dev);
+    /* 2. Build pass job and hand off command-buffer recording (+ optional submit) to background worker! */
+    uint64_t t_rec0      = radeon_do_log ? rvk_now_us() : 0u;
+    uint32_t slot        = vk->cur_slot;
+    uint32_t cur_buf     = vk->cur_pass_buf;
+    uint32_t num_draws   = vk->num_draws;
+    uint32_t num_tex_up  = vk->num_tex_uploads;
+    uint32_t save_c_off  = vk->batch_color_offset;
+    uint32_t save_c_ptch = vk->batch_color_pitch;
+    uint32_t save_c_fmt  = vk->batch_color_fmt;
 
-    /* 2a. Pending texture uploads */
-    for (uint32_t i = 0; i < vk->num_tex_uploads; i++) {
-        rvk_tex_upload_t *up = &vk->tex_uploads[i];
-        VkImageMemoryBarrier bar           = { 0 };
-        bar.sType                          = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        bar.oldLayout                      = VK_IMAGE_LAYOUT_UNDEFINED;
-        bar.newLayout                      = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        bar.srcQueueFamilyIndex            = VK_QUEUE_FAMILY_IGNORED;
-        bar.dstQueueFamilyIndex            = VK_QUEUE_FAMILY_IGNORED;
-        bar.image                          = up->image;
-        bar.subresourceRange.aspectMask    = VK_IMAGE_ASPECT_COLOR_BIT;
-        bar.subresourceRange.baseMipLevel  = up->mip_level;
-        bar.subresourceRange.levelCount    = 1;
-        bar.subresourceRange.baseArrayLayer = 0;
-        bar.subresourceRange.layerCount    = 1;
-        bar.srcAccessMask                  = 0;
-        bar.dstAccessMask                  = VK_ACCESS_TRANSFER_WRITE_BIT;
-        vk->vkCmdPipelineBarrier(vk->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
+    if (do_readback)
+        rvk_release_staging_slot(dev, slot);
 
-        VkBufferImageCopy reg           = { 0 };
-        reg.bufferOffset                = up->staging_offset;
-        reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        reg.imageSubresource.mipLevel   = up->mip_level;
-        reg.imageSubresource.layerCount = 1;
-        reg.imageExtent.width           = up->w;
-        reg.imageExtent.height          = up->h;
-        reg.imageExtent.depth           = 1;
-        vk->vkCmdCopyBufferToImage(vk->cmd_buf, vk->tex_staging.buf, up->image,
-                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
-
-        bar.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        bar.newLayout     = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vk->vkCmdPipelineBarrier(vk->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
-    }
-
-    /* 2b. Prepare RT color & depth images */
-    VkBufferImageCopy creg           = { 0 };
-    creg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    creg.imageSubresource.layerCount = 1;
-    creg.imageExtent.width           = w;
-    creg.imageExtent.height          = h;
-    creg.imageExtent.depth           = 1;
+    rvk_job_t job         = { 0 };
+    job.kind              = RVK_JOB_PASS;
+    job.slot              = slot;
+    job.pass_buf_idx      = (int) cur_buf;
+    job.num_draws         = num_draws;
+    job.num_tex_uploads   = num_tex_up;
+    job.w                 = w;
+    job.h                 = h;
+    job.color_img         = vk->color_img;
+    job.depth_img         = vk->depth_img;
+    job.fb                = vk->fb;
+    job.use_fc_color      = use_fc_color;
+    job.need_color_upload = need_color_upload;
+    job.use_fc_depth      = use_fc_depth;
+    job.need_depth_upload = need_depth_upload;
+    job.clear_depth_init  = (!use_fc_depth && !need_depth_upload && !vk->depth_layout_ready);
+    job.do_readback       = do_readback;
+    job.do_submit         = do_submit;
 
     if (use_fc_color) {
-        uint32_t cv = dev->r3d.rt_fast_clear_val;
+        uint32_t cv   = dev->r3d.rt_fast_clear_val;
         uint32_t bgra = cv;
-        if (vk->batch_color_fmt == RADEON_COLOR_FORMAT_RGB565)
+        if (save_c_fmt == RADEON_COLOR_FORMAT_RGB565)
             bgra = rvk_lut_rgb565[cv & 0xffffu];
-        else if (vk->batch_color_fmt == RADEON_COLOR_FORMAT_ARGB1555)
+        else if (save_c_fmt == RADEON_COLOR_FORMAT_ARGB1555)
             bgra = rvk_lut_argb1555[cv & 0xffffu];
-        else if (vk->batch_color_fmt == RADEON_COLOR_FORMAT_ARGB4444) {
+        else if (save_c_fmt == RADEON_COLOR_FORMAT_ARGB4444) {
             uint32_t a = ((cv >> 12) & 15u) * 17u;
             uint32_t r = ((cv >> 8) & 15u) * 17u;
             uint32_t g = ((cv >> 4) & 15u) * 17u;
             uint32_t b = (cv & 15u) * 17u;
             bgra       = (a << 24) | (r << 16) | (g << 8) | b;
         }
-        VkClearColorValue cc;
-        cc.float32[0] = (float) ((bgra >> 16) & 0xffu) * (1.0f / 255.0f);
-        cc.float32[1] = (float) ((bgra >> 8) & 0xffu) * (1.0f / 255.0f);
-        cc.float32[2] = (float) (bgra & 0xffu) * (1.0f / 255.0f);
-        cc.float32[3] = (float) ((bgra >> 24) & 0xffu) * (1.0f / 255.0f);
-        VkImageSubresourceRange crng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-
-        rvk_img_barrier(vk, vk->cmd_buf, vk->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        vk->vkCmdClearColorImage(vk->cmd_buf, vk->color_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                 &cc, 1, &crng);
-        rvk_img_barrier(vk, vk->cmd_buf, vk->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-        dev->r3d.rt_fast_clear = 0;
-    } else if (need_color_upload) {
-        rvk_img_barrier(vk, vk->cmd_buf, vk->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        vk->vkCmdCopyBufferToImage(vk->cmd_buf, vk->rt_color_staging[vk->cur_slot].buf, vk->color_img,
-                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &creg);
-        rvk_img_barrier(vk, vk->cmd_buf, vk->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-    } else {
-        /* Previous flush left color_img in SHADER_READ_ONLY_OPTIMAL with valid contents. */
-        rvk_img_barrier(vk, vk->cmd_buf, vk->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        VK_ACCESS_SHADER_READ_BIT,
-                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        job.clear_color.float32[0] = (float) ((bgra >> 16) & 0xffu) * (1.0f / 255.0f);
+        job.clear_color.float32[1] = (float) ((bgra >> 8) & 0xffu) * (1.0f / 255.0f);
+        job.clear_color.float32[2] = (float) (bgra & 0xffu) * (1.0f / 255.0f);
+        job.clear_color.float32[3] = (float) ((bgra >> 24) & 0xffu) * (1.0f / 255.0f);
+        dev->r3d.rt_fast_clear     = 0;
     }
 
-    VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
     if (use_fc_depth) {
-        VkClearDepthStencilValue ds;
         if (dev->r3d.zb_fast_clear == 2) {
-            /* 3D_CLEAR_ZMASK always fast-clears depth to 1.0f, stencil to 0. */
-            ds.depth   = 1.0f;
-            ds.stencil = 0u;
+            job.clear_ds.depth   = 1.0f;
+            job.clear_ds.stencil = 0u;
         } else {
             uint32_t zv = dev->r3d.zb_fast_clear_val;
             if (vk->batch_depth_fmt == RADEON_DEPTH_FORMAT_16BIT_INT_Z) {
-                ds.depth   = (float) (zv & 0xffffu) * (1.0f / 65535.0f);
-                ds.stencil = 0u;
+                job.clear_ds.depth   = (float) (zv & 0xffffu) * (1.0f / 65535.0f);
+                job.clear_ds.stencil = 0u;
             } else if (vk->batch_depth_fmt == RADEON_DEPTH_FORMAT_24BIT_INT_Z) {
-                ds.depth   = (float) (zv & 0x00ffffffu) * (1.0f / 16777215.0f);
-                ds.stencil = (zv >> 24) & 0xffu;
+                job.clear_ds.depth   = (float) (zv & 0x00ffffffu) * (1.0f / 16777215.0f);
+                job.clear_ds.stencil = (zv >> 24) & 0xffu;
             } else if (vk->batch_depth_fmt == RADEON_DEPTH_FORMAT_32BIT_FLOAT_Z) {
-                ds.depth   = rvk_u32_to_f32(zv);
-                ds.stencil = 0u;
+                job.clear_ds.depth   = rvk_u32_to_f32(zv);
+                job.clear_ds.stencil = 0u;
             } else {
-                ds.depth   = (float) ((double) zv * (1.0 / 4294967295.0));
-                ds.stencil = 0u;
+                job.clear_ds.depth   = (float) ((double) zv * (1.0 / 4294967295.0));
+                job.clear_ds.stencil = 0u;
             }
         }
-        VkImageSubresourceRange drng = { ds_aspect, 0, 1, 0, 1 };
-
-        rvk_img_barrier(vk, vk->cmd_buf, vk->depth_img, ds_aspect, 1,
-                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        vk->vkCmdClearDepthStencilImage(vk->cmd_buf, vk->depth_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                        &ds, 1, &drng);
-        rvk_img_barrier(vk, vk->cmd_buf, vk->depth_img, ds_aspect, 1,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                        VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
         vk->depth_layout_ready = 1;
         dev->r3d.zb_fast_clear = 0;
-    } else if (need_depth_upload) {
-        rvk_img_barrier(vk, vk->cmd_buf, vk->depth_img, ds_aspect, 1,
-                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-
-        VkBufferImageCopy dreg           = { 0 };
-        dreg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-        dreg.imageSubresource.layerCount = 1;
-        dreg.imageExtent.width           = w;
-        dreg.imageExtent.height          = h;
-        dreg.imageExtent.depth           = 1;
-        vk->vkCmdCopyBufferToImage(vk->cmd_buf, vk->rt_depth_staging.buf, vk->depth_img,
-                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &dreg);
-
-        dreg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
-        vk->vkCmdCopyBufferToImage(vk->cmd_buf, vk->rt_stencil_staging.buf, vk->depth_img,
-                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &dreg);
-
-        rvk_img_barrier(vk, vk->cmd_buf, vk->depth_img, ds_aspect, 1,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                        VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
-        vk->depth_layout_ready = 1;
-    } else if (!vk->depth_layout_ready) {
-        VkClearDepthStencilValue ds   = { 1.0f, 0u };
-        VkImageSubresourceRange  drng = { ds_aspect, 0, 1, 0, 1 };
-        rvk_img_barrier(vk, vk->cmd_buf, vk->depth_img, ds_aspect, 1,
-                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        vk->vkCmdClearDepthStencilImage(vk->cmd_buf, vk->depth_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                        &ds, 1, &drng);
-        rvk_img_barrier(vk, vk->cmd_buf, vk->depth_img, ds_aspect, 1,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                        VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    } else if (need_depth_upload || job.clear_depth_init) {
         vk->depth_layout_ready = 1;
     }
 
-    /* 2c. Render Pass */
-    VkRenderPassBeginInfo rpbi = { 0 };
-    rpbi.sType                 = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    rpbi.renderPass            = vk->render_pass;
-    rpbi.framebuffer           = vk->fb;
-    rpbi.renderArea.extent.width  = w;
-    rpbi.renderArea.extent.height = h;
-    vk->vkCmdBeginRenderPass(vk->cmd_buf, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-
-    VkViewport vp = { 0.0f, 0.0f, (float) w, (float) h, 0.0f, 1.0f };
-    vk->vkCmdSetViewport(vk->cmd_buf, 0, 1, &vp);
-
-    /* Bind shared streaming VB (binding 0 = per-vertex, binding 1 = static defaults) and 16-bit IB once per render pass! */
-    VkBuffer     vbs[2]    = { vk->vb.buf, vk->vb.buf };
-    VkDeviceSize vboffs[2] = { 0, 0 };
-    vk->vkCmdBindVertexBuffers(vk->cmd_buf, 0, 2, vbs, vboffs);
-    vk->vkCmdBindIndexBuffer(vk->cmd_buf, vk->ib.buf, 0, VK_INDEX_TYPE_UINT16);
-
-    VkBuffer     last_vb      = vk->vb.buf;
-    VkDeviceSize last_vb_boff = 0u;
-    VkPipeline   last_pipe    = VK_NULL_HANDLE;
-    rvk_dset_slot_t *dset_cache = vk->dset_cache;
-
-    VkDescriptorSet last_dset         = VK_NULL_HANDLE;
-    VkImageView     last_dset_v0      = VK_NULL_HANDLE;
-    VkImageView     last_dset_v1      = VK_NULL_HANDLE;
-    VkImageView     last_dset_v2      = VK_NULL_HANDLE;
-    VkSampler       last_dset_s0      = VK_NULL_HANDLE;
-    VkSampler       last_dset_s1      = VK_NULL_HANDLE;
-    VkSampler       last_dset_s2      = VK_NULL_HANDLE;
-    uint32_t        last_dyn_off      = UINT32_MAX;
-    int             have_state        = 0;
-    VkRect2D        last_scissor      = { { 0, 0 }, { 0, 0 } };
-    float           last_bias_c       = 0.0f;
-    float           last_bias_s       = 0.0f;
-    uint32_t        last_st_ref       = 0u;
-    uint32_t        last_st_mask      = 0u;
-    uint32_t        last_st_wmask     = 0u;
-
-    for (uint32_t i = 0; i < vk->num_draws; i++) {
-        rvk_draw_cmd_t *dc = &vk->draws[i];
-
-        if (dc->pipe != last_pipe) {
-            vk->vkCmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, dc->pipe);
-            last_pipe = dc->pipe;
-        }
-
-        /* 1-entry MRU descriptor-set fast path before hashing & probing dset_cache */
-        VkDescriptorSet dset = VK_NULL_HANDLE;
-        if (last_dset != VK_NULL_HANDLE
-            && dc->tex_view[0] == last_dset_v0 && dc->tex_view[1] == last_dset_v1
-            && dc->tex_view[2] == last_dset_v2 && dc->tex_sampler[0] == last_dset_s0
-            && dc->tex_sampler[1] == last_dset_s1 && dc->tex_sampler[2] == last_dset_s2) {
-            dset = last_dset;
-        } else {
-            /* Lookup or allocate descriptor set for this texture/sampler combination */
-            uint64_t h = (uint64_t) (uintptr_t) dc->tex_view[0] * 11400714819323198485ull
-                       ^ (uint64_t) (uintptr_t) dc->tex_view[1] * 14029467366897019727ull
-                       ^ (uint64_t) (uintptr_t) dc->tex_view[2] * 1609587929392839161ull
-                       ^ (uint64_t) (uintptr_t) dc->tex_sampler[0] * 9650029242287828579ull
-                       ^ (uint64_t) (uintptr_t) dc->tex_sampler[1] * 2870177450012600261ull
-                       ^ (uint64_t) (uintptr_t) dc->tex_sampler[2] * 11400714819323198485ull;
-            uint32_t slot = (uint32_t) ((h ^ (h >> 32)) & (RVK_DSET_HASH_SIZE - 1u));
-            int      hit  = 0;
-            for (uint32_t p = 0; p < 16u; p++) {
-                rvk_dset_slot_t *ds = &dset_cache[(slot + p) & (RVK_DSET_HASH_SIZE - 1u)];
-                if (ds->dset == VK_NULL_HANDLE) {
-                    slot = (slot + p) & (RVK_DSET_HASH_SIZE - 1u);
-                    break;
-                }
-                if (ds->views[0] == dc->tex_view[0] && ds->views[1] == dc->tex_view[1]
-                    && ds->views[2] == dc->tex_view[2] && ds->samplers[0] == dc->tex_sampler[0]
-                    && ds->samplers[1] == dc->tex_sampler[1] && ds->samplers[2] == dc->tex_sampler[2]) {
-                    dset = ds->dset;
-                    hit  = 1;
-                    break;
-                }
-            }
-
-            if (!hit) {
-                VkDescriptorSetAllocateInfo dsai = { 0 };
-                dsai.sType                       = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-                dsai.descriptorPool              = vk->desc_pool;
-                dsai.descriptorSetCount          = 1;
-                dsai.pSetLayouts                 = &vk->desc_layout;
-
-                if (vk->vkAllocateDescriptorSets(vk->device, &dsai, &dset) != VK_SUCCESS)
-                    break;
-                vk->desc_sets_used++;
-
-                VkDescriptorBufferInfo bi = { vk->ubo.buf, 0, sizeof(rvk_ubo_t) };
-                VkDescriptorImageInfo  ii[3];
-                for (int u = 0; u < 3; u++) {
-                    ii[u].sampler     = dc->tex_sampler[u];
-                    ii[u].imageView   = dc->tex_view[u];
-                    ii[u].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                }
-
-                VkWriteDescriptorSet writes[2];
-                memset(writes, 0, sizeof(writes));
-                writes[0].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[0].dstSet          = dset;
-                writes[0].dstBinding      = 0;
-                writes[0].descriptorCount = 1;
-                writes[0].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-                writes[0].pBufferInfo     = &bi;
-
-                writes[1].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[1].dstSet          = dset;
-                writes[1].dstBinding      = 1;
-                writes[1].descriptorCount = 3;
-                writes[1].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                writes[1].pImageInfo      = ii;
-
-                vk->vkUpdateDescriptorSets(vk->device, 2, writes, 0, NULL);
-
-                if (dset_cache[slot].dset == VK_NULL_HANDLE) {
-                    dset_cache[slot].dset = dset;
-                    for (int u = 0; u < 3; u++) {
-                        dset_cache[slot].views[u]    = dc->tex_view[u];
-                        dset_cache[slot].samplers[u] = dc->tex_sampler[u];
-                    }
-                }
-            }
-            last_dset_v0 = dc->tex_view[0];
-            last_dset_v1 = dc->tex_view[1];
-            last_dset_v2 = dc->tex_view[2];
-            last_dset_s0 = dc->tex_sampler[0];
-            last_dset_s1 = dc->tex_sampler[1];
-            last_dset_s2 = dc->tex_sampler[2];
-        }
-
-        uint32_t dyn_off = dc->ubo_offset;
-        if (dset != last_dset || dyn_off != last_dyn_off) {
-            vk->vkCmdBindDescriptorSets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                        vk->pipe_layout, 0, 1, &dset, 1, &dyn_off);
-            last_dset    = dset;
-            last_dyn_off = dyn_off;
-        }
-
-        if (!have_state
-            || dc->scissor.offset.x != last_scissor.offset.x
-            || dc->scissor.offset.y != last_scissor.offset.y
-            || dc->scissor.extent.width != last_scissor.extent.width
-            || dc->scissor.extent.height != last_scissor.extent.height) {
-            vk->vkCmdSetScissor(vk->cmd_buf, 0, 1, &dc->scissor);
-            last_scissor = dc->scissor;
-        }
-        if (!have_state || dc->bias_const != last_bias_c || dc->bias_slope != last_bias_s) {
-            vk->vkCmdSetDepthBias(vk->cmd_buf, dc->bias_const, 0.0f, dc->bias_slope);
-            last_bias_c = dc->bias_const;
-            last_bias_s = dc->bias_slope;
-        }
-        if (!have_state || dc->stencil_ref != last_st_ref) {
-            vk->vkCmdSetStencilReference(vk->cmd_buf, VK_STENCIL_FACE_FRONT_AND_BACK, dc->stencil_ref);
-            last_st_ref = dc->stencil_ref;
-        }
-        if (!have_state || dc->stencil_mask != last_st_mask) {
-            vk->vkCmdSetStencilCompareMask(vk->cmd_buf, VK_STENCIL_FACE_FRONT_AND_BACK, dc->stencil_mask);
-            last_st_mask = dc->stencil_mask;
-        }
-        if (!have_state || dc->stencil_wmask != last_st_wmask) {
-            vk->vkCmdSetStencilWriteMask(vk->cmd_buf, VK_STENCIL_FACE_FRONT_AND_BACK, dc->stencil_wmask);
-            last_st_wmask = dc->stencil_wmask;
-        }
-        have_state = 1;
-
-        VkBuffer     want_vb      = dc->use_vram_vb ? vk->vram_buf.buf : vk->vb.buf;
-        VkDeviceSize want_vb_boff = dc->use_vram_vb ? (VkDeviceSize) dc->vb_bind_off : 0u;
-        if (want_vb != last_vb || want_vb_boff != last_vb_boff) {
-            vk->vkCmdBindVertexBuffers(vk->cmd_buf, 0, 1, &want_vb, &want_vb_boff);
-            last_vb      = want_vb;
-            last_vb_boff = want_vb_boff;
-        }
-
-        if (dc->num_indices > 0u) {
-            vk->vkCmdDrawIndexed(vk->cmd_buf, dc->num_indices, 1, dc->ib_offset >> 1, dc->vtx_off, 0);
-        } else {
-            vk->vkCmdDraw(vk->cmd_buf, dc->num_verts, 1, (uint32_t) dc->vtx_off, 0);
-        }
-    }
-
-    vk->vkCmdEndRenderPass(vk->cmd_buf);
-
-    /* 2d. Leave color_img in SHADER_READ_ONLY_OPTIMAL so offscreen RTs (e.g. cubemap
-       faces) can be sampled directly on GPU without any VRAM readback or re-upload. */
-    if (do_readback) {
-        rvk_img_barrier(vk, vk->cmd_buf, vk->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        rvk_release_staging_slot(dev, vk->cur_slot);
-        vk->vkCmdCopyImageToBuffer(vk->cmd_buf, vk->color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                   vk->rt_color_staging[vk->cur_slot].buf, 1, &creg);
-        rvk_img_barrier(vk, vk->cmd_buf, vk->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    } else {
-        rvk_img_barrier(vk, vk->cmd_buf, vk->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    }
+    uint64_t seq                     = rvk_worker_enqueue(vk, &job);
+    vk->pass_bufs[cur_buf].busy_seq  = seq;
+    uint32_t next_buf                = (cur_buf + 1u) & (RVK_DRAW_BUFS - 1u);
+    if (vk->pass_bufs[next_buf].busy_seq != 0u)
+        rvk_worker_wait_seq(vk, vk->pass_bufs[next_buf].busy_seq);
+    vk->cur_pass_buf = next_buf;
+    vk->draws        = vk->pass_bufs[next_buf].draws;
+    vk->tex_uploads  = vk->pass_bufs[next_buf].tex_uploads;
 
     if (radeon_do_log)
         vk->perf_rec_us += rvk_now_us() - t_rec0;
@@ -3423,9 +3753,9 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
     /* Update GPU RT slot state (valid immediately for subsequent GPU passes in this cmd_buf!) */
     vk->vram_dirty      = do_readback ? 0 : 1;
     vk->gpu_color_valid = 1;
-    vk->gpu_color_off   = vk->batch_color_offset;
-    vk->gpu_color_pitch = vk->batch_color_pitch;
-    vk->gpu_color_fmt   = vk->batch_color_fmt;
+    vk->gpu_color_off   = save_c_off;
+    vk->gpu_color_pitch = save_c_ptch;
+    vk->gpu_color_fmt   = save_c_fmt;
     if (vk->batch_uses_depth) {
         vk->gpu_depth_valid = 1;
         vk->gpu_depth_off   = vk->batch_depth_offset;
@@ -3443,11 +3773,11 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
 
     vk->total_flushes++;
     vk->perf_flushes++;
-    vk->perf_draws += vk->num_draws;
+    vk->perf_draws += num_draws;
     if (radeon_do_log && vk->total_flushes <= 16u) {
         radeon_log("RADEON VK: flush #%llu draws=%u tex_up=%u rt=%ux%u col=0x%08x(p=%u,fmt=%u) z=%d fc=(%d,%d)\n",
-                   (unsigned long long) vk->total_flushes, vk->num_draws, vk->num_tex_uploads,
-                   w, h, vk->batch_color_offset, vk->batch_color_pitch, vk->batch_color_fmt,
+                   (unsigned long long) vk->total_flushes, num_draws, num_tex_up,
+                   w, h, save_c_off, save_c_ptch, save_c_fmt,
                    vk->batch_uses_depth, use_fc_color, use_fc_depth);
     }
 
@@ -3459,10 +3789,49 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
     dev->r3d.rt_dirty_from_vram = 0;
     dev->r3d.zb_dirty_from_vram = 0;
 
-    /* 3. Only submit when VRAM readback or buffer reclaim is needed! */
-    if (do_readback || force_submit) {
-        rvk_submit_cmdbuf_ex(dev, async, do_readback, w, h,
-                             vk->batch_color_offset, vk->batch_color_pitch, vk->batch_color_fmt);
+    /* 3. Update submission / ring state */
+    if (!do_submit) {
+        vk->cmd_recording = 1;
+    } else if (async) {
+        vk->perf_submits++;
+        vk->cmd_recording     = 0;
+        vk->inflight          = 1;
+        vk->inflight_slot     = slot;
+        vk->inflight_batch_id = vk->batch_id;
+        vk->inflight_job_seq  = seq;
+        vk->inflight_has_rb   = do_readback;
+        vk->inflight_rb_w     = w;
+        vk->inflight_rb_h     = h;
+        vk->inflight_rb_mc    = save_c_off;
+        vk->inflight_rb_pitch = save_c_ptch;
+        vk->inflight_rb_fmt   = save_c_fmt;
+        if (do_readback) {
+            uint32_t cpp              = rvk_color_cpp(save_c_fmt);
+            uint32_t stride           = (save_c_ptch >= w ? save_c_ptch : w) * cpp;
+            dev->r3d.async_rb_pending = 1;
+            dev->r3d.async_rb_vram    = radeon_mc_to_vram(dev, save_c_off);
+            dev->r3d.async_rb_size    = h * stride;
+        }
+        rvk_reset_ring_for_slot(vk, slot ^ 1u);
+        vk->batch_id++;
+    } else {
+        vk->perf_submits++;
+        vk->cmd_recording = 0;
+        uint64_t t_vk0    = radeon_do_log ? rvk_now_us() : 0u;
+        rvk_worker_wait_seq(vk, seq);
+        if (vk->last_submit_result[slot] == VK_SUCCESS)
+            vk->vkWaitForFences(vk->device, 1, &vk->fences[slot], VK_TRUE, UINT64_MAX);
+        if (radeon_do_log)
+            vk->perf_vk_us += rvk_now_us() - t_vk0;
+        vk->inflight_batch_id = 0u;
+        if (do_readback) {
+            uint64_t t_rb0 = radeon_do_log ? rvk_now_us() : 0u;
+            rvk_readback_color_to_vram(dev, slot, w, h, save_c_off, save_c_ptch, save_c_fmt);
+            if (radeon_do_log)
+                vk->perf_rb_us += rvk_now_us() - t_rb0;
+        }
+        rvk_reset_ring_for_slot(vk, slot);
+        vk->batch_id++;
     }
     if (radeon_do_log)
         vk->perf_flush_nested_us += rvk_now_us() - t_flush_start;
@@ -3600,15 +3969,19 @@ radeon_vk_perf_vsync(radeon_t *dev)
     if (vk->perf_vsyncs < 60u)
         return;
 
+    uint64_t wvk_us  = __atomic_exchange_n(&vk->perf_wvk_us, 0u, __ATOMIC_RELAXED);
+    uint64_t wrec_us = __atomic_exchange_n(&vk->perf_wrec_us, 0u, __ATOMIC_RELAXED);
     if (vk->perf_flushes > 0u || dev->r3d.perf_hostdata_bytes > 0u || dev->perf_pflips > 0u) {
-        radeon_log("RADEON PERF(60v): pf=%u fl=%u(sub=%u) dr=%u(vbh=%u,vs=%u) tup=%u upc=%u(i=%u,d=%u,o=%u,p=%u) fcc=%u upz=%u fcz=%u lut=%d vk=%.1fms rb=%.1fms rec=%.1fms draw=%.1fms upk=%.1fms cp=%.1fms mmr=%u(0x%04x) hd=%uKB\n",
+        radeon_log("RADEON PERF(60v): pf=%u fl=%u(sub=%u) dr=%u(vbh=%u,vs=%u) tup=%u upc=%u(i=%u,d=%u,o=%u,p=%u) fcc=%u upz=%u fcz=%u lut=%d vk=%.1fms(w=%.1f) rb=%.1fms rec=%.1fms(w=%.1f) draw=%.1fms upk=%.1fms cp=%.1fms mmr=%u(0x%04x) hd=%uKB\n",
                    dev->perf_pflips, vk->perf_flushes, vk->perf_submits, vk->perf_draws,
                    vk->perf_vb_hits, vk->perf_vram_syncs, vk->perf_tex_up,
                    vk->perf_up_col, vk->perf_up_inv, vk->perf_up_drt, vk->perf_up_off, vk->perf_up_pf,
                    vk->perf_fc_col, vk->perf_up_zb, vk->perf_fc_zb, dev->svga.lut_map,
                    (double) vk->perf_vk_us / 1000.0,
+                   (double) wvk_us / 1000.0,
                    (double) vk->perf_rb_us / 1000.0,
                    (double) vk->perf_rec_us / 1000.0,
+                   (double) wrec_us / 1000.0,
                    (double) vk->perf_draw_us / 1000.0,
                    (double) dev->r3d.perf_unpack_us / 1000.0,
                    (double) dev->r3d.perf_cp_us / 1000.0,
@@ -4007,10 +4380,21 @@ radeon_vk_init(radeon_t *dev)
     dpci.maxSets                    = RVK_MAX_DESC_SETS;
     dpci.poolSizeCount              = 2;
     dpci.pPoolSizes                 = psizes;
-    if (vk->vkCreateDescriptorPool(vk->device, &dpci, NULL, &vk->desc_pool) != VK_SUCCESS) {
+    for (uint32_t s = 0; s < 2u; s++) {
+        if (vk->vkCreateDescriptorPool(vk->device, &dpci, NULL, &vk->desc_pools[s]) != VK_SUCCESS) {
+            radeon_vk_close(vk);
+            return NULL;
+        }
+    }
+
+    vk->pass_bufs = (rvk_pass_buf_t *) calloc(RVK_DRAW_BUFS, sizeof(rvk_pass_buf_t));
+    if (!vk->pass_bufs) {
         radeon_vk_close(vk);
         return NULL;
     }
+    vk->cur_pass_buf = 0u;
+    vk->draws        = vk->pass_bufs[0].draws;
+    vk->tex_uploads  = vk->pass_bufs[0].tex_uploads;
 
     VkPipelineLayoutCreateInfo plci = { 0 };
     plci.sType                      = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -4145,16 +4529,23 @@ radeon_vk_init(radeon_t *dev)
 
     rvk_init_luts();
     rvk_tex_hash_rebuild(vk);
+
+    vk->worker_wake_ev = thread_create_event();
+    vk->worker_done_ev = thread_create_event();
+    if (vk->worker_wake_ev && vk->worker_done_ev)
+        vk->worker_thread = thread_create_named(rvk_worker_main, vk, "radeon_vk");
+
     vk->batch_id   = 1u;
     vk->cur_rt_idx = -1;
     vk->ready      = 1;
-    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, bgra_vtx=%d, vram_buf=%d(rebar=%d), rebar=%d, cached_rb=%d, ubo_stride=%u)\n",
+    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, bgra_vtx=%d, vram_buf=%d(rebar=%d), worker=%d, rebar=%d, cached_rb=%d, ubo_stride=%u)\n",
           vk->phys_props.deviceName,
           VK_VERSION_MAJOR(vk->phys_props.apiVersion),
           VK_VERSION_MINOR(vk->phys_props.apiVersion),
           VK_VERSION_PATCH(vk->phys_props.apiVersion),
           vk->bc_supported, vk->aniso_supported, vk->bgra_vtx_supported,
-          vk->vram_buf.buf != VK_NULL_HANDLE, vram_buf_rebar, vb_rebar, rt_cached, vk->ubo_stride);
+          vk->vram_buf.buf != VK_NULL_HANDLE, vram_buf_rebar,
+          vk->worker_thread != NULL, vb_rebar, rt_cached, vk->ubo_stride);
     return vk;
 }
 
@@ -4164,11 +4555,22 @@ radeon_vk_reset(radeon_vk_t *vk)
     if (!vk || !vk->ready)
         return;
 
+    rvk_worker_wait_idle(vk);
     vk->vkDeviceWaitIdle(vk->device);
     vk->cmd_recording      = 0;
+    vk->w_cmd_recording[0] = 0;
+    vk->w_cmd_recording[1] = 0;
     vk->inflight           = 0;
     vk->inflight_batch_id  = 0u;
+    vk->inflight_job_seq   = 0u;
     vk->inflight_has_rb    = 0;
+    if (vk->pass_bufs) {
+        for (uint32_t i = 0; i < RVK_DRAW_BUFS; i++)
+            vk->pass_bufs[i].busy_seq = 0u;
+        vk->cur_pass_buf = 0u;
+        vk->draws        = vk->pass_bufs[0].draws;
+        vk->tex_uploads  = vk->pass_bufs[0].tex_uploads;
+    }
     for (uint32_t i = 0; i < 1024u; i++) {
         vk->vram_synced_gen[i]       = UINT32_MAX;
         vk->vram_block_used_batch[i] = 0u;
@@ -4180,9 +4582,11 @@ radeon_vk_reset(radeon_vk_t *vk)
         vk->dev->r3d.direct_fb[0].valid  = 0;
         vk->dev->r3d.direct_fb[1].valid  = 0;
     }
-    vk->dset_dirty         = 1;
+    vk->dset_dirty[0]      = 1;
+    vk->dset_dirty[1]      = 1;
     memset(vk->dset_cache, 0, sizeof(vk->dset_cache));
-    vk->desc_sets_used     = 0;
+    vk->desc_sets_used[0]  = 0;
+    vk->desc_sets_used[1]  = 0;
     vk->has_last_pipe_raw  = 0;
     vk->num_draws          = 0;
     vk->num_tex_uploads    = 0;
@@ -4213,6 +4617,8 @@ radeon_vk_close(radeon_vk_t *vk)
 {
     if (!vk)
         return;
+
+    rvk_worker_destroy(vk);
 
     if (vk->dev) {
         radeon_display_scanout_wait(vk->dev);
@@ -4258,8 +4664,10 @@ radeon_vk_close(radeon_vk_t *vk)
             vk->vkDestroyRenderPass(vk->device, vk->render_pass, NULL);
         if (vk->pipe_layout)
             vk->vkDestroyPipelineLayout(vk->device, vk->pipe_layout, NULL);
-        if (vk->desc_pool)
-            vk->vkDestroyDescriptorPool(vk->device, vk->desc_pool, NULL);
+        for (uint32_t s = 0; s < 2u; s++) {
+            if (vk->desc_pools[s])
+                vk->vkDestroyDescriptorPool(vk->device, vk->desc_pools[s], NULL);
+        }
         if (vk->desc_layout)
             vk->vkDestroyDescriptorSetLayout(vk->device, vk->desc_layout, NULL);
         if (vk->vs_mod)
@@ -4287,6 +4695,7 @@ radeon_vk_close(radeon_vk_t *vk)
 #    endif
     }
 
+    free(vk->pass_bufs);
     free(vk);
 }
 

@@ -1147,6 +1147,16 @@ r100_unpack_vtx64_fast(uint32_t vtx_fmt, uint32_t vf_cntl,
         _mm_storeu_si128(dst + 3, k_def_nw);
         return;
     }
+    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC) && n_dw >= 6u) {
+        /* 0x80000049: XYZW + PKCOLOR + PKSPEC */
+        uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
+        uint32_t spec = r100_pack_rgba8(dw[5], is_rgba);
+        _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
+        _mm_storeu_si128(dst + 1, _mm_setzero_si128());
+        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) spec));
+        _mm_storeu_si128(dst + 3, k_def_nw);
+        return;
+    }
     if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0) && n_dw >= 8u) {
         /* 0x800000c9: XYZW + PKCOLOR + PKSPEC + ST0 */
         uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
