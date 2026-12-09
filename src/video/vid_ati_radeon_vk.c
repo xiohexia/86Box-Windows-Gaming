@@ -2243,6 +2243,45 @@ rvk_u32_to_f32(uint32_t u)
     return f;
 }
 
+void *
+radeon_vk_try_reserve_vb(radeon_t *dev, uint32_t max_verts, uint32_t vtx_stride, uint32_t max_indices)
+{
+    radeon_vk_t *vk = dev->r3d.vk;
+    if (!vk || !vk->ready || !vk->vb.mapped || max_verts == 0u)
+        return NULL;
+
+    uint32_t color_off   = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
+    uint32_t color_pitch = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
+    uint32_t color_fmt   = (dev->r3d.rb3d_cntl >> RADEON_RB3D_COLOR_FORMAT_SHIFT) & 0x0fu;
+    if (vk->num_draws >= RVK_MAX_DRAWS)
+        return NULL;
+    if (vk->num_draws > 0u) {
+        uint32_t rt_w = 0u, rt_h = 0u;
+        radeon_3d_rt_dims(dev, &rt_w, &rt_h);
+        if (rt_w < vk->rt_w && vk->batch_color_offset == color_off && vk->batch_color_pitch == color_pitch)
+            rt_w = vk->rt_w;
+        if (rt_h < vk->rt_h && vk->batch_color_offset == color_off && vk->batch_color_pitch == color_pitch)
+            rt_h = vk->rt_h;
+        if (vk->rt_w != rt_w || vk->rt_h != rt_h
+            || vk->batch_color_offset != color_off
+            || vk->batch_color_pitch != color_pitch
+            || vk->batch_color_fmt != color_fmt)
+            return NULL;
+    }
+
+    uint32_t vb_off   = rvk_align_vb(vk->vb_used, vtx_stride);
+    uint32_t vb_bytes = max_verts * vtx_stride;
+    uint32_t ib_alloc = rvk_align_up(max_indices * (uint32_t) sizeof(uint16_t), 16u);
+    if (vb_off + vb_bytes > vk->vb_limit
+        || vk->ib_used + ib_alloc > vk->ib_limit
+        || vk->ubo_used + vk->ubo_stride > vk->ubo_limit
+        || vk->num_tex_uploads + 3u >= RVK_MAX_TEX_UPLOADS
+        || vk->tex_staging_used + (4u * 1024u * 1024u) > vk->tex_staging_limit)
+        return NULL;
+
+    return (uint8_t *) vk->vb.mapped + vb_off;
+}
+
 void
 radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                const void *verts, uint32_t num_verts,
@@ -2638,8 +2677,10 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         }
     }
     if (!use_vram_vb) {
-        vb_off = rvk_align_vb(vk->vb_used, vtx_stride);
-        rvk_copy_wc((uint8_t *) vk->vb.mapped + vb_off, verts, vb_bytes);
+        vb_off          = rvk_align_vb(vk->vb_used, vtx_stride);
+        uint8_t *vb_dst = (uint8_t *) vk->vb.mapped + vb_off;
+        if ((const uint8_t *) verts != vb_dst)
+            rvk_copy_wc(vb_dst, verts, vb_bytes);
         vk->vb_used = vb_off + vb_bytes;
         base_vtx    = (vtx_stride == 24u) ? (vb_off / 24u)
             : ((vtx_stride == 32u) ? (vb_off >> 5)
@@ -4724,6 +4765,13 @@ radeon_vk_close(UNUSED(struct radeon_vk_t *vk))
 void
 radeon_vk_reset(UNUSED(struct radeon_vk_t *vk))
 {
+}
+
+void *
+radeon_vk_try_reserve_vb(UNUSED(radeon_t *dev), UNUSED(uint32_t max_verts),
+                         UNUSED(uint32_t vtx_stride), UNUSED(uint32_t max_indices))
+{
+    return NULL;
 }
 
 void

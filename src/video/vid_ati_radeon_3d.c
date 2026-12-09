@@ -1046,175 +1046,253 @@ r100_unpack_vtx64(uint32_t vtx_fmt, uint32_t vf_cntl,
 #undef NEXT_U
 }
 
+#ifdef R100_HAVE_SSE2
+static inline __m128i
+r100_load_xyz1(const uint32_t *dw)
+{
+    __m128i lo = _mm_loadl_epi64((const __m128i *) dw);
+    __m128i hi = _mm_cvtsi64_si128((int64_t) (((uint64_t) 0x3f800000u << 32) | (uint64_t) dw[2]));
+    return _mm_unpacklo_epi64(lo, hi);
+}
+
+static inline __m128i
+r100_load_n0_w(const uint32_t *dw)
+{
+    __m128i lo = _mm_loadl_epi64((const __m128i *) dw);
+    __m128i hi = _mm_cvtsi64_si128((int64_t) (((uint64_t) 0x000000ffu << 32) | (uint64_t) dw[2]));
+    return _mm_unpacklo_epi64(lo, hi);
+}
+
+static inline __m128i
+r100_pack_col2(uint32_t diff, uint32_t spec)
+{
+    __m128i hi = _mm_cvtsi64_si128((int64_t) (((uint64_t) spec << 32) | (uint64_t) diff));
+    return _mm_unpacklo_epi64(_mm_setzero_si128(), hi);
+}
+
+static inline __m128i
+r100_pack_tc2_col(const uint32_t *tc2, uint32_t diff, uint32_t spec)
+{
+    __m128i lo = _mm_loadl_epi64((const __m128i *) tc2);
+    __m128i hi = _mm_cvtsi64_si128((int64_t) (((uint64_t) spec << 32) | (uint64_t) diff));
+    return _mm_unpacklo_epi64(lo, hi);
+}
+#endif
+
+static inline int
+r100_vtx64_classify(uint32_t vtx_fmt, uint32_t n_dw)
+{
+    switch (vtx_fmt) {
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0):
+            return (n_dw >= 6u) ? 0 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1):
+            return (n_dw >= 8u) ? 1 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1 | RADEON_SE_VTX_FMT_ST2):
+            return (n_dw >= 10u) ? 2 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0):
+            return (n_dw >= 7u) ? 3 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0):
+            return (n_dw >= 9u) ? 4 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_ST0):
+            return (n_dw >= 8u) ? 5 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1):
+            return (n_dw >= 10u) ? 6 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0):
+            return (n_dw >= 7u) ? 7 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1):
+            return (n_dw >= 9u) ? 8 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1):
+            return (n_dw >= 11u) ? 9 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0):
+            return (n_dw >= 10u) ? 10 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1):
+            return (n_dw >= 9u) ? 11 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR):
+            return (n_dw >= 4u) ? 12 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR):
+            return (n_dw >= 5u) ? 13 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC):
+            return (n_dw >= 6u) ? 14 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0):
+            return (n_dw >= 8u) ? 15 : -1;
+        case (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1):
+            return (n_dw >= 10u) ? 16 : -1;
+        default:
+            return -1;
+    }
+}
+
 static inline void
-r100_unpack_vtx64_fast(uint32_t vtx_fmt, uint32_t vf_cntl,
+r100_unpack_vtx64_kind(int kind, int is_rgba, uint32_t vtx_fmt, uint32_t vf_cntl,
                        const uint32_t *dw, uint32_t n_dw, radeon_vk_vtx64_t *v)
 {
-    int is_rgba = !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA);
-
 #ifdef R100_HAVE_SSE2
-    __m128i       *dst      = (__m128i *) v;
-    const __m128i  k_def_nw = _mm_setr_epi32(0, 0, 0x3f800000, 0x000000ff);
+    __m128i      *dst      = (__m128i *) v;
+    const __m128i k_def_nw = _mm_setr_epi32(0, 0, 0x3f800000, 0x000000ff);
 
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0) && n_dw >= 6u) {
-        /* 0x80000088: XYZ + PKCOLOR + ST0 (4x16B SSE2 stores) */
-        uint32_t diff = r100_pack_rgba8(dw[3], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_setr_epi32((int) dw[0], (int) dw[1], (int) dw[2], 0x3f800000));
-        _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[4]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) 0xff000000u));
-        _mm_storeu_si128(dst + 3, k_def_nw);
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1) && n_dw >= 8u) {
-        /* 0x80000188: XYZ + PKCOLOR + ST0 + ST1 */
-        uint32_t diff = r100_pack_rgba8(dw[3], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_setr_epi32((int) dw[0], (int) dw[1], (int) dw[2], 0x3f800000));
-        _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[4]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) 0xff000000u));
-        _mm_storeu_si128(dst + 3, k_def_nw);
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1 | RADEON_SE_VTX_FMT_ST2) && n_dw >= 10u) {
-        /* 0x80000588: XYZ + PKCOLOR + ST0 + ST1 + ST2 */
-        uint32_t diff = r100_pack_rgba8(dw[3], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_setr_epi32((int) dw[0], (int) dw[1], (int) dw[2], 0x3f800000));
-        _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[4]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32((int) dw[8], (int) dw[9], (int) diff, (int) 0xff000000u));
-        _mm_storeu_si128(dst + 3, k_def_nw);
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0) && n_dw >= 7u) {
-        /* 0x80000089: XYZW + PKCOLOR + ST0 */
-        uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
-        _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[5]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) 0xff000000u));
-        _mm_storeu_si128(dst + 3, k_def_nw);
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0) && n_dw >= 9u) {
-        /* 0x80040088: XYZ + N0 + PKCOLOR + ST0 */
-        uint32_t diff = r100_pack_rgba8(dw[6], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_setr_epi32((int) dw[0], (int) dw[1], (int) dw[2], 0x3f800000));
-        _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[7]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) 0xff000000u));
-        _mm_storeu_si128(dst + 3, _mm_setr_epi32((int) dw[3], (int) dw[4], (int) dw[5], 0x000000ff));
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_ST0) && n_dw >= 8u) {
-        /* 0x80040080: XYZ + N0 + ST0 */
-        _mm_storeu_si128(dst + 0, _mm_setr_epi32((int) dw[0], (int) dw[1], (int) dw[2], 0x3f800000));
-        _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[6]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, -1, (int) 0xff000000u));
-        _mm_storeu_si128(dst + 3, _mm_setr_epi32((int) dw[3], (int) dw[4], (int) dw[5], 0x000000ff));
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1) && n_dw >= 10u) {
-        /* 0x80040180: XYZ + N0 + ST0 + ST1 */
-        _mm_storeu_si128(dst + 0, _mm_setr_epi32((int) dw[0], (int) dw[1], (int) dw[2], 0x3f800000));
-        _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[6]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, -1, (int) 0xff000000u));
-        _mm_storeu_si128(dst + 3, _mm_setr_epi32((int) dw[3], (int) dw[4], (int) dw[5], 0x000000ff));
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0) && n_dw >= 7u) {
-        /* 0x800000c8: XYZ + PKCOLOR + PKSPEC + ST0 */
-        uint32_t diff = r100_pack_rgba8(dw[3], is_rgba);
-        uint32_t spec = r100_pack_rgba8(dw[4], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_setr_epi32((int) dw[0], (int) dw[1], (int) dw[2], 0x3f800000));
-        _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[5]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) spec));
-        _mm_storeu_si128(dst + 3, k_def_nw);
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1) && n_dw >= 9u) {
-        /* 0x800001c8: XYZ + PKCOLOR + PKSPEC + ST0 + ST1 */
-        uint32_t diff = r100_pack_rgba8(dw[3], is_rgba);
-        uint32_t spec = r100_pack_rgba8(dw[4], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_setr_epi32((int) dw[0], (int) dw[1], (int) dw[2], 0x3f800000));
-        _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[5]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) spec));
-        _mm_storeu_si128(dst + 3, k_def_nw);
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1) && n_dw >= 11u) {
-        /* 0x80040188: XYZ + N0 + PKCOLOR + ST0 + ST1 */
-        uint32_t diff = r100_pack_rgba8(dw[6], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_setr_epi32((int) dw[0], (int) dw[1], (int) dw[2], 0x3f800000));
-        _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[7]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) 0xff000000u));
-        _mm_storeu_si128(dst + 3, _mm_setr_epi32((int) dw[3], (int) dw[4], (int) dw[5], 0x000000ff));
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_N0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0) && n_dw >= 10u) {
-        /* 0x800400c8: XYZ + N0 + PKCOLOR + PKSPEC + ST0 */
-        uint32_t diff = r100_pack_rgba8(dw[6], is_rgba);
-        uint32_t spec = r100_pack_rgba8(dw[7], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_setr_epi32((int) dw[0], (int) dw[1], (int) dw[2], 0x3f800000));
-        _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[8]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) spec));
-        _mm_storeu_si128(dst + 3, _mm_setr_epi32((int) dw[3], (int) dw[4], (int) dw[5], 0x000000ff));
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1) && n_dw >= 9u) {
-        /* 0x80000189: XYZW + PKCOLOR + ST0 + ST1 */
-        uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
-        _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[5]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) 0xff000000u));
-        _mm_storeu_si128(dst + 3, k_def_nw);
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR) && n_dw >= 4u) {
-        /* 0x80000008: XYZ + PKCOLOR */
-        uint32_t diff = r100_pack_rgba8(dw[3], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_setr_epi32((int) dw[0], (int) dw[1], (int) dw[2], 0x3f800000));
-        _mm_storeu_si128(dst + 1, _mm_setzero_si128());
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) 0xff000000u));
-        _mm_storeu_si128(dst + 3, k_def_nw);
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR) && n_dw >= 5u) {
-        /* 0x80000009: XYZW + PKCOLOR */
-        uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
-        _mm_storeu_si128(dst + 1, _mm_setzero_si128());
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) 0xff000000u));
-        _mm_storeu_si128(dst + 3, k_def_nw);
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC) && n_dw >= 6u) {
-        /* 0x80000049: XYZW + PKCOLOR + PKSPEC */
-        uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
-        uint32_t spec = r100_pack_rgba8(dw[5], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
-        _mm_storeu_si128(dst + 1, _mm_setzero_si128());
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) spec));
-        _mm_storeu_si128(dst + 3, k_def_nw);
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0) && n_dw >= 8u) {
-        /* 0x800000c9: XYZW + PKCOLOR + PKSPEC + ST0 */
-        uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
-        uint32_t spec = r100_pack_rgba8(dw[5], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
-        _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[6]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) spec));
-        _mm_storeu_si128(dst + 3, k_def_nw);
-        return;
-    }
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1) && n_dw >= 10u) {
-        /* 0x800001c9: XYZW + PKCOLOR + PKSPEC + ST0 + ST1 */
-        uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
-        uint32_t spec = r100_pack_rgba8(dw[5], is_rgba);
-        _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
-        _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[6]));
-        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) spec));
-        _mm_storeu_si128(dst + 3, k_def_nw);
-        return;
+    switch (kind) {
+        case 0: {
+            /* 0x80000088: XYZ + PKCOLOR + ST0 */
+            uint32_t diff = r100_pack_rgba8(dw[3], is_rgba);
+            _mm_storeu_si128(dst + 0, r100_load_xyz1(&dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[4]));
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, 0xff000000u));
+            _mm_storeu_si128(dst + 3, k_def_nw);
+            return;
+        }
+        case 1: {
+            /* 0x80000188: XYZ + PKCOLOR + ST0 + ST1 */
+            uint32_t diff = r100_pack_rgba8(dw[3], is_rgba);
+            _mm_storeu_si128(dst + 0, r100_load_xyz1(&dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[4]));
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, 0xff000000u));
+            _mm_storeu_si128(dst + 3, k_def_nw);
+            return;
+        }
+        case 2: {
+            /* 0x80000588: XYZ + PKCOLOR + ST0 + ST1 + ST2 */
+            uint32_t diff = r100_pack_rgba8(dw[3], is_rgba);
+            _mm_storeu_si128(dst + 0, r100_load_xyz1(&dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[4]));
+            _mm_storeu_si128(dst + 2, r100_pack_tc2_col(&dw[8], diff, 0xff000000u));
+            _mm_storeu_si128(dst + 3, k_def_nw);
+            return;
+        }
+        case 3: {
+            /* 0x80000089: XYZW + PKCOLOR + ST0 */
+            uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
+            _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[5]));
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, 0xff000000u));
+            _mm_storeu_si128(dst + 3, k_def_nw);
+            return;
+        }
+        case 4: {
+            /* 0x80040088: XYZ + N0 + PKCOLOR + ST0 */
+            uint32_t diff = r100_pack_rgba8(dw[6], is_rgba);
+            _mm_storeu_si128(dst + 0, r100_load_xyz1(&dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[7]));
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, 0xff000000u));
+            _mm_storeu_si128(dst + 3, r100_load_n0_w(&dw[3]));
+            return;
+        }
+        case 5: {
+            /* 0x80040080: XYZ + N0 + ST0 */
+            _mm_storeu_si128(dst + 0, r100_load_xyz1(&dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[6]));
+            _mm_storeu_si128(dst + 2, r100_pack_col2(0xffffffffu, 0xff000000u));
+            _mm_storeu_si128(dst + 3, r100_load_n0_w(&dw[3]));
+            return;
+        }
+        case 6: {
+            /* 0x80040180: XYZ + N0 + ST0 + ST1 */
+            _mm_storeu_si128(dst + 0, r100_load_xyz1(&dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[6]));
+            _mm_storeu_si128(dst + 2, r100_pack_col2(0xffffffffu, 0xff000000u));
+            _mm_storeu_si128(dst + 3, r100_load_n0_w(&dw[3]));
+            return;
+        }
+        case 7: {
+            /* 0x800000c8: XYZ + PKCOLOR + PKSPEC + ST0 */
+            uint32_t diff = r100_pack_rgba8(dw[3], is_rgba);
+            uint32_t spec = r100_pack_rgba8(dw[4], is_rgba);
+            _mm_storeu_si128(dst + 0, r100_load_xyz1(&dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[5]));
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, spec));
+            _mm_storeu_si128(dst + 3, k_def_nw);
+            return;
+        }
+        case 8: {
+            /* 0x800001c8: XYZ + PKCOLOR + PKSPEC + ST0 + ST1 */
+            uint32_t diff = r100_pack_rgba8(dw[3], is_rgba);
+            uint32_t spec = r100_pack_rgba8(dw[4], is_rgba);
+            _mm_storeu_si128(dst + 0, r100_load_xyz1(&dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[5]));
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, spec));
+            _mm_storeu_si128(dst + 3, k_def_nw);
+            return;
+        }
+        case 9: {
+            /* 0x80040188: XYZ + N0 + PKCOLOR + ST0 + ST1 */
+            uint32_t diff = r100_pack_rgba8(dw[6], is_rgba);
+            _mm_storeu_si128(dst + 0, r100_load_xyz1(&dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[7]));
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, 0xff000000u));
+            _mm_storeu_si128(dst + 3, r100_load_n0_w(&dw[3]));
+            return;
+        }
+        case 10: {
+            /* 0x800400c8: XYZ + N0 + PKCOLOR + PKSPEC + ST0 */
+            uint32_t diff = r100_pack_rgba8(dw[6], is_rgba);
+            uint32_t spec = r100_pack_rgba8(dw[7], is_rgba);
+            _mm_storeu_si128(dst + 0, r100_load_xyz1(&dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[8]));
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, spec));
+            _mm_storeu_si128(dst + 3, r100_load_n0_w(&dw[3]));
+            return;
+        }
+        case 11: {
+            /* 0x80000189: XYZW + PKCOLOR + ST0 + ST1 */
+            uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
+            _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[5]));
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, 0xff000000u));
+            _mm_storeu_si128(dst + 3, k_def_nw);
+            return;
+        }
+        case 12: {
+            /* 0x80000008: XYZ + PKCOLOR */
+            uint32_t diff = r100_pack_rgba8(dw[3], is_rgba);
+            _mm_storeu_si128(dst + 0, r100_load_xyz1(&dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_setzero_si128());
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, 0xff000000u));
+            _mm_storeu_si128(dst + 3, k_def_nw);
+            return;
+        }
+        case 13: {
+            /* 0x80000009: XYZW + PKCOLOR */
+            uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
+            _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_setzero_si128());
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, 0xff000000u));
+            _mm_storeu_si128(dst + 3, k_def_nw);
+            return;
+        }
+        case 14: {
+            /* 0x80000049: XYZW + PKCOLOR + PKSPEC */
+            uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
+            uint32_t spec = r100_pack_rgba8(dw[5], is_rgba);
+            _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_setzero_si128());
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, spec));
+            _mm_storeu_si128(dst + 3, k_def_nw);
+            return;
+        }
+        case 15: {
+            /* 0x800000c9: XYZW + PKCOLOR + PKSPEC + ST0 */
+            uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
+            uint32_t spec = r100_pack_rgba8(dw[5], is_rgba);
+            _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[6]));
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, spec));
+            _mm_storeu_si128(dst + 3, k_def_nw);
+            return;
+        }
+        case 16: {
+            /* 0x800001c9: XYZW + PKCOLOR + PKSPEC + ST0 + ST1 */
+            uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
+            uint32_t spec = r100_pack_rgba8(dw[5], is_rgba);
+            _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
+            _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[6]));
+            _mm_storeu_si128(dst + 2, r100_pack_col2(diff, spec));
+            _mm_storeu_si128(dst + 3, k_def_nw);
+            return;
+        }
+        default:
+            break;
     }
 #else
-    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0) && n_dw >= 6u) {
+    if (kind == 0) {
         v->pos[0]  = r100_u32_to_f32(dw[0]);
         v->pos[1]  = r100_u32_to_f32(dw[1]);
         v->pos[2]  = r100_u32_to_f32(dw[2]);
@@ -1235,6 +1313,15 @@ r100_unpack_vtx64_fast(uint32_t vtx_fmt, uint32_t vf_cntl,
     }
 #endif
     r100_unpack_vtx64(vtx_fmt, vf_cntl, dw, n_dw, v);
+}
+
+static inline void
+r100_unpack_vtx64_fast(uint32_t vtx_fmt, uint32_t vf_cntl,
+                       const uint32_t *dw, uint32_t n_dw, radeon_vk_vtx64_t *v)
+{
+    int is_rgba = !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA);
+    int kind    = r100_vtx64_classify(vtx_fmt, n_dw);
+    r100_unpack_vtx64_kind(kind, is_rgba, vtx_fmt, vf_cntl, dw, n_dw, v);
 }
 
 static inline void
@@ -1541,6 +1628,16 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
     int                 v32_st1  = (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1));
     int                 can_v32  = use_compact && (v32_st0 || v32_st1);
     int                 is_rgba  = !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA);
+    int                 using_wc_vb = 0;
+    /* Zero-copy direct-to-Vulkan-VB unpacking for vtx64 draws: unpack straight
+       into mapped WC/ReBAR GPU vertex memory to eliminate the second rvk_copy_wc. */
+    if (use_compact && !can_v32 && (!radeon_do_log || dev->r3d.draw_count > 64u)) {
+        void *wc_vb = radeon_vk_try_reserve_vb(dev, max_verts, (uint32_t) sizeof(radeon_vk_vtx64_t), max_inds);
+        if (wc_vb != NULL) {
+            verts64     = (radeon_vk_vtx64_t *) wc_vb;
+            using_wc_vb = 1;
+        }
+    }
     if (max_inds > dev->r3d.scratch_inds_cap) {
         uint16_t *ni = realloc(dev->r3d.scratch_inds, max_inds * sizeof(uint16_t));
         if (!ni)
@@ -1575,8 +1672,9 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                 for (uint32_t i = 0; i < nverts; i++)
                     r100_unpack_vtx32(v32_st1, is_rgba, &inline_dw[i * vsz], &verts32[i]);
             } else if (use_compact) {
+                int kind = r100_vtx64_classify(vtx_fmt, vsz);
                 for (uint32_t i = 0; i < nverts; i++)
-                    r100_unpack_vtx64_fast(vtx_fmt, vf_cntl, &inline_dw[i * vsz], vsz, &verts64[i]);
+                    r100_unpack_vtx64_kind(kind, is_rgba, vtx_fmt, vf_cntl, &inline_dw[i * vsz], vsz, &verts64[i]);
             } else {
                 for (uint32_t i = 0; i < nverts; i++)
                     r100_unpack_vertex_fast(vtx_fmt, vf_cntl, &inline_dw[i * vsz], vsz, &verts[i]);
@@ -1610,10 +1708,11 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                         r100_fetch_vb_vtx32(dev, v32_st1, is_rgba, i, &verts32[i]);
                 }
             } else if (use_compact) {
+                int kind = r100_vtx64_classify(vtx_fmt, asize);
                 for (uint32_t i = 0; i < nverts; i++) {
                     uint32_t off = (vbase + i * sbytes) & dev->vram_mask;
                     if (off + abytes <= dev->vram_size)
-                        r100_unpack_vtx64_fast(vtx_fmt, vf_cntl, (const uint32_t *) &dev->svga.vram[off], asize, &verts64[i]);
+                        r100_unpack_vtx64_kind(kind, is_rgba, vtx_fmt, vf_cntl, (const uint32_t *) &dev->svga.vram[off], asize, &verts64[i]);
                     else
                         r100_fetch_vb_vtx64(dev, vtx_fmt, vf_cntl, i, 0, 0, &verts64[i]);
                 }
@@ -1864,6 +1963,7 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                     const uint8_t *vram      = dev->svga.vram;
                     uint32_t       vram_mask = dev->vram_mask;
                     uint32_t       vram_size = dev->vram_size;
+                    int            kind      = r100_vtx64_classify(vtx_fmt, asize);
                     for (uint32_t i = 0; i < eff_n; i++) {
                         uint32_t vi = (i < n_in) ? (uint32_t) ibp[i] : 0u;
                         uint32_t e  = remap[vi];
@@ -1872,7 +1972,7 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                             remap[vi]    = gen_hi | rv;
                             uint32_t off = (vbase + vi * sbytes) & vram_mask;
                             if (off + abytes <= vram_size)
-                                r100_unpack_vtx64_fast(vtx_fmt, vf_cntl, (const uint32_t *) &vram[off], asize, &verts64[rv]);
+                                r100_unpack_vtx64_kind(kind, is_rgba, vtx_fmt, vf_cntl, (const uint32_t *) &vram[off], asize, &verts64[rv]);
                             else
                                 r100_fetch_vb_vtx64(dev, vtx_fmt, vf_cntl, vi, 0, 0, &verts64[rv]);
                             unpacked = rv + 1u;
@@ -2112,6 +2212,7 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
 
     dev->r3d.draw_count++;
     if (radeon_do_log) {
+        if (!using_wc_vb) {
         const uint8_t *dvp    = (vtx_mode >= 3) ? (const uint8_t *) (direct_vptr ? direct_vptr : dev->r3d.scratch_verts) : NULL;
         const float   *v0_pos = dvp ? (const float *) dvp
             : ((vtx_mode == 2) ? verts32[0].pos : ((vtx_mode == 1) ? verts64[0].pos : verts[0].pos));
@@ -2240,12 +2341,14 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                            v0_pos[0], v0_pos[1], v0_pos[2]);
             }
         }
+        } /* end if (!using_wc_vb) */
 
         dev->r3d.perf_unpack_us += (plat_get_ns() - t_upk0) / 1000u;
     }
 
     if (num_inds > 0u || out_verts > 0u) {
-        const void     *vptr = direct_vptr ? direct_vptr : dev->r3d.scratch_verts;
+        const void     *vptr = direct_vptr ? direct_vptr
+            : ((vtx_mode == 1) ? (const void *) verts64 : dev->r3d.scratch_verts);
         const uint16_t *iptr = (num_inds > 0u) ? (direct_iptr ? direct_iptr : inds) : NULL;
         radeon_vk_draw(dev, vk_prim, tcl_en, vtx_mode,
                        vptr, out_verts, iptr, num_inds, direct_vbias);

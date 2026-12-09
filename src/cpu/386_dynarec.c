@@ -785,7 +785,11 @@ __attribute__((always_inline)) static inline int
 exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *primary,
                            codegen_link_set_t *promote_set, int promote_k, uintptr_t xval)
 {
-    if (slot->entry && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
+    uint64_t slot_key;
+    uint64_t cur_key = (uint64_t) cpu_state.pc | ((uint64_t) cs << 32);
+
+    memcpy(&slot_key, &slot->exit_pc, sizeof(slot_key));
+    if (slot->entry && (slot_key == cur_key)
         && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
         && (slot->cr0_top2 == (uint8_t) (cr0 >> 30)) && (slot->mem_exec_gen == mem_exec_gen)
         && (slot->flags == 0) && !(slot->top_spec & LINK_SLOT_TOP_CHECKED) && (slot->xlat_val == xval)
@@ -889,7 +893,11 @@ exec386_try_exec_cache(uint32_t virt, uintptr_t xval)
 __attribute__((always_inline)) static inline int
 exec386_try_fast_link(codegen_link_slot_t *from, uintptr_t xval)
 {
-    if (LIKELY((from->exit_pc == cpu_state.pc) && (from->exit_cs == cs)))
+    const uint64_t cur_key = (uint64_t) cpu_state.pc | ((uint64_t) cs << 32);
+    uint64_t       from_key;
+
+    memcpy(&from_key, &from->exit_pc, sizeof(from_key));
+    if (LIKELY(from_key == cur_key))
         return exec386_try_fast_link_slot(from, from, NULL, 0, xval);
 #    ifdef CODEGEN_BACKEND_HAS_LINK_SETS
     /* Only take the link-set fast path once all direct-chain ways are full
@@ -901,8 +909,7 @@ exec386_try_fast_link(codegen_link_slot_t *from, uintptr_t xval)
         const uint16_t set_idx = from->set;
 
         if ((set_idx >= 1u) && (set_idx < CODEGEN_LINK_SETS)) {
-            codegen_link_set_t *set     = &codegen_link_sets[set_idx];
-            const uint64_t      cur_key = (uint64_t) cpu_state.pc | ((uint64_t) cs << 32);
+            codegen_link_set_t *set = &codegen_link_sets[set_idx];
 
             for (int k = 0; k < CODEGEN_LINK_SET_WAYS; k++) {
                 if (set->key[k] == cur_key)
@@ -936,6 +943,10 @@ exec386_dynarec_dyn(const int dbg)
     codegen_link_slot_t *from = link_from;
 
     link_from = NULL;
+#        if defined(__GNUC__) || defined(__clang__)
+    if (from != NULL)
+        __builtin_prefetch(from, 0, 1);
+#        endif
 #    endif
 
     /* Refresh before the lookup AND before a fresh compile: the old
@@ -957,11 +968,13 @@ exec386_dynarec_dyn(const int dbg)
         const uint32_t virt = cs + cpu_state.pc;
 
         pre_xval = (cr0 >> 31) ? readlookup2[virt >> 12] : (uintptr_t) rammask;
-        if (from != NULL) {
-            if (exec386_try_fast_link(from, pre_xval))
+        if (LIKELY(pre_xval != (uintptr_t) LOOKUP_INV)) {
+            if (from != NULL) {
+                if (exec386_try_fast_link(from, pre_xval))
+                    return;
+            } else if (exec386_try_exec_cache(virt, pre_xval))
                 return;
-        } else if (exec386_try_exec_cache(virt, pre_xval))
-            return;
+        }
     }
 #    endif
 
@@ -1811,6 +1824,10 @@ exec386_dynarec_common(int32_t cycs, const int dbg)
             }
 
             if (cycdiff > 0) {
+#    if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && (defined(__GNUC__) || defined(__clang__))
+                if (link_from != NULL)
+                    __builtin_prefetch(link_from, 0, 1);
+#    endif
                 if (TIMER_VAL_LESS_THAN_VAL(timer_target, (uint64_t) tsc))
                     timer_process();
             }
