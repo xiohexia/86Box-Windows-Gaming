@@ -1658,7 +1658,7 @@ addreadlookup_fast(uint32_t virt, uint32_t phys)
             return;
         const int cur_rln = readlnext[0];
         const int old_pg  = readlookup[cur_rln];
-        if (LIKELY(old_pg != (int) 0xffffffff)) {
+        if (UNLIKELY(old_pg != (int) 0xffffffff)) {
             if (is_cpu_thread && ((uint32_t) old_pg == mmut_hit_r_page))
                 mmut_hit_r = (uintptr_t) LOOKUP_INV;
             readlookup2[old_pg]      = LOOKUP_INV;
@@ -1702,7 +1702,7 @@ addwritelookup_fast_untracked(uint32_t virt, uint32_t phys)
             return;
         const int cur_wln = writelnext;
         const int old_pg  = writelookup[cur_wln];
-        if (LIKELY(old_pg != -1)) {
+        if (UNLIKELY(old_pg != -1)) {
             if (is_cpu_thread && ((uint32_t) old_pg == mmut_hit_w_page))
                 mmut_hit_w = (uintptr_t) LOOKUP_INV;
             page_lookup[old_pg]  = NULL;
@@ -2148,6 +2148,9 @@ readmembl(uint32_t addr)
 
     va = addr;
     if (cr0 >> 31) {
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(&readlookup2[addr >> 12], 1, 1);
+#endif
         a      = mmutranslate_read(addr);
         addr64 = (uint32_t) a;
 
@@ -2940,6 +2943,9 @@ readmemll(uint32_t addr)
 
     va = addr;
     if (cr0 >> 31) {
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(&readlookup2[addr >> 12], 1, 1);
+#endif
         a          = mmutranslate_read(addr);
         addr64a[0] = (uint32_t) a;
 
@@ -3115,6 +3121,9 @@ writememll(uint32_t addr, uint32_t val)
             return;
         }
 
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(&writelookup2[addr >> 12], 1, 1);
+#endif
         a          = mmutranslate_write(addr);
         addr64a[0] = (uint32_t) a;
 

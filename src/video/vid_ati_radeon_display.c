@@ -557,6 +557,7 @@ radeon_vblank_start(svga_t *svga)
 
     radeon_display_scanout_wait(dev);
     dev->scan_frame_active = 0;
+    svga->fast_scan_skip   = 0;
     dev->crtc_status |= RADEON_CRTC_VBLANK_SAVE;
     radeon_gen_int_raise(dev, RADEON_CRTC_VBLANK_MASK);
 }
@@ -630,6 +631,10 @@ radeon_render_32bpp_ext(svga_t *svga)
                                             svga->monitor->target_buffer,
                                             svga->x_add, svga->y_add, svga->dispend,
                                             n, count, svga->lut_map)) {
+                        if (svga->vc == 0 && svga->dispon && !svga->line_callback
+                            && !(svga->crtc[0x17] & 4) && !(svga->cgastat & 8)
+                            && svga->dispend > 2)
+                            svga->fast_scan_skip = 1;
                         if (svga->firstline_draw == 2000)
                             svga->firstline_draw = 0;
                         svga->lastline_draw = 0;
@@ -930,9 +935,20 @@ radeon_display_read(radeon_t *dev, uint32_t addr, int *handled)
             return dev->crtc_v_total_disp;
         case RADEON_CRTC_V_SYNC_STRT_WID:
             return dev->crtc_v_sync_strt_wid;
-        case RADEON_CRTC_VLINE_CRNT_VLINE:
+        case RADEON_CRTC_VLINE_CRNT_VLINE: {
+            uint32_t vc = (uint32_t) dev->svga.vc;
+            if (dev->scan_frame_active && dev->svga.dispend > 2
+                && vc == (uint32_t) (dev->svga.dispend - 1)) {
+                uint64_t line_time = dev->svga.dispontime + dev->svga.dispofftime;
+                if (line_time > 0u) {
+                    uint64_t rem  = timer_get_remaining_u64(&dev->svga.timer);
+                    uint64_t back = rem / line_time;
+                    vc            = (back < vc) ? (uint32_t) (vc - back) : 0u;
+                }
+            }
             return (dev->crtc_vline_crnt_vline & 0x0000ffffu)
-                | (((uint32_t) dev->svga.vc & 0x07ffu) << 16);
+                | ((vc & 0x07ffu) << 16);
+        }
         case RADEON_CRTC_CRNT_FRAME:
             return dev->crtc_crnt_frame;
         case RADEON_CRTC_GUI_TRIG_VLINE:

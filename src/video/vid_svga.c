@@ -1654,6 +1654,39 @@ svga_poll(void *priv)
         if (svga->displine > 2000)
             svga->displine = 0;
     } else {
+        if (UNLIKELY(svga->fast_scan_skip)) {
+            svga->fast_scan_skip = 0;
+            if (svga->dispon && !svga->interlace && !svga->linedbl && !svga->vertical_linedbl
+                && svga->rowcount == 0 && svga->split >= svga->dispend && !svga->line_callback
+                && !(svga->crtc[0x17] & 4) && !(svga->cgastat & 8)
+                && !svga->hwcursor_latch.ena && !svga->dac_hwcursor_latch.ena && !svga->overlay_latch.ena
+                && !svga->hwcursor_on && !svga->dac_hwcursor_on && !svga->overlay_on
+                && svga->dispend > 2 && (svga->vc + 2) <= svga->dispend) {
+                const int      skip      = (svga->dispend - 1) - (svga->vc + 1);
+                const uint64_t line_time = svga->dispontime + svga->dispofftime;
+                const uint32_t row_inc   = (svga->adv_flags & FLAG_NO_SHIFT3)
+                    ? (uint32_t) svga->rowoffset : ((uint32_t) svga->rowoffset << 3);
+
+                timer_advance_u64(&svga->timer, svga->dispontime + (uint64_t) skip * line_time);
+                svga->cgastat &= ~1;
+                svga->hdisp_on       = 0;
+                svga->linepos        = 0;
+                svga->cursorvisible  = 0;
+                svga->linecountff    = 0;
+                svga->scanline       = 0;
+                svga->memaddr_backup = (svga->memaddr_backup + row_inc * (uint32_t) (skip + 1)) & svga->vram_display_mask;
+                svga->memaddr        = svga->memaddr_backup;
+                svga->hsync_divisor ^= (skip + 1) & 1;
+                svga->displine      += skip;
+                svga->vslines       += skip;
+                svga->vc             = (svga->vc + 1 + skip) & 0x7ff;
+                if (svga->lastline < svga->displine - 1)
+                    svga->lastline = svga->displine - 1;
+                if (svga->lastline_draw < svga->displine - 1)
+                    svga->lastline_draw = svga->displine - 1;
+                return;
+            }
+        }
         timer_advance_u64(&svga->timer, svga->dispontime);
         video_lightpen_hsync();
 

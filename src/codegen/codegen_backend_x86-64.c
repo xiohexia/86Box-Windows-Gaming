@@ -4484,6 +4484,14 @@ codegen_direct_revalidate_xpage(void)
     /* Scan the compact 12-byte dense hot array backwards so O(1) swap-delete
        in codegen_xpage_page_free() only moves already-processed tail entries. */
     for (int k = (int) codegen_xpage_active_cnt - 1; k >= 0; k--) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (k >= 4) {
+            const uint32_t nvp   = codegen_xpage_hot[k - 4].vpage;
+            const uint32_t npidx = nvp >> 10;
+            if ((xp_pde_stamp[npidx] == cur_gen) && (xp_pde_pt[npidx] != NULL))
+                __builtin_prefetch(&xp_pde_pt[npidx][nvp & 0x3ffu], 0, 1);
+        }
+#endif
         const uint32_t  vp        = codegen_xpage_hot[k].vpage;
         const uint32_t  pp        = codegen_xpage_hot[k].phys_page;
         const uint16_t  raw_idx   = codegen_xpage_hot[k].page_idx;
