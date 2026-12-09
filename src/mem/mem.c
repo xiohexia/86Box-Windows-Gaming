@@ -5423,6 +5423,7 @@ mem_mapping_set(mem_mapping_t *map,
     map->next    = NULL;
 
     map->write_l_run = NULL;
+    map->read_l_run  = NULL;
 
     /*
        The ALi M6117 puts the RAM directly onto the internal 32-bit
@@ -5507,6 +5508,7 @@ mem_mapping_set_handler(mem_mapping_t *map,
     map->write_l = write_l;
 
     map->write_l_run = NULL;
+    map->read_l_run  = NULL;
 
     mem_mapping_recalc(map->base, map->size, map->base_ignore);
 }
@@ -5574,6 +5576,13 @@ mem_mapping_set_write_l_run(mem_mapping_t *map,
                             uint32_t (*write_l_run)(uint32_t addr, const uint32_t *src, uint32_t n, void *priv))
 {
     map->write_l_run = write_l_run;
+}
+
+void
+mem_mapping_set_read_l_run(mem_mapping_t *map,
+                           uint32_t (*read_l_run)(uint32_t addr, uint32_t *dst, uint32_t n, void *priv))
+{
+    map->read_l_run = read_l_run;
 }
 
 void

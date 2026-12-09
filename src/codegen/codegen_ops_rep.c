@@ -277,12 +277,12 @@ rep_run_room(x86seg *seg, int is_stos, int shift, uint32_t mask, uint32_t cnt, u
 }
 
 /*REP MOVSD elements of a page-run, from the one at offsets src and dst, that
-  go to a device whose mapping takes runs of dword writes (write_l_run): the
-  device takes up to n of them in one call, and the number it took is
-  returned (0 when the destination is not such a device). The element before
-  translated the destination page, and nothing the device does writes guest
-  memory, so the translation, and the Accessed and Dirty bits it set, hold
-  for the rest of the page.*/
+  go to or come from a device whose mapping takes runs of dword transfers
+  (write_l_run or read_l_run): the device takes up to n of them in one call,
+  and the number it took is returned (0 when neither side is such a device).
+  The element before translated both pages, and nothing the device does writes
+  guest memory, so the translations and their Accessed/Dirty bits hold for the
+  rest of the page.*/
 static __inline uint32_t
 rep_movsl_block(x86seg *seg, uint32_t src, uint32_t dst, uint32_t n)
 {
@@ -292,21 +292,37 @@ rep_movsl_block(x86seg *seg, uint32_t src, uint32_t dst, uint32_t n)
     uintptr_t      e;
     uint32_t       phys;
 
-    if ((mmut_hit_w != (uintptr_t) LOOKUP_INV) || cpu_state.abrt || high_page || mem_held_num
-        || ((dst_lin | src_lin) & 3) || mem_page_lookup(dst_lin >> 12))
-        return 0;
-    if (cr0 >> 31)
-        phys = ((addr64a_2[0] & ~0xfff) | (dst_lin & 0xfff)) & rammask;
-    else
-        phys = dst_lin & rammask;
-    map = write_mapping[phys >> MEM_GRANULARITY_BITS];
-    if (!map || !map->write_l || !map->write_l_run)
-        return 0;
-    e = *(volatile uintptr_t *) &readlookup2[src_lin >> 12];
-    if (e == (uintptr_t) LOOKUP_INV)
+    if (cpu_state.abrt || high_page || mem_held_num || ((dst_lin | src_lin) & 3))
         return 0;
 
-    return map->write_l_run(phys, (const uint32_t *) (e + (uintptr_t) src_lin), n, map->priv);
+    if ((mmut_hit_w == (uintptr_t) LOOKUP_INV) && !mem_page_lookup(dst_lin >> 12)) {
+        if (cr0 >> 31)
+            phys = ((addr64a_2[0] & ~0xfff) | (dst_lin & 0xfff)) & rammask;
+        else
+            phys = dst_lin & rammask;
+        map = write_mapping[phys >> MEM_GRANULARITY_BITS];
+        if (map && map->write_l && map->write_l_run) {
+            e = *(volatile uintptr_t *) &readlookup2[src_lin >> 12];
+            if (e != (uintptr_t) LOOKUP_INV)
+                return map->write_l_run(phys, (const uint32_t *) (e + (uintptr_t) src_lin), n, map->priv);
+        }
+    }
+
+    if ((mmut_hit_r == (uintptr_t) LOOKUP_INV) && !mem_page_lookup(src_lin >> 12)
+        && !((cr0 >> 31) && (cr4 & CR4_PAE))) {
+        if (cr0 >> 31)
+            phys = ((addr64a[0] & ~0xfff) | (src_lin & 0xfff)) & rammask;
+        else
+            phys = src_lin & rammask;
+        map = read_mapping[phys >> MEM_GRANULARITY_BITS];
+        if (map && map->read_l && map->read_l_run) {
+            e = *(volatile uintptr_t *) &writelookup2[dst_lin >> 12];
+            if (e != (uintptr_t) LOOKUP_INV)
+                return map->read_l_run(phys, (uint32_t *) (e + (uintptr_t) dst_lin), n, map->priv);
+        }
+    }
+
+    return 0;
 }
 
 /*Elements the compiled routine does not copy itself, each one as a pass of

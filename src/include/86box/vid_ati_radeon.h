@@ -618,6 +618,7 @@ void     radeon_3d_update_rt_bounds(radeon_t *dev);
 void     radeon_3d_notify_vram_write(radeon_t *dev, uint32_t vram_off, uint32_t len);
 uint32_t radeon_3d_read(radeon_t *dev, uint32_t addr, int *handled);
 int      radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val);
+void     radeon_3d_write_burst(radeon_t *dev, uint32_t reg, const uint32_t *dws, uint32_t count);
 int      radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count);
 
 /* Native Vulkan 3D backend (vid_ati_radeon_vk.c) */

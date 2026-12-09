@@ -600,6 +600,42 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
     return 0;
 }
 
+void
+radeon_3d_write_burst(radeon_t *dev, uint32_t reg, const uint32_t *dws, uint32_t count)
+{
+    uint32_t k = 0u;
+    while (k < count) {
+        /* Fast path: full 6-dword texture-unit burst (PP_TXFILTER_n .. PP_TFACTOR_n). */
+        if ((reg == RADEON_PP_TXFILTER_0 || reg == RADEON_PP_TXFILTER_1 || reg == RADEON_PP_TXFILTER_2)
+            && (count - k) >= 6u) {
+            uint32_t unit = (reg == RADEON_PP_TXFILTER_0) ? 0u : ((reg == RADEON_PP_TXFILTER_1) ? 1u : 2u);
+            uint32_t v0   = dws[k];
+            uint32_t v1   = dws[k + 1u];
+            uint32_t v2   = dws[k + 2u];
+            uint32_t v3   = dws[k + 3u];
+            uint32_t v4   = dws[k + 4u];
+            uint32_t v5   = dws[k + 5u];
+            int      chg  = (dev->r3d.tex[unit].format != v1) | (dev->r3d.tex[unit].cblend != v3)
+                | (dev->r3d.tex[unit].ablend != v4) | (dev->r3d.tex[unit].tfactor != v5);
+            dev->r3d.tex[unit].filter  = v0;
+            dev->r3d.tex[unit].format  = v1;
+            dev->r3d.tex[unit].offset  = v2;
+            dev->r3d.tex[unit].cblend  = v3;
+            dev->r3d.tex[unit].ablend  = v4;
+            dev->r3d.tex[unit].tfactor = v5;
+            if (chg)
+                dev->r3d.ubo_gen++;
+            reg += 24u;
+            k   += 6u;
+            continue;
+        }
+        uint32_t v = dws[k++];
+        if (!radeon_3d_write(dev, reg, v))
+            radeon_reg_writel(dev, reg, v);
+        reg += 4u;
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Vertex Stream Unpacking & Primitive Assembly.                       */
 /* ------------------------------------------------------------------ */

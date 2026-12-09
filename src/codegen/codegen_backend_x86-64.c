@@ -2989,10 +2989,25 @@ build_link_routine(codeblock_t *block)
     codegen_alloc(block, BLOCK_MAX - JMP_LEN_BYTES);
     codegen_link_rout = rx_here();
 
+    /*Fast-path gate FIRST (before touching 16 MB codegen_link_slots, 8 MB
+      readlookup2, or 256 KB codegen_block_hot): when _cycles <= chain_stop
+      (every timer/IRQ/slice-end exit to C), jump to slow_check immediately.
+      R14D = 0 on the fast path, or R14D = _cycles (> 0) with R10 = new tsc
+      after slow_check passes. RAX stays the original primary slot untouched.*/
+    rx_rr(block, 0, 0, 0x31, REG_R14, REG_R14); /*XOR R14D, R14D*/
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    rx_rm(block, 0, 0, 0x8b, REG_R9, REG_RBP, rx_state(&cpu_state._cycles));
+    rx_rm(block, 0, 0, 0x3b, REG_R9, REG_RBP, rx_state(&cpu_state.chain_stop));
+    slow_check = rx_jcc(block, LX_CC_LE);
+#        else
+    slow_check = rx_jmp(block);
+#        endif
+    after_gate = rx_here();
+
     /*RBX = exit slot (or matching set entry), ESI = cs + pc, R8 = pc | cs<<32,
-      R15 = entry. Pre-issue the [RBX] slot cache-line load immediately at entry
+      R15 = entry. Pre-issue the [RBX] slot cache-line load immediately
       so it overlaps in parallel with pc/cs and readlookup2[(cs + pc) >> 12].
-      RAX stays the original primary slot untouched for miss_dest.*/
+      Preserves RAX, R10, and R14.*/
     rx_rr(block, 0, 1, 0x89, REG_RAX, REG_RBX);                    /*MOV RBX, RAX*/
     rx_rm(block, 0, 1, 0x8b, REG_R9, REG_RBX, LINK_SLOT(exit_pc)); /*Pre-issue slot cache line*/
     rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.pc));
@@ -3009,33 +3024,23 @@ build_link_routine(codeblock_t *block)
     key_miss = rx_jcc(block, RX_CC_NZ);
     key_done = rx_here();
     /*Start L2/L3 codegen_block_hot[block_nr] load immediately after [RBX]
-      and defer consuming BOTH R15 and EDI until after all L1-hot gate,
-      status, CR0, xlat_val, and mem_exec_gen checks so polymorphic set-line
-      misses overlap with independent work.*/
+      and defer consuming BOTH R15 and EDI until after all L1-hot status,
+      CR0, xlat_val, and mem_exec_gen checks so polymorphic set-line misses
+      overlap with independent work.*/
     rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RBX, LINK_SLOT(entry));
     rx_rm(block, 0, 0, 0x8b, REG_R13, REG_RBX, LINK_SLOT(block_nr));
     lx_abs_index(block, 0, 0, 0x8b, REG_RDI, codegen_block_hot, REG_R13, 2);
 
     /*Load R12 = mem_page_dirty_bitmap[dirty_bit >> 6] (4 KB L1-resident for
       256 MB RAM) and defer consuming BOTH EDI and R12 until after all L1-hot
-      gate, status, CR0, xlat_val, and mem_exec_gen checks.*/
+      status, CR0, xlat_val, and mem_exec_gen checks.*/
     rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBX, LINK_SLOT(dirty_bit));
     rx_shift_ri(block, 5, REG_RCX, 6);
     lx_abs_index(block, 0, 1, 0x8b, REG_R12, mem_page_dirty_bitmap, REG_RCX, 3);
 
-    /*Fast-path gate: when _cycles > chain_stop, no event/IRQ/NMI/T_FLAG/timer
-      or slice-end is pending and tsc/oldcs/oldcpl/halted/fetch_device are still
-      valid (the exact invariant direct chaining relies on). R8D = 0 skips all
-      slow-path stores; if _cycles <= chain_stop, run full checks out of line.*/
+    /*R8D bit 1 tracks hot-state update (used==0 or runs_left>0); R14D != 0
+      tracks slow-path commit from slow_check.*/
     rx_rr(block, 0, 0, 0x31, REG_R8, REG_R8); /*XOR R8D, R8D*/
-#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    rx_rm(block, 0, 0, 0x8b, REG_R9, REG_RBP, rx_state(&cpu_state._cycles));
-    rx_rm(block, 0, 0, 0x3b, REG_R9, REG_RBP, rx_state(&cpu_state.chain_stop));
-    slow_check = rx_jcc(block, LX_CC_LE);
-#        else
-    slow_check = rx_jmp(block);
-#        endif
-    after_gate = rx_here();
 
     /*Status and FPU rounding as when the slot was filled, compared as one word.*/
     lx_abs(block, 0, 0, 0x0fb7, REG_R9, &cpu_cur_status);
@@ -3092,9 +3097,10 @@ build_link_routine(codeblock_t *block)
     rare_flags      = rx_jcc(block, RX_CC_NZ);
     rare_flags_done = rx_here();
 
-    /*Combined cold epilogue test: R8D==0 means fast gate passed AND used==1 &&
-      runs_left==0 -> zero memory writes, jump straight to R15!*/
-    rx_rr(block, 0, 0, 0x85, REG_R8, REG_R8);
+    /*Combined cold epilogue test: R8D==0 && R14D==0 means fast gate passed AND
+      used==1 && runs_left==0 -> zero memory writes, jump straight to R15!*/
+    rx_rr(block, 0, 0, 0x89, REG_R8, REG_RCX);  /*MOV ECX, R8D*/
+    rx_rr(block, 0, 0, 0x09, REG_R14, REG_RCX); /*OR ECX, R14D*/
     slow_or_hot = rx_jcc(block, RX_CC_NZ);
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     /*If this exit's primary direct/way-0 site is still unpatched (bit 0 of
@@ -3135,9 +3141,15 @@ build_link_routine(codeblock_t *block)
     host_x86_POP(block, REG_RBX);
     host_x86_RET(block);
 
-    /*Cold path: _cycles <= chain_stop. Run full event and TSC/timer checks; on
-      pass set R8D = 1 (with R10 = new tsc, R14D = _cycles) and rejoin after_gate.*/
+    /*Cold path: _cycles <= chain_stop. Fast-miss immediately when _cycles <= 0
+      (slice ended) before loading any global event/timer variables; otherwise
+      run full event and TSC/timer checks and rejoin after_gate with R10 = new
+      tsc and R14D = _cycles (> 0).*/
     rx_patch(slow_check, rx_here());
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    rx_rr(block, 0, 0, 0x85, REG_R9, REG_R9);
+    miss[nr_miss++] = rx_jcc(block, LX_CC_LE);
+#        endif
     rx_rm(block, 0, 0, 0x0fb7, REG_R9, REG_RBP, rx_state(&cpu_state.abrt)); /*abrt and smi_line*/
     lx_abs(block, 0, 0, 0x0b, REG_R9, &cpu_dr_armed);
     lx_abs(block, 0, 1, 0x0b, REG_R9, &x86_was_reset);         /*and cpu_flush_pending*/
@@ -3177,14 +3189,13 @@ build_link_routine(codeblock_t *block)
     miss[nr_miss++] = rx_jcc(block, LX_CC_LE);
     rx_rr(block, 0, 0, 0x85, REG_R14, REG_R14);
     miss[nr_miss++] = rx_jcc(block, LX_CC_LE);
-    rx_mov_ri(block, REG_R8, 1);
     rx_patch(rx_jmp(block), after_gate);
 
     /*Cold slow-path commit and/or hot-state update:
-      R8D bit 0 = commit tsc/cycles_old/chain_stop/oldcs/oldcpl/halted/fetch_device
+      R14D != 0 = commit tsc/cycles_old/chain_stop/oldcs/oldcpl/halted/fetch_device
       R8D bit 1 = update codegen_block_hot[R13] (clear UNUSED, shift runs_left>>1).*/
     rx_patch(slow_or_hot, rx_here());
-    rx_test_ri(block, REG_R8, 1);
+    rx_rr(block, 0, 0, 0x85, REG_R14, REG_R14);
     skip_slow_commit = rx_jcc(block, RX_CC_Z);
     lx_abs(block, 0, 1, 0x89, REG_R10, &tsc);
     lx_abs(block, 0, 1, 0x89, REG_R10, &tsc_old);
@@ -3350,11 +3361,12 @@ build_link_routine(codeblock_t *block)
       read set index directly from RBX->set (already in L1 cache line) and
       probe the 7 packed keys in cache line 0.*/
     rx_patch(key_miss, rx_here());
-    /*R9D = slot->set (valid set numbers are 1..CODEGEN_LINK_SETS - 1)*/
+    /*R9D = slot->set (valid set numbers are 1..CODEGEN_LINK_SETS - 1);
+      use R11 as scratch so R10 (new tsc from slow_check) stays intact.*/
     rx_rm(block, 0, 0, 0x0fb7, REG_R9, REG_RBX, LINK_SLOT(set));
-    rx_rr(block, 0, 0, 0x89, REG_R9, REG_R10); /*MOV R10D, R9D*/
-    rx_alu_ri(block, 0, 5, REG_R10, 1);
-    rx_alu_ri(block, 0, 7, REG_R10, CODEGEN_LINK_SETS - 2);
+    rx_rr(block, 0, 0, 0x89, REG_R9, REG_R11); /*MOV R11D, R9D*/
+    rx_alu_ri(block, 0, 5, REG_R11, 1);
+    rx_alu_ri(block, 0, 7, REG_R11, CODEGEN_LINK_SETS - 2);
     miss[nr_miss++] = rx_jcc(block, RX_CC_A);
     /*RDI = &codegen_link_sets[set] (set size = 512 = 1 << 9)*/
     rx_shift_ri(block, 4, REG_R9, 9);

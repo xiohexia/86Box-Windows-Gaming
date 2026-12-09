@@ -111,8 +111,8 @@ rvk_copy_wc(void *dst, const void *src, size_t bytes)
 #    define RVK_MAX_RT_W          2048u
 #    define RVK_MAX_RT_H          2048u
 #    define RVK_MAX_RT_SLOTS      12u
-#    define RVK_DRAW_BUFS         8u
-#    define RVK_JOB_RING_SIZE     16u
+#    define RVK_DRAW_BUFS         16u
+#    define RVK_JOB_RING_SIZE     32u
 
 typedef struct rvk_dset_slot_t {
     VkDescriptorSet dset;
@@ -3264,6 +3264,15 @@ rvk_worker_wait_seq(radeon_vk_t *vk, uint64_t target_seq)
         return;
     if (__atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE) >= target_seq)
         return;
+    /* Brief user-space spin to avoid Windows kernel event-wait jitter (~0.5-1 ms)
+       when the worker is microseconds away from finishing the current pass. */
+    for (int spin = 0; spin < 256; spin++) {
+        if (__atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE) >= target_seq)
+            return;
+#    if defined(__SSE2__) || defined(_M_X64) || defined(_M_IX86)
+        _mm_pause();
+#    endif
+    }
     while (__atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE) < target_seq) {
         __atomic_store_n(&vk->worker_waiter, 0, __ATOMIC_RELAXED);
         thread_reset_event(vk->worker_done_ev);
