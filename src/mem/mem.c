@@ -1173,9 +1173,6 @@ rammap_backing_fast(uint32_t phys)
 #define rammap64(x)              ((uint64_t *) rammap_backing(x))[((x) >> 3) & MEM_GRANULARITY_PMASK]
 
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
-#define MEM_CR3_KEEP_READ  2048
-#define MEM_CR3_KEEP_WRITE 1024
-
 static uint32_t        mem_cr3_reval_stamp[1024];
 static uint8_t         mem_cr3_reval_fl[1024];
 static const uint32_t *mem_cr3_reval_pt[1024];
@@ -1187,7 +1184,7 @@ flushmmucache_cr3_revalidate(void)
     const uint32_t pd_phys = cr3 & ~0xfffu;
     uint8_t       *pd_base = mem_exec_ptr_fast(pd_phys);
 
-    if (UNLIKELY((pd_base == NULL) || (readl_used[0] >= MEM_LOOKUP_SIZE) || (writel_used >= MEM_LOOKUP_SIZE))) {
+    if (UNLIKELY((pd_base == NULL) || (readl_used[0] > MEM_LOOKUP_SIZE) || (writel_used > MEM_LOOKUP_SIZE))) {
         flush_read_lookup_body(0);
         flush_write_lookup();
         return;
@@ -1243,21 +1240,13 @@ flushmmucache_cr3_revalidate(void)
     const uintptr_t ram_base = (uintptr_t) ram;
     mem_held_lock_take();
 
-    /* Revalidate the most recent read TLB entries (up to MEM_CR3_KEEP_READ). */
+    /* Revalidate all active read TLB entries (up to MEM_LOOKUP_SIZE = 16384 / 64 MB)
+       so long-lived hot pages at the front of readlookup[] are never FIFO-evicted. */
     {
         const int old_used = readl_used[0];
-        const int start    = (old_used > MEM_CR3_KEEP_READ) ? (old_used - MEM_CR3_KEEP_READ) : 0;
         int       kept     = 0;
 
-        for (int c = 0; c < start; c++) {
-            const int pg = readlookup[c];
-            if (pg != (int) 0xffffffff) {
-                readlookup2[pg]      = LOOKUP_INV;
-                readlookup_fetch[pg] = 0;
-                readlookup[c]        = 0xffffffff;
-            }
-        }
-        for (int c = start; c < old_used; c++) {
+        for (int c = 0; c < old_used; c++) {
 #if defined(__GNUC__) || defined(__clang__)
             if (c + 4 < old_used) {
                 const int npg = readlookup[c + 4];
@@ -1296,7 +1285,7 @@ flushmmucache_cr3_revalidate(void)
         for (int c = kept; c < old_used; c++)
             readlookup[c] = 0xffffffff;
         readl_used[0] = kept;
-        readlnext[0]  = kept;
+        readlnext[0]  = (kept < MEM_LOOKUP_SIZE) ? kept : 0;
     }
 
     if (UNLIKELY(readl_used[1] > 0)) {
@@ -1311,22 +1300,22 @@ flushmmucache_cr3_revalidate(void)
         readlnext[1]  = 0;
     }
 
-    /* Revalidate the most recent plain untracked RAM write TLB entries (up to MEM_CR3_KEEP_WRITE). */
+    /* Revalidate all active plain untracked RAM write TLB entries (up to MEM_LOOKUP_SIZE). */
     {
         const int old_used = writel_used;
-        const int start    = (old_used > MEM_CR3_KEEP_WRITE) ? (old_used - MEM_CR3_KEEP_WRITE) : 0;
         const int wp_on    = ((is486 || isibm486) && (cr0 & WP_FLAG));
         int       kept     = 0;
 
-        for (int c = 0; c < start; c++) {
-            const int pg = writelookup[c];
-            if (pg != (int) 0xffffffff) {
-                page_lookup[pg]  = NULL;
-                writelookup2[pg] = LOOKUP_INV;
-                writelookup[c]   = 0xffffffff;
+        for (int c = 0; c < old_used; c++) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (c + 4 < old_used) {
+                const int npg = writelookup[c + 4];
+                if (npg != (int) 0xffffffff) {
+                    __builtin_prefetch(&page_lookup[npg], 0, 1);
+                    __builtin_prefetch(&writelookup2[npg], 0, 1);
+                }
             }
-        }
-        for (int c = start; c < old_used; c++) {
+#endif
             const int pg = writelookup[c];
             if (UNLIKELY(pg == (int) 0xffffffff))
                 continue;
@@ -1363,7 +1352,7 @@ flushmmucache_cr3_revalidate(void)
         for (int c = kept; c < old_used; c++)
             writelookup[c] = 0xffffffff;
         writel_used = kept;
-        writelnext  = kept;
+        writelnext  = (kept < MEM_LOOKUP_SIZE) ? kept : 0;
     }
 
     mem_held_lock_drop();
