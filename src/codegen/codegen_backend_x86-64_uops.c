@@ -7,6 +7,7 @@
 #    include <86box/plat_unused.h>
 
 #    include "x86.h"
+#    include "x86_flags.h"
 #    include "x86seg_common.h"
 #    include "x86seg.h"
 #    include "x87_sf.h"
@@ -18,6 +19,8 @@
 #    include "codegen_backend_x86-64_ops.h"
 #    include "codegen_backend_x86-64_ops_sse.h"
 #    include "codegen_ir_defs.h"
+#    include "codegen_ops_helpers.h"
+#    include "codegen_ops_jit_wrappers.h"
 
 #    define STACK_ARG0        (0)
 #    define STACK_ARG1        (4)
@@ -510,7 +513,10 @@ codegen_CALL_FUNC(codeblock_t *block, uop_t *uop)
 {
     host_x86_CALL(block, uop->p);
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
+    if (!codegen_flags_is_rebuild_c(uop->p)
+        && (uop->p != (const void *) jit_flags_rebuild)
+        && (uop->p != (const void *) fpu_postamble))
+        host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
 #    endif
 
     return 0;
@@ -1541,9 +1547,9 @@ codegen_FP_CONTROL_SET(codeblock_t *block, uop_t *uop)
         host_x86_MOV32_ABS_REG(block, &cpu_state.new_fp_control, REG_ECX);
         host_x86_MOV32_ABS_IMM(block, &fpu_ferr, 0);
         host_x86_MOV32_ABS_IMM(block, &fpu_ignne, 0);
-#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-        host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
-#    endif
+        /* Note: FLDCW never raises events/IRQs/timers; env_dirty=1 already routes
+           non-RET exits through link_rout and ras_ret checks cpu_state.npxc & 0x0f00,
+           so keeping chain_stop armed lets _ftol's RET hit ras_ret directly. */
     }
 #    ifdef RECOMPILER_DEBUG
     else

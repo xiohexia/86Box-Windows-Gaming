@@ -2746,6 +2746,13 @@ readmemwl_no_mmut_body(uint32_t addr, uint32_t *a64)
     } else
         addr &= mem_read_rammask(addr);
 
+#ifndef ENABLE_MEM_LOG
+    {
+        const uint32_t g = addr >> MEM_GRANULARITY_BITS;
+        if (LIKELY((mem_ram_read_bitmap[g >> 6] >> (g & 63)) & 1u))
+            return *(uint16_t *) &ram[addr];
+    }
+#endif
     map = read_mapping[addr >> MEM_GRANULARITY_BITS];
 
     if (map && map->read_w)
@@ -3229,6 +3236,13 @@ readmemll_no_mmut_body(uint32_t addr, uint32_t *a64)
     } else
         addr &= mem_read_rammask(addr);
 
+#ifndef ENABLE_MEM_LOG
+    {
+        const uint32_t g = addr >> MEM_GRANULARITY_BITS;
+        if (LIKELY((mem_ram_read_bitmap[g >> 6] >> (g & 63)) & 1u))
+            return *(uint32_t *) &ram[addr];
+    }
+#endif
     map = read_mapping[addr >> MEM_GRANULARITY_BITS];
 
     if (map && map->read_l)
@@ -3351,14 +3365,23 @@ readmemql(uint32_t addr)
     mem_mapping_t *map;
     int            i;
     uint64_t       a = 0x0000000000000000ULL;
+    uint32_t       va;
 
     /* A held entry, as the table's hit before the call. */
     if (UNLIKELY(mem_held_num) && mem_held_before_call(addr, 7) && ((mem_held_hit = mem_held_r(addr)) != (uintptr_t) LOOKUP_INV))
         return *(uint64_t *) (mem_held_hit + addr);
 
+#ifdef USE_GDBSTUB
     for (i = 0; i < 8; i++)
         addr64a[i] = (uint64_t) (addr + i);
-    if (cpu_dr_armed)
+#else
+    addr64a[0] = (uint64_t) addr;
+    if (UNLIKELY((addr & 7) || cpu_dr_armed)) {
+        for (i = 1; i < 8; i++)
+            addr64a[i] = (uint64_t) (addr + i);
+    }
+#endif
+    if (UNLIKELY(cpu_dr_armed))
         for (i = 0; i < 8; i++)
             mem_debug_check_addr(addr + i, read_type);
     GDBSTUB_MEM_ACCESS_FAST(addr64a, GDBSTUB_MEM_READ, 8);
@@ -3404,6 +3427,7 @@ readmemql(uint32_t addr)
             return *(uint64_t *) (mem_held_hit + addr);
     }
 
+    va = addr;
     if (cr0 >> 31) {
         a          = mmutranslate_read(addr);
         addr64a[0] = (uint32_t) a;
@@ -3412,8 +3436,20 @@ readmemql(uint32_t addr)
             return 0xffffffffffffffffULL;
     }
 
-    addr = addr64a[0] & rammask;
+    addr = addr64a[0] & mem_read_rammask(addr);
 
+#ifndef ENABLE_MEM_LOG
+    {
+        const uint32_t g = addr >> MEM_GRANULARITY_BITS;
+        if (LIKELY((mem_ram_read_bitmap[g >> 6] >> (g & 63)) & 1u)) {
+            uint64_t val;
+            memcpy(&val, &ram[addr], sizeof(val));
+            if (LIKELY(cpu_use_exec))
+                addreadlookup_fast(va, addr);
+            return val;
+        }
+    }
+#endif
     map = read_mapping[addr >> MEM_GRANULARITY_BITS];
 
     if (map && map->read_l)
@@ -3445,6 +3481,7 @@ writememql(uint32_t addr, uint64_t val)
     mem_mapping_t *map;
     int            i;
     uint64_t       a = 0x0000000000000000ULL;
+    uint32_t       va;
 
     /* A held entry, as the table's hit before the call. */
     if (UNLIKELY(mem_held_num) && mem_held_before_call(addr, 7) && ((mem_held_hit = mem_held_w(addr)) != (uintptr_t) LOOKUP_INV)) {
@@ -3452,9 +3489,17 @@ writememql(uint32_t addr, uint64_t val)
         return;
     }
 
+#ifdef USE_GDBSTUB
     for (i = 0; i < 8; i++)
         addr64a[i] = (uint64_t) (addr + i);
-    if (cpu_dr_armed)
+#else
+    addr64a[0] = (uint64_t) addr;
+    if (UNLIKELY((addr & 7) || cpu_dr_armed)) {
+        for (i = 1; i < 8; i++)
+            addr64a[i] = (uint64_t) (addr + i);
+    }
+#endif
+    if (UNLIKELY(cpu_dr_armed))
         for (i = 0; i < 8; i++)
             mem_debug_check_addr(addr + i, 2);
     GDBSTUB_MEM_ACCESS_FAST(addr64a, GDBSTUB_MEM_WRITE, 8);
@@ -3517,13 +3562,48 @@ writememql(uint32_t addr, uint64_t val)
     }
 
     if (cr0 >> 31) {
-        addr64a[0] = mmutranslate_write(addr);
-        if (addr64a[0] > 0xffffffffULL)
+        a          = mmutranslate_write(addr);
+        addr64a[0] = (uint32_t) a;
+        if (a > 0xffffffffULL)
             return;
     }
 
+    va   = addr;
     addr = addr64a[0] & rammask;
 
+#ifndef ENABLE_MEM_LOG
+    {
+        const uint32_t g = addr >> MEM_GRANULARITY_BITS;
+        if (LIKELY((mem_ram_write_bitmap[g >> 6] >> (g & 63)) & 1u)) {
+            if (LIKELY(cpu_use_exec)) {
+#    ifdef USE_DYNAREC
+                if (LIKELY(!mem_page_is_tracked(addr >> 12) && ((addr & ~0xfffu) != recomp_page) && !codegen_in_recompile)) {
+                    memcpy(&ram[addr], &val, sizeof(val));
+                    if (LIKELY(writelookup2[va >> 12] == (uintptr_t) LOOKUP_INV))
+                        addwritelookup_fast_untracked(va, addr);
+                } else {
+                    addwritelookup(va, addr);
+                    mem_write_raml_page(addr, (uint32_t) val, &pages[addr >> 12]);
+                    mem_write_raml_page(addr + 4, (uint32_t) (val >> 32), &pages[addr >> 12]);
+                }
+#    else
+                if (LIKELY(!mem_page_is_tracked(addr >> 12))) {
+                    memcpy(&ram[addr], &val, sizeof(val));
+                    if (LIKELY(writelookup2[va >> 12] == (uintptr_t) LOOKUP_INV))
+                        addwritelookup_fast_untracked(va, addr);
+                } else {
+                    addwritelookup(va, addr);
+                    mem_write_raml_page(addr, (uint32_t) val, &pages[addr >> 12]);
+                    mem_write_raml_page(addr + 4, (uint32_t) (val >> 32), &pages[addr >> 12]);
+                }
+#    endif
+            } else {
+                memcpy(&ram[addr], &val, sizeof(val));
+            }
+            return;
+        }
+    }
+#endif
     map = write_mapping[addr >> MEM_GRANULARITY_BITS];
 
     if (map && map->write_l) {
@@ -3629,15 +3709,40 @@ do_mmutranslate(uint32_t addr, uint32_t *a64, int num, int write)
 #ifndef USE_GDBSTUB
                 if (LIKELY(!cpu_state.abrt && (a <= 0xffffffffULL) && !cpu_dr_armed && !cpl_override
                            && !mem_a20_reset_line_fetch && (mmu_walk_page == (addr >> 12)))) {
+                    const uint32_t pa = (uint32_t) a & (write ? rammask : mem_read_rammask(addr));
+                    const uint32_t g  = pa >> MEM_GRANULARITY_BITS;
                     if (!write) {
-                        const mem_mapping_t *rmap = read_mapping[(uint32_t) a >> MEM_GRANULARITY_BITS];
-                        if (rmap && (rmap->flags & MEM_MAPPING_EXTERNAL) && !agpgart_is_aperture(rmap))
-                            mem_mmio_r_fill(addr, (uint32_t) a, rmap, (mmu_walk_flags & 4) == 4);
+#    ifndef ENABLE_MEM_LOG
+                        if (LIKELY(((mem_ram_read_bitmap[g >> 6] >> (g & 63)) & 1u) && cpu_use_exec
+                                   && (mem_held_mode != MEM_HELD_CALLED))) {
+                            addreadlookup_fast(addr, pa);
+                        } else
+#    endif
+                        {
+                            const mem_mapping_t *rmap = read_mapping[g];
+                            if (rmap && (rmap->flags & MEM_MAPPING_EXTERNAL) && !agpgart_is_aperture(rmap))
+                                mem_mmio_r_fill(addr, (uint32_t) a, rmap, (mmu_walk_flags & 4) == 4);
+                        }
                     } else {
-                        const mem_mapping_t *wmap = write_mapping[(uint32_t) a >> MEM_GRANULARITY_BITS];
-                        if (wmap && (wmap->flags & MEM_MAPPING_EXTERNAL) && !agpgart_is_aperture(wmap)
-                            && (mmu_walk_flags & 2) && !mmu_walk_wp_exempted(addr))
-                            mem_mmio_w_fill(addr, (uint32_t) a, wmap, (mmu_walk_flags & 6) == 6);
+#    ifndef ENABLE_MEM_LOG
+                        if (LIKELY(((mem_ram_write_bitmap[g >> 6] >> (g & 63)) & 1u) && cpu_use_exec
+                                   && (mem_held_mode != MEM_HELD_CALLED)
+                                   && (writelookup2[addr >> 12] == (uintptr_t) LOOKUP_INV)
+#        ifdef USE_DYNAREC
+                                   && !mem_page_is_tracked(pa >> 12) && ((pa & ~0xfffu) != recomp_page) && !codegen_in_recompile
+#        else
+                                   && !mem_page_is_tracked(pa >> 12)
+#        endif
+                                   )) {
+                            addwritelookup_fast_untracked(addr, pa);
+                        } else
+#    endif
+                        {
+                            const mem_mapping_t *wmap = write_mapping[g];
+                            if (wmap && (wmap->flags & MEM_MAPPING_EXTERNAL) && !agpgart_is_aperture(wmap)
+                                && (mmu_walk_flags & 2) && !mmu_walk_wp_exempted(addr))
+                                mem_mmio_w_fill(addr, (uint32_t) a, wmap, (mmu_walk_flags & 6) == 6);
+                        }
                     }
                 }
 #endif

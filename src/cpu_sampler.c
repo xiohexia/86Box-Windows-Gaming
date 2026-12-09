@@ -1026,6 +1026,45 @@ cpusamp_report(FILE *f)
             fprintf(f, "      %-32s %7.2f%% of samples\n", agg[i].name,
                     100.0 * (double) agg[i].count / (double) samp_total);
         }
+        /* Top per-offset hotspots inside link_rout for exact instruction diagnosis. */
+        {
+            const void *lbase = NULL;
+            size_t      lsize = 0;
+
+            codegen_link_rout_info(&lbase, &lsize);
+            if (lbase && lsize) {
+                uint64_t   lb = (uint64_t) (uintptr_t) lbase;
+                samp_ent_t lr[16];
+                int        nr = 0;
+
+                memset(lr, 0, sizeof(lr));
+                for (int i = 0; i < CPUSAMP_TAB_SIZE; i++) {
+                    uint64_t k = samp_stubaddr[i].key;
+                    if (!samp_stubaddr[i].count || (k < lb) || (k >= lb + lsize))
+                        continue;
+                    int pos = nr;
+                    if (pos < 16)
+                        nr++;
+                    else if (samp_stubaddr[i].count <= lr[15].count)
+                        continue;
+                    else
+                        pos = 15;
+                    while (pos > 0 && samp_stubaddr[i].count > lr[pos - 1].count) {
+                        lr[pos] = lr[pos - 1];
+                        pos--;
+                    }
+                    lr[pos].key   = k - lb;
+                    lr[pos].count = samp_stubaddr[i].count;
+                }
+                if (nr > 0) {
+                    fprintf(f, "      link_rout top offsets (size=0x%zx):", lsize);
+                    for (int i = 0; i < nr && i < 8; i++)
+                        fprintf(f, " +0x%llx(%.2f%%)", (unsigned long long) lr[i].key,
+                                100.0 * (double) lr[i].count / (double) samp_total);
+                    fprintf(f, "\n");
+                }
+            }
+        }
     }
 #    endif
 
