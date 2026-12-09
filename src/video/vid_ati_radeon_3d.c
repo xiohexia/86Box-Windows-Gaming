@@ -936,6 +936,21 @@ static void
 r100_unpack_vtx64(uint32_t vtx_fmt, uint32_t vf_cntl,
                   const uint32_t *dw, uint32_t n_dw, radeon_vk_vtx64_t *v)
 {
+    if (radeon_do_log) {
+        static uint32_t seen_fmts[4];
+        static uint32_t num_seen = 0;
+        int             found    = 0;
+        for (uint32_t s = 0; s < num_seen; s++) {
+            if (seen_fmts[s] == vtx_fmt) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found && num_seen < 4u) {
+            seen_fmts[num_seen++] = vtx_fmt;
+            radeon_log("RADEON 3D: generic vtx64 fallback fmt=0x%08x n_dw=%u\n", vtx_fmt, n_dw);
+        }
+    }
     uint32_t p       = 0;
     int      is_rgba = !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA);
 
@@ -1129,6 +1144,26 @@ r100_unpack_vtx64_fast(uint32_t vtx_fmt, uint32_t vf_cntl,
         _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
         _mm_storeu_si128(dst + 1, _mm_setzero_si128());
         _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) 0xff000000u));
+        _mm_storeu_si128(dst + 3, k_def_nw);
+        return;
+    }
+    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0) && n_dw >= 8u) {
+        /* 0x800000c9: XYZW + PKCOLOR + PKSPEC + ST0 */
+        uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
+        uint32_t spec = r100_pack_rgba8(dw[5], is_rgba);
+        _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
+        _mm_storeu_si128(dst + 1, _mm_loadl_epi64((const __m128i *) &dw[6]));
+        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) spec));
+        _mm_storeu_si128(dst + 3, k_def_nw);
+        return;
+    }
+    if (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_W0 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_PKSPEC | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1) && n_dw >= 10u) {
+        /* 0x800001c9: XYZW + PKCOLOR + PKSPEC + ST0 + ST1 */
+        uint32_t diff = r100_pack_rgba8(dw[4], is_rgba);
+        uint32_t spec = r100_pack_rgba8(dw[5], is_rgba);
+        _mm_storeu_si128(dst + 0, _mm_loadu_si128((const __m128i *) &dw[0]));
+        _mm_storeu_si128(dst + 1, _mm_loadu_si128((const __m128i *) &dw[6]));
+        _mm_storeu_si128(dst + 2, _mm_setr_epi32(0, 0, (int) diff, (int) spec));
         _mm_storeu_si128(dst + 3, k_def_nw);
         return;
     }
@@ -1634,8 +1669,8 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                     r100_ib16_minmax(ibp, eff_n, &min_vi, &max_vi);
                     uint32_t span    = max_vi - min_vi + 1u;
                     uint64_t end_off = (uint64_t) vbase + (uint64_t) (max_vi + 1u) * (uint64_t) sbytes;
-                    if (span <= 16384u && end_off <= (uint64_t) dev->vram_size
-                        && (span <= eff_n * 4u || span <= 512u)) {
+                    if (span <= 32768u && end_off <= (uint64_t) dev->vram_size
+                        && (span <= eff_n * 8u || span <= 1024u)) {
                         vtx_mode     = want_v24 ? 3 : 4;
                         direct_vptr  = &dev->svga.vram[vbase + min_vi * sbytes];
                         direct_iptr  = ibp;

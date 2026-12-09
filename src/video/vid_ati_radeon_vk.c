@@ -105,7 +105,6 @@ rvk_copy_wc(void *dst, const void *src, size_t bytes)
 #    define RVK_TEX_HASH_SIZE     1024u
 #    define RVK_MAX_SAMPLERS      64u
 #    define RVK_MAX_PIPELINES     256u
-#    define RVK_VBCACHE_SIZE      1024u
 #    define RVK_MAX_DESC_SETS     8192u
 #    define RVK_DSET_HASH_SIZE    2048u
 #    define RVK_MAX_RT_W          2048u
@@ -247,6 +246,8 @@ typedef struct rvk_draw_cmd_t {
     uint32_t    stencil_ref;
     uint32_t    stencil_mask;
     uint32_t    stencil_wmask;
+    uint8_t     use_vram_vb;
+    uint8_t     vb_bind_off;
 } rvk_draw_cmd_t;
 
 typedef struct rvk_buf_t {
@@ -255,15 +256,6 @@ typedef struct rvk_buf_t {
     void          *mapped;
     uint32_t       size;
 } rvk_buf_t;
-
-typedef struct rvk_vbuf_cache_t {
-    uint64_t ring_gen;
-    uint64_t block_gen;
-    uint32_t vram_off;
-    uint32_t bytes;
-    uint32_t stride;
-    uint32_t buf_off;
-} rvk_vbuf_cache_t;
 
 /* Function pointer table for dynamic Vulkan loading */
 #    define RVK_GLOBAL_FUNCS(X) \
@@ -380,6 +372,7 @@ typedef struct radeon_vk_t {
     VkFence                          fence;
     int                              inflight;
     uint32_t                         inflight_slot;
+    uint64_t                         inflight_batch_id;
     int                              inflight_has_rb;
     uint32_t                         inflight_rb_w;
     uint32_t                         inflight_rb_h;
@@ -507,18 +500,18 @@ typedef struct radeon_vk_t {
     uint32_t last_ubo_off;
 
     /* Multi-pass command buffer state (batch multiple passes per single submit) */
-    int              cmd_recording;
-    int              dset_dirty;
-    uint32_t         desc_sets_used;
-    rvk_dset_slot_t  dset_cache[RVK_DSET_HASH_SIZE];
+    int             cmd_recording;
+    int             dset_dirty;
+    uint32_t        desc_sets_used;
+    rvk_dset_slot_t dset_cache[RVK_DSET_HASH_SIZE];
 
-    /* Per-ring-half direct VRAM VB & IB reuse cache (eliminates redundant ReBAR uploads
-       across multi-pass cubemap/shadow/main draws and shared VBs within a frame) */
-    uint64_t         ring_gen;
-    rvk_vbuf_cache_t vb_cache[RVK_VBCACHE_SIZE];
-    rvk_vbuf_cache_t ib_cache[RVK_VBCACHE_SIZE];
-    uint32_t         perf_vb_hits;
-    uint32_t         perf_ib_hits;
+    /* Persistent 1:1 GPU mirror of guest VRAM (lazily synced per 64 KB block via vram_block_gen):
+       eliminates per-frame ReBAR re-uploads of static track/car vertex buffers! */
+    rvk_buf_t       vram_buf;
+    uint32_t        vram_synced_gen[1024];
+    uint64_t        vram_block_used_batch[1024];
+    uint32_t        perf_vb_hits;
+    uint32_t        perf_vram_syncs;
 
     /* Per-second perf telemetry (RADEON_LOG=1) */
     uint32_t perf_vsyncs;
@@ -2528,71 +2521,65 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         vk->last_ubo_off = ubo_off;
     }
 
-    /* Burst-copy vertices & indices into WC ReBAR buffers, reusing already-uploaded slices
-       for untouched static VRAM vertex/index buffers within the active ring half! */
-    uint32_t       vb_off    = 0u;
-    int            vb_hit    = 0;
-    const uint8_t *vram_base = dev->svga.vram;
-    uintptr_t      v_ptr     = (uintptr_t) verts;
-    uintptr_t      vram_lo   = (uintptr_t) vram_base;
-    uintptr_t      vram_hi   = vram_lo + (uintptr_t) dev->vram_size;
-    int            v_in_vram = (v_ptr >= vram_lo && v_ptr < vram_hi);
-    if (v_in_vram) {
-        uint32_t          vram_off = (uint32_t) (v_ptr - vram_lo);
-        uint32_t          vh       = ((vram_off >> 4) * 2654435761u ^ vtx_stride) & (RVK_VBCACHE_SIZE - 1u);
-        rvk_vbuf_cache_t *ve       = &vk->vb_cache[vh];
-        if (ve->ring_gen == vk->ring_gen && ve->vram_off == vram_off
-            && ve->stride == vtx_stride && ve->bytes >= vb_bytes
-            && rvk_vram_off_blocks_gen(dev, vram_off, ve->bytes) == ve->block_gen) {
-            vb_off = ve->buf_off;
-            vb_hit = 1;
-            vk->perf_vb_hits++;
-        } else {
-            vb_off = rvk_align_vb(vk->vb_used, vtx_stride);
-            rvk_copy_wc((uint8_t *) vk->vb.mapped + vb_off, verts, vb_bytes);
-            vk->vb_used   = vb_off + vb_bytes;
-            ve->ring_gen  = vk->ring_gen;
-            ve->block_gen = rvk_vram_off_blocks_gen(dev, vram_off, vb_bytes);
-            ve->vram_off  = vram_off;
-            ve->bytes     = vb_bytes;
-            ve->stride    = vtx_stride;
-            ve->buf_off   = vb_off;
-            vb_hit        = 1;
+    /* Direct VRAM vertices: bind persistent 1:1 GPU mirror (vk->vram_buf) with lazy 64 KB
+       block sync via vram_block_gen -> ZERO per-frame ReBAR copies for static track/car VBs! */
+    uint32_t       vb_off      = 0u;
+    uint32_t       base_vtx    = 0u;
+    uint8_t        use_vram_vb = 0u;
+    uint8_t        vb_bind_off = 0u;
+    const uint8_t *vram_base   = dev->svga.vram;
+    uintptr_t      v_ptr       = (uintptr_t) verts;
+    uintptr_t      vram_lo     = (uintptr_t) vram_base;
+    uintptr_t      vram_hi     = vram_lo + (uintptr_t) dev->vram_size;
+    if (vk->vram_buf.buf != VK_NULL_HANDLE && v_ptr >= vram_lo && v_ptr < vram_hi) {
+        uint32_t vram_off = (uint32_t) (v_ptr - vram_lo);
+        if ((uint64_t) vram_off + (uint64_t) vb_bytes <= (uint64_t) vk->vram_buf.size) {
+            uint32_t b0 = (vram_off >> 16) & 1023u;
+            uint32_t b1 = ((vram_off + vb_bytes - 1u) >> 16) & 1023u;
+            int      ok = 1;
+            for (uint32_t b = b0; b <= b1; b++) {
+                uint32_t g = dev->r3d.vram_block_gen[b];
+                if (vk->vram_synced_gen[b] != g) {
+                    if (vk->vram_block_used_batch[b] < vk->batch_id
+                        && (!vk->inflight || vk->vram_block_used_batch[b] != vk->inflight_batch_id)) {
+                        uint32_t blk_off = b << 16;
+                        uint32_t blk_len = (blk_off + 65536u <= vk->vram_buf.size)
+                            ? 65536u : (vk->vram_buf.size - blk_off);
+                        rvk_copy_wc((uint8_t *) vk->vram_buf.mapped + blk_off, vram_base + blk_off, blk_len);
+                        vk->vram_synced_gen[b] = g;
+                        vk->perf_vram_syncs++;
+                    } else {
+                        ok = 0;
+                        break;
+                    }
+                }
+            }
+            if (ok) {
+                for (uint32_t b = b0; b <= b1; b++)
+                    vk->vram_block_used_batch[b] = vk->batch_id;
+                uint32_t boff = (vtx_stride == 24u) ? (vram_off % 24u) : (vram_off & (vtx_stride - 1u));
+                base_vtx      = (vtx_stride == 24u) ? ((vram_off - boff) / 24u)
+                    : ((vtx_stride == 32u) ? (vram_off >> 5)
+                       : ((vtx_stride == 64u) ? (vram_off >> 6) : (vram_off >> 7)));
+                use_vram_vb   = 1u;
+                vb_bind_off   = (uint8_t) boff;
+                vk->perf_vb_hits++;
+            }
         }
     }
-    if (!vb_hit) {
+    if (!use_vram_vb) {
         vb_off = rvk_align_vb(vk->vb_used, vtx_stride);
         rvk_copy_wc((uint8_t *) vk->vb.mapped + vb_off, verts, vb_bytes);
         vk->vb_used = vb_off + vb_bytes;
+        base_vtx    = (vtx_stride == 24u) ? (vb_off / 24u)
+            : ((vtx_stride == 32u) ? (vb_off >> 5)
+               : ((vtx_stride == 64u) ? (vb_off >> 6) : (vb_off >> 7)));
     }
 
     uint32_t ib_off = vk->ib_used;
     if (num_indices > 0u) {
-        uintptr_t i_ptr     = (uintptr_t) indices;
-        int       i_in_vram = (i_ptr >= vram_lo && i_ptr < vram_hi);
-        if (i_in_vram) {
-            uint32_t          iram_off = (uint32_t) (i_ptr - vram_lo);
-            uint32_t          ih       = ((iram_off >> 2) * 2654435761u) & (RVK_VBCACHE_SIZE - 1u);
-            rvk_vbuf_cache_t *ie       = &vk->ib_cache[ih];
-            if (ie->ring_gen == vk->ring_gen && ie->vram_off == iram_off
-                && ie->bytes >= ib_bytes
-                && rvk_vram_off_blocks_gen(dev, iram_off, ie->bytes) == ie->block_gen) {
-                ib_off = ie->buf_off;
-                vk->perf_ib_hits++;
-            } else {
-                rvk_copy_wc((uint8_t *) vk->ib.mapped + ib_off, indices, ib_bytes);
-                vk->ib_used  += ib_alloc;
-                ie->ring_gen  = vk->ring_gen;
-                ie->block_gen = rvk_vram_off_blocks_gen(dev, iram_off, ib_bytes);
-                ie->vram_off  = iram_off;
-                ie->bytes     = ib_bytes;
-                ie->stride    = 2u;
-                ie->buf_off   = ib_off;
-            }
-        } else {
-            rvk_copy_wc((uint8_t *) vk->ib.mapped + ib_off, indices, ib_bytes);
-            vk->ib_used += ib_alloc;
-        }
+        rvk_copy_wc((uint8_t *) vk->ib.mapped + ib_off, indices, ib_bytes);
+        vk->ib_used += ib_alloc;
     }
 
     /* On R100, PP_CNTL.SCISSOR_ENABLE (bit 1) enables the RE_TOP_LEFT..RE_WIDTH_HEIGHT
@@ -2645,9 +2632,6 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         dc->tex_view[i]    = tex_views[i];
         dc->tex_sampler[i] = tex_samplers[i];
     }
-    uint32_t base_vtx = (vtx_stride == 24u) ? (vb_off / 24u)
-        : ((vtx_stride == 32u) ? (vb_off >> 5)
-           : ((vtx_stride == 64u) ? (vb_off >> 6) : (vb_off >> 7)));
     dc->scissor       = sc;
     dc->vtx_off       = (int32_t) base_vtx - vtx_bias;
     dc->ib_offset     = ib_off;
@@ -2658,6 +2642,8 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     dc->stencil_ref   = dev->r3d.rb3d_stencilrefmask & 0xffu;
     dc->stencil_mask  = (dev->r3d.rb3d_stencilrefmask >> 16) & 0xffu;
     dc->stencil_wmask = (dev->r3d.rb3d_stencilrefmask >> 24) & 0xffu;
+    dc->use_vram_vb   = use_vram_vb;
+    dc->vb_bind_off   = vb_bind_off;
     if (radeon_do_log) {
         uint64_t elapsed = rvk_now_us() - t_draw0;
         uint64_t nested  = vk->perf_flush_nested_us - t_flush0;
@@ -2689,7 +2675,6 @@ rvk_reset_ring_for_slot(radeon_vk_t *vk, uint32_t slot)
     vk->last_tex_valid[0] = 0;
     vk->last_tex_valid[1] = 0;
     vk->last_tex_valid[2] = 0;
-    vk->ring_gen++;
 }
 
 void
@@ -2747,6 +2732,7 @@ rvk_finish_inflight(radeon_t *dev)
     if (radeon_do_log)
         vk->perf_vk_us += rvk_now_us() - t_vk0;
     vk->inflight              = 0;
+    vk->inflight_batch_id     = 0u;
     dev->r3d.async_rb_pending = 0;
 
     if (vk->inflight_has_rb) {
@@ -2829,6 +2815,7 @@ rvk_submit_cmdbuf_ex(radeon_t *dev, int async, int has_rb,
     if (do_async && sr == VK_SUCCESS) {
         vk->inflight          = 1;
         vk->inflight_slot     = vk->cur_slot;
+        vk->inflight_batch_id = vk->batch_id;
         vk->inflight_has_rb   = has_rb;
         vk->inflight_rb_w     = rb_w;
         vk->inflight_rb_h     = rb_h;
@@ -2845,16 +2832,16 @@ rvk_submit_cmdbuf_ex(radeon_t *dev, int async, int has_rb,
         rvk_reset_ring_for_slot(vk, vk->cur_slot ^ 1u);
         vk->batch_id++;
     } else {
+        vk->inflight_batch_id = 0u;
         if (has_rb) {
             uint64_t t_rb0 = radeon_do_log ? rvk_now_us() : 0u;
             rvk_readback_color_to_vram(dev, vk->cur_slot, rb_w, rb_h, rb_mc, rb_pitch, rb_fmt);
             if (radeon_do_log)
                 vk->perf_rb_us += rvk_now_us() - t_rb0;
         }
-        if (vk->num_draws == 0u) {
+        if (vk->num_draws == 0u)
             rvk_reset_ring_for_slot(vk, vk->cur_slot);
-            vk->batch_id++;
-        }
+        vk->batch_id++;
     }
 }
 
@@ -3243,7 +3230,9 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
     vk->vkCmdBindVertexBuffers(vk->cmd_buf, 0, 2, vbs, vboffs);
     vk->vkCmdBindIndexBuffer(vk->cmd_buf, vk->ib.buf, 0, VK_INDEX_TYPE_UINT16);
 
-    VkPipeline last_pipe = VK_NULL_HANDLE;
+    VkBuffer     last_vb      = vk->vb.buf;
+    VkDeviceSize last_vb_boff = 0u;
+    VkPipeline   last_pipe    = VK_NULL_HANDLE;
     rvk_dset_slot_t *dset_cache = vk->dset_cache;
 
     VkDescriptorSet last_dset         = VK_NULL_HANDLE;
@@ -3389,6 +3378,14 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
             last_st_wmask = dc->stencil_wmask;
         }
         have_state = 1;
+
+        VkBuffer     want_vb      = dc->use_vram_vb ? vk->vram_buf.buf : vk->vb.buf;
+        VkDeviceSize want_vb_boff = dc->use_vram_vb ? (VkDeviceSize) dc->vb_bind_off : 0u;
+        if (want_vb != last_vb || want_vb_boff != last_vb_boff) {
+            vk->vkCmdBindVertexBuffers(vk->cmd_buf, 0, 1, &want_vb, &want_vb_boff);
+            last_vb      = want_vb;
+            last_vb_boff = want_vb_boff;
+        }
 
         if (dc->num_indices > 0u) {
             vk->vkCmdDrawIndexed(vk->cmd_buf, dc->num_indices, 1, dc->ib_offset >> 1, dc->vtx_off, 0);
@@ -3604,9 +3601,9 @@ radeon_vk_perf_vsync(radeon_t *dev)
         return;
 
     if (vk->perf_flushes > 0u || dev->r3d.perf_hostdata_bytes > 0u || dev->perf_pflips > 0u) {
-        radeon_log("RADEON PERF(60v): pf=%u fl=%u(sub=%u) dr=%u(vbh=%u,ibh=%u) tup=%u upc=%u(i=%u,d=%u,o=%u,p=%u) fcc=%u upz=%u fcz=%u lut=%d vk=%.1fms rb=%.1fms rec=%.1fms draw=%.1fms upk=%.1fms cp=%.1fms mmr=%u(0x%04x) hd=%uKB\n",
+        radeon_log("RADEON PERF(60v): pf=%u fl=%u(sub=%u) dr=%u(vbh=%u,vs=%u) tup=%u upc=%u(i=%u,d=%u,o=%u,p=%u) fcc=%u upz=%u fcz=%u lut=%d vk=%.1fms rb=%.1fms rec=%.1fms draw=%.1fms upk=%.1fms cp=%.1fms mmr=%u(0x%04x) hd=%uKB\n",
                    dev->perf_pflips, vk->perf_flushes, vk->perf_submits, vk->perf_draws,
-                   vk->perf_vb_hits, vk->perf_ib_hits, vk->perf_tex_up,
+                   vk->perf_vb_hits, vk->perf_vram_syncs, vk->perf_tex_up,
                    vk->perf_up_col, vk->perf_up_inv, vk->perf_up_drt, vk->perf_up_off, vk->perf_up_pf,
                    vk->perf_fc_col, vk->perf_up_zb, vk->perf_fc_zb, dev->svga.lut_map,
                    (double) vk->perf_vk_us / 1000.0,
@@ -3624,7 +3621,7 @@ radeon_vk_perf_vsync(radeon_t *dev)
     vk->perf_submits             = 0;
     vk->perf_draws               = 0;
     vk->perf_vb_hits             = 0;
-    vk->perf_ib_hits             = 0;
+    vk->perf_vram_syncs          = 0;
     vk->perf_tex_up              = 0;
     vk->perf_up_col              = 0;
     vk->perf_up_inv              = 0;
@@ -4131,17 +4128,33 @@ radeon_vk_init(radeon_t *dev)
     vk->bgra_vtx_supported = !!(bgra_fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
     dev->r3d.vk_bgra_vtx   = vk->bgra_vtx_supported;
 
+    /* Optional 1:1 persistent GPU mirror of guest VRAM for zero-copy static VBs across frames. */
+    int      vram_buf_rebar = 0;
+    uint32_t vram_mirror_sz = dev->vram_size;
+    if (vram_mirror_sz > (64u * 1024u * 1024u))
+        vram_mirror_sz = 64u * 1024u * 1024u;
+    if (vram_mirror_sz > 0u) {
+        rvk_create_buf(vk, vram_mirror_sz,
+                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                       host_rebar, host_coh, &vk->vram_buf, &vram_buf_rebar);
+    }
+    for (uint32_t i = 0; i < 1024u; i++) {
+        vk->vram_synced_gen[i]       = UINT32_MAX;
+        vk->vram_block_used_batch[i] = 0u;
+    }
+
     rvk_init_luts();
     rvk_tex_hash_rebuild(vk);
     vk->batch_id   = 1u;
     vk->cur_rt_idx = -1;
     vk->ready      = 1;
-    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, bgra_vtx=%d, rebar=%d, cached_rb=%d, ubo_stride=%u)\n",
+    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, bgra_vtx=%d, vram_buf=%d(rebar=%d), rebar=%d, cached_rb=%d, ubo_stride=%u)\n",
           vk->phys_props.deviceName,
           VK_VERSION_MAJOR(vk->phys_props.apiVersion),
           VK_VERSION_MINOR(vk->phys_props.apiVersion),
           VK_VERSION_PATCH(vk->phys_props.apiVersion),
-          vk->bc_supported, vk->aniso_supported, vk->bgra_vtx_supported, vb_rebar, rt_cached, vk->ubo_stride);
+          vk->bc_supported, vk->aniso_supported, vk->bgra_vtx_supported,
+          vk->vram_buf.buf != VK_NULL_HANDLE, vram_buf_rebar, vb_rebar, rt_cached, vk->ubo_stride);
     return vk;
 }
 
@@ -4154,7 +4167,12 @@ radeon_vk_reset(radeon_vk_t *vk)
     vk->vkDeviceWaitIdle(vk->device);
     vk->cmd_recording      = 0;
     vk->inflight           = 0;
+    vk->inflight_batch_id  = 0u;
     vk->inflight_has_rb    = 0;
+    for (uint32_t i = 0; i < 1024u; i++) {
+        vk->vram_synced_gen[i]       = UINT32_MAX;
+        vk->vram_block_used_batch[i] = 0u;
+    }
     if (vk->dev) {
         radeon_display_scanout_wait(vk->dev);
         vk->dev->scan_frame_active       = 0;
@@ -4226,6 +4244,7 @@ radeon_vk_close(radeon_vk_t *vk)
         if (vk->dummy_mem)
             vk->vkFreeMemory(vk->device, vk->dummy_mem, NULL);
 
+        rvk_destroy_buf(vk, &vk->vram_buf);
         rvk_destroy_buf(vk, &vk->vb);
         rvk_destroy_buf(vk, &vk->ib);
         rvk_destroy_buf(vk, &vk->ubo);
