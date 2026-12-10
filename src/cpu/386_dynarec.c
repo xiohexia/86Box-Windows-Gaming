@@ -946,6 +946,10 @@ exec386_dynarec_dyn(const int dbg)
 #        if defined(__GNUC__) || defined(__clang__)
     if (from != NULL)
         __builtin_prefetch(from, 0, 1);
+#            if defined(CODEGEN_BACKEND_HAS_DIRECT_CHAIN) && (defined(__amd64__) || defined(_M_X64))
+    else
+        __builtin_prefetch(&codegen_exec_cache[codegen_exec_cache_idx(cs + cpu_state.pc)][0], 0, 1);
+#            endif
 #        endif
 #    endif
 
@@ -1005,6 +1009,10 @@ exec386_dynarec_dyn(const int dbg)
         uint64_t       key;
 
         memcpy(&key, key_w, sizeof(key));
+#    if defined(CODEGEN_HASH_2WAY) && (defined(__GNUC__) || defined(__clang__))
+        const uint32_t pre_hbase = HASH_BASE(phys_addr, cpu_cur_status);
+        __builtin_prefetch(&codeblock_hash[pre_hbase], 0, 1);
+#    endif
 
 #    if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && (defined(__amd64__) || defined(_M_X64))
         /* L1-hot bypass: on timer/slice/CR3 returns from link_rout, `from` was
@@ -1026,9 +1034,10 @@ exec386_dynarec_dyn(const int dbg)
 #    endif
         if (!valid_block) {
 #    ifdef CODEGEN_HASH_2WAY
-            const uint32_t hbase = HASH_BASE(phys_addr, cpu_cur_status);
 #        if defined(__GNUC__) || defined(__clang__)
-            __builtin_prefetch(&codeblock_hash[hbase], 0, 1);
+            const uint32_t hbase = pre_hbase;
+#        else
+            const uint32_t hbase = HASH_BASE(phys_addr, cpu_cur_status);
 #        endif
 #    endif
             /* Code in device memory (a BIOS copying a routine into video memory) is

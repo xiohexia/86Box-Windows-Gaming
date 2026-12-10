@@ -3487,10 +3487,13 @@ build_link_routine(codeblock_t *block)
         rx_shift_ri(block, 5, REG_RCX, 1);
     }
     /*Zero-swap: point RBX at &set->e[ECX] = RDI + 64 + (ECX << 6).*/
-    rx_shift_ri(block, 4, REG_RCX, 6);
-    rx_rr(block, 0, 1, 0x89, REG_RDI, REG_RBX); /*MOV RBX, RDI*/
-    rx_rr(block, 0, 1, 0x01, REG_RCX, REG_RBX); /*ADD RBX, RCX*/
-    rx_alu_ri(block, 1, 0, REG_RBX, LINK_SET_E(0));
+    _Static_assert(offsetof(codegen_link_set_t, e[0]) == 64, "codegen_link_set_t e[0] offset must be 64");
+    {
+        static const uint8_t lea_rbx_rdi_rcx_64[5] = { 0x48, 0x8d, 0x5c, 0x0f, 0x40 }; /*LEA RBX, [RDI+RCX+64]*/
+
+        rx_shift_ri(block, 4, REG_RCX, 6);
+        rx_bytes(block, lea_rbx_rdi_rcx_64, 5);
+    }
     /*Load set entry's target entry, block_nr, and codegen_block_hot[block_nr].*/
     rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RBX, LINK_SLOT(entry));
     rx_rm(block, 0, 0, 0x8b, REG_R13, REG_RBX, LINK_SLOT(block_nr));
@@ -3532,7 +3535,10 @@ _Static_assert(sizeof(codegen_ras_entry_t) == CODEGEN_RAS_STEP,
 static void
 build_ras_routines(codeblock_t *block)
 {
-    static const uint8_t jmp_r15[3] = { 0x41, 0xff, 0xe7 }; /*JMP R15*/
+    static const uint8_t jmp_r15[3]        = { 0x41, 0xff, 0xe7 };       /*JMP R15*/
+    static const uint8_t lea_rdi_r10_r8[4] = { 0x4b, 0x8d, 0x3c, 0x02 }; /*LEA RDI, [R10+R8]*/
+    int32_t             *key_resync;
+    void                *key_hit;
     int32_t             *entry_slow;
 
     codegen_ras_ret_rout = routine_start(block, 0x200);
@@ -3545,32 +3551,21 @@ build_ras_routines(codeblock_t *block)
       10-byte MOVABS); R8D = tos; RDI = &entries[tos].*/
     lx_lea_abs(block, REG_R10, &codegen_ras_state);
     rx_rm(block, 0, 0, 0x8b, REG_R8, REG_R10, (int32_t) offsetof(codegen_ras_state_t, tos));
-    rx_rr(block, 0, 1, 0x89, REG_R10, REG_RDI); /*MOV RDI, R10*/
-    rx_rr(block, 0, 1, 0x01, REG_R8, REG_RDI);  /*ADD RDI, R8*/
+    rx_bytes(block, lea_rdi_r10_r8, 4);
 
-    /*Compare 64-bit return key = (seg_cs.base << 32) | pc, with 1-slot resync
-      if a single unmatched CALL (tail-call / PIC / SEH) sits above the return.*/
-    {
-        int32_t *key_hit;
-
-        rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.pc));
-        rx_rm(block, 0, 0, 0x8b, REG_RSI, REG_RBP, rx_state(&cpu_state.seg_cs.base));
-        host_x86_SHL64_IMM(block, REG_RSI, 32);
-        rx_rr(block, 0, 1, 0x09, REG_RCX, REG_RSI); /*OR RSI, RCX*/
-        rx_rm(block, 0, 1, 0x3b, REG_RSI, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, key));
-        key_hit = rx_jcc(block, RX_CC_Z);
-        rx_alu_ri(block, 0, 5, REG_R8, CODEGEN_RAS_STEP);
-        rx_alu_ri(block, 0, 4, REG_R8, CODEGEN_RAS_BYTE_MASK);
-        rx_rr(block, 0, 1, 0x89, REG_R10, REG_RDI);
-        rx_rr(block, 0, 1, 0x01, REG_R8, REG_RDI);
-        rx_rm(block, 0, 1, 0x3b, REG_RSI, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, key));
-        rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
-        rx_rm(block, 0, 0, 0x89, REG_R8, REG_R10, (int32_t) offsetof(codegen_ras_state_t, tos));
-        rx_patch(key_hit, rx_here());
-    }
+    /*Straight-line hit path (zero taken branches until JMP R15): pre-issue
+      R15 = entries[tos].entry in parallel with key build and compare; move
+      cold 1-slot resync (tail-call / PIC / SEH) out of line.*/
+    rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, entry));
+    rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.pc));
+    rx_rm(block, 0, 0, 0x8b, REG_RSI, REG_RBP, rx_state(&cpu_state.seg_cs.base));
+    host_x86_SHL64_IMM(block, REG_RSI, 32);
+    rx_rr(block, 0, 1, 0x09, REG_RCX, REG_RSI); /*OR RSI, RCX*/
+    rx_rm(block, 0, 1, 0x3b, REG_RSI, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, key));
+    key_resync = rx_jcc(block, RX_CC_NZ);
+    key_hit    = rx_here();
 
     /*Entry state: 0 = unbound (bind once in C), 1 = SKIP (link_rout), >1 = direct_entry*/
-    rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, entry));
     rx_alu_ri(block, 1, 7, REG_R15, 1); /*CMP R15, 1*/
     entry_slow = rx_jcc(block, RX_CC_BE);
 
@@ -3592,6 +3587,18 @@ build_ras_routines(codeblock_t *block)
     rx_alu_ri(block, 0, 4, REG_R8, CODEGEN_RAS_BYTE_MASK);
     rx_rm(block, 0, 0, 0x89, REG_R8, REG_R10, (int32_t) offsetof(codegen_ras_state_t, tos));
     rx_bytes(block, jmp_r15, 3);
+
+    /*Cold 1-slot resync if a single unmatched CALL (tail-call / PIC / SEH)
+      sits above the return.*/
+    rx_patch(key_resync, rx_here());
+    rx_alu_ri(block, 0, 5, REG_R8, CODEGEN_RAS_STEP);
+    rx_alu_ri(block, 0, 4, REG_R8, CODEGEN_RAS_BYTE_MASK);
+    rx_bytes(block, lea_rdi_r10_r8, 4);
+    rx_rm(block, 0, 1, 0x3b, REG_RSI, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, key));
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
+    rx_rm(block, 0, 0, 0x89, REG_R8, REG_R10, (int32_t) offsetof(codegen_ras_state_t, tos));
+    rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, entry));
+    rx_patch(rx_jmp(block), key_hit);
 
     /*Cold entry <= 1 split: ZF=1 -> SKIP (link_rout), ZF=0 -> unbound (C bind)*/
     rx_patch(entry_slow, rx_here());
