@@ -91,7 +91,7 @@ public:
 protected:
     int32_t  m_buffer[MUSICBUFLEN * 2];
     int      m_buf_pos;
-    int      *m_buf_pos_global;
+    int      (*m_buf_pos_global)(void);
     int8_t   m_flags;
     fm_type  m_type;
     uint32_t m_samplerate;
@@ -120,11 +120,11 @@ public:
         m_type           = type;
         m_cs             = cs;
         if (m_48k)
-            m_buf_pos_global = &sound_pos_global;
+            m_buf_pos_global = sound_pos_global_get;
         else if (samplerate == FREQ_55930)
-            m_buf_pos_global = &ym2151_pos_global;
+            m_buf_pos_global = ym2151_pos_global_get;
         else
-            m_buf_pos_global = (samplerate == FREQ_49716) ? &music_pos_global : &wavetable_pos_global;
+            m_buf_pos_global = (samplerate == FREQ_49716) ? music_pos_global_get : wavetable_pos_global_get;
 
         if (m_type == FM_YMF278B) {
             if (rom_load_linear("roms/sound/yamaha/yrw801.rom", 0, 0x200000, 0, m_yrw801) == 0) {
@@ -237,16 +237,17 @@ public:
 
     virtual int32_t *update() override
     {
+        const int target = m_buf_pos_global();
         /* The 48 kHz OPL4 daughterboard clocks the chip through generate(). */
-        if ((m_type == FM_YMF278B && is_48k()) || m_buf_pos >= *m_buf_pos_global)
+        if ((m_type == FM_YMF278B && is_48k()) || m_buf_pos >= target)
             return m_buffer;
 
         if (m_48k)
-            generate_resampled(&m_buffer[m_buf_pos * 2], *m_buf_pos_global - m_buf_pos);
-        else        
-            generate(&m_buffer[m_buf_pos * 2], *m_buf_pos_global - m_buf_pos);
+            generate_resampled(&m_buffer[m_buf_pos * 2], target - m_buf_pos);
+        else
+            generate(&m_buffer[m_buf_pos * 2], target - m_buf_pos);
 
-        for (; m_buf_pos < *m_buf_pos_global; m_buf_pos++) {
+        for (; m_buf_pos < target; m_buf_pos++) {
             m_buffer[m_buf_pos * 2] /= 2;
             m_buffer[(m_buf_pos * 2) + 1] /= 2;
         }

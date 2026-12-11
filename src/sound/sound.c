@@ -55,11 +55,19 @@ typedef struct {
 } sound_in_handler_t;
 
 int  sound_card_current[SOUND_CARD_MAX] = { 0, 0, 0, 0 };
-int  sound_pos_global                   = 0;
 static int sound_buf_len                = SOUNDBUFLEN;
-int  music_pos_global                   = 0;
-int  ym2151_pos_global                  = 0;
-int  wavetable_pos_global               = 0;
+static int sound_in_flush               = 0;
+static int sound_cur_len                = 0;
+static uint64_t sound_cur_latch         = 0ULL;
+static int music_in_flush               = 0;
+static int music_cur_len                = 0;
+static uint64_t music_cur_latch         = 0ULL;
+static int ym2151_in_flush              = 0;
+static int ym2151_cur_len               = 0;
+static uint64_t ym2151_cur_latch        = 0ULL;
+static int wavetable_in_flush           = 0;
+static int wavetable_cur_len            = 0;
+static uint64_t wavetable_cur_latch     = 0ULL;
 int  sound_gain                         = 0;
 char sound_output_device[512]           = { 0 };
 
@@ -918,6 +926,50 @@ midi_poll_ex(UNUSED(void *priv))
     midi_poll();
 }
 
+static __inline int
+sound_calc_pos(pc_timer_t *timer, uint64_t latch, int cur_len, int max_len, int in_flush)
+{
+    if (in_flush)
+        return max_len;
+    if (!latch || (cur_len <= 0) || (max_len <= 0) || !timer_is_enabled(timer))
+        return 0;
+
+    uint128_t rem = timer_get_remaining_u64(timer);
+    uint128_t tot = (uint128_t) latch * (uint128_t) (uint32_t) cur_len;
+
+    if (rem >= tot)
+        return 0;
+
+    int pos = (int) ((uint64_t) (tot - rem) / latch);
+    if (pos >= max_len)
+        pos = max_len - 1;
+    return pos;
+}
+
+int
+sound_pos_global_get(void)
+{
+    return sound_calc_pos(&sound_poll_timer, sound_cur_latch, sound_cur_len, sound_buf_len, sound_in_flush);
+}
+
+int
+music_pos_global_get(void)
+{
+    return sound_calc_pos(&music_poll_timer, music_cur_latch, music_cur_len, MUSICBUFLEN, music_in_flush);
+}
+
+int
+ym2151_pos_global_get(void)
+{
+    return sound_calc_pos(&ym2151_poll_timer, ym2151_cur_latch, ym2151_cur_len, YM2151BUFLEN, ym2151_in_flush);
+}
+
+int
+wavetable_pos_global_get(void)
+{
+    return sound_calc_pos(&wavetable_poll_timer, wavetable_cur_latch, wavetable_cur_len, WTBUFLEN, wavetable_in_flush);
+}
+
 /* Delay from a timer's current timestamp to a tick halfway between two sound
    poll ticks, between half and one and a half output samples away. Timers due
    on the same integer timestamp swap order every time they are re-armed, so a
@@ -933,10 +985,9 @@ sound_poll_offset_delay(pc_timer_t *timer, uint64_t latch)
     if (!period || !timer_is_enabled(&sound_poll_timer))
         return latch;
 
-    /* The two timestamps are at most a few samples apart. */
-    diff = (int64_t) ((sound_poll_timer.ts_integer - timer->ts_integer) << 32) +
-           (int64_t) sound_poll_timer.ts_frac - (int64_t) timer->ts_frac;
-    diff = (diff + (period / 2)) % period;
+    int128_t raw = (((int128_t) sound_poll_timer.ts_integer << 32) | sound_poll_timer.ts_frac) -
+                   (((int128_t) timer->ts_integer << 32) | timer->ts_frac);
+    diff = (int64_t) ((raw + (period / 2)) % (int128_t) period);
     if (diff < 0)
         diff += period;
     if (diff < (period / 2))
@@ -949,11 +1000,21 @@ void
 sound_poll(UNUSED(void *priv))
 {
     const uint8_t handler_count = (sound_handlers_num < NUM_SOUND_HANDLERS) ? sound_handlers_num : NUM_SOUND_HANDLERS;
+    const int     flush_len     = sound_buf_len;
 
-    timer_advance_u64(&sound_poll_timer, sound_poll_latch);
+    if (sound_cur_len == 0) {
+        sound_cur_len   = flush_len;
+        sound_cur_latch = sound_poll_latch;
+        timer_advance_u64(&sound_poll_timer, sound_cur_latch * (uint64_t) (uint32_t) flush_len);
+        return;
+    }
 
-    sound_pos_global++;
-    if (sound_pos_global == sound_buf_len) {
+    sound_cur_len   = flush_len;
+    sound_cur_latch = sound_poll_latch;
+    timer_advance_u64(&sound_poll_timer, sound_cur_latch * (uint64_t) (uint32_t) flush_len);
+
+    sound_in_flush = 1;
+    if (1) {
         memset(outbuffer, 0x00, sound_buf_len * 2 * sizeof(int32_t));
 
         for (uint8_t c = 0; c < handler_count; c++)
@@ -1068,7 +1129,7 @@ sound_poll(UNUSED(void *priv))
         else
             givealbuffer(outbuffer_ex_int16);
 
-        sound_pos_global = 0;
+        sound_in_flush = 0;
     }
 }
 
@@ -1077,36 +1138,43 @@ music_poll(UNUSED(void *priv))
 {
     const uint8_t handler_count = (music_handlers_num < NUM_MUSIC_HANDLERS) ? music_handlers_num : NUM_MUSIC_HANDLERS;
 
-    timer_advance_u64(&music_poll_timer, music_poll_latch);
-
-    music_pos_global++;
-    if (music_pos_global == MUSICBUFLEN) {
-        memset(outbuffer_m, 0x00, MUSICBUFLEN * 2 * sizeof(int32_t));
-
-        for (uint8_t c = 0; c < handler_count; c++)
-            if (music_handlers[c].get_buffer != NULL)
-                music_handlers[c].get_buffer(outbuffer_m, MUSICBUFLEN, music_handlers[c].priv);
-
-        for (uint32_t c = 0; c < MUSICBUFLEN * 2; c++) {
-            if (sound_is_float)
-                outbuffer_m_ex[c] = ((float) outbuffer_m[c]) / (float) 32768.0;
-            else {
-                if (outbuffer_m[c] > 32767)
-                    outbuffer_m[c] = 32767;
-                if (outbuffer_m[c] < -32768)
-                    outbuffer_m[c] = -32768;
-
-                outbuffer_m_ex_int16[c] = (int16_t) outbuffer_m[c];
-            }
-        }
-
-        if (sound_is_float)
-            givealbuffer_music(outbuffer_m_ex);
-        else
-            givealbuffer_music(outbuffer_m_ex_int16);
-
-        music_pos_global = 0;
+    if (music_cur_len == 0) {
+        music_cur_len   = MUSICBUFLEN;
+        music_cur_latch = music_poll_latch;
+        timer_advance_u64(&music_poll_timer, music_cur_latch * (uint64_t) MUSICBUFLEN);
+        return;
     }
+
+    music_cur_len   = MUSICBUFLEN;
+    music_cur_latch = music_poll_latch;
+    timer_advance_u64(&music_poll_timer, music_cur_latch * (uint64_t) MUSICBUFLEN);
+
+    music_in_flush = 1;
+    memset(outbuffer_m, 0x00, MUSICBUFLEN * 2 * sizeof(int32_t));
+
+    for (uint8_t c = 0; c < handler_count; c++)
+        if (music_handlers[c].get_buffer != NULL)
+            music_handlers[c].get_buffer(outbuffer_m, MUSICBUFLEN, music_handlers[c].priv);
+
+    for (uint32_t c = 0; c < MUSICBUFLEN * 2; c++) {
+        if (sound_is_float)
+            outbuffer_m_ex[c] = ((float) outbuffer_m[c]) / (float) 32768.0;
+        else {
+            if (outbuffer_m[c] > 32767)
+                outbuffer_m[c] = 32767;
+            if (outbuffer_m[c] < -32768)
+                outbuffer_m[c] = -32768;
+
+            outbuffer_m_ex_int16[c] = (int16_t) outbuffer_m[c];
+        }
+    }
+
+    if (sound_is_float)
+        givealbuffer_music(outbuffer_m_ex);
+    else
+        givealbuffer_music(outbuffer_m_ex_int16);
+
+    music_in_flush = 0;
 }
 
 void
@@ -1114,36 +1182,43 @@ ym2151_poll(UNUSED(void *priv))
 {
     const uint8_t handler_count = (ym2151_handlers_num < NUM_YM2151_HANDLERS) ? ym2151_handlers_num : NUM_YM2151_HANDLERS;
 
-    timer_advance_u64(&ym2151_poll_timer, ym2151_poll_latch);
-
-    ym2151_pos_global++;
-    if (ym2151_pos_global == YM2151BUFLEN) {
-        memset(outbuffer_y, 0x00, YM2151BUFLEN * 2 * sizeof(int32_t));
-
-        for (uint8_t c = 0; c < handler_count; c++)
-            if (ym2151_handlers[c].get_buffer != NULL)
-                ym2151_handlers[c].get_buffer(outbuffer_y, YM2151BUFLEN, ym2151_handlers[c].priv);
-
-        for (uint32_t c = 0; c < YM2151BUFLEN * 2; c++) {
-            if (sound_is_float)
-                outbuffer_y_ex[c] = ((float) outbuffer_y[c]) / (float) 32768.0;
-            else {
-                if (outbuffer_y[c] > 32767)
-                    outbuffer_y[c] = 32767;
-                if (outbuffer_y[c] < -32768)
-                    outbuffer_y[c] = -32768;
-
-                outbuffer_y_ex_int16[c] = (int16_t) outbuffer_y[c];
-            }
-        }
-
-        if (sound_is_float)
-            givealbuffer_ym2151(outbuffer_y_ex);
-        else
-            givealbuffer_ym2151(outbuffer_y_ex_int16);
-
-        ym2151_pos_global = 0;
+    if (ym2151_cur_len == 0) {
+        ym2151_cur_len   = YM2151BUFLEN;
+        ym2151_cur_latch = ym2151_poll_latch;
+        timer_advance_u64(&ym2151_poll_timer, ym2151_cur_latch * (uint64_t) YM2151BUFLEN);
+        return;
     }
+
+    ym2151_cur_len   = YM2151BUFLEN;
+    ym2151_cur_latch = ym2151_poll_latch;
+    timer_advance_u64(&ym2151_poll_timer, ym2151_cur_latch * (uint64_t) YM2151BUFLEN);
+
+    ym2151_in_flush = 1;
+    memset(outbuffer_y, 0x00, YM2151BUFLEN * 2 * sizeof(int32_t));
+
+    for (uint8_t c = 0; c < handler_count; c++)
+        if (ym2151_handlers[c].get_buffer != NULL)
+            ym2151_handlers[c].get_buffer(outbuffer_y, YM2151BUFLEN, ym2151_handlers[c].priv);
+
+    for (uint32_t c = 0; c < YM2151BUFLEN * 2; c++) {
+        if (sound_is_float)
+            outbuffer_y_ex[c] = ((float) outbuffer_y[c]) / (float) 32768.0;
+        else {
+            if (outbuffer_y[c] > 32767)
+                outbuffer_y[c] = 32767;
+            if (outbuffer_y[c] < -32768)
+                outbuffer_y[c] = -32768;
+
+            outbuffer_y_ex_int16[c] = (int16_t) outbuffer_y[c];
+        }
+    }
+
+    if (sound_is_float)
+        givealbuffer_ym2151(outbuffer_y_ex);
+    else
+        givealbuffer_ym2151(outbuffer_y_ex_int16);
+
+    ym2151_in_flush = 0;
 }
 
 void
@@ -1151,36 +1226,43 @@ wavetable_poll(UNUSED(void *priv))
 {
     const uint8_t handler_count = (wavetable_handlers_num < NUM_WAVETABLE_HANDLERS) ? wavetable_handlers_num : NUM_WAVETABLE_HANDLERS;
 
-    timer_advance_u64(&wavetable_poll_timer, wavetable_poll_latch);
-
-    wavetable_pos_global++;
-    if (wavetable_pos_global == WTBUFLEN) {
-        memset(outbuffer_w, 0x00, WTBUFLEN * 2 * sizeof(int32_t));
-
-        for (uint8_t c = 0; c < handler_count; c++)
-            if (wavetable_handlers[c].get_buffer != NULL)
-                wavetable_handlers[c].get_buffer(outbuffer_w, WTBUFLEN, wavetable_handlers[c].priv);
-
-        for (uint32_t c = 0; c < WTBUFLEN * 2; c++) {
-            if (sound_is_float)
-                outbuffer_w_ex[c] = ((float) outbuffer_w[c]) / (float) 32768.0;
-            else {
-                if (outbuffer_w[c] > 32767)
-                    outbuffer_w[c] = 32767;
-                if (outbuffer_w[c] < -32768)
-                    outbuffer_w[c] = -32768;
-
-                outbuffer_w_ex_int16[c] = (int16_t) outbuffer_w[c];
-            }
-        }
-
-        if (sound_is_float)
-            givealbuffer_wt(outbuffer_w_ex);
-        else
-            givealbuffer_wt(outbuffer_w_ex_int16);
-
-        wavetable_pos_global = 0;
+    if (wavetable_cur_len == 0) {
+        wavetable_cur_len   = WTBUFLEN;
+        wavetable_cur_latch = wavetable_poll_latch;
+        timer_advance_u64(&wavetable_poll_timer, wavetable_cur_latch * (uint64_t) WTBUFLEN);
+        return;
     }
+
+    wavetable_cur_len   = WTBUFLEN;
+    wavetable_cur_latch = wavetable_poll_latch;
+    timer_advance_u64(&wavetable_poll_timer, wavetable_cur_latch * (uint64_t) WTBUFLEN);
+
+    wavetable_in_flush = 1;
+    memset(outbuffer_w, 0x00, WTBUFLEN * 2 * sizeof(int32_t));
+
+    for (uint8_t c = 0; c < handler_count; c++)
+        if (wavetable_handlers[c].get_buffer != NULL)
+            wavetable_handlers[c].get_buffer(outbuffer_w, WTBUFLEN, wavetable_handlers[c].priv);
+
+    for (uint32_t c = 0; c < WTBUFLEN * 2; c++) {
+        if (sound_is_float)
+            outbuffer_w_ex[c] = ((float) outbuffer_w[c]) / (float) 32768.0;
+        else {
+            if (outbuffer_w[c] > 32767)
+                outbuffer_w[c] = 32767;
+            if (outbuffer_w[c] < -32768)
+                outbuffer_w[c] = -32768;
+
+            outbuffer_w_ex_int16[c] = (int16_t) outbuffer_w[c];
+        }
+    }
+
+    if (sound_is_float)
+        givealbuffer_wt(outbuffer_w_ex);
+    else
+        givealbuffer_wt(outbuffer_w_ex_int16);
+
+    wavetable_in_flush = 0;
 }
 
 void
@@ -1216,6 +1298,15 @@ sound_reset(void)
     midi_in_device_init();
 
     inital();
+
+    sound_cur_len     = 0;
+    sound_in_flush    = 0;
+    music_cur_len     = 0;
+    music_in_flush    = 0;
+    ym2151_cur_len    = 0;
+    ym2151_in_flush   = 0;
+    wavetable_cur_len = 0;
+    wavetable_in_flush = 0;
 
     memset(&midi_poll_timer, 0x00, sizeof(pc_timer_t));
     timer_add(&midi_poll_timer, midi_poll_ex, NULL, 1);
@@ -1501,6 +1592,14 @@ sound_close(void)
     timer_disable(&midi_poll_timer);
 
     timer_disable(&sound_poll_timer);
+    sound_cur_len      = 0;
+    sound_in_flush     = 0;
+    music_cur_len      = 0;
+    music_in_flush     = 0;
+    ym2151_cur_len     = 0;
+    ym2151_in_flush    = 0;
+    wavetable_cur_len  = 0;
+    wavetable_in_flush = 0;
     sound_handlers_num = 0;
     memset(sound_handlers, 0x00, NUM_SOUND_HANDLERS * sizeof(sound_handler_t));
     sound_in_handlers_num = 0;

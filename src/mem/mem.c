@@ -1190,10 +1190,15 @@ rammap_backing_fast(uint32_t phys)
 #define rammap64(x)              ((uint64_t *) rammap_backing(x))[((x) >> 3) & MEM_GRANULARITY_PMASK]
 
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
-static uint32_t        mem_cr3_reval_stamp[1024];
-static uint8_t         mem_cr3_reval_fl[1024];
-static const uint32_t *mem_cr3_reval_pt[1024];
-static uint32_t        mem_cr3_reval_gen;
+typedef struct mem_cr3_pde_t {
+    uint32_t        stamp;
+    uint8_t         fl;
+    uint8_t         pad[3];
+    const uint32_t *pt;
+} mem_cr3_pde_t;
+
+static mem_cr3_pde_t mem_cr3_pde[1024] __attribute__((aligned(64)));
+static uint32_t      mem_cr3_reval_gen;
 
 static void
 flushmmucache_cr3_revalidate(void)
@@ -1210,18 +1215,18 @@ flushmmucache_cr3_revalidate(void)
     const uint32_t *pd = (const uint32_t *) (pd_base + (pd_phys & (MEM_GRANULARITY_SIZE - 1)));
     uint32_t        cur_gen = ++mem_cr3_reval_gen;
     if (UNLIKELY(cur_gen == 0u)) {
-        memset(mem_cr3_reval_stamp, 0, sizeof(mem_cr3_reval_stamp));
+        memset(mem_cr3_pde, 0, sizeof(mem_cr3_pde));
         cur_gen = ++mem_cr3_reval_gen;
     }
 
 #define CR3_GET_PDE(pidx_expr, out_fl, out_pt)                                                     \
     do {                                                                                           \
-        const uint32_t _pi = (pidx_expr);                                                          \
-        if (LIKELY(mem_cr3_reval_stamp[_pi] == cur_gen)) {                                         \
-            (out_fl) = mem_cr3_reval_fl[_pi];                                                      \
-            (out_pt) = mem_cr3_reval_pt[_pi];                                                      \
+        mem_cr3_pde_t *const _pe = &mem_cr3_pde[(pidx_expr)];                                      \
+        if (LIKELY(_pe->stamp == cur_gen)) {                                                       \
+            (out_fl) = _pe->fl;                                                                    \
+            (out_pt) = _pe->pt;                                                                    \
         } else {                                                                                   \
-            const uint32_t  _pde = pd[_pi];                                                        \
+            const uint32_t  _pde = pd[(pidx_expr)];                                                \
             uint8_t         _fl  = 0u;                                                             \
             const uint32_t *_pt  = NULL;                                                           \
             if ((_pde & 0xa1u) == 0x21u) {                                                         \
@@ -1232,11 +1237,11 @@ flushmmucache_cr3_revalidate(void)
                     _fl = 1u | ((_pde & 0x04u) ? 2u : 0u) | ((_pde & 0x02u) ? 4u : 0u);            \
                 }                                                                                  \
             }                                                                                      \
-            mem_cr3_reval_stamp[_pi] = cur_gen;                                                    \
-            mem_cr3_reval_fl[_pi]    = _fl;                                                        \
-            mem_cr3_reval_pt[_pi]    = _pt;                                                        \
-            (out_fl)                 = _fl;                                                        \
-            (out_pt)                 = _pt;                                                        \
+            _pe->stamp = cur_gen;                                                                  \
+            _pe->fl    = _fl;                                                                      \
+            _pe->pt    = _pt;                                                                      \
+            (out_fl)   = _fl;                                                                      \
+            (out_pt)   = _pt;                                                                      \
         }                                                                                          \
     } while (0)
 
@@ -1257,51 +1262,60 @@ flushmmucache_cr3_revalidate(void)
     const uint32_t guard_pages = mem_wide_guard_pages;
     mem_held_lock_take();
 
-    /* Revalidate all active read TLB entries (up to MEM_LOOKUP_SIZE = 16384 / 64 MB)
-       using sequential L2-hot readlookup[] + readlookup_meta[] so surviving entries
-       never touch the 8 MB readlookup2[] table (and stay read-only when kept == c). */
+    /* Revalidate all active read TLB entries using swap-with-back compaction
+       (zero writes to readlookup/meta/ring3 on surviving entries even when
+       early slots were cleared by flushmmucache_ring3), packed 16B PDE cache,
+       4-ahead PTE prefetch, and single-branch bitwise frame+flag check. */
     {
-        const int       old_used  = readl_used[0];
-        int             kept      = 0;
-        uint32_t        last_pidx = 0xffffffffu;
-        uint8_t         last_fl   = 0u;
-        const uint32_t *last_pt   = NULL;
+        int end = readl_used[0];
 
-        for (int c = 0; c < old_used; c++) {
-            const int pg = readlookup[c];
-            if (UNLIKELY(pg == (int) 0xffffffff))
-                continue;
-            const uint32_t meta = readlookup_meta[c];
-            const uint8_t  r3   = (uint8_t) (meta & 1u);
-            const uint32_t pidx = (uint32_t) pg >> 10;
-
-            if (pidx != last_pidx) {
-                CR3_GET_PDE(pidx, last_fl, last_pt);
-                last_pidx = pidx;
+        for (int c = 0; c < end;) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (c + 4 < end) {
+                const int npg = readlookup[c + 4];
+                if (npg != (int) 0xffffffff) {
+                    const mem_cr3_pde_t *const npe = &mem_cr3_pde[(uint32_t) npg >> 10];
+                    if ((npe->stamp == cur_gen) && (npe->pt != NULL))
+                        __builtin_prefetch(&npe->pt[(uint32_t) npg & 0x3ffu], 0, 1);
+                }
             }
-            if (LIKELY(((uint32_t) pg >= guard_pages) && (last_fl & 1u) && (!r3 || (last_fl & 2u)))) {
-                const uint32_t pte      = last_pt[(uint32_t) pg & 0x3ffu];
-                const uint32_t need_pte = r3 ? 0x25u : 0x21u;
+#endif
+            const int pg = readlookup[c];
+            if (UNLIKELY(pg == (int) 0xffffffff)) {
+                end--;
+                readlookup[c]       = readlookup[end];
+                readlookup_meta[c]  = readlookup_meta[end];
+                readlookup_ring3[c] = readlookup_ring3[end];
+                readlookup[end]     = 0xffffffff;
+                continue;
+            }
+            const uint32_t  meta = readlookup_meta[c];
+            const uint8_t   r3   = (uint8_t) (meta & 1u);
+            uint8_t         fl;
+            const uint32_t *pt;
 
-                if (LIKELY(((pte & need_pte) == need_pte) && ((pte & ~0xfffu) == (meta & ~0xfffu)))) {
-                    if (kept != c) {
-                        readlookup[kept]       = pg;
-                        readlookup_meta[kept]  = meta;
-                        readlookup_ring3[kept] = r3;
-                    }
+            CR3_GET_PDE((uint32_t) pg >> 10, fl, pt);
+            if (LIKELY(((uint32_t) pg >= guard_pages) && (fl & 1u) && (!r3 || (fl & 2u)))) {
+                const uint32_t pte  = pt[(uint32_t) pg & 0x3ffu];
+                const uint32_t need = 0x21u | ((meta & 1u) << 2);
+
+                if (LIKELY((((pte ^ meta) & ~0xfffu) | (~pte & need)) == 0u)) {
                     if (UNLIKELY(!r3) && (readlookup_ring0_num < MEM_READLOOKUP_SIZE))
-                        readlookup_ring0[readlookup_ring0_num++] = (uint16_t) kept;
-                    kept++;
+                        readlookup_ring0[readlookup_ring0_num++] = (uint16_t) c;
+                    c++;
                     continue;
                 }
             }
             readlookup2[pg]      = LOOKUP_INV;
             readlookup_fetch[pg] = 0;
+            end--;
+            readlookup[c]       = readlookup[end];
+            readlookup_meta[c]  = readlookup_meta[end];
+            readlookup_ring3[c] = readlookup_ring3[end];
+            readlookup[end]     = 0xffffffff;
         }
-        for (int c = kept; c < old_used; c++)
-            readlookup[c] = 0xffffffff;
-        readl_used[0] = kept;
-        readlnext[0]  = (kept < MEM_LOOKUP_SIZE) ? kept : 0;
+        readl_used[0] = end;
+        readlnext[0]  = (end < MEM_LOOKUP_SIZE) ? end : 0;
     }
 
     if (UNLIKELY(readl_used[1] > 0)) {
@@ -1316,57 +1330,69 @@ flushmmucache_cr3_revalidate(void)
         readlnext[1]  = 0;
     }
 
-    /* Revalidate all active plain untracked RAM write TLB entries using sequential
-       L2-hot writelookup[] + writelookup_meta[] without touching 8 MB writelookup2[]
-       or page_lookup[] on surviving entries. */
+    /* Revalidate all active plain untracked RAM write TLB entries using swap-with-back
+       compaction, packed 16B PDE cache, 4-ahead PTE prefetch, and single-branch check. */
     {
-        const int       old_used  = writel_used;
-        const int       wp_on     = ((is486 || isibm486) && (cr0 & WP_FLAG));
-        int             kept      = 0;
-        uint32_t        last_pidx = 0xffffffffu;
-        uint8_t         last_fl   = 0u;
-        const uint32_t *last_pt   = NULL;
+        const int      wp_on    = ((is486 || isibm486) && (cr0 & WP_FLAG));
+        const uint8_t  w_fl[2]  = { (uint8_t) (wp_on ? 5u : 1u), 7u };
+        const uint32_t w_pte[2] = { wp_on ? 0x63u : 0x61u, 0x67u };
+        int            end      = writel_used;
 
-        for (int c = 0; c < old_used; c++) {
+        for (int c = 0; c < end;) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (c + 4 < end) {
+                const int npg = writelookup[c + 4];
+                if (npg != (int) 0xffffffff) {
+                    const mem_cr3_pde_t *const npe = &mem_cr3_pde[(uint32_t) npg >> 10];
+                    if ((npe->stamp == cur_gen) && (npe->pt != NULL))
+                        __builtin_prefetch(&npe->pt[(uint32_t) npg & 0x3ffu], 0, 1);
+                }
+            }
+#endif
             const int pg = writelookup[c];
-            if (UNLIKELY(pg == (int) 0xffffffff))
+            if (UNLIKELY(pg == (int) 0xffffffff)) {
+                end--;
+                writelookup[c]       = writelookup[end];
+                writelookup_meta[c]  = writelookup_meta[end];
+                writelookup_ring3[c] = writelookup_ring3[end];
+                writelookup[end]     = 0xffffffff;
                 continue;
+            }
             const uint32_t meta = writelookup_meta[c];
             if (UNLIKELY(meta & MEM_META_TRACKED)) {
                 page_lookup[pg]  = NULL;
                 writelookup2[pg] = LOOKUP_INV;
+                end--;
+                writelookup[c]       = writelookup[end];
+                writelookup_meta[c]  = writelookup_meta[end];
+                writelookup_ring3[c] = writelookup_ring3[end];
+                writelookup[end]     = 0xffffffff;
                 continue;
             }
-            const uint8_t  r3      = (uint8_t) (meta & 1u);
-            const uint8_t  need_fl = r3 ? 7u : (wp_on ? 5u : 1u);
-            const uint32_t pidx    = (uint32_t) pg >> 10;
+            const uint8_t   r3 = (uint8_t) (meta & 1u);
+            uint8_t         fl;
+            const uint32_t *pt;
 
-            if (pidx != last_pidx) {
-                CR3_GET_PDE(pidx, last_fl, last_pt);
-                last_pidx = pidx;
-            }
-            if (LIKELY(((uint32_t) pg >= guard_pages) && ((last_fl & need_fl) == need_fl))) {
-                const uint32_t pte      = last_pt[(uint32_t) pg & 0x3ffu];
-                const uint32_t need_pte = r3 ? 0x67u : (wp_on ? 0x63u : 0x61u);
+            CR3_GET_PDE((uint32_t) pg >> 10, fl, pt);
+            if (LIKELY(((uint32_t) pg >= guard_pages) && ((fl & w_fl[r3]) == w_fl[r3]))) {
+                const uint32_t pte = pt[(uint32_t) pg & 0x3ffu];
 
-                if (LIKELY(((pte & need_pte) == need_pte) && ((pte & ~0xfffu) == (meta & ~0xfffu)))) {
-                    if (kept != c) {
-                        writelookup[kept]       = pg;
-                        writelookup_meta[kept]  = meta;
-                        writelookup_ring3[kept] = r3;
-                    }
+                if (LIKELY((((pte ^ meta) & ~0xfffu) | (~pte & w_pte[r3])) == 0u)) {
                     if (UNLIKELY(!r3) && (writelookup_ring0_num < MEM_LOOKUP_SIZE))
-                        writelookup_ring0[writelookup_ring0_num++] = (uint16_t) kept;
-                    kept++;
+                        writelookup_ring0[writelookup_ring0_num++] = (uint16_t) c;
+                    c++;
                     continue;
                 }
             }
             writelookup2[pg] = LOOKUP_INV;
+            end--;
+            writelookup[c]       = writelookup[end];
+            writelookup_meta[c]  = writelookup_meta[end];
+            writelookup_ring3[c] = writelookup_ring3[end];
+            writelookup[end]     = 0xffffffff;
         }
-        for (int c = kept; c < old_used; c++)
-            writelookup[c] = 0xffffffff;
-        writel_used = kept;
-        writelnext  = (kept < MEM_LOOKUP_SIZE) ? kept : 0;
+        writel_used = end;
+        writelnext  = (end < MEM_LOOKUP_SIZE) ? end : 0;
     }
 
     mem_held_lock_drop();

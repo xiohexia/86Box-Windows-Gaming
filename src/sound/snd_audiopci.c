@@ -2398,7 +2398,8 @@ es137x_update(es137x_t *dev)
     else if (r > 32767)
         r = 32767;
 
-    for (; dev->pos < ((dev->type == AUDIOPCI_ES1370) ? wavetable_pos_global : sound_pos_global); dev->pos++) {
+    const int target = (dev->type == AUDIOPCI_ES1370) ? wavetable_pos_global : sound_pos_global;
+    for (; dev->pos < target; dev->pos++) {
         dev->buffer[dev->pos * 2]     = l;
         dev->buffer[dev->pos * 2 + 1] = r;
     }

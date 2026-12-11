@@ -107,10 +107,15 @@ extern int speakon;
 extern int midi_freq;
 extern int midi_buf_size;
 
-extern int sound_pos_global;
-extern int music_pos_global;
-extern int ym2151_pos_global;
-extern int wavetable_pos_global;
+extern int sound_pos_global_get(void);
+extern int music_pos_global_get(void);
+extern int ym2151_pos_global_get(void);
+extern int wavetable_pos_global_get(void);
+
+#define sound_pos_global     sound_pos_global_get()
+#define music_pos_global     music_pos_global_get()
+#define ym2151_pos_global    ym2151_pos_global_get()
+#define wavetable_pos_global wavetable_pos_global_get()
 
 extern int sound_card_current[SOUND_CARD_MAX];
 
