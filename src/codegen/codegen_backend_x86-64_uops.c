@@ -1908,6 +1908,47 @@ codegen_MMX_ENTER(codeblock_t *block, uop_t *uop)
 
     return 0;
 }
+static int
+codegen_EMMS(codeblock_t *block, uop_t *uop)
+{
+    uint32_t *branch_offset;
+    uint32_t *done_offset;
+
+    /*Fast path: CR0.EM==0 && CR0.TS==0 && !(npxs & FPU_SW_Summary).*/
+    host_x86_MOV32_REG_ABS(block, REG_ECX, &cr0);
+    host_x86_AND32_REG_IMM(block, REG_ECX, 0xc);
+    host_x86_MOVZX_REG_ABS_32_16(block, REG_ESI, &cpu_state.npxs);
+    host_x86_AND32_REG_IMM(block, REG_ESI, FPU_SW_Summary);
+    host_x86_OR32_REG_REG(block, REG_ECX, REG_ESI);
+    branch_offset = host_x86_JZ_long(block);
+
+    /*Cold path: CR0.EM/TS fault or pending x87 exception.*/
+    host_x86_MOV32_ABS_IMM(block, &cpu_state.oldpc, uop->imm_data);
+    host_x86_CALL(block, codegen_femms);
+    host_x86_TEST32_REG(block, REG_EAX, REG_EAX);
+    done_offset = host_x86_JZ_long(block);
+    if (uop->imm_data2) {
+        host_x86_MOV32_REG_ABS(block, REG_ECX, &cpu_state._cycles);
+        host_x86_ADD32_REG_IMM(block, REG_ECX, uop->imm_data2);
+        host_x86_MOV32_ABS_REG(block, &cpu_state._cycles, REG_ECX);
+    }
+    host_x86_JMP(block, codegen_exit_rout);
+
+    /*Inline non-softfloat x87_emms().*/
+    *branch_offset = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) branch_offset) - 4;
+    host_x86_MOV32_ABS_IMM(block, &fpu_ignne, 0);
+    host_x86_MOV32_REG_ABS(block, REG_ECX, &cpu_state.tag[0]);
+    host_x86_AND32_REG_IMM(block, REG_ECX, 0x02020202);
+    host_x86_MOV32_ABS_REG(block, &cpu_state.tag[0], REG_ECX);
+    host_x86_MOV32_REG_ABS(block, REG_ECX, &cpu_state.tag[4]);
+    host_x86_AND32_REG_IMM(block, REG_ECX, 0x02020202);
+    host_x86_MOV32_ABS_REG(block, &cpu_state.tag[4], REG_ECX);
+    host_x86_MOV32_ABS_IMM(block, &cpu_state.TOP, 0);
+    host_x86_MOV8_ABS_IMM(block, &cpu_state.ismmx, 0);
+    *done_offset = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) done_offset) - 4;
+
+    return 0;
+}
 
 static int
 codegen_JMP_DEST(codeblock_t *block, uop_t *uop)
@@ -5570,6 +5611,9 @@ const uOpFn uop_handlers[UOP_MAX] = {
     [UOP_MMX_ENTER &
         UOP_MASK]
     = codegen_MMX_ENTER,
+    [UOP_EMMS &
+        UOP_MASK]
+    = codegen_EMMS,
 
     [UOP_FADD &
         UOP_MASK]

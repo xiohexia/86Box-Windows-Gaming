@@ -88,6 +88,7 @@ void  codegen_ir_emit_cold_regions(codeblock_t *block);
    sets RBP = &cpu_state + 128, and jumps to the block entry (removing 78
    bytes of duplicate Win64 prologue / 24 bytes SysV from every block). */
 #define CODEGEN_BACKEND_HAS_ENTER_ROUT
+#define CODEGEN_BACKEND_HAS_EMMS_UOP
 extern void *(*codegen_enter_rout)(const void *entry);
 
 /* Blocks jump straight to their successor when nothing between them needs

@@ -220,6 +220,8 @@ typedef struct _mem_mapping_ {
     uint32_t (*write_l_run)(uint32_t addr, const uint32_t *src, uint32_t n, void *priv);
     /* Optional: n dword reads from addr, addr + 4, ... into dst, in that order, in one call. */
     uint32_t (*read_l_run)(uint32_t addr, uint32_t *dst, uint32_t n, void *priv);
+    /* Optional: n dword copies within the same device mapping from src_addr to dst_addr. */
+    uint32_t (*copy_l_run)(uint32_t dst_addr, uint32_t src_addr, uint32_t n, void *priv);
 } mem_mapping_t;
 
 /* For the memory viewer, on a video card's memory: where the byte the
@@ -555,6 +557,9 @@ extern void mem_mapping_set_write_l_run(mem_mapping_t *,
                                         uint32_t (*write_l_run)(uint32_t addr, const uint32_t *src, uint32_t n, void *priv));
 extern void mem_mapping_set_read_l_run(mem_mapping_t *,
                                        uint32_t (*read_l_run)(uint32_t addr, uint32_t *dst, uint32_t n, void *priv));
+extern void mem_mapping_set_copy_l_run(mem_mapping_t *,
+                                       uint32_t (*copy_l_run)(uint32_t dst_addr, uint32_t src_addr, uint32_t n, void *priv));
+extern uint32_t mem_rep_movsl_mmio(uint32_t src_lin, uint32_t dst_lin, uint32_t n);
 /* Let the memory viewer at the video memory behind any mapping whose byte
    read handler is read_b, through debug_ptr; and write it where the write
    handler is write_b. Cards register their handlers once, at init. */

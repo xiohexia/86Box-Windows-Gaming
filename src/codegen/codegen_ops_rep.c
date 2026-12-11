@@ -285,6 +285,21 @@ rep_run_room(x86seg *seg, int is_stos, int shift, uint32_t mask, uint32_t cnt, u
     return n;
 }
 
+/* Out-of-line cross-device fallback so rep_run_movsl_a32 never allocates
+   a 4 KB stack buffer or invokes ___chkstk_ms on its hot path. */
+static __attribute__((noinline)) uint32_t
+rep_movsl_dev2dev_fallback(mem_mapping_t *rmap, uint32_t sphys,
+                           mem_mapping_t *wmap, uint32_t dphys, uint32_t n)
+{
+    uint32_t tmp[1024];
+    uint32_t chunk = (n > 1024u) ? 1024u : n;
+    uint32_t got   = rmap->read_l_run(sphys, tmp, chunk, rmap->priv);
+
+    if (got > 0u)
+        return wmap->write_l_run(dphys, tmp, got, wmap->priv);
+    return 0u;
+}
+
 /*REP MOVSD elements of a page-run, from the one at offsets src and dst, that
   go to or come from a device whose mapping takes runs of dword transfers
   (write_l_run or read_l_run): the device takes up to n of them in one call,
@@ -337,11 +352,9 @@ rep_movsl_block(x86seg *seg, uint32_t src, uint32_t dst, uint32_t n)
                     : (dst_lin & rammask);
                 mem_mapping_t *wmap  = write_mapping[dphys >> MEM_GRANULARITY_BITS];
                 if (wmap && wmap->write_l && wmap->write_l_run) {
-                    uint32_t tmp[1024];
-                    uint32_t chunk = (n > 1024u) ? 1024u : n;
-                    uint32_t got   = map->read_l_run(phys, tmp, chunk, map->priv);
-                    if (got > 0u)
-                        return wmap->write_l_run(dphys, tmp, got, wmap->priv);
+                    if ((wmap == map) && map->copy_l_run)
+                        return map->copy_l_run(dphys, phys, n, map->priv);
+                    return rep_movsl_dev2dev_fallback(map, phys, wmap, dphys, n);
                 }
             }
         }
@@ -383,6 +396,29 @@ rep_check_chain_stop(void)
         for (;;) {                                                                                 \
             const uint32_t run  = rep_run_room(seg, is_stos, shift, mask, CNT_REG, SRC_REG, DEST_REG); \
             uint32_t       left = run ? run : 1;                                                   \
+                                                                                                   \
+            if (!(is_stos) && ((shift) == 2) && run && (step > 0) && pg) {                         \
+                uint32_t more = (cycles >= cycles_end)                                             \
+                    ? ((uint32_t) (cycles - cycles_end) / (uint32_t) elem_cycles + 1u)             \
+                    : 1u;                                                                          \
+                if (more > run)                                                                    \
+                    more = run;                                                                    \
+                if (more > CNT_REG)                                                                \
+                    more = CNT_REG;                                                                \
+                const uint32_t k = mem_rep_movsl_mmio(seg->base + SRC_REG, es + DEST_REG, more);   \
+                if (k) {                                                                           \
+                    SRC_REG += k << 2;                                                             \
+                    DEST_REG += k << 2;                                                            \
+                    CNT_REG -= k;                                                                  \
+                    cycles -= (int) k * elem_cycles;                                               \
+                    if (!CNT_REG || (cycles < cycles_end) || smi_line                              \
+                        || rep_direct(seg, is_stos, shift, SRC_REG, DEST_REG)) {                   \
+                        rep_check_chain_stop();                                                    \
+                        return 0;                                                                  \
+                    }                                                                              \
+                    continue;                                                                      \
+                }                                                                                  \
+            }                                                                                      \
                                                                                                    \
             do {                                                                                   \
                 if (rep_##name##_##size(seg, run != 0, pg)) {                                      \

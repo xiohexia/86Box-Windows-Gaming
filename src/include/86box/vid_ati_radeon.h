@@ -438,6 +438,8 @@ typedef struct radeon_t {
         int      rt_fast_clear;
         uint32_t rt_fast_clear_off;
         uint32_t rt_fast_clear_pitch;
+        uint32_t fc_vram_start;
+        uint32_t fc_vram_size;
         int      rt_fast_clear_bpp;
         int      rt_fast_clear_w;
         int      rt_fast_clear_h;

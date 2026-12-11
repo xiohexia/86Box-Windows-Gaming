@@ -285,27 +285,29 @@ static int            mem_ap_used;
 #define MEM_MMIO_VALID   0x00100000u
 
 typedef struct mem_mmio_w_entry_t {
-    uint64_t epoch;
-    uint32_t tag;
-    uint32_t gen;
-    uint32_t phys_base;
-    uint32_t ring3_ok;
+    uint64_t             epoch;
+    uint32_t             tag;
+    uint32_t             gen;
+    uint32_t             phys_base;
+    uint32_t             ring3_ok;
     void (*write_l)(uint32_t addr, uint32_t val, void *priv);
     void (*write_w)(uint32_t addr, uint16_t val, void *priv);
     void (*write_b)(uint32_t addr, uint8_t val, void *priv);
-    void *priv;
+    void                *priv;
+    const mem_mapping_t *map;
 } mem_mmio_w_entry_t;
 
 typedef struct mem_mmio_r_entry_t {
-    uint64_t epoch;
-    uint32_t tag;
-    uint32_t gen;
-    uint32_t phys_base;
-    uint32_t ring3_ok;
+    uint64_t             epoch;
+    uint32_t             tag;
+    uint32_t             gen;
+    uint32_t             phys_base;
+    uint32_t             ring3_ok;
     uint32_t (*read_l)(uint32_t addr, void *priv);
     uint16_t (*read_w)(uint32_t addr, void *priv);
     uint8_t (*read_b)(uint32_t addr, void *priv);
-    void *priv;
+    void                *priv;
+    const mem_mapping_t *map;
 } mem_mmio_r_entry_t;
 
 static mem_mmio_w_entry_t mem_mmio_w[MEM_MMIO_ENTRIES];
@@ -4240,6 +4242,7 @@ mem_mmio_w_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t rin
         e->write_w   = map->write_w;
         e->write_b   = map->write_b;
         e->priv      = map->priv;
+        e->map       = map;
         mem_mmio_w_present[slot >> 6] |= (1ull << (slot & 63));
     }
     mem_mapping_unlock();
@@ -4264,9 +4267,91 @@ mem_mmio_r_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t rin
         e->read_w    = map->read_w;
         e->read_b    = map->read_b;
         e->priv      = map->priv;
+        e->map       = map;
         mem_mmio_r_present[slot >> 6] |= (1ull << (slot & 63));
     }
     mem_mapping_unlock();
+}
+
+/* Zero-element-0 bulk REP MOVSD fast path for external MMIO/LFB pages already
+   cached in mem_mmio_r[] / mem_mmio_w[]. Caller guarantees all n dwords stay
+   within one source page and one destination page with passing segment checks. */
+uint32_t
+mem_rep_movsl_mmio(uint32_t src_lin, uint32_t dst_lin, uint32_t n)
+{
+#ifndef USE_GDBSTUB
+    if (UNLIKELY(!(cr0 >> 31) || (cr4 & CR4_PAE) || cpu_dr_armed || cpu_state.abrt
+                 || cpl_override || mem_a20_reset_line_fetch || mem_held_num || (n == 0u)))
+        return 0u;
+
+    const uint32_t  src_pg = src_lin >> 12;
+    const uint32_t  dst_pg = dst_lin >> 12;
+    const uintptr_t r_ram  = *(volatile uintptr_t *) &readlookup2[src_pg];
+    const uintptr_t w_ram  = *(volatile uintptr_t *) &writelookup2[dst_pg];
+
+    if ((r_ram != (uintptr_t) LOOKUP_INV) && (w_ram == (uintptr_t) LOOKUP_INV)) {
+        if ((dst_lin & 3u) || (timing_misaligned && (src_lin & 3u)))
+            return 0u;
+        const uint32_t wslot = dst_pg & (MEM_MMIO_ENTRIES - 1);
+        if ((mem_mmio_w_present[wslot >> 6] >> (wslot & 63)) & 1u) {
+            const mem_mmio_w_entry_t *mw = &mem_mmio_w[wslot];
+            if ((mw->tag == (dst_pg | MEM_MMIO_VALID))
+                && (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed))
+                && (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed))
+                && ((CPL != 3) || mw->ring3_ok)
+                && mw->map && mw->map->write_l && mw->map->write_l_run) {
+                const uint32_t dpa = (mw->phys_base | (dst_lin & 0xfffu)) & rammask;
+                return mw->map->write_l_run(dpa, (const uint32_t *) (r_ram + (uintptr_t) src_lin), n, mw->priv);
+            }
+        }
+        return 0u;
+    }
+
+    if ((r_ram == (uintptr_t) LOOKUP_INV) && (w_ram != (uintptr_t) LOOKUP_INV)) {
+        if ((src_lin & 3u) || (timing_misaligned && (dst_lin & 3u)))
+            return 0u;
+        const uint32_t rslot = src_pg & (MEM_MMIO_ENTRIES - 1);
+        if ((mem_mmio_r_present[rslot >> 6] >> (rslot & 63)) & 1u) {
+            const mem_mmio_r_entry_t *mr = &mem_mmio_r[rslot];
+            if ((mr->tag == (src_pg | MEM_MMIO_VALID))
+                && (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed))
+                && (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed))
+                && ((CPL != 3) || mr->ring3_ok)
+                && mr->map && mr->map->read_l && mr->map->read_l_run) {
+                const uint32_t spa = (mr->phys_base | (src_lin & 0xfffu)) & rammask;
+                return mr->map->read_l_run(spa, (uint32_t *) (w_ram + (uintptr_t) dst_lin), n, mr->priv);
+            }
+        }
+        return 0u;
+    }
+
+    if ((r_ram == (uintptr_t) LOOKUP_INV) && (w_ram == (uintptr_t) LOOKUP_INV) && !((src_lin | dst_lin) & 3u)) {
+        const uint32_t rslot = src_pg & (MEM_MMIO_ENTRIES - 1);
+        const uint32_t wslot = dst_pg & (MEM_MMIO_ENTRIES - 1);
+        if (((mem_mmio_r_present[rslot >> 6] >> (rslot & 63)) & 1u)
+            && ((mem_mmio_w_present[wslot >> 6] >> (wslot & 63)) & 1u)) {
+            const mem_mmio_r_entry_t *mr  = &mem_mmio_r[rslot];
+            const mem_mmio_w_entry_t *mw  = &mem_mmio_w[wslot];
+            const uint32_t            gen = atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed);
+            if ((mr->tag == (src_pg | MEM_MMIO_VALID))
+                && (mw->tag == (dst_pg | MEM_MMIO_VALID))
+                && (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed))
+                && (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed))
+                && (mr->gen == gen) && (mw->gen == gen)
+                && ((CPL != 3) || (mr->ring3_ok && mw->ring3_ok))
+                && mr->map && (mr->map == mw->map) && mr->map->copy_l_run) {
+                const uint32_t spa = (mr->phys_base | (src_lin & 0xfffu)) & rammask;
+                const uint32_t dpa = (mw->phys_base | (dst_lin & 0xfffu)) & rammask;
+                return mr->map->copy_l_run(dpa, spa, n, mr->priv);
+            }
+        }
+    }
+#else
+    (void) src_lin;
+    (void) dst_lin;
+    (void) n;
+#endif
+    return 0u;
 }
 
 /* Where the len bytes at addr are, as the processor would read them, when
@@ -5708,6 +5793,7 @@ mem_mapping_set(mem_mapping_t *map,
 
     map->write_l_run = NULL;
     map->read_l_run  = NULL;
+    map->copy_l_run  = NULL;
 
     /*
        The ALi M6117 puts the RAM directly onto the internal 32-bit
@@ -5793,6 +5879,7 @@ mem_mapping_set_handler(mem_mapping_t *map,
 
     map->write_l_run = NULL;
     map->read_l_run  = NULL;
+    map->copy_l_run  = NULL;
 
     mem_mapping_recalc(map->base, map->size, map->base_ignore);
 }
@@ -5867,6 +5954,13 @@ mem_mapping_set_read_l_run(mem_mapping_t *map,
                            uint32_t (*read_l_run)(uint32_t addr, uint32_t *dst, uint32_t n, void *priv))
 {
     map->read_l_run = read_l_run;
+}
+
+void
+mem_mapping_set_copy_l_run(mem_mapping_t *map,
+                           uint32_t (*copy_l_run)(uint32_t dst_addr, uint32_t src_addr, uint32_t n, void *priv))
+{
+    map->copy_l_run = copy_l_run;
 }
 
 void

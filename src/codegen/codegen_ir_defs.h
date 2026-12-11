@@ -469,8 +469,10 @@
 #define UOP_SSE_PACK64 (UOP_TYPE_PARAMS_REGS | 0xdb)
 /*UOP_SSE_LANE - extract/insert/convert/movmsk between XMM and Q/L registers*/
 #define UOP_SSE_LANE   (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | 0xdc)
+/*UOP_EMMS - inline x87_emms() fast path with cold fallback to codegen_femms()*/
+#define UOP_EMMS       (UOP_TYPE_PARAMS_IMM | 0xdd | UOP_TYPE_BARRIER)
 
-#define UOP_MAX        0xdd
+#define UOP_MAX        0xde
 
 enum {
     SSE_BINOP_ADDPS = 0,

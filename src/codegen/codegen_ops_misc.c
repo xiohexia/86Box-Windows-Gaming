@@ -843,9 +843,16 @@ ropPREFETCH(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t 
 uint32_t
 ropEMMS(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), UNUSED(uint32_t fetchdat), UNUSED(uint32_t op_32), uint32_t op_pc)
 {
-    uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
-    uop_CALL_FUNC_RESULT(ir, IREG_temp0, codegen_femms);
-    uop_CMP_IMM_JZ(ir, IREG_temp0, 1, codegen_exit_rout);
+#ifdef CODEGEN_BACKEND_HAS_EMMS_UOP
+    if (cpu_has_feature(CPU_FEATURE_MMX) && !fpu_softfloat) {
+        uop_gen_imm2(UOP_EMMS, ir, cpu_state.oldpc, codegen_exit_cycles(EXIT_FAULT_HELD));
+    } else
+#endif
+    {
+        uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
+        uop_CALL_FUNC_RESULT(ir, IREG_temp0, codegen_femms);
+        uop_CMP_IMM_JZ(ir, IREG_temp0, 1, codegen_exit_rout);
+    }
 
     codegen_mmx_entered = 0;
     codegen_fpu_entered = 0;

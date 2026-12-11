@@ -473,6 +473,8 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
                     dev->r3d.rt_fast_clear       = 1;
                     dev->r3d.rt_fast_clear_off   = dev->dst_offset;
                     dev->r3d.rt_fast_clear_pitch = dev->dst_pitch;
+                    dev->r3d.fc_vram_start       = radeon_mc_to_vram(dev, dev->dst_offset);
+                    dev->r3d.fc_vram_size        = dev->dst_pitch * (uint32_t) (y1 + 1);
                     dev->r3d.rt_fast_clear_bpp   = bpp;
                     dev->r3d.rt_fast_clear_w     = x1 + 1;
                     dev->r3d.rt_fast_clear_h     = y1 + 1;
