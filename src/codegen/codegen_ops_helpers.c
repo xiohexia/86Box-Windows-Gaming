@@ -391,6 +391,18 @@ jit_CF_OR_ZF_SET(void)
     return CF_SET() || ZF_SET();
 }
 
+JIT_WRAPPER int
+jit_L_SET(void)
+{
+    return (NF_SET() ? 1 : 0) ^ (VF_SET() ? 1 : 0);
+}
+
+JIT_WRAPPER int
+jit_LE_SET(void)
+{
+    return ZF_SET() || ((NF_SET() ? 1 : 0) != (VF_SET() ? 1 : 0));
+}
+
 void
 LOAD_IMMEDIATE_FROM_RAM_16_unaligned(UNUSED(codeblock_t *block), ir_data_t *ir, int dest_reg, uint32_t addr)
 {

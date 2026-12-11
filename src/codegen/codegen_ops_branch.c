@@ -88,17 +88,6 @@ jcc_exit(ir_data_t *ir, uint32_t dest_addr)
 }
 
 static int
-NF_SET_01(void)
-{
-    return NF_SET() ? 1 : 0;
-}
-static int
-VF_SET_01(void)
-{
-    return VF_SET() ? 1 : 0;
-}
-
-static int
 ropJO_common(UNUSED(codeblock_t *block), ir_data_t *ir, uint32_t dest_addr, UNUSED(uint32_t next_pc))
 {
     int jump_uop;
@@ -899,14 +888,11 @@ ropJL_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t nex
 
         case FLAGS_UNKNOWN:
         default:
-            if (!codegen_flags_zn_known(ir, IREG_temp0, N_FLAG, (void *) NF_SET_01))
-                uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, NF_SET_01);
-            if (!codegen_flags_zn_known(ir, IREG_temp1, V_FLAG, (void *) VF_SET_01))
-                uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp1, VF_SET_01);
+            uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, jit_L_SET);
             if (do_unroll)
-                jump_uop = uop_CMP_JNZ_DEST(ir, IREG_temp0, IREG_temp1);
+                jump_uop = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp0, 0);
             else
-                jump_uop = uop_CMP_JZ_DEST(ir, IREG_temp0, IREG_temp1);
+                jump_uop = uop_CMP_IMM_JZ_DEST(ir, IREG_temp0, 0);
             break;
     }
     if (do_unroll) {
@@ -970,14 +956,11 @@ ropJNL_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t ne
 
         case FLAGS_UNKNOWN:
         default:
-            if (!codegen_flags_zn_known(ir, IREG_temp0, N_FLAG, (void *) NF_SET_01))
-                uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, NF_SET_01);
-            if (!codegen_flags_zn_known(ir, IREG_temp1, V_FLAG, (void *) VF_SET_01))
-                uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp1, VF_SET_01);
+            uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, jit_L_SET);
             if (do_unroll)
-                jump_uop = uop_CMP_JZ_DEST(ir, IREG_temp0, IREG_temp1);
+                jump_uop = uop_CMP_IMM_JZ_DEST(ir, IREG_temp0, 0);
             else
-                jump_uop = uop_CMP_JNZ_DEST(ir, IREG_temp0, IREG_temp1);
+                jump_uop = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp0, 0);
             break;
     }
     if (do_unroll) {
@@ -1046,25 +1029,11 @@ ropJLE_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t ne
 
         case FLAGS_UNKNOWN:
         default:
-            if (do_unroll) {
-                if (!codegen_flags_zn_known(ir, IREG_temp0, Z_FLAG, (void *) jit_ZF_SET))
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, jit_ZF_SET);
-                jump_uop2 = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp0, 0);
-                if (!codegen_flags_zn_known(ir, IREG_temp0, N_FLAG, (void *) NF_SET_01))
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, NF_SET_01);
-                if (!codegen_flags_zn_known(ir, IREG_temp1, V_FLAG, (void *) VF_SET_01))
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp1, VF_SET_01);
-                jump_uop = uop_CMP_JNZ_DEST(ir, IREG_temp0, IREG_temp1);
-            } else {
-                if (!codegen_flags_zn_known(ir, IREG_temp0, Z_FLAG, (void *) jit_ZF_SET))
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, jit_ZF_SET);
-                jump_uop2 = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp0, 0);
-                if (!codegen_flags_zn_known(ir, IREG_temp0, N_FLAG, (void *) NF_SET_01))
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, NF_SET_01);
-                if (!codegen_flags_zn_known(ir, IREG_temp1, V_FLAG, (void *) VF_SET_01))
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp1, VF_SET_01);
-                jump_uop = uop_CMP_JZ_DEST(ir, IREG_temp0, IREG_temp1);
-            }
+            uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, jit_LE_SET);
+            if (do_unroll)
+                jump_uop = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp0, 0);
+            else
+                jump_uop = uop_CMP_IMM_JZ_DEST(ir, IREG_temp0, 0);
             break;
     }
     if (do_unroll) {
@@ -1139,25 +1108,11 @@ ropJNLE_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t n
 
         case FLAGS_UNKNOWN:
         default:
-            if (do_unroll) {
-                if (!codegen_flags_zn_known(ir, IREG_temp0, Z_FLAG, (void *) jit_ZF_SET))
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, jit_ZF_SET);
-                jump_uop2 = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp0, 0);
-                if (!codegen_flags_zn_known(ir, IREG_temp0, N_FLAG, (void *) NF_SET_01))
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, NF_SET_01);
-                if (!codegen_flags_zn_known(ir, IREG_temp1, V_FLAG, (void *) VF_SET_01))
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp1, VF_SET_01);
-                jump_uop = uop_CMP_JZ_DEST(ir, IREG_temp0, IREG_temp1);
-            } else {
-                if (!codegen_flags_zn_known(ir, IREG_temp0, Z_FLAG, (void *) jit_ZF_SET))
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, jit_ZF_SET);
-                jump_uop2 = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp0, 0);
-                if (!codegen_flags_zn_known(ir, IREG_temp0, N_FLAG, (void *) NF_SET_01))
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, NF_SET_01);
-                if (!codegen_flags_zn_known(ir, IREG_temp1, V_FLAG, (void *) VF_SET_01))
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp1, VF_SET_01);
-                jump_uop = uop_CMP_JNZ_DEST(ir, IREG_temp0, IREG_temp1);
-            }
+            uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp0, jit_LE_SET);
+            if (do_unroll)
+                jump_uop = uop_CMP_IMM_JZ_DEST(ir, IREG_temp0, 0);
+            else
+                jump_uop = uop_CMP_IMM_JNZ_DEST(ir, IREG_temp0, 0);
             break;
     }
     if (do_unroll) {
@@ -1604,15 +1559,26 @@ setcc_value(ir_data_t *ir, int cc)
                     uop_CMP_SET(ir, IREG_temp0, IREG_flags_op1, IREG_flags_op2, UOP_CC_L ^ neg);
                     return;
                 default:
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp1, NF_SET_01);
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp2, VF_SET_01);
-                    uop_CMP_SET(ir, IREG_temp0, IREG_temp1, IREG_temp2, UOP_CC_NZ ^ neg);
+                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp1, jit_L_SET);
+                    uop_TEST_SET(ir, IREG_temp0, IREG_temp1, UOP_CC_NZ ^ neg);
                     return;
             }
 
         case UOP_CC_LE:
         default:
             switch (flags_op) {
+                case FLAGS_ZN8:
+                    uop_MOV_IMM(ir, IREG_temp1, 0);
+                    uop_CMP_SET(ir, IREG_temp0, IREG_flags_res_B, IREG_temp1_B, UOP_CC_LE ^ neg);
+                    return;
+                case FLAGS_ZN16:
+                    uop_MOV_IMM(ir, IREG_temp1, 0);
+                    uop_CMP_SET(ir, IREG_temp0, IREG_flags_res_W, IREG_temp1_W, UOP_CC_LE ^ neg);
+                    return;
+                case FLAGS_ZN32:
+                    uop_MOV_IMM(ir, IREG_temp1, 0);
+                    uop_CMP_SET(ir, IREG_temp0, IREG_flags_res, IREG_temp1, UOP_CC_LE ^ neg);
+                    return;
                 case FLAGS_SUB8:
                 case FLAGS_DEC8:
                     uop_CMP_SET(ir, IREG_temp0, IREG_flags_op1_B, IREG_flags_op2_B, UOP_CC_LE ^ neg);
@@ -1626,12 +1592,7 @@ setcc_value(ir_data_t *ir, int cc)
                     uop_CMP_SET(ir, IREG_temp0, IREG_flags_op1, IREG_flags_op2, UOP_CC_LE ^ neg);
                     return;
                 default:
-                    /*Z, or N != V*/
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp1, NF_SET_01);
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp2, VF_SET_01);
-                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp3, jit_ZF_SET);
-                    uop_XOR(ir, IREG_temp1, IREG_temp1, IREG_temp2);
-                    uop_OR(ir, IREG_temp1, IREG_temp1, IREG_temp3);
+                    uop_CALL_FUNC_RESULT_ORDERED(ir, IREG_temp1, jit_LE_SET);
                     uop_TEST_SET(ir, IREG_temp0, IREG_temp1, UOP_CC_NZ ^ neg);
                     return;
             }

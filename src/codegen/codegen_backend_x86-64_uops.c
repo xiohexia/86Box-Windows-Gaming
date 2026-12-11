@@ -1637,6 +1637,7 @@ codegen_backend_mxcsr_uop_preserves(uint32_t type)
         case UOP_FMUL & UOP_MASK:
         case UOP_FSUB & UOP_MASK:
         case UOP_FSQRT & UOP_MASK:
+        case UOP_FRNDINT & UOP_MASK:
         case UOP_FROUND_S & UOP_MASK:
         case UOP_MOV & UOP_MASK:
         case UOP_MOV_IMM & UOP_MASK:
@@ -1684,6 +1685,25 @@ codegen_FSQRT(codeblock_t *block, uop_t *uop)
 #    ifdef RECOMPILER_DEBUG
     else
         fatal("codegen_FSQRT %02x %02x %02x\n", uop->dest_reg_a_real, uop->src_reg_a_real);
+#    endif
+    return 0;
+}
+static int
+codegen_FRNDINT(codeblock_t *block, uop_t *uop)
+{
+    int dest_reg   = HOST_REG_GET(uop->dest_reg_a_real);
+    int src_reg_a  = HOST_REG_GET(uop->src_reg_a_real);
+    int dest_size  = IREG_GET_SIZE(uop->dest_reg_a_real);
+    int src_size_a = IREG_GET_SIZE(uop->src_reg_a_real);
+
+    if (REG_IS_D(dest_size) && REG_IS_D(src_size_a)) {
+        codegen_mxcsr_use_new(block);
+        /* imm8 = 0x0c: use MXCSR rounding mode (bit 2), suppress inexact (bit 3). */
+        host_x86_ROUNDSD_XREG_XREG(block, dest_reg, src_reg_a, 0x0c);
+    }
+#    ifdef RECOMPILER_DEBUG
+    else
+        fatal("codegen_FRNDINT %02x %02x\n", uop->dest_reg_a_real, uop->src_reg_a_real);
 #    endif
     return 0;
 }
@@ -5652,6 +5672,9 @@ const uOpFn uop_handlers[UOP_MAX] = {
     [UOP_FSQRT &
         UOP_MASK]
     = codegen_FSQRT,
+    [UOP_FRNDINT &
+        UOP_MASK]
+    = codegen_FRNDINT,
     [UOP_FROUND_S &
         UOP_MASK]
     = codegen_FROUND_S,

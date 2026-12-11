@@ -471,8 +471,10 @@
 #define UOP_SSE_LANE   (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | 0xdc)
 /*UOP_EMMS - inline x87_emms() fast path with cold fallback to codegen_femms()*/
 #define UOP_EMMS       (UOP_TYPE_PARAMS_IMM | 0xdd | UOP_TYPE_BARRIER)
+/*UOP_FRNDINT - dest_reg = round-to-int(src_reg_a) per x87 MXCSR RC (SSE4.1 ROUNDSD)*/
+#define UOP_FRNDINT    (UOP_TYPE_PARAMS_REGS | 0xde)
 
-#define UOP_MAX        0xde
+#define UOP_MAX        0xdf
 
 enum {
     SSE_BINOP_ADDPS = 0,
@@ -1227,6 +1229,7 @@ extern void codegen_fpu_record_pointers(ir_data_t *ir);
 #define uop_FABS(ir, dst_reg, src_reg)                           uop_gen_reg_dst_src1(UOP_FABS, ir, dst_reg, src_reg)
 #define uop_FCHS(ir, dst_reg, src_reg)                           uop_gen_reg_dst_src1(UOP_FCHS, ir, dst_reg, src_reg)
 #define uop_FSQRT(ir, dst_reg, src_reg)                          uop_gen_reg_dst_src1(UOP_FSQRT, ir, dst_reg, src_reg)
+#define uop_FRNDINT(ir, dst_reg, src_reg)                        uop_gen_reg_dst_src1(UOP_FRNDINT, ir, dst_reg, src_reg)
 #define uop_FROUND_S(ir, dst_reg, src_reg)                       uop_gen_reg_dst_src1(UOP_FROUND_S, ir, dst_reg, src_reg)
 #define uop_FTST(ir, dst_reg, src_reg)                           uop_gen_reg_dst_src1(UOP_FTST, ir, dst_reg, src_reg)
 

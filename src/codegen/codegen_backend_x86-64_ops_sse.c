@@ -494,6 +494,25 @@ host_x86_SQRTSD_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
     emit_rr(block, 0xf2, 0, 0, 2, 0x0f51, dst_reg, src_reg); /*SQRTSD dst_reg, src_reg*/
 }
 void
+host_x86_ROUNDSD_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg, uint8_t imm8)
+{
+    uint8_t rex = 0;
+
+    codegen_alloc(block, 8);
+    if (dst_reg & 8)
+        rex |= 4;
+    if (src_reg & 8)
+        rex |= 1;
+    codegen_addbyte(block, 0x66);
+    if (rex)
+        codegen_addbyte(block, 0x40 | rex);
+    codegen_addbyte(block, 0x0f);
+    codegen_addbyte(block, 0x3a);
+    codegen_addbyte(block, 0x0b);
+    codegen_addbyte(block, 0xc0 | ((dst_reg & 7) << 3) | (src_reg & 7));
+    codegen_addbyte(block, imm8);
+}
+void
 host_x86_SQRTSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
 {
     emit_rr(block, 0xf3, 0, 0, 2, 0x0f51, dst_reg, src_reg); /*SQRTSS dst_reg, src_reg*/

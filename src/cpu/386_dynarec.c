@@ -836,6 +836,8 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
                 cpu_fetch_device = 0;
                 if (UNLIKELY(hot != slot_gen))
                     *hotp = slot_gen | ((uint32_t) (runs_left >> 1) << CODEGEN_HOT_RUNS_SHIFT);
+                else
+                    codegen_ibtc_insert_nr(slot->block_nr);
                 CPUPROF_COUNT(blocks_executed, 1);
                 x86_was_reset = 0;
                 {

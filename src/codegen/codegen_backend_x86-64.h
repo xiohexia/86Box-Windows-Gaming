@@ -89,6 +89,8 @@ void  codegen_ir_emit_cold_regions(codeblock_t *block);
    bytes of duplicate Win64 prologue / 24 bytes SysV from every block). */
 #define CODEGEN_BACKEND_HAS_ENTER_ROUT
 #define CODEGEN_BACKEND_HAS_EMMS_UOP
+#define CODEGEN_BACKEND_HAS_FRNDINT_UOP
+extern int codegen_has_sse41;
 extern void *(*codegen_enter_rout)(const void *entry);
 
 /* Blocks jump straight to their successor when nothing between them needs
@@ -125,6 +127,8 @@ void codegen_ras_call_set(uint32_t ret_pc);
 void codegen_ras_ret_set(void);
 void codegen_ras_exit_ok(int call_ok, int ret_ok);
 void codegen_ras_flush(void);
+void codegen_ibtc_insert(const codeblock_t *block, uint32_t nr);
+void codegen_ibtc_insert_nr(uint32_t nr);
 #    define CODEGEN_RAS_SIZE      64
 #    define CODEGEN_RAS_MASK      (CODEGEN_RAS_SIZE - 1)
 #    define CODEGEN_RAS_STEP      32u

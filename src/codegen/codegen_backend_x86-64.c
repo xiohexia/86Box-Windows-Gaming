@@ -139,6 +139,7 @@ typedef struct codegen_direct_site_t {
 } codegen_direct_site_t;
 
 static codegen_direct_site_t codegen_direct_sites[CODEGEN_DIRECT_TOTAL_SITES];
+static uint8_t              *codegen_direct_tail_jmp[CODEGEN_DIRECT_PRIMARY_SITES];
 uint64_t                     codegen_direct_eligible[(CODEGEN_DIRECT_PRIMARY_SITES + 63) / 64];
 uint64_t                     codegen_direct_patched[(CODEGEN_DIRECT_PRIMARY_SITES + 63) / 64];
 static uint64_t              codegen_direct_full[(CODEGEN_DIRECT_PRIMARY_SITES + 63) / 64];
@@ -202,6 +203,25 @@ static void                   *codegen_disarm_if_events_rout;
 codegen_ras_state_t            codegen_ras_state __attribute__((aligned(64)));
 static codegen_ras_call_link_t codegen_ras_call_links[BLOCK_SIZE];
 static uint32_t                codegen_ras_in_head[BLOCK_SIZE];
+#define CODEGEN_IBTC_BITS 11
+#define CODEGEN_IBTC_SIZE (1u << CODEGEN_IBTC_BITS)
+#define CODEGEN_IBTC_MASK (CODEGEN_IBTC_SIZE - 1u)
+typedef struct codegen_ibtc_entry_t {
+    uint64_t key;    /* 0..7:   (cs_base << 32) | pc */
+    uint8_t *entry;  /* 8..15:  codegen_direct_entry[nr] */
+    uint32_t status; /* 16..19: expected cpu_cur_status | (npxc << 16) | (cpl << 21) */
+    uint32_t gen;    /* 20..23: codegen_ibtc_gen epoch */
+    uint64_t pad;    /* 24..31: pad to 32 bytes (2 entries per cache line, 64 KB total) */
+} codegen_ibtc_entry_t;
+_Static_assert(sizeof(codegen_ibtc_entry_t) == 32
+                   && offsetof(codegen_ibtc_entry_t, key) == 0
+                   && offsetof(codegen_ibtc_entry_t, entry) == 8
+                   && offsetof(codegen_ibtc_entry_t, status) == 16
+                   && offsetof(codegen_ibtc_entry_t, gen) == 20,
+               "codegen_ibtc_entry_t layout mismatch for JIT IBTC stub");
+static codegen_ibtc_entry_t    codegen_ibtc[CODEGEN_IBTC_SIZE] __attribute__((aligned(64)));
+static uint32_t                codegen_ibtc_gen = 1u;
+static void                   *codegen_ibtc_link_rout;
 static void                   *codegen_ras_ret_rout;
 static int                     direct_exit_valid;
 static uint32_t                direct_exit_pc;
@@ -216,6 +236,8 @@ static uint8_t                *block_direct_entry_base;
 static void emit_disarm_if_events(codeblock_t *block);
 #        endif
 #    endif
+
+int codegen_has_sse41 = 0;
 
 host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS] = {
   /*R12-R15 are callee-saved and already saved by the block prologue (R12 is
@@ -3537,6 +3559,62 @@ build_link_routine(codeblock_t *block)
 }
 
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+/*L2-resident 64 KB (2048 x 32 B) direct-entry Indirect Branch Target Cache
+  (IBTC) with O(1) epoch invalidation (codegen_ibtc_gen++ inside
+  codegen_ras_flush). Used by ras_ret misses, non-direct-eligible exits, and
+  saturated 4-way indirect sites to jump straight to codegen_direct_entry[nr]
+  in one cache-line load without touching 16 MB codegen_link_slots, 8 MB
+  readlookup2, 256 KB codegen_block_hot, or codegen_link_sets.*/
+static void
+build_ibtc_routine(codeblock_t *block)
+{
+    static const uint8_t jmp_r15[3] = { 0x41, 0xff, 0xe7 }; /*JMP R15*/
+
+    codegen_ibtc_link_rout = routine_start(block, 0x200);
+    /*Event/IRQ/timer/SMC gate: _cycles > chain_stop*/
+    rx_rm(block, 0, 0, 0x8b, REG_R9, REG_RBP, rx_state(&cpu_state._cycles));
+    rx_rm(block, 0, 0, 0x3b, REG_R9, REG_RBP, rx_state(&cpu_state.chain_stop));
+    rx_patch(rx_jcc(block, LX_CC_LE), codegen_link_rout);
+
+    /*idx = (pc ^ (pc >> 11)) & 0x7ff; RDI = &codegen_ibtc[idx]*/
+    rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.pc));
+    rx_rm(block, 0, 0, 0x8b, REG_RSI, REG_RBP, rx_state(&cpu_state.seg_cs.base));
+    rx_rr(block, 0, 0, 0x89, REG_RCX, REG_RDX);
+    rx_shift_ri(block, 5, REG_RDX, CODEGEN_IBTC_BITS);
+    rx_rr(block, 0, 0, 0x31, REG_RCX, REG_RDX);
+    rx_alu_ri(block, 0, 4, REG_RDX, CODEGEN_IBTC_MASK);
+    rx_shift_ri(block, 4, REG_RDX, 5);
+    lx_lea_abs_index(block, REG_RDI, codegen_ibtc, REG_RDX);
+
+    /*Pre-issue R15 = entry while building key = (cs << 32) | pc and comparing*/
+    rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, entry));
+    host_x86_SHL64_IMM(block, REG_RSI, 32);
+    rx_rr(block, 0, 1, 0x09, REG_RCX, REG_RSI); /*OR RSI, RCX*/
+    rx_rm(block, 0, 1, 0x3b, REG_RSI, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, key));
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
+
+    /*O(1) epoch validation: entry->gen == codegen_ibtc_gen*/
+    lx_abs(block, 0, 0, 0x8b, REG_RDX, &codegen_ibtc_gen);
+    rx_rm(block, 0, 0, 0x3b, REG_RDX, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, gen));
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
+
+    /*Verify cpu_cur_status | ((npxc & 0x0f00) << 16) | ((seg_cs.access & 0x60) << 16)*/
+    lx_abs(block, 0, 0, 0x0fb7, REG_R9, &cpu_cur_status);
+    rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBP, rx_state(&cpu_state.npxc));
+    rx_alu_ri(block, 0, 4, REG_RCX, 0x0f00);
+    rx_rm(block, 0, 0, 0x0fb6, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_cs.access));
+    rx_alu_ri(block, 0, 4, REG_RDX, 0x60);
+    rx_rr(block, 0, 0, 0x09, REG_RDX, REG_RCX); /*OR ECX, EDX*/
+    rx_shift_ri(block, 4, REG_RCX, 16);
+    rx_rr(block, 0, 0, 0x09, REG_RCX, REG_R9); /*OR R9D, ECX*/
+    rx_rm(block, 0, 0, 0x33, REG_R9, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, status));
+    rx_test_ri(block, REG_R9, ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ));
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
+
+    /*HIT: jump straight into codegen_direct_entry[nr] (includes static-TOP stub)*/
+    rx_bytes(block, jmp_r15, 3);
+}
+
 _Static_assert(sizeof(codegen_ras_entry_t) == CODEGEN_RAS_STEP,
                "codegen_ras_entry_t must match CODEGEN_RAS_STEP");
 /*L1-resident 64-entry circular Return-Address Stack (RAS) helper for paired
@@ -3596,7 +3674,7 @@ build_ras_routines(codeblock_t *block)
     rx_rr(block, 0, 0, 0x09, REG_RCX, REG_R9); /*OR R9D, ECX*/
     rx_rm(block, 0, 0, 0x33, REG_R9, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, status));
     rx_test_ri(block, REG_R9, ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ));
-    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_ibtc_link_rout);
 
     /*HIT: pop tos = (tos - 32) & CODEGEN_RAS_BYTE_MASK and jump straight into direct_entry*/
     rx_alu_ri(block, 0, 5, REG_R8, CODEGEN_RAS_STEP);
@@ -3611,14 +3689,14 @@ build_ras_routines(codeblock_t *block)
     rx_alu_ri(block, 0, 4, REG_R8, CODEGEN_RAS_BYTE_MASK);
     rx_bytes(block, lea_rdi_r10_r8, 4);
     rx_rm(block, 0, 1, 0x3b, REG_RSI, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, key));
-    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_ibtc_link_rout);
     rx_rm(block, 0, 0, 0x89, REG_R8, REG_R10, (int32_t) offsetof(codegen_ras_state_t, tos));
     rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, entry));
     rx_patch(rx_jmp(block), key_hit);
 
-    /*Cold entry <= 1 split: ZF=1 -> SKIP (link_rout), ZF=0 -> unbound (C bind)*/
+    /*Cold entry <= 1 split: ZF=1 -> SKIP (ibtc_link), ZF=0 -> unbound (C bind)*/
     rx_patch(entry_slow, rx_here());
-    rx_patch(rx_jcc(block, RX_CC_Z), codegen_link_rout);
+    rx_patch(rx_jcc(block, RX_CC_Z), codegen_ibtc_link_rout);
     rx_patch(rx_jmp(block), codegen_link_miss_dest);
 }
 #        endif
@@ -3821,12 +3899,16 @@ codegen_backend_init(void)
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
     build_link_routine(block);
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    build_ibtc_routine(block);
     build_ras_routines(block);
     codegen_direct_init();
 #        endif
 #    endif
 
     block_write_data = NULL;
+#if defined(__GNUC__) || defined(__clang__)
+    codegen_has_sse41 = __builtin_cpu_supports("sse4.1") ? 1 : 0;
+#endif
 
     asm(
         "stmxcsr %0\n"
@@ -3889,6 +3971,7 @@ codegen_stub_name_at(const void *p)
 #    endif
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
         { &codegen_disarm_if_events_rout, "disarm_if_events" },
+        {        &codegen_ibtc_link_rout,        "ibtc_link" },
         {          &codegen_ras_ret_rout,          "ras_ret" },
 #    endif
     };
@@ -4066,6 +4149,41 @@ codegen_ras_flush(void)
 {
     for (uint32_t i = 0; i < CODEGEN_RAS_SIZE; i++)
         codegen_ras[i].entry = CODEGEN_RAS_SKIP;
+    if (UNLIKELY(++codegen_ibtc_gen == 0u)) {
+        memset(codegen_ibtc, 0, sizeof(codegen_ibtc));
+        codegen_ibtc_gen = 1u;
+    }
+}
+
+void
+codegen_ibtc_insert_nr(uint32_t nr)
+{
+    uint8_t *entry = codegen_direct_entry[nr];
+
+    if (entry == NULL)
+        return;
+
+    const uint32_t        pc  = cpu_state.pc;
+    const uint32_t        idx = (pc ^ (pc >> CODEGEN_IBTC_BITS)) & CODEGEN_IBTC_MASK;
+    codegen_ibtc_entry_t *e   = &codegen_ibtc[idx];
+
+    e->key    = ((uint64_t) cs << 32) | (uint64_t) pc;
+    e->entry  = entry;
+    e->status = (uint32_t) cpu_cur_status
+                | ((uint32_t) (cpu_state.npxc & 0x0f00u) << 16)
+                | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
+    e->gen    = codegen_ibtc_gen;
+}
+
+void
+codegen_ibtc_insert(const codeblock_t *block, uint32_t nr)
+{
+    if (!block->valid || block->page_mask2 || block->chk_dirty
+        || (block->flags & (CODEBLOCK_NO_IMMEDIATES | CODEBLOCK_CHECKED | CODEBLOCK_IN_DIRTY_LIST))
+        || (block->pc != (cs + cpu_state.pc))
+        || ((codegen_block_hot[nr] & ~CODEGEN_HOT_GEN_MASK) != 0u))
+        return;
+    codegen_ibtc_insert_nr(nr);
 }
 
 static inline void
@@ -4178,6 +4296,22 @@ codegen_ras_try_bind(codeblock_t *block, uint32_t nr)
 }
 
 static inline void
+codegen_direct_sync_tail(uint32_t psite, int use_ibtc)
+{
+    uint8_t *jmp = codegen_direct_tail_jmp[psite];
+
+    if ((jmp != NULL) && (jmp[0] == 0xe9u)) {
+        const uint8_t *target = (const uint8_t *) (use_ibtc ? codegen_ibtc_link_rout : codegen_link_rout);
+        const int64_t  diff   = (int64_t) (target - (jmp + 5));
+
+        if ((diff >= INT32_MIN) && (diff <= INT32_MAX)) {
+            const int32_t rel = (int32_t) diff;
+            memcpy(jmp + 1, &rel, sizeof(rel));
+        }
+    }
+}
+
+static inline void
 codegen_direct_sync_need(uint32_t psite)
 {
     const uint64_t mask = 1ull << (psite & 63);
@@ -4187,6 +4321,7 @@ codegen_direct_sync_need(uint32_t psite)
     if ((codegen_direct_eligible[w] & ~codegen_direct_full[w]) & mask)
         need = (codegen_direct_patched[w] & mask) ? 2u : 1u;
     (&codegen_link_slots[0][0])[psite].direct_need = need;
+    codegen_direct_sync_tail(psite, need == 0);
 }
 
 static inline void
@@ -4211,6 +4346,9 @@ codegen_direct_init(void)
     memset(codegen_direct_eligible, 0, sizeof(codegen_direct_eligible));
     memset(codegen_direct_patched, 0, sizeof(codegen_direct_patched));
     memset(codegen_direct_full, 0, sizeof(codegen_direct_full));
+    memset(codegen_direct_tail_jmp, 0, sizeof(codegen_direct_tail_jmp));
+    memset(codegen_ibtc, 0, sizeof(codegen_ibtc));
+    codegen_ibtc_gen = 1u;
     codegen_ras_tos = 0;
     for (uint32_t i = 0; i < CODEGEN_RAS_SIZE; i++) {
         codegen_ras[i].key     = 0;
@@ -4759,6 +4897,7 @@ codegen_direct_clear_block(uint32_t src_nr)
             codegen_direct_sites[site].patch_addr   = NULL;
             codegen_direct_sites[site].cmp_imm_addr = NULL;
             codegen_direct_sites[site].target_pc    = 0;
+            codegen_direct_tail_jmp[site]           = NULL;
             codegen_direct_eligible[site >> 6] &= ~(1ull << (site & 63));
             (&codegen_link_slots[0][0])[site].direct_need = 0;
         }
@@ -4815,6 +4954,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
        before touching cold arrays. */
     if (!((codegen_direct_eligible[site >> 6] & ~codegen_direct_full[site >> 6]) & mask)) {
         from->direct_need = 0;
+        codegen_direct_sync_tail(site, 1);
         return;
     }
     if (codegen_block_get_runs_left(block) > 1)
@@ -4847,11 +4987,13 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         if (ts == NULL) {
             codegen_direct_full[site >> 6] |= mask;
             from->direct_need = 0;
+            codegen_direct_sync_tail(site, 1);
             return;
         }
     } else {
         if (s->target_block == dst_nr) {
             from->direct_need = 0;
+            codegen_direct_sync_tail(site, 1);
             return;
         }
         if (s->target_pc != cpu_state.pc) {
@@ -4863,12 +5005,14 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     if (ts->patch_addr == NULL) {
         codegen_direct_eligible[site >> 6] &= ~mask;
         from->direct_need = 0;
+        codegen_direct_sync_tail(site, 1);
         return;
     }
     if (block->flags & (CODEBLOCK_NO_IMMEDIATES | CODEBLOCK_CHECKED)) {
         if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
             from->direct_need = 0;
+            codegen_direct_sync_tail(site, 1);
         } else {
             from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
         }
@@ -4879,6 +5023,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
             from->direct_need = 0;
+            codegen_direct_sync_tail(site, 1);
         } else {
             from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
         }
@@ -4891,6 +5036,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
             from->direct_need = 0;
+            codegen_direct_sync_tail(site, 1);
         } else {
             from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
         }
@@ -4957,6 +5103,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
             if (s->cmp_imm_addr == NULL) {
                 codegen_direct_eligible[site >> 6] &= ~mask;
                 from->direct_need = 0;
+                codegen_direct_sync_tail(site, 1);
             } else {
                 from->direct_need = 2u | LINK_SLOT_DIRECT_TRIED;
             }
@@ -5066,7 +5213,8 @@ codegen_link_exit_slot(codeblock_t *block, int slot_idx, int can_direct)
     codegen_link_slot_t *slot   = &codegen_link_slots[src_nr][slot_idx];
 
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    if (direct_exit_valid && can_direct) {
+    const int use_direct = (direct_exit_valid && can_direct);
+    if (use_direct) {
         const uint32_t         site = src_nr * CODEGEN_LINK_SLOTS + (uint32_t) slot_idx;
         codegen_direct_site_t *s    = &codegen_direct_sites[site];
 
@@ -5147,9 +5295,20 @@ codegen_link_exit_slot(codeblock_t *block, int slot_idx, int can_direct)
         }
     }
     direct_exit_valid = 0;
-#        endif
+    codegen_alloc(block, 24);
+    host_x86_MOV64_REG_ADDR(block, REG_RAX, slot);
+    if (use_direct) {
+        const uint32_t site = src_nr * CODEGEN_LINK_SLOTS + (uint32_t) slot_idx;
+
+        codegen_direct_tail_jmp[site] = &block_write_data[block_pos];
+        host_x86_JMP(block, codegen_link_rout);
+    } else {
+        host_x86_JMP(block, codegen_ibtc_link_rout);
+    }
+#        else
     host_x86_MOV64_REG_ADDR(block, REG_RAX, slot);
     host_x86_JMP(block, codegen_link_rout);
+#        endif
 }
 
 void
