@@ -1707,6 +1707,42 @@ codegen_FRNDINT(codeblock_t *block, uop_t *uop)
 #    endif
     return 0;
 }
+/*Call a pure C math helper double fn(double a [, double b]) -> double.
+  UOP_FPU_CALL is an order barrier: codegen_reg_flush() has written back dirty
+  registers and invalidated volatile XMM slots while leaving the loaded source
+  XMM registers intact (and REG_XMM0 is never allocated).*/
+static int
+codegen_FPU_CALL(codeblock_t *block, uop_t *uop)
+{
+    int dest_reg  = HOST_REG_GET(uop->dest_reg_a_real);
+    int src_reg_a = HOST_REG_GET(uop->src_reg_a_real);
+
+    host_x86_MOVQ_XREG_XREG(block, REG_XMM0, src_reg_a);
+    if (uop->src_reg_b.reg != IREG_INVALID) {
+        int src_reg_b = HOST_REG_GET(uop->src_reg_b_real);
+
+        if (src_reg_b != REG_XMM1)
+            host_x86_MOVQ_XREG_XREG(block, REG_XMM1, src_reg_b);
+    }
+    host_x86_PUSH(block, REG_RAX);
+    host_x86_PUSH(block, REG_RDX);
+    host_x86_PUSH(block, REG_R10);
+    host_x86_PUSH(block, REG_R11);
+#    if _WIN64
+    host_x86_SUB64_REG_IMM(block, REG_RSP, 0x20);
+#    endif
+    host_x86_CALL(block, uop->p);
+#    if _WIN64
+    host_x86_ADD64_REG_IMM(block, REG_RSP, 0x20);
+#    endif
+    host_x86_POP(block, REG_R11);
+    host_x86_POP(block, REG_R10);
+    host_x86_POP(block, REG_RDX);
+    host_x86_POP(block, REG_RAX);
+    host_x86_MOVQ_XREG_XREG(block, dest_reg, REG_XMM0);
+
+    return 0;
+}
 static int
 codegen_FROUND_S(codeblock_t *block, uop_t *uop)
 {
@@ -5675,6 +5711,9 @@ const uOpFn uop_handlers[UOP_MAX] = {
     [UOP_FRNDINT &
         UOP_MASK]
     = codegen_FRNDINT,
+    [UOP_FPU_CALL &
+        UOP_MASK]
+    = codegen_FPU_CALL,
     [UOP_FROUND_S &
         UOP_MASK]
     = codegen_FROUND_S,

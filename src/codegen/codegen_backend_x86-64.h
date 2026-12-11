@@ -90,6 +90,7 @@ void  codegen_ir_emit_cold_regions(codeblock_t *block);
 #define CODEGEN_BACKEND_HAS_ENTER_ROUT
 #define CODEGEN_BACKEND_HAS_EMMS_UOP
 #define CODEGEN_BACKEND_HAS_FRNDINT_UOP
+#define CODEGEN_BACKEND_HAS_FPU_CALL_UOP
 extern int codegen_has_sse41;
 extern void *(*codegen_enter_rout)(const void *entry);
 

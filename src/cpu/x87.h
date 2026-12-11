@@ -364,7 +364,10 @@ FPU_save_regi_tag(extFloat80_t reg, int tag, int stnr)
         x87_ferr_store_done();        \
     } while (0)
 /* Shared legacy division: classification precedes destination mutation. */
-int x87_legacy_divide(double *dest, double numerator, double denominator, int empty);
+int    x87_legacy_divide(double *dest, double numerator, double denominator, int empty);
+double x87_jit_f2xm1(double x);
+double x87_jit_fyl2x(double x, double y);
+double x87_jit_fscale(double x, double y);
 
 int x87_legacy_pending(void);
 int x87_legacy_pending_entry(void);

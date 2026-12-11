@@ -473,8 +473,10 @@
 #define UOP_EMMS       (UOP_TYPE_PARAMS_IMM | 0xdd | UOP_TYPE_BARRIER)
 /*UOP_FRNDINT - dest_reg = round-to-int(src_reg_a) per x87 MXCSR RC (SSE4.1 ROUNDSD)*/
 #define UOP_FRNDINT    (UOP_TYPE_PARAMS_REGS | 0xde)
+/*UOP_FPU_CALL - dest_reg_D = fn(src_reg_a_D [, src_reg_b_D]) via C math helper*/
+#define UOP_FPU_CALL   (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_POINTER | 0xdf | UOP_TYPE_ORDER_BARRIER)
 
-#define UOP_MAX        0xdf
+#define UOP_MAX        0xe0
 
 enum {
     SSE_BINOP_ADDPS = 0,
@@ -912,6 +914,29 @@ uop_gen_reg_dst_src3(uint32_t uop_type, ir_data_t *ir, int dest_reg, int src_reg
 }
 
 static inline void
+uop_gen_reg_dst_src1_pointer(uint32_t uop_type, ir_data_t *ir, int dest_reg, int src_reg_a, void *p)
+{
+    uop_t *uop = uop_alloc(ir, uop_type);
+
+    uop->type       = uop_type;
+    uop->src_reg_a  = codegen_reg_read(src_reg_a);
+    uop->dest_reg_a = codegen_reg_write(dest_reg, ir->wr_pos - 1);
+    uop->p          = p;
+}
+
+static inline void
+uop_gen_reg_dst_src2_pointer(uint32_t uop_type, ir_data_t *ir, int dest_reg, int src_reg_a, int src_reg_b, void *p)
+{
+    uop_t *uop = uop_alloc(ir, uop_type);
+
+    uop->type       = uop_type;
+    uop->src_reg_a  = codegen_reg_read(src_reg_a);
+    uop->src_reg_b  = codegen_reg_read(src_reg_b);
+    uop->dest_reg_a = codegen_reg_write(dest_reg, ir->wr_pos - 1);
+    uop->p          = p;
+}
+
+static inline void
 uop_gen_reg_dst_src3_pointer(uint32_t uop_type, ir_data_t *ir, int dest_reg, int src_reg_a, int src_reg_b, int src_reg_c, void *p)
 {
     uop_t *uop = uop_alloc(ir, uop_type);
@@ -1230,6 +1255,8 @@ extern void codegen_fpu_record_pointers(ir_data_t *ir);
 #define uop_FCHS(ir, dst_reg, src_reg)                           uop_gen_reg_dst_src1(UOP_FCHS, ir, dst_reg, src_reg)
 #define uop_FSQRT(ir, dst_reg, src_reg)                          uop_gen_reg_dst_src1(UOP_FSQRT, ir, dst_reg, src_reg)
 #define uop_FRNDINT(ir, dst_reg, src_reg)                        uop_gen_reg_dst_src1(UOP_FRNDINT, ir, dst_reg, src_reg)
+#define uop_FPU_CALL_1(ir, dst_reg, src_reg_a, fn)               uop_gen_reg_dst_src1_pointer(UOP_FPU_CALL, ir, dst_reg, src_reg_a, (void *) (fn))
+#define uop_FPU_CALL_2(ir, dst_reg, src_reg_a, src_reg_b, fn)    uop_gen_reg_dst_src2_pointer(UOP_FPU_CALL, ir, dst_reg, src_reg_a, src_reg_b, (void *) (fn))
 #define uop_FROUND_S(ir, dst_reg, src_reg)                       uop_gen_reg_dst_src1(UOP_FROUND_S, ir, dst_reg, src_reg)
 #define uop_FTST(ir, dst_reg, src_reg)                           uop_gen_reg_dst_src1(UOP_FTST, ir, dst_reg, src_reg)
 

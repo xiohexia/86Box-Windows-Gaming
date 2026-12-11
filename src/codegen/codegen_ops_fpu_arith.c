@@ -940,6 +940,62 @@ ropFRNDINT(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), ui
 #endif
 }
 uint32_t
+ropF2XM1(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+#ifdef CODEGEN_BACKEND_HAS_FPU_CALL_UOP
+    uop_FP_ENTER(ir);
+    codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0));
+    uop_FPU_CALL_1(ir, IREG_ST(0), IREG_ST(0), x87_jit_f2xm1);
+    fpu_set_tag_valid(ir, 0);
+
+    return op_pc;
+#else
+    (void) ir;
+    (void) fetchdat;
+    (void) op_32;
+    (void) op_pc;
+    return 0;
+#endif
+}
+uint32_t
+ropFYL2X(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+#ifdef CODEGEN_BACKEND_HAS_FPU_CALL_UOP
+    uop_FP_ENTER(ir);
+    codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(1));
+    uop_FPU_CALL_2(ir, IREG_ST(1), IREG_ST(0), IREG_ST(1), x87_jit_fyl2x);
+    fpu_set_tag_valid(ir, 1);
+    fpu_POP(block, ir);
+
+    return op_pc;
+#else
+    (void) block;
+    (void) ir;
+    (void) fetchdat;
+    (void) op_32;
+    (void) op_pc;
+    return 0;
+#endif
+}
+uint32_t
+ropFSCALE(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
+{
+#ifdef CODEGEN_BACKEND_HAS_FPU_CALL_UOP
+    uop_FP_ENTER(ir);
+    codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(1));
+    uop_FPU_CALL_2(ir, IREG_ST(0), IREG_ST(0), IREG_ST(1), x87_jit_fscale);
+    fpu_set_tag_valid(ir, 0);
+
+    return op_pc;
+#else
+    (void) ir;
+    (void) fetchdat;
+    (void) op_32;
+    (void) op_pc;
+    return 0;
+#endif
+}
+uint32_t
 ropFTST(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
 {
     int jump_uop;

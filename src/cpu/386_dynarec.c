@@ -1837,12 +1837,18 @@ exec386_dynarec_common(int32_t cycs, const int dbg)
             }
 
             if (cycdiff > 0) {
+                if (TIMER_VAL_LESS_THAN_VAL(timer_target, (uint64_t) tsc)) {
+                    timer_process();
 #    if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && (defined(__GNUC__) || defined(__clang__))
-                if (link_from != NULL)
+                    /* Re-warm link_from after timer_process() may have evicted it from L1d. */
+                    if (link_from != NULL)
+                        __builtin_prefetch(link_from, 0, 1);
+#    endif
+                }
+#    if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && (defined(__GNUC__) || defined(__clang__))
+                else if (link_from != NULL)
                     __builtin_prefetch(link_from, 0, 1);
 #    endif
-                if (TIMER_VAL_LESS_THAN_VAL(timer_target, (uint64_t) tsc))
-                    timer_process();
             }
 
 #    ifdef USE_GDBSTUB
