@@ -869,6 +869,56 @@ opF2XM1(UNUSED(uint32_t fetchdat))
     return 0;
 }
 
+static __inline double
+x87_fast_log2(double x)
+{
+    static const double c_tab[17] = {
+        1.0, 1.0625, 1.125, 1.1875, 1.25, 1.3125, 1.375, 1.4375, 1.5,
+        1.5625, 1.625, 1.6875, 1.75, 1.8125, 1.875, 1.9375, 2.0
+    };
+    static const double log2_tab[17] = {
+        0.0,
+        0.0874628412503394,
+        0.16992500144231237,
+        0.2479275134435855,
+        0.32192809488736235,
+        0.3923174227787603,
+        0.45943161863729726,
+        0.5235619560570128,
+        0.5849625007211562,
+        0.6438561897747247,
+        0.7004397181410922,
+        0.7548875021634686,
+        0.8073549220576041,
+        0.8579809951275721,
+        0.9068905956085185,
+        0.9541963103868752,
+        1.0
+    };
+    uint64_t u;
+
+    memcpy(&u, &x, sizeof(u));
+    /* Positive normal IEEE-754 double check: catches x <= 0, subnormals, Inf, NaN. */
+    if ((u - 0x0010000000000000ULL) >= 0x7fe0000000000000ULL)
+        return log2(x);
+
+    const int      e    = (int) ((u >> 52) & 0x7ffu) - 1023;
+    const uint64_t frac = u & 0x000fffffffffffffULL;
+    const uint64_t mu   = frac | 0x3ff0000000000000ULL;
+    const uint32_t k    = (uint32_t) ((frac + (1ULL << 47)) >> 48);
+    double         m;
+
+    memcpy(&m, &mu, sizeof(m));
+    const double c  = c_tab[k];
+    const double r  = (m - c) / (m + c);
+    const double r2 = r * r;
+    const double p  = r * (2.8853900817779268
+                           + r2 * (0.9617966939259757
+                                   + r2 * (0.5770780163555853
+                                           + r2 * 0.41219858311113244)));
+    return ((double) e + log2_tab[k]) + p;
+}
+
 static int
 opFYL2X(UNUSED(uint32_t fetchdat))
 {
@@ -876,7 +926,7 @@ opFYL2X(UNUSED(uint32_t fetchdat))
     cpu_state.pc++;
     X87_CHECK_UNDERFLOW(X87_ST_EMPTY2(0, 1), 1, 1, fyl2x);
     X87_CHECK_DENORMAL(X87_ST_DENORMAL2(0, 1), sf_FYL2X);
-    ST(1) = ST(1) * log2(ST(0));
+    ST(1) = ST(1) * x87_fast_log2(ST(0));
     FP_TAG_VALID_N;
     x87_pop();
     CLOCK_CYCLES_FPU((fpu_type >= FPU_487SX) ? (x87_timings.fyl2x) : (x87_timings.fyl2x * cpu_multi));

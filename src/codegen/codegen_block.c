@@ -658,6 +658,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
         const uint8_t   sflags     = (uint8_t) ((block->page_mask2 ? LINK_SLOT_FLAG_TWO_PAGE : 0u)
                                                 | (block->chk_dirty ? LINK_SLOT_FLAG_CHK_DIRTY : 0u));
         const uint8_t   top_spec   = (uint8_t) (((block->flags & CODEBLOCK_STATIC_TOP) ? (0x70u | (block->TOP & 7u)) : 0u)
+                                                | ((block->flags & CODEBLOCK_NO_IMMEDIATES) ? LINK_SLOT_TOP_NO_IMMED : 0u)
                                                 | ((block->flags & CODEBLOCK_CHECKED) ? LINK_SLOT_TOP_CHECKED : 0u));
         const int       prev_valid = (slot->entry != NULL);
         const uint32_t  prev_nr    = slot->block_nr;

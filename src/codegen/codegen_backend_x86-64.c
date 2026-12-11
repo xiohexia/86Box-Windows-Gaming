@@ -203,9 +203,10 @@ static void                   *codegen_disarm_if_events_rout;
 codegen_ras_state_t            codegen_ras_state __attribute__((aligned(64)));
 static codegen_ras_call_link_t codegen_ras_call_links[BLOCK_SIZE];
 static uint32_t                codegen_ras_in_head[BLOCK_SIZE];
-#define CODEGEN_IBTC_BITS 11
-#define CODEGEN_IBTC_SIZE (1u << CODEGEN_IBTC_BITS)
-#define CODEGEN_IBTC_MASK (CODEGEN_IBTC_SIZE - 1u)
+#define CODEGEN_IBTC_SET_BITS 10
+#define CODEGEN_IBTC_SETS     (1u << CODEGEN_IBTC_SET_BITS)
+#define CODEGEN_IBTC_SET_MASK (CODEGEN_IBTC_SETS - 1u)
+#define CODEGEN_IBTC_SIZE     (CODEGEN_IBTC_SETS * 2u)
 typedef struct codegen_ibtc_entry_t {
     uint64_t key;       /* 0..7:   (cs_base << 32) | pc */
     uint8_t *entry;     /* 8..15:  codegen_direct_entry[nr] */
@@ -3093,6 +3094,9 @@ build_link_routine(codeblock_t *block)
     int32_t *to_ibtc_refill;
     int32_t *ibtc_skip[5];
     int      nr_ibtc_skip = 0;
+    int32_t *ibtc_no_static_top;
+    int32_t *ibtc_skip_demote_gen;
+    int32_t *ibtc_skip_demote_key;
 #        endif
 
     /*Start in a fresh chunk, so the hit path has no chunk-linking jumps*/
@@ -3568,11 +3572,14 @@ build_link_routine(codeblock_t *block)
     rx_patch(rx_jmp(block), key_done);
 
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    /*Self-healing inline IBTC refill on an ibtc_link miss that hit link_rout
-      (primary slot or 7-way link set) with used==1 && runs_left==0: avoids
-      stranding hot indirect targets on link_rout after MOV CR3 / conflict
-      evictions without returning to C. Entry state: R9D = CR0>>30, R13D =
-      block_nr, R15 = slot->entry, RAX = primary slot, RBX = matched slot.*/
+    /*Self-healing inline 2-way IBTC refill on an ibtc_link miss that hit
+      link_rout (primary slot or 7-way link set) with used==1 && runs_left==0:
+      avoids stranding hot indirect targets on link_rout after MOV CR3 /
+      conflict evictions without returning to C. Uses R15 directly when
+      STATIC_TOP==0 (skipping 512 KB codegen_direct_entry[]), and demotes
+      live way-0 -> way-1 inside the same 64-byte cache line. Entry state:
+      R9D = CR0>>30, R13D = block_nr, R15 = slot->entry, RAX = primary slot,
+      RBX = matched slot.*/
     rx_patch(to_ibtc_refill, rx_here());
     {
         static const uint8_t test_need1[4] = { 0xf6, 0x40, 63, 1 }; /*TEST BYTE PTR [RAX+63], 1*/
@@ -3582,33 +3589,56 @@ build_link_routine(codeblock_t *block)
     rx_alu_ri(block, 0, 7, REG_R9, 2); /*PG=1, CD=0*/
     ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_NZ);
     rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBX, LINK_SLOT(flags));
-    rx_test_ri(block, REG_RCX, 0x8003); /*TWO_PAGE | CHK_DIRTY | CHECKED*/
+    rx_test_ri(block, REG_RCX, 0x8803); /*TWO_PAGE | CHK_DIRTY | CHECKED | NO_IMMED*/
     ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_NZ);
     rx_rm(block, 0, 0, 0x0fb7, REG_R12, REG_RBX, LINK_SLOT(dirty_bit));
     rx_rr(block, 0, 0, 0x85, REG_R12, REG_R12);
     ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_Z);
+    /*90% of blocks have STATIC_TOP==0 so R15 (slot->entry) is directly usable
+      without loading the 512 KB codegen_direct_entry[] table.*/
+    rx_rr(block, 0, 1, 0x89, REG_R15, REG_R11); /*MOV R11, R15*/
+    rx_test_ri(block, REG_RCX, 0x7000);         /*STATIC_TOP?*/
+    ibtc_no_static_top = rx_jcc(block, RX_CC_Z);
+    lx_abs_index(block, 0, 1, 0x8b, REG_R11, codegen_direct_entry, REG_R13, 3);
+    rx_rr(block, 0, 1, 0x85, REG_R11, REG_R11);
+    ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_Z);
+    rx_patch(ibtc_no_static_top, rx_here());
     lx_abs(block, 0, 0, 0x0fb7, REG_R9, &cpu_cur_status);
     rx_rr(block, 0, 0, 0x89, REG_R9, REG_RCX);
     rx_alu_ri(block, 0, 4, REG_RCX, CPU_STATUS_PMODE | CPU_STATUS_USE32 | CPU_STATUS_V86);
     rx_alu_ri(block, 0, 7, REG_RCX, CPU_STATUS_PMODE | CPU_STATUS_USE32);
     ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_NZ);
-    lx_abs_index(block, 0, 1, 0x8b, REG_R11, codegen_direct_entry, REG_R13, 3);
-    rx_rr(block, 0, 1, 0x85, REG_R11, REG_R11);
-    ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_Z);
 
-    /*Populate codegen_ibtc[(pc ^ (pc >> CODEGEN_IBTC_BITS)) & mask] (hot in L1d).*/
+    /*Populate 2-way set codegen_ibtc[set*2] (64-byte aligned, hot in L1d).*/
     rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.pc));
     rx_rm(block, 0, 0, 0x8b, REG_RSI, REG_RBP, rx_state(&cpu_state.seg_cs.base));
     rx_rr(block, 0, 0, 0x89, REG_RCX, REG_RDX);
-    rx_shift_ri(block, 5, REG_RDX, CODEGEN_IBTC_BITS);
+    rx_shift_ri(block, 5, REG_RDX, CODEGEN_IBTC_SET_BITS);
     rx_rr(block, 0, 0, 0x31, REG_RCX, REG_RDX);
-    rx_alu_ri(block, 0, 4, REG_RDX, CODEGEN_IBTC_MASK);
-    rx_shift_ri(block, 4, REG_RDX, 5);
+    rx_alu_ri(block, 0, 4, REG_RDX, CODEGEN_IBTC_SET_MASK);
+    rx_shift_ri(block, 4, REG_RDX, 6); /*set * 64 bytes (2 ways x 32 bytes)*/
     lx_lea_abs_index(block, REG_RDI, codegen_ibtc, REG_RDX);
     host_x86_SHL64_IMM(block, REG_RSI, 32);
     rx_rr(block, 0, 1, 0x09, REG_RCX, REG_RSI); /*OR RSI, RCX*/
+    lx_abs(block, 0, 0, 0x8b, REG_RDX, &codegen_ibtc_gen);
+    rx_rm(block, 0, 0, 0x3b, REG_RDX, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, gen));
+    ibtc_skip_demote_gen = rx_jcc(block, RX_CC_NZ);
+    rx_rm(block, 0, 1, 0x3b, REG_RSI, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, key));
+    ibtc_skip_demote_key = rx_jcc(block, RX_CC_Z);
+    {
+        static const uint8_t demote_w0_w1[19] = {
+            0x66, 0x0f, 0x6f, 0x07,       /*MOVDQA XMM0, [RDI+0]*/
+            0x66, 0x0f, 0x6f, 0x4f, 0x10, /*MOVDQA XMM1, [RDI+16]*/
+            0x66, 0x0f, 0x7f, 0x47, 0x20, /*MOVDQA [RDI+32], XMM0*/
+            0x66, 0x0f, 0x7f, 0x4f, 0x30  /*MOVDQA [RDI+48], XMM1*/
+        };
+        rx_bytes(block, demote_w0_w1, 19);
+    }
+    rx_patch(ibtc_skip_demote_gen, rx_here());
+    rx_patch(ibtc_skip_demote_key, rx_here());
     rx_rm(block, 0, 1, 0x89, REG_RSI, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, key));
     rx_rm(block, 0, 1, 0x89, REG_R11, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, entry));
+    rx_rm(block, 0, 0, 0x89, REG_RDX, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, gen));
     rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBP, rx_state(&cpu_state.npxc));
     rx_alu_ri(block, 0, 4, REG_RCX, 0x0f00);
     rx_rm(block, 0, 0, 0x0fb6, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_cs.access));
@@ -3618,8 +3648,6 @@ build_link_routine(codeblock_t *block)
     rx_rr(block, 0, 0, 0x09, REG_RCX, REG_R9);
     rx_rm(block, 0, 0, 0x89, REG_R9, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, status));
     rx_rm(block, 0, 0, 0x89, REG_R12, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, dirty_bit));
-    lx_abs(block, 0, 0, 0x8b, REG_RDX, &codegen_ibtc_gen);
-    rx_rm(block, 0, 0, 0x89, REG_RDX, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, gen));
     for (int c = 0; c < nr_ibtc_skip; c++)
         rx_patch(ibtc_skip[c], rx_here());
     rx_bytes(block, jmp_r15, 3);
@@ -3650,6 +3678,7 @@ static void
 build_ibtc_routine(codeblock_t *block)
 {
     static const uint8_t jmp_r15[3] = { 0x41, 0xff, 0xe7 }; /*JMP R15*/
+    int32_t             *way0_hit;
 
     codegen_ibtc_link_rout = routine_start(block, 0x200);
     /*Event/IRQ/timer/SMC gate: _cycles > chain_stop*/
@@ -3657,22 +3686,30 @@ build_ibtc_routine(codeblock_t *block)
     rx_rm(block, 0, 0, 0x3b, REG_R9, REG_RBP, rx_state(&cpu_state.chain_stop));
     rx_patch(rx_jcc(block, LX_CC_LE), codegen_link_rout);
 
-    /*idx = (pc ^ (pc >> 11)) & 0x7ff; RDI = &codegen_ibtc[idx]*/
+    /*2-way set-associative cache-line-packed IBTC:
+      set = (pc ^ (pc >> 10)) & 0x3ff; RDI = &codegen_ibtc[set * 2] (64B aligned).
+      Way 0 = [RDI+0..31], Way 1 = [RDI+32..63] in the same L1d cache line.*/
     rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.pc));
     rx_rm(block, 0, 0, 0x8b, REG_RSI, REG_RBP, rx_state(&cpu_state.seg_cs.base));
     rx_rr(block, 0, 0, 0x89, REG_RCX, REG_RDX);
-    rx_shift_ri(block, 5, REG_RDX, CODEGEN_IBTC_BITS);
+    rx_shift_ri(block, 5, REG_RDX, CODEGEN_IBTC_SET_BITS);
     rx_rr(block, 0, 0, 0x31, REG_RCX, REG_RDX);
-    rx_alu_ri(block, 0, 4, REG_RDX, CODEGEN_IBTC_MASK);
-    rx_shift_ri(block, 4, REG_RDX, 5);
+    rx_alu_ri(block, 0, 4, REG_RDX, CODEGEN_IBTC_SET_MASK);
+    rx_shift_ri(block, 4, REG_RDX, 6);
     lx_lea_abs_index(block, REG_RDI, codegen_ibtc, REG_RDX);
 
-    /*Pre-issue R15 = entry while building key = (cs << 32) | pc and comparing*/
+    /*Pre-issue R15 = way0->entry while building key = (cs << 32) | pc*/
     rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, entry));
     host_x86_SHL64_IMM(block, REG_RSI, 32);
     rx_rr(block, 0, 1, 0x09, REG_RCX, REG_RSI); /*OR RSI, RCX*/
     rx_rm(block, 0, 1, 0x3b, REG_RSI, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, key));
+    way0_hit = rx_jcc(block, RX_CC_Z);
+    /*Way 1 probe inside the exact same 64-byte cache line (zero extra cache misses)*/
+    rx_rm(block, 0, 1, 0x3b, REG_RSI, REG_RDI, (int32_t) (32 + offsetof(codegen_ibtc_entry_t, key)));
     rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_from_ibtc);
+    rx_alu_ri(block, 1, 0, REG_RDI, 32); /*ADD RDI, 32*/
+    rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, entry));
+    rx_patch(way0_hit, rx_here());
 
     /*O(1) epoch validation: entry->gen == codegen_ibtc_gen*/
     lx_abs(block, 0, 0, 0x8b, REG_RDX, &codegen_ibtc_gen);
@@ -4255,17 +4292,20 @@ codegen_ibtc_insert_nr(uint32_t nr, uint16_t dirty_bit)
             != (CPU_STATUS_PMODE | CPU_STATUS_USE32)))
         return;
 
-    const uint32_t        pc  = cpu_state.pc;
-    const uint64_t        key = ((uint64_t) cs << 32) | (uint64_t) pc;
-    const uint32_t        idx = (pc ^ (pc >> CODEGEN_IBTC_BITS)) & CODEGEN_IBTC_MASK;
-    codegen_ibtc_entry_t *e   = &codegen_ibtc[idx];
-    const uint32_t        st  = (uint32_t) cpu_cur_status
-                                | ((uint32_t) (cpu_state.npxc & 0x0f00u) << 16)
-                                | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
+    const uint32_t        pc      = cpu_state.pc;
+    const uint64_t        key     = ((uint64_t) cs << 32) | (uint64_t) pc;
+    const uint32_t        set     = (pc ^ (pc >> CODEGEN_IBTC_SET_BITS)) & CODEGEN_IBTC_SET_MASK;
+    codegen_ibtc_entry_t *e0      = &codegen_ibtc[set * 2u];
+    codegen_ibtc_entry_t *e1      = e0 + 1;
+    const uint32_t        cur_gen = codegen_ibtc_gen;
+    const uint32_t        st      = (uint32_t) cpu_cur_status
+                                    | ((uint32_t) (cpu_state.npxc & 0x0f00u) << 16)
+                                    | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
 
-    /* Fast-return on already-cached (key, gen, status) before touching the
-       512 KB codegen_direct_entry[] table or dirtying the IBTC cache line. */
-    if (LIKELY((e->gen == codegen_ibtc_gen) && (e->key == key) && (e->status == st)))
+    /* Fast-return on already-cached (key, gen, status) in either way of the
+       64-byte set before touching the 512 KB codegen_direct_entry[] table. */
+    if (LIKELY(((e0->gen == cur_gen) && (e0->key == key) && (e0->status == st))
+               || ((e1->gen == cur_gen) && (e1->key == key) && (e1->status == st))))
         return;
 
     uint8_t *entry = codegen_direct_entry[nr];
@@ -4273,11 +4313,13 @@ codegen_ibtc_insert_nr(uint32_t nr, uint16_t dirty_bit)
     if (entry == NULL)
         return;
 
-    e->key       = key;
-    e->entry     = entry;
-    e->status    = st;
-    e->dirty_bit = dirty_bit;
-    e->gen       = codegen_ibtc_gen;
+    if ((e0->gen == cur_gen) && (e0->key != key))
+        *e1 = *e0;
+    e0->key       = key;
+    e0->entry     = entry;
+    e0->status    = st;
+    e0->dirty_bit = dirty_bit;
+    e0->gen       = cur_gen;
 }
 
 void
