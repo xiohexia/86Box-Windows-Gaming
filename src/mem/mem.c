@@ -317,8 +317,21 @@ static uint64_t           mem_mmio_r_present[MEM_MMIO_ENTRIES / 64];
 static uint64_t           mem_read_pidx_mask[16];
 static uint64_t           mem_write_pidx_mask[16];
 static int                writelookup_has_tracked;
+#define MEM_WRITELOOKUP_TRACKED_MAX 64u
+static uint16_t           writelookup_tracked[MEM_WRITELOOKUP_TRACKED_MAX];
+static uint32_t           writelookup_tracked_num;
 static _Atomic uint64_t   mem_mmio_w_epoch = 1;
 static _Atomic uint64_t   mem_mmio_r_epoch = 1;
+
+static __inline void
+mem_writelookup_note_tracked(int slot)
+{
+    writelookup_has_tracked = 1;
+    if (writelookup_tracked_num < MEM_WRITELOOKUP_TRACKED_MAX)
+        writelookup_tracked[writelookup_tracked_num++] = (uint16_t) slot;
+    else
+        writelookup_tracked_num = MEM_WRITELOOKUP_TRACKED_MAX + 1u;
+}
 
 /* Compact 1-bit-per-granule bitmaps (128 KB total, 4-16 KB active in L1d)
    identifying plain-RAM read/write granules so TLB miss paths bypass the
@@ -430,6 +443,7 @@ resetreadlookup(void)
     memset(mem_read_pidx_mask, 0, sizeof(mem_read_pidx_mask));
     memset(mem_write_pidx_mask, 0, sizeof(mem_write_pidx_mask));
     writelookup_has_tracked = 0;
+    writelookup_tracked_num = 0u;
     pccache       = 0xffffffff;
     high_page     = 0;
 }
@@ -893,6 +907,7 @@ flush_write_lookup(void)
     writelnext  = 0;
     memset(mem_write_pidx_mask, 0, sizeof(mem_write_pidx_mask));
     writelookup_has_tracked = 0;
+    writelookup_tracked_num = 0u;
     mem_held_lock_drop();
 }
 
@@ -1148,13 +1163,13 @@ mem_flush_write_page(uint32_t addr, UNUSED(uint32_t virt))
                     writelookup2[writelookup[c]] = LOOKUP_INV;
                     page_lookup[writelookup[c]]  = (page_t *) page_target;
                     writelookup_meta[c] |= MEM_META_TRACKED;
-                    writelookup_has_tracked = 1;
+                    mem_writelookup_note_tracked(c);
                 }
                 if (held >= 0) {
                     writelookup_held_page[held] = (page_t *) page_target;
                     writelookup_held_ptr[held]  = LOOKUP_INV;
                     writelookup_meta[c] |= MEM_META_TRACKED;
-                    writelookup_has_tracked = 1;
+                    mem_writelookup_note_tracked(c);
                 }
             }
         }
@@ -1229,11 +1244,13 @@ static int             mem_cr3_cache_ready;
    entry readlookup/writelookup PTE loops and preserve Radeon LFB MMIO caches.
    ABA-free: every TLB/MMIO insertion checks that the new mapping satisfies
    the shadow PTE, invalidating the shadow slot if not. */
-#define MEM_CR3_SHADOW_SLOTS 128u
+#define MEM_CR3_SHADOW_SLOTS 256u
 #define MEM_CR3_SHADOW_MASK  (MEM_CR3_SHADOW_SLOTS - 1u)
 static uint32_t mem_cr3_shadow_pt[MEM_CR3_SHADOW_SLOTS][1024] __attribute__((aligned(64)));
 static uint32_t mem_cr3_shadow_pde[MEM_CR3_SHADOW_SLOTS];
-static uint16_t mem_cr3_shadow_pidx[MEM_CR3_SHADOW_SLOTS];
+static uint16_t mem_cr3_pidx_to_slot[1024];
+static uint16_t mem_cr3_slot_pidx[MEM_CR3_SHADOW_SLOTS];
+static uint32_t mem_cr3_shadow_used;
 static uint32_t mem_cr3_shadow_exec_gen;
 static int      mem_cr3_shadow_wp;
 static uint32_t mem_cr3_shadow_guard;
@@ -1242,47 +1259,78 @@ static int      mem_cr3_shadow_ready;
 static __inline void
 mem_cr3_shadow_note_insert(uint32_t pg, uint32_t phys, uint32_t need)
 {
-    const uint32_t pidx = pg >> 10;
-    const uint32_t s    = (pidx ^ (pidx >> 7)) & MEM_CR3_SHADOW_MASK;
+    if (mem_cr3_shadow_ready) {
+        const uint32_t pidx = pg >> 10;
+        const uint32_t s    = mem_cr3_pidx_to_slot[pidx];
 
-    if (mem_cr3_shadow_ready && (mem_cr3_shadow_pidx[s] == (uint16_t) pidx)) {
-        const uint32_t spte = mem_cr3_shadow_pt[s][pg & 0x3ffu];
-        const uint32_t pde  = mem_cr3_shadow_pde[s];
+        if (s != 0xffffu) {
+            const uint32_t spte = mem_cr3_shadow_pt[s][pg & 0x3ffu];
+            const uint32_t pde  = mem_cr3_shadow_pde[s];
 
-        if (UNLIKELY((((spte ^ phys) & ~0xfffu) | (~spte & need) | (~pde & (need & 0x27u))) != 0u)) {
-            /* If only PTE Accessed (0x20) and/or Dirty (0x40) transitioned 0->1
-               on the same present physical frame with matching U/W permissions,
-               promote those bits in the shadow PTE in place instead of throwing
-               away the entire 4 KB shadow page table. */
-            if ((((spte ^ phys) & ~0xfffu) | (~spte & (need & ~0x60u)) | (~pde & (need & 0x27u))) == 0u)
-                mem_cr3_shadow_pt[s][pg & 0x3ffu] = spte | (need & 0x60u);
-            else
-                mem_cr3_shadow_pidx[s] = 0xffffu;
+            if (UNLIKELY((((spte ^ phys) & ~0xfffu) | (~spte & need) | (~pde & (need & 0x27u))) != 0u)) {
+                /* If only PTE Accessed (0x20) and/or Dirty (0x40) transitioned 0->1
+                   on the same present physical frame with matching U/W permissions,
+                   promote those bits in the shadow PTE in place instead of throwing
+                   away the entire 4 KB shadow page table. */
+                if ((((spte ^ phys) & ~0xfffu) | (~spte & (need & ~0x60u)) | (~pde & (need & 0x27u))) == 0u)
+                    mem_cr3_shadow_pt[s][pg & 0x3ffu] = spte | (need & 0x60u);
+                else
+                    mem_cr3_shadow_pde[s] = 0xffffffffu;
+            }
         }
     }
 }
 
+/* Compare 4 KB guest page table `pt` against shadow `shd` in 64-byte SSE2 chunks.
+   On any differing PTE, update `shd[j]` in place (no 4 KB memcpy) and invalidate
+   only the exact affected virtual page `pg` in readlookup2/writelookup2/page_lookup
+   in O(1), avoiding the 32,768-entry lookup scans. Returns 1 iff any PTE required
+   TLB invalidation (beyond pure A/D 0->1 transitions on the same present frame). */
 static __inline int
-mem_pt_eq_sse2(const uint32_t *a, const uint32_t *b)
+mem_cr3_diff_pt_sse2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *held_locked)
 {
-    for (int outer = 0; outer < 1024; outer += 64) {
-        __m128i acc = _mm_set1_epi32(-1);
+    int any_inval = 0;
 
-        for (int i = outer; i < (outer + 64); i += 16) {
-            const __m128i c0 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &a[i + 0]),
-                                               _mm_load_si128((const __m128i *) &b[i + 0]));
-            const __m128i c1 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &a[i + 4]),
-                                               _mm_load_si128((const __m128i *) &b[i + 4]));
-            const __m128i c2 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &a[i + 8]),
-                                               _mm_load_si128((const __m128i *) &b[i + 8]));
-            const __m128i c3 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &a[i + 12]),
-                                               _mm_load_si128((const __m128i *) &b[i + 12]));
-            acc              = _mm_and_si128(acc, _mm_and_si128(_mm_and_si128(c0, c1), _mm_and_si128(c2, c3)));
+    for (uint32_t i = 0; i < 1024u; i += 16u) {
+        const __m128i c0 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &pt[i + 0u]),
+                                           _mm_load_si128((const __m128i *) &shd[i + 0u]));
+        const __m128i c1 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &pt[i + 4u]),
+                                           _mm_load_si128((const __m128i *) &shd[i + 4u]));
+        const __m128i c2 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &pt[i + 8u]),
+                                           _mm_load_si128((const __m128i *) &shd[i + 8u]));
+        const __m128i c3 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &pt[i + 12u]),
+                                           _mm_load_si128((const __m128i *) &shd[i + 12u]));
+        const __m128i all = _mm_and_si128(_mm_and_si128(c0, c1), _mm_and_si128(c2, c3));
+
+        if (UNLIKELY(_mm_movemask_epi8(all) != 0xffff)) {
+            for (uint32_t j = i; j < (i + 16u); j++) {
+                const uint32_t old = shd[j];
+                const uint32_t cur = pt[j];
+
+                if (cur != old) {
+                    shd[j] = cur;
+                    if ((((old ^ cur) & ~0x60u) != 0u) || ((old & ~cur) != 0u) || !(old & 0x01u)) {
+                        const uint32_t pg = (pidx << 10) | j;
+
+                        if (!*held_locked) {
+                            mem_held_lock_take();
+                            *held_locked = 1;
+                        }
+                        if (readlookup2[pg] != (uintptr_t) LOOKUP_INV) {
+                            readlookup2[pg]      = LOOKUP_INV;
+                            readlookup_fetch[pg] = 0;
+                        }
+                        if ((writelookup2[pg] != (uintptr_t) LOOKUP_INV) || (page_lookup[pg] != NULL)) {
+                            writelookup2[pg] = LOOKUP_INV;
+                            page_lookup[pg]  = NULL;
+                        }
+                        any_inval = 1;
+                    }
+                }
+            }
         }
-        if (UNLIKELY(_mm_movemask_epi8(acc) != 0xffff))
-            return 0;
     }
-    return 1;
+    return any_inval;
 }
 
 static __inline void
@@ -1364,7 +1412,6 @@ flushmmucache_cr3_revalidate(void)
     }
 
     mem_ap_clear();
-    codegen_ras_flush();
     mmu_walk_page      = 0xffffffff;
     mmu_walk_prev_page = 0xffffffff;
     if (is_cpu_thread) {
@@ -1375,54 +1422,78 @@ flushmmucache_cr3_revalidate(void)
 
     const int      wp_on       = ((is486 || isibm486) && (cr0 & WP_FLAG));
     const uint32_t guard_pages = mem_wide_guard_pages;
+    int            cr3_read_inval = (readl_used[1] > 0);
+    int            held_locked    = 0;
+
     if (UNLIKELY(!mem_cr3_shadow_ready || (mem_exec_gen != mem_cr3_shadow_exec_gen)
                  || (wp_on != mem_cr3_shadow_wp) || (guard_pages != mem_cr3_shadow_guard))) {
-        memset(mem_cr3_shadow_pidx, 0xff, sizeof(mem_cr3_shadow_pidx));
+        memset(mem_cr3_pidx_to_slot, 0xff, sizeof(mem_cr3_pidx_to_slot));
+        mem_cr3_shadow_used     = 0u;
         mem_cr3_shadow_exec_gen = mem_exec_gen;
         mem_cr3_shadow_wp       = wp_on;
         mem_cr3_shadow_guard    = guard_pages;
         mem_cr3_shadow_ready    = 1;
+        cr3_read_inval          = 1;
     }
 
-    /* Check ONLY active PDEs (typically 15-40 of 1024) via exact SSE2 4 KB
-       shadow-PT comparison to build the 1024-bit unchanged_pidx[] mask. */
+    /* Check ONLY active PDEs (typically 15-40 of 1024) via collision-free shadow
+       PT pool and per-PTE SSE2 diff. Matching PDEs with partial PTE edits are
+       invalidated directly in O(changed_ptes) without 4 KB memcpy or 32K scans. */
     uint64_t unchanged_pidx[16];
     int      all_read_unchanged  = (readl_used[1] == 0);
-    int      all_write_unchanged = !writelookup_has_tracked;
+    int      all_write_unchanged = (writelookup_tracked_num <= MEM_WRITELOOKUP_TRACKED_MAX);
 
     for (uint32_t w = 0; w < 16u; w++) {
-        uint64_t active = mem_read_pidx_mask[w] | mem_write_pidx_mask[w];
-        uint64_t unch   = 0u;
+        const uint64_t rmask  = mem_read_pidx_mask[w];
+        uint64_t       active = rmask | mem_write_pidx_mask[w];
+        uint64_t       unch   = 0u;
 
         while (active) {
             const uint32_t bit  = (uint32_t) __builtin_ctzll(active);
             const uint32_t pidx = (w << 6) | bit;
+            const uint64_t bbit = 1ull << bit;
 
             active &= active - 1u;
             if (mem_cr3_fl[pidx] & 0x02u) {
-                const uint32_t        s   = (pidx ^ (pidx >> 7)) & MEM_CR3_SHADOW_MASK;
                 const uint32_t        pde = mem_cr3_prev_pd[pidx];
                 const uint32_t *const pt  = mem_cr3_pt[pidx];
+                uint32_t              s   = mem_cr3_pidx_to_slot[pidx];
 
-                if ((mem_cr3_shadow_pidx[s] == (uint16_t) pidx) && (mem_cr3_shadow_pde[s] == pde)) {
-                    if (LIKELY(mem_pt_eq_sse2(pt, mem_cr3_shadow_pt[s]))) {
-                        unch |= (1ull << bit);
-                    } else {
-                        memcpy(mem_cr3_shadow_pt[s], pt, 4096);
+                if (LIKELY((s != 0xffffu) && (mem_cr3_shadow_pde[s] == pde))) {
+                    if (UNLIKELY(mem_cr3_diff_pt_sse2(pidx, pt, mem_cr3_shadow_pt[s], &held_locked))) {
+                        if (rmask & bbit)
+                            cr3_read_inval = 1;
                     }
+                    unch |= bbit;
                 } else {
-                    mem_cr3_shadow_pidx[s] = (uint16_t) pidx;
-                    mem_cr3_shadow_pde[s]  = pde;
+                    if (s == 0xffffu) {
+                        if (mem_cr3_shadow_used < MEM_CR3_SHADOW_SLOTS) {
+                            s = mem_cr3_shadow_used++;
+                        } else {
+                            s = (pidx ^ (pidx >> 8)) & MEM_CR3_SHADOW_MASK;
+                            mem_cr3_pidx_to_slot[mem_cr3_slot_pidx[s]] = 0xffffu;
+                        }
+                        mem_cr3_pidx_to_slot[pidx] = (uint16_t) s;
+                        mem_cr3_slot_pidx[s]       = (uint16_t) pidx;
+                    }
+                    mem_cr3_shadow_pde[s] = pde;
                     memcpy(mem_cr3_shadow_pt[s], pt, 4096);
+                    if (rmask & bbit)
+                        cr3_read_inval = 1;
                 }
+            } else if (rmask & bbit) {
+                cr3_read_inval = 1;
             }
         }
         unchanged_pidx[w] = unch;
-        if (mem_read_pidx_mask[w] & ~unch)
+        if (rmask & ~unch)
             all_read_unchanged = 0;
         if (mem_write_pidx_mask[w] & ~unch)
             all_write_unchanged = 0;
     }
+
+    if (cr3_read_inval)
+        codegen_ras_flush();
 
     /* Directly revalidate populated MMIO/LFB read & write cache entries against
        mem_cr3_pt[]/mem_cr3_fl[] (typically 5-30 slots total, ~15 ns) without
@@ -1493,10 +1564,36 @@ flushmmucache_cr3_revalidate(void)
         }
     }
 
-    if (LIKELY(all_read_unchanged && all_write_unchanged))
-        return;
+    if (LIKELY(all_write_unchanged) && (writelookup_tracked_num > 0u)) {
+        if (!held_locked) {
+            mem_held_lock_take();
+            held_locked = 1;
+        }
+        for (uint32_t i = 0; i < writelookup_tracked_num; i++) {
+            const uint32_t c = writelookup_tracked[i];
 
-    mem_held_lock_take();
+            if ((c < (uint32_t) writel_used) && (writelookup[c] != (int) 0xffffffff)
+                && (writelookup_meta[c] & MEM_META_TRACKED)) {
+                const int pg = writelookup[c];
+
+                page_lookup[pg]     = NULL;
+                writelookup2[pg]    = LOOKUP_INV;
+                writelookup[c]      = 0xffffffff;
+                writelookup_meta[c] = 0u;
+            }
+        }
+        writelookup_tracked_num = 0u;
+        writelookup_has_tracked = 0;
+    }
+
+    if (LIKELY(all_read_unchanged && all_write_unchanged)) {
+        if (held_locked)
+            mem_held_lock_drop();
+        return;
+    }
+
+    if (!held_locked)
+        mem_held_lock_take();
 
     /* Revalidate active read TLB entries (skipped completely when all active
        read PDEs matched their exact 4 KB shadow PTs). */
@@ -1582,6 +1679,7 @@ flushmmucache_cr3_revalidate(void)
 
         writelookup_ring0_num   = 0;
         writelookup_has_tracked = 0;
+        writelookup_tracked_num = 0u;
         for (uint32_t w = 0; w < 16u; w++)
             mem_write_pidx_mask[w] &= unchanged_pidx[w];
         for (int c = 0; c < end;) {
@@ -2355,7 +2453,7 @@ addwritelookup_remapped(uint32_t virt, uint32_t phys, uint32_t ram_addr)
         writelookup_meta[writelnext] = (phys & ~0xfffu) | (uint32_t) writelookup_ring3[writelnext] | tracked;
         mem_write_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
         if (tracked)
-            writelookup_has_tracked = 1;
+            mem_writelookup_note_tracked(writelnext);
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
         else {
             const uint32_t wneed = writelookup_ring3[writelnext]

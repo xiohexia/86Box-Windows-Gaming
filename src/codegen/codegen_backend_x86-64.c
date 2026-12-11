@@ -203,7 +203,7 @@ static void                   *codegen_disarm_if_events_rout;
 codegen_ras_state_t            codegen_ras_state __attribute__((aligned(64)));
 static codegen_ras_call_link_t codegen_ras_call_links[BLOCK_SIZE];
 static uint32_t                codegen_ras_in_head[BLOCK_SIZE];
-#define CODEGEN_IBTC_BITS 12
+#define CODEGEN_IBTC_BITS 11
 #define CODEGEN_IBTC_SIZE (1u << CODEGEN_IBTC_BITS)
 #define CODEGEN_IBTC_MASK (CODEGEN_IBTC_SIZE - 1u)
 typedef struct codegen_ibtc_entry_t {
