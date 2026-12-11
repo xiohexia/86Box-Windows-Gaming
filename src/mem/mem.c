@@ -1281,29 +1281,34 @@ mem_cr3_shadow_note_insert(uint32_t pg, uint32_t phys, uint32_t need)
     }
 }
 
-/* Compare 4 KB guest page table `pt` against shadow `shd` in 64-byte SSE2 chunks.
-   On any differing PTE, update `shd[j]` in place (no 4 KB memcpy) and invalidate
-   only the exact affected virtual page `pg` in readlookup2/writelookup2/page_lookup
-   in O(1), avoiding the 32,768-entry lookup scans. Returns 1 iff any PTE required
-   TLB invalidation (beyond pure A/D 0->1 transitions on the same present frame). */
+/* Compare 4 KB guest page table `pt` against shadow `shd` in 256-byte (4 cache
+   line) SSE2 blocks (1 movemask/branch per 64 PTEs instead of 16). On any
+   differing PTE, update `shd[j]` in place (no 4 KB memcpy) and invalidate only
+   the exact affected virtual page `pg` in readlookup2/writelookup2/page_lookup
+   in O(1), avoiding the 32,768-entry lookup scans. Returns 1 iff any PTE
+   required TLB invalidation (beyond pure A/D 0->1 transitions on the same
+   present frame). */
 static __inline int
 mem_cr3_diff_pt_sse2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *held_locked)
 {
     int any_inval = 0;
 
-    for (uint32_t i = 0; i < 1024u; i += 16u) {
-        const __m128i c0 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &pt[i + 0u]),
-                                           _mm_load_si128((const __m128i *) &shd[i + 0u]));
-        const __m128i c1 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &pt[i + 4u]),
-                                           _mm_load_si128((const __m128i *) &shd[i + 4u]));
-        const __m128i c2 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &pt[i + 8u]),
-                                           _mm_load_si128((const __m128i *) &shd[i + 8u]));
-        const __m128i c3 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &pt[i + 12u]),
-                                           _mm_load_si128((const __m128i *) &shd[i + 12u]));
-        const __m128i all = _mm_and_si128(_mm_and_si128(c0, c1), _mm_and_si128(c2, c3));
+    for (uint32_t outer = 0; outer < 1024u; outer += 64u) {
+        __m128i acc = _mm_set1_epi32(-1);
 
-        if (UNLIKELY(_mm_movemask_epi8(all) != 0xffff)) {
-            for (uint32_t j = i; j < (i + 16u); j++) {
+        for (uint32_t i = outer; i < (outer + 64u); i += 16u) {
+            const __m128i c0 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &pt[i + 0u]),
+                                               _mm_load_si128((const __m128i *) &shd[i + 0u]));
+            const __m128i c1 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &pt[i + 4u]),
+                                               _mm_load_si128((const __m128i *) &shd[i + 4u]));
+            const __m128i c2 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &pt[i + 8u]),
+                                               _mm_load_si128((const __m128i *) &shd[i + 8u]));
+            const __m128i c3 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &pt[i + 12u]),
+                                               _mm_load_si128((const __m128i *) &shd[i + 12u]));
+            acc              = _mm_and_si128(acc, _mm_and_si128(_mm_and_si128(c0, c1), _mm_and_si128(c2, c3)));
+        }
+        if (UNLIKELY(_mm_movemask_epi8(acc) != 0xffff)) {
+            for (uint32_t j = outer; j < (outer + 64u); j++) {
                 const uint32_t old = shd[j];
                 const uint32_t cur = pt[j];
 
@@ -1331,6 +1336,94 @@ mem_cr3_diff_pt_sse2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *held
         }
     }
     return any_inval;
+}
+
+/* PDE permission bits changed on a shadowed PDE: invalidate every previously
+   present PTE in O(1) while copying the new 4 KB page table into `shd`. */
+static void
+mem_cr3_replace_pt_sse2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *held_locked)
+{
+    const __m128i zero = _mm_setzero_si128();
+
+    for (uint32_t outer = 0; outer < 1024u; outer += 64u) {
+        __m128i acc = _mm_setzero_si128();
+
+        for (uint32_t i = outer; i < (outer + 64u); i += 16u) {
+            const __m128i s0 = _mm_load_si128((const __m128i *) &shd[i + 0u]);
+            const __m128i s1 = _mm_load_si128((const __m128i *) &shd[i + 4u]);
+            const __m128i s2 = _mm_load_si128((const __m128i *) &shd[i + 8u]);
+            const __m128i s3 = _mm_load_si128((const __m128i *) &shd[i + 12u]);
+            acc              = _mm_or_si128(acc, _mm_or_si128(_mm_or_si128(s0, s1), _mm_or_si128(s2, s3)));
+        }
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(acc, zero)) != 0xffff) {
+            for (uint32_t j = outer; j < (outer + 64u); j++) {
+                if (shd[j] & 0x01u) {
+                    const uint32_t pg = (pidx << 10) | j;
+
+                    if (!*held_locked) {
+                        mem_held_lock_take();
+                        *held_locked = 1;
+                    }
+                    if (readlookup2[pg] != (uintptr_t) LOOKUP_INV) {
+                        readlookup2[pg]      = LOOKUP_INV;
+                        readlookup_fetch[pg] = 0;
+                    }
+                    if ((writelookup2[pg] != (uintptr_t) LOOKUP_INV) || (page_lookup[pg] != NULL)) {
+                        writelookup2[pg] = LOOKUP_INV;
+                        page_lookup[pg]  = NULL;
+                    }
+                }
+            }
+        }
+        for (uint32_t i = outer; i < (outer + 64u); i += 16u) {
+            _mm_store_si128((__m128i *) &shd[i + 0u], _mm_loadu_si128((const __m128i *) &pt[i + 0u]));
+            _mm_store_si128((__m128i *) &shd[i + 4u], _mm_loadu_si128((const __m128i *) &pt[i + 4u]));
+            _mm_store_si128((__m128i *) &shd[i + 8u], _mm_loadu_si128((const __m128i *) &pt[i + 8u]));
+            _mm_store_si128((__m128i *) &shd[i + 12u], _mm_loadu_si128((const __m128i *) &pt[i + 12u]));
+        }
+    }
+}
+
+/* Shadowed PDE became not-present (e.g. context switch out of user process):
+   invalidate every previously present PTE in O(1) and zero `shd` without
+   scanning the 32,768-entry readlookup/writelookup arrays. */
+static void
+mem_cr3_clear_pt_sse2(uint32_t pidx, uint32_t *shd, int *held_locked)
+{
+    const __m128i zero = _mm_setzero_si128();
+
+    for (uint32_t outer = 0; outer < 1024u; outer += 64u) {
+        __m128i acc = _mm_setzero_si128();
+
+        for (uint32_t i = outer; i < (outer + 64u); i += 16u) {
+            const __m128i s0 = _mm_load_si128((const __m128i *) &shd[i + 0u]);
+            const __m128i s1 = _mm_load_si128((const __m128i *) &shd[i + 4u]);
+            const __m128i s2 = _mm_load_si128((const __m128i *) &shd[i + 8u]);
+            const __m128i s3 = _mm_load_si128((const __m128i *) &shd[i + 12u]);
+            acc              = _mm_or_si128(acc, _mm_or_si128(_mm_or_si128(s0, s1), _mm_or_si128(s2, s3)));
+        }
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(acc, zero)) != 0xffff) {
+            for (uint32_t j = outer; j < (outer + 64u); j++) {
+                if (shd[j] & 0x01u) {
+                    const uint32_t pg = (pidx << 10) | j;
+
+                    if (!*held_locked) {
+                        mem_held_lock_take();
+                        *held_locked = 1;
+                    }
+                    if (readlookup2[pg] != (uintptr_t) LOOKUP_INV) {
+                        readlookup2[pg]      = LOOKUP_INV;
+                        readlookup_fetch[pg] = 0;
+                    }
+                    if ((writelookup2[pg] != (uintptr_t) LOOKUP_INV) || (page_lookup[pg] != NULL)) {
+                        writelookup2[pg] = LOOKUP_INV;
+                        page_lookup[pg]  = NULL;
+                    }
+                }
+                shd[j] = 0u;
+            }
+        }
+    }
 }
 
 static __inline void
@@ -1465,6 +1558,23 @@ flushmmucache_cr3_revalidate(void)
                             cr3_read_inval = 1;
                     }
                     unch |= bbit;
+                } else if ((s != 0xffffu) && (mem_cr3_shadow_pde[s] != 0xffffffffu) && (mem_cr3_shadow_pde[s] != 0u)) {
+                    /* Context-switch PDE swap on a shadowed PDE: diff or replace
+                       directly against the old shadow PT without a 32K TLB scan. */
+                    const uint32_t old_pde = mem_cr3_shadow_pde[s];
+
+                    if (LIKELY((old_pde & 0x27u) == (pde & 0x27u))) {
+                        if (mem_cr3_diff_pt_sse2(pidx, pt, mem_cr3_shadow_pt[s], &held_locked)) {
+                            if (rmask & bbit)
+                                cr3_read_inval = 1;
+                        }
+                    } else {
+                        mem_cr3_replace_pt_sse2(pidx, pt, mem_cr3_shadow_pt[s], &held_locked);
+                        if (rmask & bbit)
+                            cr3_read_inval = 1;
+                    }
+                    mem_cr3_shadow_pde[s] = pde;
+                    unch |= bbit;
                 } else {
                     if (s == 0xffffu) {
                         if (mem_cr3_shadow_used < MEM_CR3_SHADOW_SLOTS) {
@@ -1481,8 +1591,18 @@ flushmmucache_cr3_revalidate(void)
                     if (rmask & bbit)
                         cr3_read_inval = 1;
                 }
-            } else if (rmask & bbit) {
-                cr3_read_inval = 1;
+            } else {
+                const uint32_t s = mem_cr3_pidx_to_slot[pidx];
+
+                if ((s != 0xffffu) && (mem_cr3_shadow_pde[s] != 0xffffffffu) && (mem_cr3_shadow_pde[s] != 0u)) {
+                    mem_cr3_clear_pt_sse2(pidx, mem_cr3_shadow_pt[s], &held_locked);
+                    mem_cr3_shadow_pde[s] = 0u;
+                    mem_read_pidx_mask[w] &= ~bbit;
+                    mem_write_pidx_mask[w] &= ~bbit;
+                    unch |= bbit;
+                }
+                if (rmask & bbit)
+                    cr3_read_inval = 1;
             }
         }
         unchanged_pidx[w] = unch;
