@@ -264,9 +264,9 @@ rep_run_room(x86seg *seg, int is_stos, int shift, uint32_t mask, uint32_t cnt, u
 {
     /* Fast path for flat 32-bit forward segments (DS/ES base=0, 4 GB writable/readable):
        avoids 64-bit segment-limit math and flag/descriptor checks on every MMIO run. */
-    if (__builtin_expect(!(cpu_cur_status & CPU_STATUS_NOTFLATDS) && !(cpu_state.flags & D_FLAG)
-                             && !cpu_dr_armed && (mask == 0xffffffffu)
-                             && (is_stos || (seg == &cpu_state.seg_ds)),
+    if (__builtin_expect(!(cpu_cur_status & (CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTFLATES))
+                             && !(cpu_state.flags & D_FLAG) && !cpu_dr_armed
+                             && (mask == 0xffffffffu) && (is_stos || (seg == &cpu_state.seg_ds)),
                          1)) {
         if (__builtin_expect(!cnt, 0))
             return 0;
