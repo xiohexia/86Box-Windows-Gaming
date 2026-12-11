@@ -1626,12 +1626,14 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
     int                 vtx_mode = use_compact ? 1 : 0;
     int                 v32_st0  = (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0));
     int                 v32_st1  = (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1));
+    int                 v40_st2  = (vtx_fmt == (RADEON_SE_VTX_FMT_Z | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_ST0 | RADEON_SE_VTX_FMT_ST1 | RADEON_SE_VTX_FMT_ST2));
     int                 can_v32  = use_compact && (v32_st0 || v32_st1);
     int                 is_rgba  = !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA);
+    int                 can_v40  = use_compact && v40_st2 && dev->r3d.vk_bgra_vtx && !is_rgba;
     int                 using_wc_vb = 0;
     /* Zero-copy direct-to-Vulkan-VB unpacking for vtx64 draws: unpack straight
        into mapped WC/ReBAR GPU vertex memory to eliminate the second rvk_copy_wc. */
-    if (use_compact && !can_v32 && (!radeon_do_log || dev->r3d.draw_count > 64u)) {
+    if (use_compact && !can_v32 && !can_v40 && (!radeon_do_log || dev->r3d.draw_count > 64u)) {
         void *wc_vb = radeon_vk_try_reserve_vb(dev, max_verts, (uint32_t) sizeof(radeon_vk_vtx64_t), max_inds);
         if (wc_vb != NULL) {
             verts64     = (radeon_vk_vtx64_t *) wc_vb;
@@ -1667,6 +1669,9 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                 && ((v32_st0 && vsz == 6u) || (v32_st1 && vsz == 8u)) && nverts > 0u) {
                 vtx_mode    = v32_st0 ? 3 : 4;
                 direct_vptr = inline_dw;
+            } else if (can_v40 && vsz == 10u && nverts > 0u) {
+                vtx_mode    = 5;
+                direct_vptr = inline_dw;
             } else if (can_v32 && vsz >= (v32_st1 ? 8u : 6u)) {
                 vtx_mode = 2;
                 for (uint32_t i = 0; i < nverts; i++)
@@ -1697,6 +1702,10 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                 && ((v32_st0 && asize == 6u && sbytes == 24u) || (v32_st1 && asize == 8u && sbytes == 32u))
                 && (uint64_t) vbase + (uint64_t) nverts * (uint64_t) sbytes <= (uint64_t) dev->vram_size) {
                 vtx_mode    = v32_st0 ? 3 : 4;
+                direct_vptr = &dev->svga.vram[vbase];
+            } else if (can_v40 && asize == 10u && sbytes == 40u
+                && (uint64_t) vbase + (uint64_t) nverts * 40u <= (uint64_t) dev->vram_size) {
+                vtx_mode    = 5;
                 direct_vptr = &dev->svga.vram[vbase];
             } else if (can_v32 && asize >= (v32_st1 ? 8u : 6u)) {
                 vtx_mode = 2;
@@ -1802,21 +1811,22 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                 const uint16_t *ibp   = ib16 + skip;
                 uint32_t        n_in  = (eff_n <= avail) ? eff_n : avail;
 
-                /* Zero-unpack direct VRAM -> Vulkan VB/IB fast path for native BGRA 24B/32B meshes:
+                /* Zero-unpack direct VRAM -> Vulkan VB/IB fast path for native BGRA 24B/32B/40B meshes:
                    skips vertex unpacking, BGRA->RGBA swap, remap[65536] table, and scratch double-copy! */
                 int want_v24  = dev->r3d.vk_bgra_vtx && can_v32 && !v32_st1 && !is_rgba
                     && fast_vram1 && asize == 6u && sbytes == 24u && n_in >= eff_n;
                 int want_v32b = dev->r3d.vk_bgra_vtx && can_v32 && !is_rgba
                     && fast_vram1 && ((v32_st1 && asize == 8u) || (!v32_st1 && asize >= 6u))
                     && sbytes == 32u && n_in >= eff_n;
-                if (want_v24 || want_v32b) {
+                int want_v40  = can_v40 && fast_vram1 && asize == 10u && sbytes == 40u && n_in >= eff_n;
+                if (want_v24 || want_v32b || want_v40) {
                     uint32_t min_vi, max_vi;
                     r100_ib16_minmax(ibp, eff_n, &min_vi, &max_vi);
                     uint32_t span    = max_vi - min_vi + 1u;
                     uint64_t end_off = (uint64_t) vbase + (uint64_t) (max_vi + 1u) * (uint64_t) sbytes;
                     if (span <= 32768u && end_off <= (uint64_t) dev->vram_size
                         && (span <= eff_n * 8u || span <= 1024u)) {
-                        vtx_mode     = want_v24 ? 3 : 4;
+                        vtx_mode     = want_v24 ? 3 : (want_v40 ? 5 : 4);
                         direct_vptr  = &dev->svga.vram[vbase + min_vi * sbytes];
                         direct_iptr  = ibp;
                         direct_vbias = (int32_t) min_vi;
@@ -1826,7 +1836,7 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                             if (!logged_direct) {
                                 logged_direct = 1;
                                 radeon_log("RADEON 3D: zero-unpack direct BGRA vtx%u active (span=%u eff_n=%u min=%u)\n",
-                                           want_v24 ? 24u : 32u, span, eff_n, min_vi);
+                                           want_v24 ? 24u : (want_v40 ? 40u : 32u), span, eff_n, min_vi);
                             }
                         }
                     }
@@ -1957,6 +1967,38 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
                             } else {
                                 inds[i] = (uint16_t) e;
                             }
+                        }
+                    }
+                } else if (can_v40 && fast_vram1 && asize >= 10u) {
+                    /* Zero-swap 40-byte native BGRA dedup fallback for sparse ST0+ST1+ST2 meshes */
+                    const uint8_t *vram      = dev->svga.vram;
+                    uint32_t       vram_mask = dev->vram_mask;
+                    uint32_t       vram_size = dev->vram_size;
+                    vtx_mode                 = 5;
+                    uint8_t *verts40         = (uint8_t *) dev->r3d.scratch_verts;
+                    for (uint32_t i = 0; i < eff_n; i++) {
+                        uint32_t vi = (i < n_in) ? (uint32_t) ibp[i] : 0u;
+                        uint32_t e  = remap[vi];
+                        if ((e & 0xffff0000u) != gen_hi) {
+                            uint32_t rv  = unpacked;
+                            remap[vi]    = gen_hi | rv;
+                            uint32_t off = (vbase + vi * sbytes) & vram_mask;
+                            uint8_t *dst = verts40 + rv * 40u;
+                            if (off + 40u <= vram_size) {
+#ifdef R100_HAVE_SSE2
+                                _mm_storeu_si128((__m128i *) (dst + 0), _mm_loadu_si128((const __m128i *) &vram[off]));
+                                _mm_storeu_si128((__m128i *) (dst + 16), _mm_loadu_si128((const __m128i *) &vram[off + 16]));
+                                memcpy(dst + 32, &vram[off + 32], 8);
+#else
+                                memcpy(dst, &vram[off], 40);
+#endif
+                            } else {
+                                radeon_mc_read_bytes(dev, dev->r3d.vb_arrays[0].addr + vi * sbytes, dst, 40u);
+                            }
+                            unpacked = rv + 1u;
+                            inds[i]  = (uint16_t) rv;
+                        } else {
+                            inds[i] = (uint16_t) e;
                         }
                     }
                 } else if (use_compact && fast_vram1) {
@@ -2219,7 +2261,7 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
         float          v0_w   = (vtx_mode >= 2) ? 1.0f : ((vtx_mode == 1) ? verts64[0].pos[3] : verts[0].pos[3]);
         const float   *v0_tc0 = dvp ? (const float *) (dvp + 16)
             : ((vtx_mode == 2) ? verts32[0].tc0 : ((vtx_mode == 1) ? verts64[0].tc0 : verts[0].tc0));
-        uint32_t       dstr   = (vtx_mode == 3) ? 24u : 32u;
+        uint32_t       dstr   = (vtx_mode == 3) ? 24u : ((vtx_mode == 5) ? 40u : 32u);
         const float   *vl_pos = dvp ? (const float *) (dvp + (out_verts - 1u) * dstr)
             : ((vtx_mode == 2) ? verts32[out_verts - 1u].pos : ((vtx_mode == 1) ? verts64[out_verts - 1u].pos : verts[out_verts - 1u].pos));
 

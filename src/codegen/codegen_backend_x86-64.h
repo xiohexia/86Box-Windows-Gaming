@@ -116,7 +116,7 @@ void codegen_direct_reset_all(void);
 void codegen_direct_unlink_all(void);
 void codegen_direct_unlink_xpage(void);
 void codegen_direct_unlink_xpage_vpage(uint32_t vpage);
-void codegen_direct_revalidate_xpage(void);
+void codegen_direct_revalidate_xpage(const uint32_t *const *pde_pt, const uint8_t *pde_fl);
 void codegen_direct_unlink_target(uint32_t dst_nr);
 void codegen_direct_clear_block(uint32_t src_nr);
 void codegen_ras_compile_reset(void);

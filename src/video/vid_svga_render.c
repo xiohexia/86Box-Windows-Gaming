@@ -27,6 +27,9 @@
 #include <86box/vid_svga.h>
 #include <86box/vid_svga_render.h>
 #include <86box/vid_svga_render_remap.h>
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#    include <emmintrin.h>
+#endif
 
 uint32_t
 svga_lookup_lut_ram(svga_t* svga, uint32_t val)
@@ -2217,25 +2220,45 @@ svga_render_32bpp_highres(svga_t *svga)
                         }
                     }
                 } else {
-                    static const uint32_t *cached_pal_ptr = NULL;
+                    static const uint32_t *cached_pal_ptr  = NULL;
                     static uint32_t        cached_pal[256];
                     static uint32_t        lut_r[256];
                     static uint32_t        lut_g[256];
                     static uint32_t        lut_b[256];
-                    const uint32_t        *pallook = svga->pallook;
+                    static int             lut_is_identity = 0;
+                    const uint32_t        *pallook         = svga->pallook;
                     if (cached_pal_ptr != pallook || svga->displine == 0) {
                         if (cached_pal_ptr != pallook || memcmp(cached_pal, pallook, sizeof(cached_pal)) != 0) {
+                            int ident = 1;
                             memcpy(cached_pal, pallook, sizeof(cached_pal));
                             for (int i = 0; i < 256; i++) {
                                 uint32_t v = pallook[i];
                                 lut_r[i]   = (v & 0x00ff0000u) | 0xff000000u;
                                 lut_g[i]   = v & 0x0000ff00u;
                                 lut_b[i]   = v & 0x000000ffu;
+                                if ((v & 0x00ffffffu) != (((uint32_t) i << 16) | ((uint32_t) i << 8) | (uint32_t) i))
+                                    ident = 0;
                             }
-                            cached_pal_ptr = pallook;
+                            lut_is_identity = ident;
+                            cached_pal_ptr  = pallook;
                         }
                     }
-                    if (contig) {
+                    if (contig && lut_is_identity) {
+                        const uint32_t *src = (const uint32_t *) &svga->vram[mem_off];
+                        x                   = 0;
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+                        const __m128i k_alpha = _mm_set1_epi32((int) 0xff000000u);
+                        int           x16     = count & ~15;
+                        for (; x < x16; x += 16) {
+                            _mm_storeu_si128((__m128i *) &p[x + 0], _mm_or_si128(_mm_loadu_si128((const __m128i *) &src[x + 0]), k_alpha));
+                            _mm_storeu_si128((__m128i *) &p[x + 4], _mm_or_si128(_mm_loadu_si128((const __m128i *) &src[x + 4]), k_alpha));
+                            _mm_storeu_si128((__m128i *) &p[x + 8], _mm_or_si128(_mm_loadu_si128((const __m128i *) &src[x + 8]), k_alpha));
+                            _mm_storeu_si128((__m128i *) &p[x + 12], _mm_or_si128(_mm_loadu_si128((const __m128i *) &src[x + 12]), k_alpha));
+                        }
+#endif
+                        for (; x < count; x++)
+                            p[x] = src[x] | 0xff000000u;
+                    } else if (contig) {
                         const uint8_t *s8 = &svga->vram[mem_off];
                         int            x4 = count & ~3;
                         for (x = 0; x < x4; x += 4) {

@@ -651,6 +651,8 @@ rvk_align_vb(uint32_t val, uint32_t stride)
 {
     if (stride == 24u)
         return ((val + 47u) / 48u) * 48u; /* lcm(16, 24) = 48: 16B SSE + 24B stride aligned */
+    if (stride == 40u)
+        return ((val + 79u) / 80u) * 80u; /* lcm(16, 40) = 80: 16B SSE + 40B stride aligned */
     return rvk_align_up(val, stride);
 }
 
@@ -1190,11 +1192,12 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
     uint32_t num_vbinds = 1u;
 
     VkVertexInputAttributeDescription vattrs[8];
-    if (key->compact_vtx == 2u || key->compact_vtx == 3u || key->compact_vtx == 4u) {
+    if (key->compact_vtx == 2u || key->compact_vtx == 3u || key->compact_vtx == 4u || key->compact_vtx == 5u) {
         int is_v24  = (key->compact_vtx == 3u);
-        int is_bgra = (key->compact_vtx == 3u || key->compact_vtx == 4u);
+        int is_v40  = (key->compact_vtx == 5u);
+        int is_bgra = (key->compact_vtx >= 3u);
 
-        vbinds[0].stride    = is_v24 ? 24u : (uint32_t) sizeof(radeon_vk_vtx32_t);
+        vbinds[0].stride    = is_v24 ? 24u : (is_v40 ? 40u : (uint32_t) sizeof(radeon_vk_vtx32_t));
         vbinds[1].binding   = 1;
         vbinds[1].stride    = 0;
         vbinds[1].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
@@ -1225,9 +1228,9 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
         vattrs[5].format   = VK_FORMAT_R32G32_SFLOAT;
         vattrs[5].offset   = is_v24 ? 32u : (uint32_t) offsetof(radeon_vk_vtx32_t, tc1);
         vattrs[6].location = 6u;
-        vattrs[6].binding  = 1u;
-        vattrs[6].format   = VK_FORMAT_R32G32B32A32_SFLOAT;
-        vattrs[6].offset   = 32u; /* def_tc2 = (0, 0, 1, 1) */
+        vattrs[6].binding  = is_v40 ? 0u : 1u;
+        vattrs[6].format   = is_v40 ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT;
+        vattrs[6].offset   = 32u; /* vtx40 tc2 @32, else def_tc2 = (0, 0, 1, 1) */
         vattrs[7].location = 7u;
         vattrs[7].binding  = 1u;
         vattrs[7].format   = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -2330,9 +2333,10 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         return;
 
     uint32_t vtx_stride = (compact_vtx == 3) ? 24u
-        : ((compact_vtx == 2 || compact_vtx == 4) ? (uint32_t) sizeof(radeon_vk_vtx32_t)
-           : ((compact_vtx == 1) ? (uint32_t) sizeof(radeon_vk_vtx64_t)
-              : (uint32_t) sizeof(radeon_vk_vertex_t)));
+        : ((compact_vtx == 5) ? 40u
+           : ((compact_vtx == 2 || compact_vtx == 4) ? (uint32_t) sizeof(radeon_vk_vtx32_t)
+              : ((compact_vtx == 1) ? (uint32_t) sizeof(radeon_vk_vtx64_t)
+                 : (uint32_t) sizeof(radeon_vk_vertex_t))));
     uint32_t vb_bytes   = num_verts * vtx_stride;
     uint32_t ib_bytes   = num_indices * (uint32_t) sizeof(uint16_t);
     uint32_t ib_alloc   = rvk_align_up(ib_bytes, 16u);
@@ -2343,7 +2347,7 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     } else if (vk->num_draws >= RVK_MAX_DRAWS) {
         radeon_vk_flush_ex(dev, 0, 0, 0);
     }
-    if (RVK_VB_DEF_BYTES + 48u + vb_bytes > (vk->vb.size >> 1) || ib_alloc > (vk->ib.size >> 1))
+    if (RVK_VB_DEF_BYTES + 80u + vb_bytes > (vk->vb.size >> 1) || ib_alloc > (vk->ib.size >> 1))
         return;
 
     if (vk->num_draws == 0u) {
@@ -2666,10 +2670,12 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
             if (ok) {
                 for (uint32_t b = b0; b <= b1; b++)
                     vk->vram_block_used_batch[b] = vk->batch_id;
-                uint32_t boff = (vtx_stride == 24u) ? (vram_off % 24u) : (vram_off & (vtx_stride - 1u));
+                uint32_t boff = (vtx_stride == 24u) ? (vram_off % 24u)
+                    : ((vtx_stride == 40u) ? (vram_off % 40u) : (vram_off & (vtx_stride - 1u)));
                 base_vtx      = (vtx_stride == 24u) ? ((vram_off - boff) / 24u)
-                    : ((vtx_stride == 32u) ? (vram_off >> 5)
-                       : ((vtx_stride == 64u) ? (vram_off >> 6) : (vram_off >> 7)));
+                    : ((vtx_stride == 40u) ? ((vram_off - boff) / 40u)
+                       : ((vtx_stride == 32u) ? (vram_off >> 5)
+                          : ((vtx_stride == 64u) ? (vram_off >> 6) : (vram_off >> 7))));
                 use_vram_vb   = 1u;
                 vb_bind_off   = (uint8_t) boff;
                 vk->perf_vb_hits++;
@@ -2683,8 +2689,9 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
             rvk_copy_wc(vb_dst, verts, vb_bytes);
         vk->vb_used = vb_off + vb_bytes;
         base_vtx    = (vtx_stride == 24u) ? (vb_off / 24u)
-            : ((vtx_stride == 32u) ? (vb_off >> 5)
-               : ((vtx_stride == 64u) ? (vb_off >> 6) : (vb_off >> 7)));
+            : ((vtx_stride == 40u) ? (vb_off / 40u)
+               : ((vtx_stride == 32u) ? (vb_off >> 5)
+                  : ((vtx_stride == 64u) ? (vb_off >> 6) : (vb_off >> 7))));
     }
 
     uint32_t ib_off = vk->ib_used;

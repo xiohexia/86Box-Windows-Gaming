@@ -4546,71 +4546,21 @@ codegen_xpage_record_src(codegen_xpage_page_t *p, uint32_t src_vp, uint32_t src_
 }
 
 void
-codegen_direct_revalidate_xpage(void)
+codegen_direct_revalidate_xpage(const uint32_t *const *pde_pt, const uint8_t *pde_fl)
 {
     if (codegen_xpage_active_cnt == 0)
         return;
 
-    const uint32_t pd_phys = cr3 & ~0xfffu;
-    uint8_t       *pd_base = mem_exec_ptr_fast(pd_phys);
-
-    if (UNLIKELY(pd_base == NULL)) {
-        codegen_direct_unlink_xpage();
-        return;
-    }
-
-    const uint32_t *pd = (const uint32_t *) (pd_base + (pd_phys & (MEM_GRANULARITY_SIZE - 1)));
-    /* Generation-stamped 1024-entry direct-indexed PDE->PT cache: zero stack
-       frame, zero memset on normal calls, and zero hash collisions across
-       all 1024 PDEs of the 32-bit non-PAE page directory. */
-    static uint32_t        xp_pde_gen = 0;
-    static uint32_t        xp_pde_stamp[1024];
-    static uint8_t         xp_pde_fl[1024];
-    static const uint32_t *xp_pde_pt[1024];
-    if (UNLIKELY(++xp_pde_gen == 0)) {
-        memset(xp_pde_stamp, 0, sizeof(xp_pde_stamp));
-        xp_pde_gen = 1;
-    }
-    const uint32_t cur_gen = xp_pde_gen;
-
-#            define XP_GET_PDE(pidx, out_fl, out_pt)                                                     \
-                do {                                                                                     \
-                    const uint32_t _pi = (pidx);                                                         \
-                    if (LIKELY(xp_pde_stamp[_pi] == cur_gen)) {                                          \
-                        (out_fl) = xp_pde_fl[_pi];                                                       \
-                        (out_pt) = xp_pde_pt[_pi];                                                       \
-                    } else {                                                                             \
-                        const uint32_t  _pde = pd[_pi];                                                  \
-                        uint8_t         _fl  = 0;                                                        \
-                        const uint32_t *_pt  = NULL;                                                     \
-                        if ((_pde & 0x81u) == 0x01u) {                                                   \
-                            const uint32_t _ptp = _pde & ~0xfffu;                                        \
-                            uint8_t       *_b   = mem_exec_ptr_fast(_ptp);                               \
-                            if (_b != NULL) {                                                            \
-                                _pt = (const uint32_t *) (_b + (_ptp & (MEM_GRANULARITY_SIZE - 1)));     \
-                                _fl = 1u                                                                 \
-                                      | (((_pde & 0x25u) == 0x25u) ? 2u : 0u)                            \
-                                      | (((_pde & 0x21u) == 0x21u) ? 4u : 0u)                            \
-                                      | ((!(_pde & 0x04u)) ? 8u : 0u);                                   \
-                            }                                                                            \
-                        }                                                                                \
-                        xp_pde_stamp[_pi] = cur_gen;                                                     \
-                        xp_pde_fl[_pi]    = _fl;                                                         \
-                        xp_pde_pt[_pi]    = _pt;                                                         \
-                        (out_fl)          = _fl;                                                         \
-                        (out_pt)          = _pt;                                                         \
-                    }                                                                                    \
-                } while (0)
-
     /* Scan the compact 12-byte dense hot array backwards so O(1) swap-delete
-       in codegen_xpage_page_free() only moves already-processed tail entries. */
+       in codegen_xpage_page_free() only moves already-processed tail entries.
+       Uses the shared precomputed pde_pt[]/pde_fl[] prepared by mem.c (zero
+       stamp checks, branchless 12-ahead PTE prefetch). */
     for (int k = (int) codegen_xpage_active_cnt - 1; k >= 0; k--) {
 #if defined(__GNUC__) || defined(__clang__)
-        if (k >= 4) {
-            const uint32_t nvp   = codegen_xpage_hot[k - 4].vpage;
-            const uint32_t npidx = nvp >> 10;
-            if ((xp_pde_stamp[npidx] == cur_gen) && (xp_pde_pt[npidx] != NULL))
-                __builtin_prefetch(&xp_pde_pt[npidx][nvp & 0x3ffu], 0, 1);
+        if (k >= 12) {
+            const uint32_t nvp = codegen_xpage_hot[k - 12].vpage;
+
+            __builtin_prefetch(&pde_pt[nvp >> 10][nvp & 0x3ffu], 0, 1);
         }
 #endif
         const uint32_t  vp        = codegen_xpage_hot[k].vpage;
@@ -4619,33 +4569,29 @@ codegen_direct_revalidate_xpage(void)
         const uint16_t  pidx_real = raw_idx & CODEGEN_XPAGE_IDX_MASK;
         const int       sup_only  = !!(raw_idx & CODEGEN_XPAGE_SUP_BIT);
         const uint32_t  pidx      = vp >> 10;
-        uint8_t         dfl;
-        const uint32_t *dpt;
+        const uint8_t   dfl       = pde_fl[pidx];
+        const uint32_t *dpt       = pde_pt[pidx];
 
-        XP_GET_PDE(pidx, dfl, dpt);
         if (LIKELY(!sup_only)) {
-            if (LIKELY(dfl & 2u)) {
+            if (LIKELY(dfl & 0x04u)) {
                 const uint32_t dpte = dpt[vp & 0x3ffu];
 
                 if (LIKELY(((dpte & 0x25u) == 0x25u) && ((dpte & ~0xfffu) == pp)))
                     continue;
             }
-        } else if (LIKELY(dfl & 4u)) {
+        } else if (LIKELY(dfl & 0x02u)) {
             const uint32_t dpte = dpt[vp & 0x3ffu];
 
             if (LIKELY(((dpte & 0x21u) == 0x21u) && ((dpte & ~0xfffu) == pp))) {
                 const uint16_t sole = codegen_xpage_hot[k].sole_src_pde;
 
                 if (LIKELY(sole == pidx)) {
-                    if (LIKELY(dfl & 8u))
+                    if (LIKELY(dfl & 0x10u))
                         continue;
                 } else if (LIKELY(sole < 1024u)) {
-                    uint8_t         sfl;
-                    const uint32_t *spt;
+                    const uint8_t sfl = pde_fl[sole];
 
-                    XP_GET_PDE(sole, sfl, spt);
-                    (void) spt;
-                    if (LIKELY(!(sfl & 1u) || (sfl & 8u)))
+                    if (LIKELY(!(sfl & 0x01u) || (sfl & 0x10u)))
                         continue;
                 } else {
                     codegen_xpage_page_t *sp = &codegen_xpage_pages[pidx_real];
@@ -4654,12 +4600,9 @@ codegen_direct_revalidate_xpage(void)
                         int all_sup = 1;
 
                         for (uint8_t i = 0; i < sp->nr_pde; i++) {
-                            uint8_t         sfl;
-                            const uint32_t *spt;
+                            const uint8_t sfl = pde_fl[sp->src_pde[i]];
 
-                            XP_GET_PDE(sp->src_pde[i], sfl, spt);
-                            (void) spt;
-                            if ((sfl & 1u) && !(sfl & 8u)) {
+                            if ((sfl & 0x01u) && !(sfl & 0x10u)) {
                                 all_sup = 0;
                                 break;
                             }
@@ -4676,12 +4619,7 @@ codegen_direct_revalidate_xpage(void)
            touching 256 KB codegen_xpage_pages[]. */
         const uint16_t sole = codegen_xpage_hot[k].sole_src_pde;
         if (LIKELY(sole < 1024u)) {
-            uint8_t         sfl;
-            const uint32_t *spt;
-
-            XP_GET_PDE(sole, sfl, spt);
-            (void) spt;
-            if (!(sfl & 1u))
+            if (!(pde_fl[sole] & 0x01u))
                 continue;
         }
 
@@ -4694,12 +4632,7 @@ codegen_direct_revalidate_xpage(void)
             int any_pde = 0;
 
             for (uint8_t i = 0; i < p->nr_pde; i++) {
-                uint8_t         sfl;
-                const uint32_t *spt;
-
-                XP_GET_PDE(p->src_pde[i], sfl, spt);
-                (void) spt;
-                if (sfl & 1u) {
+                if (pde_fl[p->src_pde[i]] & 0x01u) {
                     any_pde = 1;
                     break;
                 }
@@ -4714,13 +4647,11 @@ codegen_direct_revalidate_xpage(void)
             int any_src = 0;
 
             for (uint8_t i = 0; i < p->nr_src; i++) {
-                const uint32_t  svp = p->src_vp[i];
-                uint8_t         sfl;
-                const uint32_t *spt;
+                const uint32_t svp   = p->src_vp[i];
+                const uint32_t spidx = svp >> 10;
 
-                XP_GET_PDE(svp >> 10, sfl, spt);
-                if (sfl & 1u) {
-                    const uint32_t spte = spt[svp & 0x3ffu];
+                if (pde_fl[spidx] & 0x01u) {
+                    const uint32_t spte = pde_pt[spidx][svp & 0x3ffu];
 
                     if ((spte & 0x01u) && ((spte & ~0xfffu) == p->src_pp[i])) {
                         any_src = 1;
@@ -4730,13 +4661,11 @@ codegen_direct_revalidate_xpage(void)
             }
             if (!any_src) {
                 for (uint16_t sn = p->src_extra_head; sn != CODEGEN_XPAGE_SRC_NONE; sn = codegen_xpage_src_pool[sn].next) {
-                    const uint32_t  svp = codegen_xpage_src_pool[sn].vpage;
-                    uint8_t         sfl;
-                    const uint32_t *spt;
+                    const uint32_t svp   = codegen_xpage_src_pool[sn].vpage;
+                    const uint32_t spidx = svp >> 10;
 
-                    XP_GET_PDE(svp >> 10, sfl, spt);
-                    if (sfl & 1u) {
-                        const uint32_t spte = spt[svp & 0x3ffu];
+                    if (pde_fl[spidx] & 0x01u) {
+                        const uint32_t spte = pde_pt[spidx][svp & 0x3ffu];
 
                         if ((spte & 0x01u) && ((spte & ~0xfffu) == codegen_xpage_src_pool[sn].phys_page)) {
                             any_src = 1;
@@ -4774,13 +4703,11 @@ codegen_direct_revalidate_xpage(void)
             const codeblock_t *src_b     = &codeblock[codegen_direct_site_src_nr(site)];
             const uint32_t     src_vp    = src_b->pc >> 12;
             const uint32_t     src_pp    = src_b->phys & ~0xfffu;
-            uint8_t            sfl;
-            const uint32_t    *spt;
+            const uint32_t     spidx     = src_vp >> 10;
             int                unlinked  = 0;
 
-            XP_GET_PDE(src_vp >> 10, sfl, spt);
-            if (sfl & 1u) {
-                const uint32_t spte = spt[src_vp & 0x3ffu];
+            if (pde_fl[spidx] & 0x01u) {
+                const uint32_t spte = pde_pt[spidx][src_vp & 0x3ffu];
 
                 if ((spte & 0x01u) && ((spte & ~0xfffu) == src_pp)) {
                     const uint32_t psite = codegen_direct_sites[site].primary_site;
@@ -4796,7 +4723,6 @@ codegen_direct_revalidate_xpage(void)
             site = next_site;
         }
     }
-#            undef XP_GET_PDE
 }
 
 void
