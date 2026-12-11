@@ -807,6 +807,8 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
                                                      && (ras_top->key == (((uint64_t) cs << 32) | (uint64_t) cpu_state.pc));
 
             if (LIKELY(!need_direct && !need_ras)) {
+                const uint32_t target_nr        = slot->block_nr;
+                const uint16_t target_dirty_bit = slot->dirty_bit;
 #    ifdef CODEGEN_BACKEND_HAS_ENTER_ROUT
                 const void *code_entry = slot->entry;
 #    else
@@ -837,7 +839,7 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
                 if (UNLIKELY(hot != slot_gen))
                     *hotp = slot_gen | ((uint32_t) (runs_left >> 1) << CODEGEN_HOT_RUNS_SHIFT);
                 else
-                    codegen_ibtc_insert_nr(slot->block_nr, slot->dirty_bit);
+                    codegen_ibtc_insert_nr(target_nr, target_dirty_bit);
                 CPUPROF_COUNT(blocks_executed, 1);
                 x86_was_reset = 0;
                 {

@@ -314,8 +314,6 @@ static mem_mmio_w_entry_t mem_mmio_w[MEM_MMIO_ENTRIES];
 static mem_mmio_r_entry_t mem_mmio_r[MEM_MMIO_ENTRIES];
 static uint64_t           mem_mmio_w_present[MEM_MMIO_ENTRIES / 64];
 static uint64_t           mem_mmio_r_present[MEM_MMIO_ENTRIES / 64];
-static uint64_t           mem_mmio_w_pidx_mask[16];
-static uint64_t           mem_mmio_r_pidx_mask[16];
 static uint64_t           mem_read_pidx_mask[16];
 static uint64_t           mem_write_pidx_mask[16];
 static int                writelookup_has_tracked;
@@ -335,7 +333,6 @@ static __inline void
 mem_mmio_w_invalidate(void)
 {
     memset(mem_mmio_w_present, 0, sizeof(mem_mmio_w_present));
-    memset(mem_mmio_w_pidx_mask, 0, sizeof(mem_mmio_w_pidx_mask));
     atomic_fetch_add_explicit(&mem_mmio_w_epoch, 1, memory_order_relaxed);
 }
 
@@ -343,7 +340,6 @@ static __inline void
 mem_mmio_r_invalidate(void)
 {
     memset(mem_mmio_r_present, 0, sizeof(mem_mmio_r_present));
-    memset(mem_mmio_r_pidx_mask, 0, sizeof(mem_mmio_r_pidx_mask));
     atomic_fetch_add_explicit(&mem_mmio_r_epoch, 1, memory_order_relaxed);
 }
 
@@ -1382,9 +1378,8 @@ flushmmucache_cr3_revalidate(void)
     int      all_write_unchanged = !writelookup_has_tracked;
 
     for (uint32_t w = 0; w < 16u; w++) {
-        uint64_t active = mem_read_pidx_mask[w] | mem_write_pidx_mask[w]
-                          | mem_mmio_r_pidx_mask[w] | mem_mmio_w_pidx_mask[w];
-        uint64_t unch = 0u;
+        uint64_t active = mem_read_pidx_mask[w] | mem_write_pidx_mask[w];
+        uint64_t unch   = 0u;
 
         while (active) {
             const uint32_t bit  = (uint32_t) __builtin_ctzll(active);
@@ -1416,51 +1411,68 @@ flushmmucache_cr3_revalidate(void)
             all_write_unchanged = 0;
     }
 
-    /* Selectively preserve MMIO/LFB read & write caches for unchanged PDEs so
-       Radeon LFB REP MOVSD and LFB reads/writes stay hot across CR3 switches. */
+    /* Directly revalidate populated MMIO/LFB read & write cache entries against
+       mem_cr3_pt[]/mem_cr3_fl[] (typically 5-30 slots total, ~15 ns) without
+       running 4 KB shadow-PT compares on MMIO PDEs, keeping Radeon LFB hot even
+       when a new page is mapped in the same 4 MB LFB region. */
     {
         const uint64_t re = atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed);
-        memset(mem_mmio_r_pidx_mask, 0, sizeof(mem_mmio_r_pidx_mask));
         for (uint32_t w = 0; w < (MEM_MMIO_ENTRIES / 64u); w++) {
             uint64_t bits = mem_mmio_r_present[w];
             uint64_t keep = bits;
 
             while (bits) {
-                const uint32_t bit  = (uint32_t) __builtin_ctzll(bits);
-                const uint32_t slot = (w << 6) | bit;
-                const uint32_t tag  = mem_mmio_r[slot].tag;
-                const uint32_t pidx = (tag & 0xfffffu) >> 10;
+                const uint32_t            bit  = (uint32_t) __builtin_ctzll(bits);
+                const uint32_t            slot = (w << 6) | bit;
+                mem_mmio_r_entry_t *const mr   = &mem_mmio_r[slot];
+                const uint32_t            tag  = mr->tag;
+                const uint32_t            pg   = tag & 0xfffffu;
+                const uint32_t            pidx = pg >> 10;
+                const uint32_t            r3   = mr->ring3_ok;
+                int                       ok   = 0;
 
                 bits &= bits - 1u;
-                if ((tag & MEM_MMIO_VALID) && (mem_mmio_r[slot].epoch == re)
-                    && ((unchanged_pidx[pidx >> 6] >> (pidx & 63)) & 1u)) {
-                    mem_mmio_r_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
-                } else {
-                    mem_mmio_r[slot].tag = 0;
+                if ((tag & MEM_MMIO_VALID) && (mr->epoch == re) && (mem_cr3_fl[pidx] & (2u << r3))) {
+                    const uint32_t pte  = mem_cr3_pt[pidx][pg & 0x3ffu];
+                    const uint32_t need = 0x21u | (r3 << 2);
+
+                    if ((((pte ^ mr->phys_base) & ~0xfffu) | (~pte & need)) == 0u)
+                        ok = 1;
+                }
+                if (!ok) {
+                    mr->tag = 0;
                     keep &= ~(1ull << bit);
                 }
             }
             mem_mmio_r_present[w] = keep;
         }
 
-        const uint64_t we = atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed);
-        memset(mem_mmio_w_pidx_mask, 0, sizeof(mem_mmio_w_pidx_mask));
+        const uint64_t we       = atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed);
+        const uint8_t  w_fl[2]  = { (uint8_t) (wp_on ? 0x08u : 0x02u), 0x0cu };
+        const uint32_t w_pte[2] = { wp_on ? 0x63u : 0x61u, 0x67u };
         for (uint32_t w = 0; w < (MEM_MMIO_ENTRIES / 64u); w++) {
             uint64_t bits = mem_mmio_w_present[w];
             uint64_t keep = bits;
 
             while (bits) {
-                const uint32_t bit  = (uint32_t) __builtin_ctzll(bits);
-                const uint32_t slot = (w << 6) | bit;
-                const uint32_t tag  = mem_mmio_w[slot].tag;
-                const uint32_t pidx = (tag & 0xfffffu) >> 10;
+                const uint32_t            bit  = (uint32_t) __builtin_ctzll(bits);
+                const uint32_t            slot = (w << 6) | bit;
+                mem_mmio_w_entry_t *const mw   = &mem_mmio_w[slot];
+                const uint32_t            tag  = mw->tag;
+                const uint32_t            pg   = tag & 0xfffffu;
+                const uint32_t            pidx = pg >> 10;
+                const uint32_t            r3   = mw->ring3_ok;
+                int                       ok   = 0;
 
                 bits &= bits - 1u;
-                if ((tag & MEM_MMIO_VALID) && (mem_mmio_w[slot].epoch == we)
-                    && ((unchanged_pidx[pidx >> 6] >> (pidx & 63)) & 1u)) {
-                    mem_mmio_w_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
-                } else {
-                    mem_mmio_w[slot].tag = 0;
+                if ((tag & MEM_MMIO_VALID) && (mw->epoch == we) && ((mem_cr3_fl[pidx] & w_fl[r3]) == w_fl[r3])) {
+                    const uint32_t pte = mem_cr3_pt[pidx][pg & 0x3ffu];
+
+                    if ((((pte ^ mw->phys_base) & ~0xfffu) | (~pte & w_pte[r3])) == 0u)
+                        ok = 1;
+                }
+                if (!ok) {
+                    mw->tag = 0;
                     keep &= ~(1ull << bit);
                 }
             }
@@ -1484,8 +1496,11 @@ flushmmucache_cr3_revalidate(void)
 #if defined(__GNUC__) || defined(__clang__)
             if (c + 16 < end) {
                 const int npg = readlookup[c + 16];
-                if (LIKELY(npg != (int) 0xffffffff))
-                    __builtin_prefetch(&mem_cr3_pt[(uint32_t) npg >> 10][(uint32_t) npg & 0x3ffu], 0, 1);
+                if (LIKELY(npg != (int) 0xffffffff)) {
+                    const uint32_t npidx = (uint32_t) npg >> 10;
+                    if (!((unchanged_pidx[npidx >> 6] >> (npidx & 63)) & 1u))
+                        __builtin_prefetch(&mem_cr3_pt[npidx][(uint32_t) npg & 0x3ffu], 0, 1);
+                }
             }
 #endif
             const int pg = readlookup[c];
@@ -1559,8 +1574,11 @@ flushmmucache_cr3_revalidate(void)
 #if defined(__GNUC__) || defined(__clang__)
             if (c + 16 < end) {
                 const int npg = writelookup[c + 16];
-                if (LIKELY(npg != (int) 0xffffffff))
-                    __builtin_prefetch(&mem_cr3_pt[(uint32_t) npg >> 10][(uint32_t) npg & 0x3ffu], 0, 1);
+                if (LIKELY(npg != (int) 0xffffffff)) {
+                    const uint32_t npidx = (uint32_t) npg >> 10;
+                    if (!((unchanged_pidx[npidx >> 6] >> (npidx & 63)) & 1u))
+                        __builtin_prefetch(&mem_cr3_pt[npidx][(uint32_t) npg & 0x3ffu], 0, 1);
+                }
             }
 #endif
             const int pg = writelookup[c];
@@ -4464,18 +4482,6 @@ mem_mmio_w_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t rin
         e->priv      = map->priv;
         e->map       = map;
         mem_mmio_w_present[slot >> 6] |= (1ull << (slot & 63));
-        {
-            const uint32_t pg   = va >> 12;
-            const uint32_t pidx = pg >> 10;
-
-            mem_mmio_w_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
-#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
-            {
-                const uint32_t wneed = ring3_ok ? 0x67u : (((is486 || isibm486) && (cr0 & WP_FLAG)) ? 0x63u : 0x61u);
-                mem_cr3_shadow_note_insert(pg, pa, wneed);
-            }
-#endif
-        }
     }
     mem_mapping_unlock();
 }
@@ -4501,15 +4507,6 @@ mem_mmio_r_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t rin
         e->priv      = map->priv;
         e->map       = map;
         mem_mmio_r_present[slot >> 6] |= (1ull << (slot & 63));
-        {
-            const uint32_t pg   = va >> 12;
-            const uint32_t pidx = pg >> 10;
-
-            mem_mmio_r_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
-#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
-            mem_cr3_shadow_note_insert(pg, pa, 0x21u | (ring3_ok << 2));
-#endif
-        }
     }
     mem_mapping_unlock();
 }
