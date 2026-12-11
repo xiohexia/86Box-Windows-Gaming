@@ -608,12 +608,15 @@ radeon_render_32bpp_ext(svga_t *svga)
         if (dfb != NULL) {
             /* On row 0 (right after vid_svga.c has waited for video_blit to release target_buffer),
                offload the entire frame's direct_fb -> target_buffer conversion to the background
-               scanout worker thread so the emulation thread skips all 768 scanlines! */
-            if (y == 0 && svga->fullchange && !dev->scan_busy
+               scanout worker thread so the emulation thread skips all 768 scanlines!
+               Even when hwcursor_latch.ena is set (cursor on rows 1..767 or offscreen), we still
+               offload conversion to the worker thread and simply keep fast_scan_skip=0 so svga.c
+               draws the cursor after line 581 waits for scan_done. */
+            if (y == 0
+                && (svga->fullchange || svga->changedvram[mem_off >> 12] || svga->changedvram[(mem_off >> 12) + 1])
+                && !dev->scan_busy
                 && !svga->interlace && !svga->vertical_linedbl && !svga->linedbl
                 && svga->rowcount == 0 && svga->split >= svga->dispend
-                && !svga->hwcursor_latch.ena && !svga->dac_hwcursor_latch.ena
-                && !svga->overlay_latch.ena
                 && !svga->hwcursor_on && !svga->dac_hwcursor_on && !svga->overlay_on
                 && svga->dispend > 0 && (uint32_t) svga->dispend <= dfb->h
                 && svga->monitor != NULL && svga->monitor->target_buffer != NULL
@@ -632,6 +635,8 @@ radeon_render_32bpp_ext(svga_t *svga)
                                             svga->x_add, svga->y_add, svga->dispend,
                                             n, count, svga->lut_map)) {
                         if (svga->vc == 0 && svga->dispon && !svga->line_callback
+                            && !svga->hwcursor_latch.ena && !svga->dac_hwcursor_latch.ena
+                            && !svga->overlay_latch.ena
                             && !(svga->crtc[0x17] & 4) && !(svga->cgastat & 8)
                             && svga->dispend > 2)
                             svga->fast_scan_skip = 1;

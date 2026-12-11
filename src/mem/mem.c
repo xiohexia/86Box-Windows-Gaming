@@ -317,7 +317,7 @@ static uint64_t           mem_mmio_r_present[MEM_MMIO_ENTRIES / 64];
 static uint64_t           mem_read_pidx_mask[16];
 static uint64_t           mem_write_pidx_mask[16];
 static int                writelookup_has_tracked;
-#define MEM_WRITELOOKUP_TRACKED_MAX 64u
+#define MEM_WRITELOOKUP_TRACKED_MAX 256u
 static uint16_t           writelookup_tracked[MEM_WRITELOOKUP_TRACKED_MAX];
 static uint32_t           writelookup_tracked_num;
 static _Atomic uint64_t   mem_mmio_w_epoch = 1;
@@ -1162,14 +1162,18 @@ mem_flush_write_page(uint32_t addr, UNUSED(uint32_t virt))
                 if ((writelookup2[writelookup[c]] != (uintptr_t) LOOKUP_INV) || (page_lookup[writelookup[c]] != NULL)) {
                     writelookup2[writelookup[c]] = LOOKUP_INV;
                     page_lookup[writelookup[c]]  = (page_t *) page_target;
-                    writelookup_meta[c] |= MEM_META_TRACKED;
-                    mem_writelookup_note_tracked(c);
+                    if (!(writelookup_meta[c] & MEM_META_TRACKED)) {
+                        writelookup_meta[c] |= MEM_META_TRACKED;
+                        mem_writelookup_note_tracked(c);
+                    }
                 }
                 if (held >= 0) {
                     writelookup_held_page[held] = (page_t *) page_target;
                     writelookup_held_ptr[held]  = LOOKUP_INV;
-                    writelookup_meta[c] |= MEM_META_TRACKED;
-                    mem_writelookup_note_tracked(c);
+                    if (!(writelookup_meta[c] & MEM_META_TRACKED)) {
+                        writelookup_meta[c] |= MEM_META_TRACKED;
+                        mem_writelookup_note_tracked(c);
+                    }
                 }
             }
         }
@@ -1272,10 +1276,23 @@ mem_cr3_shadow_note_insert(uint32_t pg, uint32_t phys, uint32_t need)
                    on the same present physical frame with matching U/W permissions,
                    promote those bits in the shadow PTE in place instead of throwing
                    away the entire 4 KB shadow page table. */
-                if ((((spte ^ phys) & ~0xfffu) | (~spte & (need & ~0x60u)) | (~pde & (need & 0x27u))) == 0u)
+                if ((((spte ^ phys) & ~0xfffu) | (~spte & (need & ~0x60u)) | (~pde & (need & 0x27u))) == 0u) {
                     mem_cr3_shadow_pt[s][pg & 0x3ffu] = spte | (need & 0x60u);
-                else
+                } else if (!(spte & 0x01u) && ((~pde & (need & 0x27u)) == 0u)
+                           && mem_cr3_cache_ready && (mem_cr3_prev_pd[pidx] == pde)
+                           && (mem_cr3_fl[pidx] & 0x02u)) {
+                    /* Newly demand-mapped page (old shadow PTE was not-present):
+                       mirror the live guest PTE in place so the next MOV CR3 does
+                       not discard the 4 KB shadow PT or run a 32K TLB scan. */
+                    const uint32_t cur_pte = mem_cr3_pt[pidx][pg & 0x3ffu];
+
+                    if ((((cur_pte ^ phys) & ~0xfffu) | (~cur_pte & need)) == 0u)
+                        mem_cr3_shadow_pt[s][pg & 0x3ffu] = cur_pte;
+                    else
+                        mem_cr3_shadow_pde[s] = 0xffffffffu;
+                } else {
                     mem_cr3_shadow_pde[s] = 0xffffffffu;
+                }
             }
         }
     }
