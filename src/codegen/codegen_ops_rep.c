@@ -262,6 +262,30 @@ rep_room(const x86seg *s, uint32_t off, uint32_t mask, int shift, int down)
 static __inline uint32_t
 rep_run_room(x86seg *seg, int is_stos, int shift, uint32_t mask, uint32_t cnt, uint32_t src, uint32_t dst)
 {
+    /* Fast path for flat 32-bit forward segments (DS/ES base=0, 4 GB writable/readable):
+       avoids 64-bit segment-limit math and flag/descriptor checks on every MMIO run. */
+    if (__builtin_expect(!(cpu_cur_status & CPU_STATUS_NOTFLATDS) && !(cpu_state.flags & D_FLAG)
+                             && !cpu_dr_armed && (mask == 0xffffffffu)
+                             && (is_stos || (seg == &cpu_state.seg_ds)),
+                         1)) {
+        if (__builtin_expect(!cnt, 0))
+            return 0;
+        const uint32_t size  = 1u << shift;
+        const uint32_t d_off = dst & 0xfffu;
+        if (__builtin_expect((d_off + size) > 0x1000u, 0))
+            return 0;
+        uint32_t n = (0x1000u - d_off) >> shift;
+        if (!is_stos) {
+            const uint32_t s_off = src & 0xfffu;
+            if (__builtin_expect((s_off + size) > 0x1000u, 0))
+                return 0;
+            const uint32_t s_room = (0x1000u - s_off) >> shift;
+            if (s_room < n)
+                n = s_room;
+        }
+        return (cnt < n) ? cnt : n;
+    }
+
     const int    down = !!(cpu_state.flags & D_FLAG);
     const x86seg *s_es = &cpu_state.seg_es;
     const int    np    = (msw & 1) && !(cpu_state.eflags & VM_FLAG);
@@ -398,13 +422,14 @@ rep_check_chain_stop(void)
             uint32_t       left = run ? run : 1;                                                   \
                                                                                                    \
             if (!(is_stos) && ((shift) == 2) && run && (step > 0) && pg) {                         \
-                uint32_t more = (cycles >= cycles_end)                                             \
-                    ? ((uint32_t) (cycles - cycles_end) / (uint32_t) elem_cycles + 1u)             \
-                    : 1u;                                                                          \
-                if (more > run)                                                                    \
-                    more = run;                                                                    \
-                if (more > CNT_REG)                                                                \
-                    more = CNT_REG;                                                                \
+                uint32_t more = (run < CNT_REG) ? run : CNT_REG;                                   \
+                if (__builtin_expect(cycles < cycles_end, 0)) {                                    \
+                    more = 1u;                                                                     \
+                } else {                                                                           \
+                    const uint32_t budget = (uint32_t) (cycles - cycles_end);                      \
+                    if (__builtin_expect((more - 1u) * (uint32_t) elem_cycles > budget, 0))        \
+                        more = budget / (uint32_t) elem_cycles + 1u;                               \
+                }                                                                                  \
                 const uint32_t k = mem_rep_movsl_mmio(seg->base + SRC_REG, es + DEST_REG, more);   \
                 if (k) {                                                                           \
                     SRC_REG += k << 2;                                                             \

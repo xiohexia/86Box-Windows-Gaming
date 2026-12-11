@@ -19,6 +19,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+#    include <emmintrin.h>
+#    define RADEON_LFB_SSE2 1
+#endif
 #include <wchar.h>
 #include <86box/86box.h>
 #include <86box/device.h>
@@ -303,6 +307,42 @@ radeon_lfb_writel(uint32_t addr, uint32_t val, void *priv)
     dev->svga.changedvram[off >> 12]   = changeframecount;
 }
 
+static __inline void
+radeon_lfb_copy_dwords(void *dst, const void *src, uint32_t len)
+{
+#ifdef RADEON_LFB_SSE2
+    if (len <= 128u) {
+        uint8_t       *d = (uint8_t *) dst;
+        const uint8_t *s = (const uint8_t *) src;
+        while (len >= 32u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i *) (s + 0));
+            __m128i v1 = _mm_loadu_si128((const __m128i *) (s + 16));
+            _mm_storeu_si128((__m128i *) (d + 0), v0);
+            _mm_storeu_si128((__m128i *) (d + 16), v1);
+            s += 32;
+            d += 32;
+            len -= 32u;
+        }
+        if (len >= 16u) {
+            _mm_storeu_si128((__m128i *) d, _mm_loadu_si128((const __m128i *) s));
+            s += 16;
+            d += 16;
+            len -= 16u;
+        }
+        while (len >= 4u) {
+            uint32_t v;
+            memcpy(&v, s, 4);
+            memcpy(d, &v, 4);
+            s += 4;
+            d += 4;
+            len -= 4u;
+        }
+        return;
+    }
+#endif
+    memcpy(dst, src, len);
+}
+
 static uint32_t
 radeon_lfb_write_l_run(uint32_t addr, const uint32_t *src, uint32_t n, void *priv)
 {
@@ -322,7 +362,7 @@ radeon_lfb_write_l_run(uint32_t addr, const uint32_t *src, uint32_t n, void *pri
 
     radeon_lfb_sync_rt_range(dev, off, end, 1);
 
-    memcpy(&dev->svga.vram[off], src, len);
+    radeon_lfb_copy_dwords(&dev->svga.vram[off], src, len);
     uint32_t p0 = off >> 12;
     uint32_t p1 = (end - 1u) >> 12;
     for (uint32_t p = p0; p <= p1; p++)
@@ -351,7 +391,7 @@ radeon_lfb_read_l_run(uint32_t addr, uint32_t *dst, uint32_t n, void *priv)
 
     radeon_lfb_sync_rt_range(dev, off, end, 0);
 
-    memcpy(dst, &dev->svga.vram[off], len);
+    radeon_lfb_copy_dwords(dst, &dev->svga.vram[off], len);
     return n;
 }
 

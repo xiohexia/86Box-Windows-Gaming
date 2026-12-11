@@ -286,7 +286,7 @@ static int            mem_ap_used;
    flush_write_lookup / resetreadlookup, and checked against mem_mapping_gen
    and CPL on every hit. CPU thread fills/reads; device threads may bump
    epochs/gen. */
-#define MEM_MMIO_ENTRIES 256
+#define MEM_MMIO_ENTRIES 512
 #define MEM_MMIO_VALID   0x00100000u
 
 typedef struct mem_mmio_w_entry_t {
@@ -4845,17 +4845,14 @@ mem_rep_movsl_mmio(uint32_t src_lin, uint32_t dst_lin, uint32_t n)
     if ((r_ram != (uintptr_t) LOOKUP_INV) && (w_ram == (uintptr_t) LOOKUP_INV)) {
         if ((dst_lin & 3u) || (timing_misaligned && (src_lin & 3u)))
             return 0u;
-        const uint32_t wslot = dst_pg & (MEM_MMIO_ENTRIES - 1);
-        if ((mem_mmio_w_present[wslot >> 6] >> (wslot & 63)) & 1u) {
-            const mem_mmio_w_entry_t *mw = &mem_mmio_w[wslot];
-            if ((mw->tag == (dst_pg | MEM_MMIO_VALID))
-                && (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed))
-                && (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed))
-                && ((CPL != 3) || mw->ring3_ok)
-                && mw->map && mw->map->write_l && mw->map->write_l_run) {
-                const uint32_t dpa = (mw->phys_base | (dst_lin & 0xfffu)) & rammask;
-                return mw->map->write_l_run(dpa, (const uint32_t *) (r_ram + (uintptr_t) src_lin), n, mw->priv);
-            }
+        const mem_mmio_w_entry_t *mw = &mem_mmio_w[dst_pg & (MEM_MMIO_ENTRIES - 1)];
+        if (LIKELY((mw->tag == (dst_pg | MEM_MMIO_VALID))
+                   && (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed))
+                   && (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed))
+                   && ((CPL != 3) || mw->ring3_ok)
+                   && mw->map && mw->map->write_l && mw->map->write_l_run)) {
+            const uint32_t dpa = (mw->phys_base | (dst_lin & 0xfffu)) & rammask;
+            return mw->map->write_l_run(dpa, (const uint32_t *) (r_ram + (uintptr_t) src_lin), n, mw->priv);
         }
         return 0u;
     }
@@ -4863,17 +4860,14 @@ mem_rep_movsl_mmio(uint32_t src_lin, uint32_t dst_lin, uint32_t n)
     if ((r_ram == (uintptr_t) LOOKUP_INV) && (w_ram != (uintptr_t) LOOKUP_INV)) {
         if ((src_lin & 3u) || (timing_misaligned && (dst_lin & 3u)))
             return 0u;
-        const uint32_t rslot = src_pg & (MEM_MMIO_ENTRIES - 1);
-        if ((mem_mmio_r_present[rslot >> 6] >> (rslot & 63)) & 1u) {
-            const mem_mmio_r_entry_t *mr = &mem_mmio_r[rslot];
-            if ((mr->tag == (src_pg | MEM_MMIO_VALID))
-                && (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed))
-                && (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed))
-                && ((CPL != 3) || mr->ring3_ok)
-                && mr->map && mr->map->read_l && mr->map->read_l_run) {
-                const uint32_t spa = (mr->phys_base | (src_lin & 0xfffu)) & rammask;
-                return mr->map->read_l_run(spa, (uint32_t *) (w_ram + (uintptr_t) dst_lin), n, mr->priv);
-            }
+        const mem_mmio_r_entry_t *mr = &mem_mmio_r[src_pg & (MEM_MMIO_ENTRIES - 1)];
+        if (LIKELY((mr->tag == (src_pg | MEM_MMIO_VALID))
+                   && (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed))
+                   && (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed))
+                   && ((CPL != 3) || mr->ring3_ok)
+                   && mr->map && mr->map->read_l && mr->map->read_l_run)) {
+            const uint32_t spa = (mr->phys_base | (src_lin & 0xfffu)) & rammask;
+            return mr->map->read_l_run(spa, (uint32_t *) (w_ram + (uintptr_t) dst_lin), n, mr->priv);
         }
         return 0u;
     }
