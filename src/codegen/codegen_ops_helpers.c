@@ -385,6 +385,12 @@ jit_ZF_SET(void)
     return ZF_SET();
 }
 
+JIT_WRAPPER int
+jit_CF_OR_ZF_SET(void)
+{
+    return CF_SET() || ZF_SET();
+}
+
 void
 LOAD_IMMEDIATE_FROM_RAM_16_unaligned(UNUSED(codeblock_t *block), ir_data_t *ir, int dest_reg, uint32_t addr)
 {
@@ -753,9 +759,12 @@ flags_unknown_holds(ir_data_t *ir)
 int
 codegen_flags_jcc_read(ir_data_t *ir, int flag)
 {
-    void *func = (flag == C_FLAG) ? (void *) jit_CF_SET
-               : (flag == Z_FLAG) ? (void *) jit_ZF_SET
-                                  : (void *) jit_PF_SET;
+    void *func = (flag == C_FLAG)            ? (void *) jit_CF_SET
+               : (flag == Z_FLAG)            ? (void *) jit_ZF_SET
+               : (flag == N_FLAG)            ? (void *) jit_NF_SET
+               : (flag == V_FLAG)            ? (void *) jit_VF_SET
+               : (flag == (C_FLAG | Z_FLAG)) ? (void *) jit_CF_OR_ZF_SET
+                                             : (void *) jit_PF_SET;
 
     if ((flag == C_FLAG) && flags_shift_cf(ir))
         return IREG_temp0;

@@ -704,6 +704,8 @@ codegen_flags_dead_pass(ir_data_t *ir, int unroll_start, int unroll_end)
                 bit = N_FLAG;
             else if (uop->p == (void *) jit_PF_SET)
                 bit = P_FLAG;
+            else if (uop->p == (void *) jit_CF_OR_ZF_SET)
+                bit = C_FLAG | Z_FLAG;
             else
                 continue;
             flags_site_add(c, c + 1, FLAGS_SITE_READ, bit);
@@ -1508,6 +1510,8 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
                 if (pair_reg >= 0) {
                     uop_t test = ir->uops[c];
 
+                    if (test.src_reg_b.reg == test.src_reg_a.reg)
+                        test.src_reg_b.reg = pair_reg;
                     test.src_reg_a.reg = pair_reg;
                     duplicate_uop(ir, &test, offset);
                     pair_reg = -1;

@@ -1965,11 +1965,17 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
             rx_shift_ri(block, 4, REG_R10, shift);
 
         if (size > 1) {
+            int32_t *aligned;
+
             rx_rr(block, 0, 0, 0x89, REG_RDI, REG_RDX);
             if (!is_stos)
                 rx_rr(block, 0, 0, 0x09, REG_RSI, REG_RDX);
             rx_test_ri(block, REG_RDX, size - 1);
+            aligned = rx_jcc(block, RX_CC_Z);
+            lx_abs(block, 0, 0, 0x8b, REG_RDX, &timing_misaligned);
+            rx_rr(block, 0, 0, 0x85, REG_RDX, REG_RDX);
             fmiss[nr_fmiss++] = rx_jcc(block, RX_CC_NZ);
+            rx_patch(aligned, rx_here());
         }
         /*(EDI & 0xfff) + bytes <= 0x1000*/
         rx_rr(block, 0, 0, 0x89, REG_RDI, REG_RDX);
@@ -2178,12 +2184,22 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
     rx_rm(block, 0, 0, 0x8b, REG_RDI, REG_RBP, es_disp + (int32_t) offsetof(x86seg, base));
     rx_rr(block, 0, 0, 0x01, RX_DST, REG_RDI);
     if (size > 1) {
-        /*Misaligned elements take the interpreter's slow path*/
+        /*Misaligned forward elements stay on the fast path when
+          timing_misaligned == 0 (Pentium/PPro/PII/PIII); backward or
+          penalized misaligned elements take the interpreter's slow path.*/
+        int32_t *aligned;
+
         rx_rr(block, 0, 0, 0x89, REG_RDI, REG_RCX);
         if (!is_stos)
             rx_rr(block, 0, 0, 0x09, REG_RSI, REG_RCX);
         rx_test_ri(block, REG_RCX, size - 1);
+        aligned = rx_jcc(block, RX_CC_Z);
+        rx_rr(block, 0, 0, 0x85, RX_STEP, RX_STEP);
+        slow[nr_slow++] = rx_jcc(block, RX_CC_S);
+        lx_abs(block, 0, 0, 0x8b, REG_RCX, &timing_misaligned);
+        rx_rr(block, 0, 0, 0x85, REG_RCX, REG_RCX);
         slow[nr_slow++] = rx_jcc(block, RX_CC_NZ);
+        rx_patch(aligned, rx_here());
     }
 
     /*Limit the run to what is left of each page*/

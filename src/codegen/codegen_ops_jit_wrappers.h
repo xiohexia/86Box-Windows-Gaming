@@ -59,5 +59,6 @@ int jit_NF_SET(void);
 int jit_PF_SET(void);
 int jit_VF_SET(void);
 int jit_ZF_SET(void);
+int jit_CF_OR_ZF_SET(void);
 
 #endif /* CODEGEN_OPS_JIT_WRAPPERS_H */

@@ -203,18 +203,25 @@ REP_ELEM_OPS(a16, SI, DI)
 REP_ELEM_OPS(a32, ESI, EDI)
 
 /*Whether the routine would copy the element at the given offsets itself:
-  aligned, with direct lookups for its pages*/
+  direct lookups for its pages, and aligned (or in-page forward when
+  timing_misaligned == 0).*/
 static __inline int
 rep_direct(x86seg *seg, int is_stos, int shift, uint32_t src, uint32_t dst)
 {
-    uint32_t dst_lin = es + dst;
+    const uint32_t size        = 1u << shift;
+    const int      allow_unalg = (!timing_misaligned && !(cpu_state.flags & D_FLAG));
+    const uint32_t dst_lin     = es + dst;
 
-    if ((dst_lin & ((1 << shift) - 1)) || (writelookup2[dst_lin >> 12] == (uintptr_t) LOOKUP_INV))
+    if (writelookup2[dst_lin >> 12] == (uintptr_t) LOOKUP_INV)
+        return 0;
+    if (allow_unalg ? ((dst_lin & 0xfffu) > (0x1000u - size)) : ((dst_lin & (size - 1u)) != 0u))
         return 0;
     if (!is_stos) {
-        uint32_t src_lin = seg->base + src;
+        const uint32_t src_lin = seg->base + src;
 
-        if ((src_lin & ((1 << shift) - 1)) || (readlookup2[src_lin >> 12] == (uintptr_t) LOOKUP_INV))
+        if (readlookup2[src_lin >> 12] == (uintptr_t) LOOKUP_INV)
+            return 0;
+        if (allow_unalg ? ((src_lin & 0xfffu) > (0x1000u - size)) : ((src_lin & (size - 1u)) != 0u))
             return 0;
     }
     return 1;
@@ -294,10 +301,11 @@ rep_movsl_block(x86seg *seg, uint32_t src, uint32_t dst, uint32_t n)
     uintptr_t      e;
     uint32_t       phys;
 
-    if (cpu_state.abrt || high_page || mem_held_num || ((dst_lin | src_lin) & 3))
+    if (cpu_state.abrt || high_page || mem_held_num)
         return 0;
 
-    if ((mmut_hit_w == (uintptr_t) LOOKUP_INV) && !mem_page_lookup(dst_lin >> 12)) {
+    if (!(dst_lin & 3u) && (!timing_misaligned || !(src_lin & 3u))
+        && (mmut_hit_w == (uintptr_t) LOOKUP_INV) && !mem_page_lookup(dst_lin >> 12)) {
         if (cr0 >> 31)
             phys = ((addr64a_2[0] & ~0xfff) | (dst_lin & 0xfff)) & rammask;
         else
@@ -310,7 +318,8 @@ rep_movsl_block(x86seg *seg, uint32_t src, uint32_t dst, uint32_t n)
         }
     }
 
-    if ((mmut_hit_r == (uintptr_t) LOOKUP_INV) && !mem_page_lookup(src_lin >> 12)
+    if (!(src_lin & 3u) && (!timing_misaligned || !(dst_lin & 3u))
+        && (mmut_hit_r == (uintptr_t) LOOKUP_INV) && !mem_page_lookup(src_lin >> 12)
         && !((cr0 >> 31) && (cr4 & CR4_PAE))) {
         if (cr0 >> 31)
             phys = ((addr64a[0] & ~0xfff) | (src_lin & 0xfff)) & rammask;
@@ -322,7 +331,7 @@ rep_movsl_block(x86seg *seg, uint32_t src, uint32_t dst, uint32_t n)
             if (e != (uintptr_t) LOOKUP_INV)
                 return map->read_l_run(phys, (uint32_t *) (e + (uintptr_t) dst_lin), n, map->priv);
             /* Device-to-device bulk run (e.g., Radeon VRAM -> VRAM REP MOVSD). */
-            if ((mmut_hit_w == (uintptr_t) LOOKUP_INV) && !mem_page_lookup(dst_lin >> 12)) {
+            if (!(dst_lin & 3u) && (mmut_hit_w == (uintptr_t) LOOKUP_INV) && !mem_page_lookup(dst_lin >> 12)) {
                 uint32_t       dphys = (cr0 >> 31)
                     ? (((addr64a_2[0] & ~0xfff) | (dst_lin & 0xfff)) & rammask)
                     : (dst_lin & rammask);
