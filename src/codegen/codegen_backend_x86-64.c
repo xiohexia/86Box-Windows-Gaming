@@ -207,17 +207,20 @@ static uint32_t                codegen_ras_in_head[BLOCK_SIZE];
 #define CODEGEN_IBTC_SIZE (1u << CODEGEN_IBTC_BITS)
 #define CODEGEN_IBTC_MASK (CODEGEN_IBTC_SIZE - 1u)
 typedef struct codegen_ibtc_entry_t {
-    uint64_t key;    /* 0..7:   (cs_base << 32) | pc */
-    uint8_t *entry;  /* 8..15:  codegen_direct_entry[nr] */
-    uint32_t status; /* 16..19: expected cpu_cur_status | (npxc << 16) | (cpl << 21) */
-    uint32_t gen;    /* 20..23: codegen_ibtc_gen epoch */
-    uint64_t pad;    /* 24..31: pad to 32 bytes (2 entries per cache line, 64 KB total) */
+    uint64_t key;       /* 0..7:   (cs_base << 32) | pc */
+    uint8_t *entry;     /* 8..15:  codegen_direct_entry[nr] */
+    uint32_t status;    /* 16..19: expected cpu_cur_status | (npxc << 16) | (cpl << 21) */
+    uint32_t gen;       /* 20..23: codegen_ibtc_gen epoch */
+    uint16_t dirty_bit; /* 24..25: 1-based bit in mem_page_dirty_bitmap[] (0 = sentinel) */
+    uint16_t pad1;      /* 26..27 */
+    uint32_t pad2;      /* 28..31: pad to 32 bytes (2 entries per cache line, 64 KB total) */
 } codegen_ibtc_entry_t;
 _Static_assert(sizeof(codegen_ibtc_entry_t) == 32
                    && offsetof(codegen_ibtc_entry_t, key) == 0
                    && offsetof(codegen_ibtc_entry_t, entry) == 8
                    && offsetof(codegen_ibtc_entry_t, status) == 16
-                   && offsetof(codegen_ibtc_entry_t, gen) == 20,
+                   && offsetof(codegen_ibtc_entry_t, gen) == 20
+                   && offsetof(codegen_ibtc_entry_t, dirty_bit) == 24,
                "codegen_ibtc_entry_t layout mismatch for JIT IBTC stub");
 static codegen_ibtc_entry_t    codegen_ibtc[CODEGEN_IBTC_SIZE] __attribute__((aligned(64)));
 static uint32_t                codegen_ibtc_gen = 1u;
@@ -3598,6 +3601,14 @@ build_ibtc_routine(codeblock_t *block)
     rx_rm(block, 0, 0, 0x3b, REG_RDX, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, gen));
     rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
 
+    /*SMC check: L1-hot mem_page_dirty_bitmap bit for target page must be 0*/
+    rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, dirty_bit));
+    rx_rr(block, 0, 0, 0x89, REG_RCX, REG_RDX);
+    rx_shift_ri(block, 5, REG_RDX, 6);
+    lx_abs_index(block, 0, 1, 0x8b, REG_RDX, mem_page_dirty_bitmap, REG_RDX, 3);
+    rx_rr(block, 0, 1, 0x0fa3, REG_RCX, REG_RDX); /*BT RDX, RCX*/
+    rx_patch(rx_jcc(block, RX_CC_B), codegen_link_rout);
+
     /*Verify cpu_cur_status | ((npxc & 0x0f00) << 16) | ((seg_cs.access & 0x60) << 16)*/
     lx_abs(block, 0, 0, 0x0fb7, REG_R9, &cpu_cur_status);
     rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBP, rx_state(&cpu_state.npxc));
@@ -4156,12 +4167,12 @@ codegen_ras_flush(void)
 }
 
 void
-codegen_ibtc_insert_nr(uint32_t nr)
+codegen_ibtc_insert_nr(uint32_t nr, uint16_t dirty_bit)
 {
     /* Only cache 32-bit paged protected-mode blocks (PG=1, CD=0, PM=1, USE32=1,
-       V86=0). Real-mode/16-bit/unpaged transitions (A20, shadow RAM, BIOS POST)
-       stay on link_rout. */
-    if (((cr0 >> 30) != 2u)
+       V86=0) with a valid non-sentinel dirty_bit. Real-mode/16-bit/unpaged
+       transitions (A20, shadow RAM, BIOS POST) stay on link_rout. */
+    if ((dirty_bit == 0u) || ((cr0 >> 30) != 2u)
         || ((cpu_cur_status & (CPU_STATUS_PMODE | CPU_STATUS_USE32 | CPU_STATUS_V86))
             != (CPU_STATUS_PMODE | CPU_STATUS_USE32)))
         return;
@@ -4175,23 +4186,24 @@ codegen_ibtc_insert_nr(uint32_t nr)
     const uint32_t        idx = (pc ^ (pc >> CODEGEN_IBTC_BITS)) & CODEGEN_IBTC_MASK;
     codegen_ibtc_entry_t *e   = &codegen_ibtc[idx];
 
-    e->key    = ((uint64_t) cs << 32) | (uint64_t) pc;
-    e->entry  = entry;
-    e->status = (uint32_t) cpu_cur_status
-                | ((uint32_t) (cpu_state.npxc & 0x0f00u) << 16)
-                | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
-    e->gen    = codegen_ibtc_gen;
+    e->key       = ((uint64_t) cs << 32) | (uint64_t) pc;
+    e->entry     = entry;
+    e->status    = (uint32_t) cpu_cur_status
+                   | ((uint32_t) (cpu_state.npxc & 0x0f00u) << 16)
+                   | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
+    e->dirty_bit = dirty_bit;
+    e->gen       = codegen_ibtc_gen;
 }
 
 void
-codegen_ibtc_insert(const codeblock_t *block, uint32_t nr)
+codegen_ibtc_insert(const codeblock_t *block, uint32_t nr, uint16_t dirty_bit)
 {
     if (!block->valid || block->page_mask2 || block->chk_dirty
         || (block->flags & (CODEBLOCK_NO_IMMEDIATES | CODEBLOCK_CHECKED | CODEBLOCK_IN_DIRTY_LIST))
         || (block->pc != (cs + cpu_state.pc))
         || ((codegen_block_hot[nr] & ~CODEGEN_HOT_GEN_MASK) != 0u))
         return;
-    codegen_ibtc_insert_nr(nr);
+    codegen_ibtc_insert_nr(nr, dirty_bit);
 }
 
 static inline void

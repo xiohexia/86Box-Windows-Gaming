@@ -674,7 +674,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
             if ((from->direct_need & 1u) && (runs_left <= 1))
                 codegen_direct_patch(from, block, nr);
-            codegen_ibtc_insert(block, nr);
+            codegen_ibtc_insert(block, nr, slot->dirty_bit);
 #        endif
             return;
         }
@@ -720,7 +720,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
                 if ((need & 1u) && (runs_left <= 1))
                     codegen_direct_patch(from, block, nr);
             }
-            codegen_ibtc_insert(block, nr);
+            codegen_ibtc_insert(block, nr, slot->dirty_bit);
         }
 #        endif
         return;

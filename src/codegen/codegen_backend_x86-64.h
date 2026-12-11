@@ -127,8 +127,8 @@ void codegen_ras_call_set(uint32_t ret_pc);
 void codegen_ras_ret_set(void);
 void codegen_ras_exit_ok(int call_ok, int ret_ok);
 void codegen_ras_flush(void);
-void codegen_ibtc_insert(const codeblock_t *block, uint32_t nr);
-void codegen_ibtc_insert_nr(uint32_t nr);
+void codegen_ibtc_insert(const codeblock_t *block, uint32_t nr, uint16_t dirty_bit);
+void codegen_ibtc_insert_nr(uint32_t nr, uint16_t dirty_bit);
 #    define CODEGEN_RAS_SIZE      64
 #    define CODEGEN_RAS_MASK      (CODEGEN_RAS_SIZE - 1)
 #    define CODEGEN_RAS_STEP      32u
