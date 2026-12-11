@@ -1247,29 +1247,42 @@ mem_cr3_shadow_note_insert(uint32_t pg, uint32_t phys, uint32_t need)
 
     if (mem_cr3_shadow_ready && (mem_cr3_shadow_pidx[s] == (uint16_t) pidx)) {
         const uint32_t spte = mem_cr3_shadow_pt[s][pg & 0x3ffu];
+        const uint32_t pde  = mem_cr3_shadow_pde[s];
 
-        if (UNLIKELY((((spte ^ phys) & ~0xfffu) | (~spte & need) | (~mem_cr3_shadow_pde[s] & (need & 0x27u))) != 0u))
-            mem_cr3_shadow_pidx[s] = 0xffffu;
+        if (UNLIKELY((((spte ^ phys) & ~0xfffu) | (~spte & need) | (~pde & (need & 0x27u))) != 0u)) {
+            /* If only PTE Accessed (0x20) and/or Dirty (0x40) transitioned 0->1
+               on the same present physical frame with matching U/W permissions,
+               promote those bits in the shadow PTE in place instead of throwing
+               away the entire 4 KB shadow page table. */
+            if ((((spte ^ phys) & ~0xfffu) | (~spte & (need & ~0x60u)) | (~pde & (need & 0x27u))) == 0u)
+                mem_cr3_shadow_pt[s][pg & 0x3ffu] = spte | (need & 0x60u);
+            else
+                mem_cr3_shadow_pidx[s] = 0xffffu;
+        }
     }
 }
 
 static __inline int
 mem_pt_eq_sse2(const uint32_t *a, const uint32_t *b)
 {
-    __m128i acc = _mm_set1_epi32(-1);
+    for (int outer = 0; outer < 1024; outer += 64) {
+        __m128i acc = _mm_set1_epi32(-1);
 
-    for (int i = 0; i < 1024; i += 16) {
-        const __m128i c0 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &a[i + 0]),
-                                           _mm_load_si128((const __m128i *) &b[i + 0]));
-        const __m128i c1 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &a[i + 4]),
-                                           _mm_load_si128((const __m128i *) &b[i + 4]));
-        const __m128i c2 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &a[i + 8]),
-                                           _mm_load_si128((const __m128i *) &b[i + 8]));
-        const __m128i c3 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &a[i + 12]),
-                                           _mm_load_si128((const __m128i *) &b[i + 12]));
-        acc              = _mm_and_si128(acc, _mm_and_si128(_mm_and_si128(c0, c1), _mm_and_si128(c2, c3)));
+        for (int i = outer; i < (outer + 64); i += 16) {
+            const __m128i c0 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &a[i + 0]),
+                                               _mm_load_si128((const __m128i *) &b[i + 0]));
+            const __m128i c1 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &a[i + 4]),
+                                               _mm_load_si128((const __m128i *) &b[i + 4]));
+            const __m128i c2 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &a[i + 8]),
+                                               _mm_load_si128((const __m128i *) &b[i + 8]));
+            const __m128i c3 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *) &a[i + 12]),
+                                               _mm_load_si128((const __m128i *) &b[i + 12]));
+            acc              = _mm_and_si128(acc, _mm_and_si128(_mm_and_si128(c0, c1), _mm_and_si128(c2, c3)));
+        }
+        if (UNLIKELY(_mm_movemask_epi8(acc) != 0xffff))
+            return 0;
     }
-    return _mm_movemask_epi8(acc) == 0xffff;
+    return 1;
 }
 
 static __inline void
@@ -1491,7 +1504,8 @@ flushmmucache_cr3_revalidate(void)
         int end = readl_used[0];
 
         readlookup_ring0_num = 0;
-        memset(mem_read_pidx_mask, 0, sizeof(mem_read_pidx_mask));
+        for (uint32_t w = 0; w < 16u; w++)
+            mem_read_pidx_mask[w] &= unchanged_pidx[w];
         for (int c = 0; c < end;) {
 #if defined(__GNUC__) || defined(__clang__)
             if (c + 16 < end) {
@@ -1517,7 +1531,6 @@ flushmmucache_cr3_revalidate(void)
             const uint32_t pidx = (uint32_t) pg >> 10;
 
             if (LIKELY(((unchanged_pidx[pidx >> 6] >> (pidx & 63)) & 1u))) {
-                mem_read_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
                 if (UNLIKELY(!r3) && (readlookup_ring0_num < MEM_READLOOKUP_SIZE))
                     readlookup_ring0[readlookup_ring0_num++] = (uint16_t) c;
                 c++;
@@ -1569,7 +1582,8 @@ flushmmucache_cr3_revalidate(void)
 
         writelookup_ring0_num   = 0;
         writelookup_has_tracked = 0;
-        memset(mem_write_pidx_mask, 0, sizeof(mem_write_pidx_mask));
+        for (uint32_t w = 0; w < 16u; w++)
+            mem_write_pidx_mask[w] &= unchanged_pidx[w];
         for (int c = 0; c < end;) {
 #if defined(__GNUC__) || defined(__clang__)
             if (c + 16 < end) {
@@ -1605,7 +1619,6 @@ flushmmucache_cr3_revalidate(void)
             const uint32_t pidx = (uint32_t) pg >> 10;
 
             if (LIKELY(((unchanged_pidx[pidx >> 6] >> (pidx & 63)) & 1u))) {
-                mem_write_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
                 if (UNLIKELY(!r3) && (writelookup_ring0_num < MEM_LOOKUP_SIZE))
                     writelookup_ring0[writelookup_ring0_num++] = (uint16_t) c;
                 c++;

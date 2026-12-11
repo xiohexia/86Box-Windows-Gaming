@@ -203,7 +203,7 @@ static void                   *codegen_disarm_if_events_rout;
 codegen_ras_state_t            codegen_ras_state __attribute__((aligned(64)));
 static codegen_ras_call_link_t codegen_ras_call_links[BLOCK_SIZE];
 static uint32_t                codegen_ras_in_head[BLOCK_SIZE];
-#define CODEGEN_IBTC_BITS 11
+#define CODEGEN_IBTC_BITS 12
 #define CODEGEN_IBTC_SIZE (1u << CODEGEN_IBTC_BITS)
 #define CODEGEN_IBTC_MASK (CODEGEN_IBTC_SIZE - 1u)
 typedef struct codegen_ibtc_entry_t {
@@ -4177,20 +4177,27 @@ codegen_ibtc_insert_nr(uint32_t nr, uint16_t dirty_bit)
             != (CPU_STATUS_PMODE | CPU_STATUS_USE32)))
         return;
 
+    const uint32_t        pc  = cpu_state.pc;
+    const uint64_t        key = ((uint64_t) cs << 32) | (uint64_t) pc;
+    const uint32_t        idx = (pc ^ (pc >> CODEGEN_IBTC_BITS)) & CODEGEN_IBTC_MASK;
+    codegen_ibtc_entry_t *e   = &codegen_ibtc[idx];
+    const uint32_t        st  = (uint32_t) cpu_cur_status
+                                | ((uint32_t) (cpu_state.npxc & 0x0f00u) << 16)
+                                | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
+
+    /* Fast-return on already-cached (key, gen, status) before touching the
+       512 KB codegen_direct_entry[] table or dirtying the IBTC cache line. */
+    if (LIKELY((e->gen == codegen_ibtc_gen) && (e->key == key) && (e->status == st)))
+        return;
+
     uint8_t *entry = codegen_direct_entry[nr];
 
     if (entry == NULL)
         return;
 
-    const uint32_t        pc  = cpu_state.pc;
-    const uint32_t        idx = (pc ^ (pc >> CODEGEN_IBTC_BITS)) & CODEGEN_IBTC_MASK;
-    codegen_ibtc_entry_t *e   = &codegen_ibtc[idx];
-
-    e->key       = ((uint64_t) cs << 32) | (uint64_t) pc;
+    e->key       = key;
     e->entry     = entry;
-    e->status    = (uint32_t) cpu_cur_status
-                   | ((uint32_t) (cpu_state.npxc & 0x0f00u) << 16)
-                   | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
+    e->status    = st;
     e->dirty_bit = dirty_bit;
     e->gen       = codegen_ibtc_gen;
 }
@@ -5233,7 +5240,8 @@ codegen_link_exit_slot(codeblock_t *block, int slot_idx, int can_direct)
     codegen_link_slot_t *slot   = &codegen_link_slots[src_nr][slot_idx];
 
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    const int use_direct = (direct_exit_valid && can_direct);
+    const int use_direct = ((direct_exit_valid == 1) || (direct_exit_valid == 2)) && can_direct;
+    const int use_ibtc   = (direct_exit_valid == 3) || ((direct_exit_valid != 0) && !can_direct);
     if (use_direct) {
         const uint32_t         site = src_nr * CODEGEN_LINK_SLOTS + (uint32_t) slot_idx;
         codegen_direct_site_t *s    = &codegen_direct_sites[site];
@@ -5322,11 +5330,11 @@ codegen_link_exit_slot(codeblock_t *block, int slot_idx, int can_direct)
 
         codegen_direct_tail_jmp[site] = use_direct ? &block_write_data[block_pos] : NULL;
     }
-    /* Exits with use_direct==0 may have env_dirty==1 or !cycles_decreased
-       (e.g. STI/IRET/POPF/INT/MOV CR0) and MUST always enter link_rout.
-       Clean direct/indirect sites (use_direct==1) promote their tail jump to
-       codegen_ibtc_link_rout once direct_need reaches 0. */
-    host_x86_JMP(block, codegen_link_rout);
+    /* Exits with direct_exit_valid==0 may have ibtc_unsafe==1 or !cycles_decreased
+       (e.g. STI/IRET/POPF/INT/MOV CR0/OUT) and MUST always enter link_rout.
+       Clean non-direct exits (direct_exit_valid==3, e.g. FLDCW/LOAD_SEG/NO_IMMEDIATES,
+       or overflow slots on clean exits) enter codegen_ibtc_link_rout directly. */
+    host_x86_JMP(block, use_ibtc ? codegen_ibtc_link_rout : codegen_link_rout);
 #        else
     host_x86_MOV64_REG_ADDR(block, REG_RAX, slot);
     host_x86_JMP(block, codegen_link_rout);
