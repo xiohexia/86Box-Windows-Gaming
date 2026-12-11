@@ -35,13 +35,77 @@
 #    endif
 #    include <86box/vid_ati_radeon_spv.h>
 #    if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
-#        include <emmintrin.h>
+#        if defined(__GNUC__) || defined(__clang__)
+#            include <immintrin.h>
+#            define RVK_HAVE_AVX2_DISPATCH 1
+#        else
+#            include <emmintrin.h>
+#        endif
 #        define RVK_HAVE_SSE2 1
+#    endif
+
+#    ifdef RVK_HAVE_AVX2_DISPATCH
+static int rvk_has_avx2 = -1;
+
+static __attribute__((target("avx2"), noinline)) void
+rvk_copy_wc_avx2(void *dst, const void *src, size_t bytes)
+{
+    uint8_t       *d = (uint8_t *) dst;
+    const uint8_t *s = (const uint8_t *) src;
+    while (bytes >= 256u) {
+        if (bytes >= 512u)
+            _mm_prefetch((const char *) (s + 256), _MM_HINT_T0);
+        __m256i v0 = _mm256_loadu_si256((const __m256i *) (s + 0));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *) (s + 32));
+        __m256i v2 = _mm256_loadu_si256((const __m256i *) (s + 64));
+        __m256i v3 = _mm256_loadu_si256((const __m256i *) (s + 96));
+        __m256i v4 = _mm256_loadu_si256((const __m256i *) (s + 128));
+        __m256i v5 = _mm256_loadu_si256((const __m256i *) (s + 160));
+        __m256i v6 = _mm256_loadu_si256((const __m256i *) (s + 192));
+        __m256i v7 = _mm256_loadu_si256((const __m256i *) (s + 224));
+        _mm256_storeu_si256((__m256i *) (d + 0), v0);
+        _mm256_storeu_si256((__m256i *) (d + 32), v1);
+        _mm256_storeu_si256((__m256i *) (d + 64), v2);
+        _mm256_storeu_si256((__m256i *) (d + 96), v3);
+        _mm256_storeu_si256((__m256i *) (d + 128), v4);
+        _mm256_storeu_si256((__m256i *) (d + 160), v5);
+        _mm256_storeu_si256((__m256i *) (d + 192), v6);
+        _mm256_storeu_si256((__m256i *) (d + 224), v7);
+        s += 256;
+        d += 256;
+        bytes -= 256u;
+    }
+    while (bytes >= 64u) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *) (s + 0));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *) (s + 32));
+        _mm256_storeu_si256((__m256i *) (d + 0), v0);
+        _mm256_storeu_si256((__m256i *) (d + 32), v1);
+        s += 64;
+        d += 64;
+        bytes -= 64u;
+    }
+    while (bytes >= 16u) {
+        _mm_storeu_si128((__m128i *) d, _mm_loadu_si128((const __m128i *) s));
+        s += 16;
+        d += 16;
+        bytes -= 16u;
+    }
+    if (bytes > 0u)
+        memcpy(d, s, bytes);
+}
 #    endif
 
 static inline void
 rvk_copy_wc(void *dst, const void *src, size_t bytes)
 {
+#    ifdef RVK_HAVE_AVX2_DISPATCH
+    if (rvk_has_avx2 < 0)
+        rvk_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+    if (rvk_has_avx2 > 0 && bytes >= 64u) {
+        rvk_copy_wc_avx2(dst, src, bytes);
+        return;
+    }
+#    endif
 #    ifdef RVK_HAVE_SSE2
     uint8_t       *d = (uint8_t *) dst;
     const uint8_t *s = (const uint8_t *) src;

@@ -43,7 +43,12 @@
 #include <86box/thread.h>
 #include <86box/cpu_profile.h>
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
+#if defined(__GNUC__) || defined(__clang__)
+#    include <immintrin.h>
+#    define MEM_CR3_HAVE_AVX2_DISPATCH 1
+#else
 #    include <emmintrin.h>
+#endif
 #endif
 #ifdef USE_DYNAREC
 #    include "codegen_public.h"
@@ -1298,6 +1303,60 @@ mem_cr3_shadow_note_insert(uint32_t pg, uint32_t phys, uint32_t need)
     }
 }
 
+#ifdef MEM_CR3_HAVE_AVX2_DISPATCH
+static int mem_cr3_has_avx2 = -1;
+
+static __attribute__((target("avx2"), noinline)) int
+mem_cr3_diff_pt_avx2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *held_locked)
+{
+    int any_inval = 0;
+
+    for (uint32_t outer = 0; outer < 1024u; outer += 64u) {
+        __m256i acc = _mm256_set1_epi32(-1);
+
+        for (uint32_t i = outer; i < (outer + 64u); i += 32u) {
+            const __m256i c0 = _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *) &pt[i + 0u]),
+                                                  _mm256_load_si256((const __m256i *) &shd[i + 0u]));
+            const __m256i c1 = _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *) &pt[i + 8u]),
+                                                  _mm256_load_si256((const __m256i *) &shd[i + 8u]));
+            const __m256i c2 = _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *) &pt[i + 16u]),
+                                                  _mm256_load_si256((const __m256i *) &shd[i + 16u]));
+            const __m256i c3 = _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *) &pt[i + 24u]),
+                                                  _mm256_load_si256((const __m256i *) &shd[i + 24u]));
+            acc              = _mm256_and_si256(acc, _mm256_and_si256(_mm256_and_si256(c0, c1), _mm256_and_si256(c2, c3)));
+        }
+        if (UNLIKELY(_mm256_movemask_epi8(acc) != -1)) {
+            for (uint32_t j = outer; j < (outer + 64u); j++) {
+                const uint32_t old = shd[j];
+                const uint32_t cur = pt[j];
+
+                if (cur != old) {
+                    shd[j] = cur;
+                    if ((((old ^ cur) & ~0x60u) != 0u) || ((old & ~cur) != 0u) || !(old & 0x01u)) {
+                        const uint32_t pg = (pidx << 10) | j;
+
+                        if (!*held_locked) {
+                            mem_held_lock_take();
+                            *held_locked = 1;
+                        }
+                        if (readlookup2[pg] != (uintptr_t) LOOKUP_INV) {
+                            readlookup2[pg]      = LOOKUP_INV;
+                            readlookup_fetch[pg] = 0;
+                        }
+                        if ((writelookup2[pg] != (uintptr_t) LOOKUP_INV) || (page_lookup[pg] != NULL)) {
+                            writelookup2[pg] = LOOKUP_INV;
+                            page_lookup[pg]  = NULL;
+                        }
+                        any_inval = 1;
+                    }
+                }
+            }
+        }
+    }
+    return any_inval;
+}
+#endif
+
 /* Compare 4 KB guest page table `pt` against shadow `shd` in 256-byte (4 cache
    line) SSE2 blocks (1 movemask/branch per 64 PTEs instead of 16). On any
    differing PTE, update `shd[j]` in place (no 4 KB memcpy) and invalidate only
@@ -1308,6 +1367,10 @@ mem_cr3_shadow_note_insert(uint32_t pg, uint32_t phys, uint32_t need)
 static __inline int
 mem_cr3_diff_pt_sse2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *held_locked)
 {
+#ifdef MEM_CR3_HAVE_AVX2_DISPATCH
+    if (LIKELY(mem_cr3_has_avx2 > 0))
+        return mem_cr3_diff_pt_avx2(pidx, pt, shd, held_locked);
+#endif
     int any_inval = 0;
 
     for (uint32_t outer = 0; outer < 1024u; outer += 64u) {
@@ -1537,6 +1600,10 @@ flushmmucache_cr3_revalidate(void)
 
     if (UNLIKELY(!mem_cr3_shadow_ready || (mem_exec_gen != mem_cr3_shadow_exec_gen)
                  || (wp_on != mem_cr3_shadow_wp) || (guard_pages != mem_cr3_shadow_guard))) {
+#ifdef MEM_CR3_HAVE_AVX2_DISPATCH
+        if (UNLIKELY(mem_cr3_has_avx2 < 0))
+            mem_cr3_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+#endif
         memset(mem_cr3_pidx_to_slot, 0xff, sizeof(mem_cr3_pidx_to_slot));
         mem_cr3_shadow_used     = 0u;
         mem_cr3_shadow_exec_gen = mem_exec_gen;

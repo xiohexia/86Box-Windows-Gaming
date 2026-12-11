@@ -225,6 +225,7 @@ _Static_assert(sizeof(codegen_ibtc_entry_t) == 32
 static codegen_ibtc_entry_t    codegen_ibtc[CODEGEN_IBTC_SIZE] __attribute__((aligned(64)));
 static uint32_t                codegen_ibtc_gen = 1u;
 static void                   *codegen_ibtc_link_rout;
+static void                   *codegen_link_from_ibtc;
 static void                   *codegen_ras_ret_rout;
 static int                     direct_exit_valid;
 static uint32_t                direct_exit_pc;
@@ -2964,7 +2965,7 @@ build_call_far_routine(codeblock_t *block, int is32, int stack_32)
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
 #        define LINK_SLOT(field) ((int32_t) offsetof(codegen_link_slot_t, field))
 #        define LINK_BLOCK(field) ((int32_t) offsetof(codeblock_t, field))
-#        define LINK_MAX_MISS    32
+#        define LINK_MAX_MISS    40
 #        define LX_CC_LE         0xe
 
 _Static_assert(offsetof(codegen_link_slot_t, npxc) == offsetof(codegen_link_slot_t, status) + 2,
@@ -3088,6 +3089,11 @@ build_link_routine(codeblock_t *block)
     void    *miss_dest;
     int32_t *key_miss;
     void    *key_done;
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    int32_t *to_ibtc_refill;
+    int32_t *ibtc_skip[5];
+    int      nr_ibtc_skip = 0;
+#        endif
 
     /*Start in a fresh chunk, so the hit path has no chunk-linking jumps*/
     codegen_alloc(block, BLOCK_MAX - JMP_LEN_BYTES);
@@ -3293,11 +3299,12 @@ build_link_routine(codeblock_t *block)
     rx_patch(rx_jmp(block), after_gate);
 
     /*Cold slow-path commit and/or hot-state update:
-      R14D != 0 = commit tsc/cycles_old/chain_stop/oldcs/oldcpl/halted/fetch_device
-      R8D bit 1 = update codegen_block_hot[R13] (clear UNUSED, shift runs_left>>1).*/
+      R14D > 0   = commit tsc/cycles_old/chain_stop/oldcs/oldcpl/halted/fetch_device
+      R14D == -1 = entered from ibtc_link miss; refill IBTC inline if R8D == 0
+      R8D bit 1  = update codegen_block_hot[R13] (clear UNUSED, shift runs_left>>1).*/
     rx_patch(slow_or_hot, rx_here());
     rx_rr(block, 0, 0, 0x85, REG_R14, REG_R14);
-    skip_slow_commit = rx_jcc(block, RX_CC_Z);
+    skip_slow_commit = rx_jcc(block, LX_CC_LE);
     lx_abs(block, 0, 1, 0x89, REG_R10, &tsc);
     lx_abs(block, 0, 1, 0x89, REG_R10, &tsc_old);
     lx_abs(block, 0, 0, 0x89, REG_R14, &cycles_old);
@@ -3322,6 +3329,12 @@ build_link_routine(codeblock_t *block)
     rx_test_ri(block, REG_R8, 2);
     no_hot_update = rx_jcc(block, RX_CC_Z);
     rx_patch(skip_slow_commit, rx_here());
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    /*If we reached skip_slow_commit with (R8D & 2) == 0, then R14D == -1
+      (fast hit after an ibtc_link miss) -> refill codegen_ibtc[idx] inline.*/
+    rx_test_ri(block, REG_R8, 2);
+    to_ibtc_refill = rx_jcc(block, RX_CC_Z);
+#        endif
 
     /*used or runs_left to update in codegen_block_hot[R13] (EDI = old word).*/
     rx_rr(block, 0, 0, 0x89, REG_RDI, REG_RDX);             /*MOV EDX, EDI*/
@@ -3554,6 +3567,71 @@ build_link_routine(codeblock_t *block)
 #        endif
     rx_patch(rx_jmp(block), key_done);
 
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    /*Self-healing inline IBTC refill on an ibtc_link miss that hit link_rout
+      (primary slot or 7-way link set) with used==1 && runs_left==0: avoids
+      stranding hot indirect targets on link_rout after MOV CR3 / conflict
+      evictions without returning to C. Entry state: R9D = CR0>>30, R13D =
+      block_nr, R15 = slot->entry, RAX = primary slot, RBX = matched slot.*/
+    rx_patch(to_ibtc_refill, rx_here());
+    {
+        static const uint8_t test_need1[4] = { 0xf6, 0x40, 63, 1 }; /*TEST BYTE PTR [RAX+63], 1*/
+        rx_bytes(block, test_need1, 4);
+        miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
+    }
+    rx_alu_ri(block, 0, 7, REG_R9, 2); /*PG=1, CD=0*/
+    ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_NZ);
+    rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBX, LINK_SLOT(flags));
+    rx_test_ri(block, REG_RCX, 0x8003); /*TWO_PAGE | CHK_DIRTY | CHECKED*/
+    ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_NZ);
+    rx_rm(block, 0, 0, 0x0fb7, REG_R12, REG_RBX, LINK_SLOT(dirty_bit));
+    rx_rr(block, 0, 0, 0x85, REG_R12, REG_R12);
+    ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_Z);
+    lx_abs(block, 0, 0, 0x0fb7, REG_R9, &cpu_cur_status);
+    rx_rr(block, 0, 0, 0x89, REG_R9, REG_RCX);
+    rx_alu_ri(block, 0, 4, REG_RCX, CPU_STATUS_PMODE | CPU_STATUS_USE32 | CPU_STATUS_V86);
+    rx_alu_ri(block, 0, 7, REG_RCX, CPU_STATUS_PMODE | CPU_STATUS_USE32);
+    ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_NZ);
+    lx_abs_index(block, 0, 1, 0x8b, REG_R11, codegen_direct_entry, REG_R13, 3);
+    rx_rr(block, 0, 1, 0x85, REG_R11, REG_R11);
+    ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_Z);
+
+    /*Populate codegen_ibtc[(pc ^ (pc >> CODEGEN_IBTC_BITS)) & mask] (hot in L1d).*/
+    rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.pc));
+    rx_rm(block, 0, 0, 0x8b, REG_RSI, REG_RBP, rx_state(&cpu_state.seg_cs.base));
+    rx_rr(block, 0, 0, 0x89, REG_RCX, REG_RDX);
+    rx_shift_ri(block, 5, REG_RDX, CODEGEN_IBTC_BITS);
+    rx_rr(block, 0, 0, 0x31, REG_RCX, REG_RDX);
+    rx_alu_ri(block, 0, 4, REG_RDX, CODEGEN_IBTC_MASK);
+    rx_shift_ri(block, 4, REG_RDX, 5);
+    lx_lea_abs_index(block, REG_RDI, codegen_ibtc, REG_RDX);
+    host_x86_SHL64_IMM(block, REG_RSI, 32);
+    rx_rr(block, 0, 1, 0x09, REG_RCX, REG_RSI); /*OR RSI, RCX*/
+    rx_rm(block, 0, 1, 0x89, REG_RSI, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, key));
+    rx_rm(block, 0, 1, 0x89, REG_R11, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, entry));
+    rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBP, rx_state(&cpu_state.npxc));
+    rx_alu_ri(block, 0, 4, REG_RCX, 0x0f00);
+    rx_rm(block, 0, 0, 0x0fb6, REG_RDX, REG_RBP, rx_state(&cpu_state.seg_cs.access));
+    rx_alu_ri(block, 0, 4, REG_RDX, 0x60);
+    rx_rr(block, 0, 0, 0x09, REG_RDX, REG_RCX);
+    rx_shift_ri(block, 4, REG_RCX, 16);
+    rx_rr(block, 0, 0, 0x09, REG_RCX, REG_R9);
+    rx_rm(block, 0, 0, 0x89, REG_R9, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, status));
+    rx_rm(block, 0, 0, 0x89, REG_R12, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, dirty_bit));
+    lx_abs(block, 0, 0, 0x8b, REG_RDX, &codegen_ibtc_gen);
+    rx_rm(block, 0, 0, 0x89, REG_RDX, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, gen));
+    for (int c = 0; c < nr_ibtc_skip; c++)
+        rx_patch(ibtc_skip[c], rx_here());
+    rx_bytes(block, jmp_r15, 3);
+
+    /*Secondary entry point jumped to from ibtc_link on key/gen/status miss
+      after _cycles > chain_stop already passed: sets R14D = -1 and skips the
+      duplicate _cycles <= chain_stop gate.*/
+    codegen_link_from_ibtc = rx_here();
+    rx_mov_ri(block, REG_R14, 0xffffffffu);
+    rx_patch(rx_jmp(block), after_gate);
+#        endif
+
     if (nr_miss > LINK_MAX_MISS)
         fatal("build_link_routine - too many miss branches\n");
     for (int c = 0; c < nr_miss; c++)
@@ -3594,12 +3672,12 @@ build_ibtc_routine(codeblock_t *block)
     host_x86_SHL64_IMM(block, REG_RSI, 32);
     rx_rr(block, 0, 1, 0x09, REG_RCX, REG_RSI); /*OR RSI, RCX*/
     rx_rm(block, 0, 1, 0x3b, REG_RSI, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, key));
-    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_from_ibtc);
 
     /*O(1) epoch validation: entry->gen == codegen_ibtc_gen*/
     lx_abs(block, 0, 0, 0x8b, REG_RDX, &codegen_ibtc_gen);
     rx_rm(block, 0, 0, 0x3b, REG_RDX, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, gen));
-    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_from_ibtc);
 
     /*SMC check: L1-hot mem_page_dirty_bitmap bit for target page must be 0*/
     rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, dirty_bit));
@@ -3620,7 +3698,7 @@ build_ibtc_routine(codeblock_t *block)
     rx_rr(block, 0, 0, 0x09, REG_RCX, REG_R9); /*OR R9D, ECX*/
     rx_rm(block, 0, 0, 0x33, REG_R9, REG_RDI, (int32_t) offsetof(codegen_ibtc_entry_t, status));
     rx_test_ri(block, REG_R9, ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ));
-    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_rout);
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_from_ibtc);
 
     /*HIT: jump straight into codegen_direct_entry[nr] (includes static-TOP stub)*/
     rx_bytes(block, jmp_r15, 3);
