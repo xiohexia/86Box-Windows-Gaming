@@ -4158,6 +4158,14 @@ codegen_ras_flush(void)
 void
 codegen_ibtc_insert_nr(uint32_t nr)
 {
+    /* Only cache 32-bit paged protected-mode blocks (PG=1, CD=0, PM=1, USE32=1,
+       V86=0). Real-mode/16-bit/unpaged transitions (A20, shadow RAM, BIOS POST)
+       stay on link_rout. */
+    if (((cr0 >> 30) != 2u)
+        || ((cpu_cur_status & (CPU_STATUS_PMODE | CPU_STATUS_USE32 | CPU_STATUS_V86))
+            != (CPU_STATUS_PMODE | CPU_STATUS_USE32)))
+        return;
+
     uint8_t *entry = codegen_direct_entry[nr];
 
     if (entry == NULL)
@@ -5301,10 +5309,12 @@ codegen_link_exit_slot(codeblock_t *block, int slot_idx, int can_direct)
         const uint32_t site = src_nr * CODEGEN_LINK_SLOTS + (uint32_t) slot_idx;
 
         codegen_direct_tail_jmp[site] = &block_write_data[block_pos];
-        host_x86_JMP(block, codegen_link_rout);
-    } else {
-        host_x86_JMP(block, codegen_ibtc_link_rout);
     }
+    /* Exits with use_direct==0 may have env_dirty==1 or !cycles_decreased
+       (e.g. STI/IRET/POPF/INT/MOV CR0) and MUST always enter link_rout.
+       Clean direct/indirect sites (use_direct==1) promote their tail jump to
+       codegen_ibtc_link_rout once direct_need reaches 0. */
+    host_x86_JMP(block, codegen_link_rout);
 #        else
     host_x86_MOV64_REG_ADDR(block, REG_RAX, slot);
     host_x86_JMP(block, codegen_link_rout);
