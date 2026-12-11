@@ -706,6 +706,10 @@ codegen_flags_dead_pass(ir_data_t *ir, int unroll_start, int unroll_end)
                 bit = P_FLAG;
             else if (uop->p == (void *) jit_CF_OR_ZF_SET)
                 bit = C_FLAG | Z_FLAG;
+            else if (uop->p == (void *) jit_L_SET)
+                bit = N_FLAG | V_FLAG;
+            else if (uop->p == (void *) jit_LE_SET)
+                bit = Z_FLAG | N_FLAG | V_FLAG;
             else
                 continue;
             flags_site_add(c, c + 1, FLAGS_SITE_READ, bit);

@@ -1152,11 +1152,13 @@ mem_flush_write_page(uint32_t addr, UNUSED(uint32_t virt))
                     writelookup2[writelookup[c]] = LOOKUP_INV;
                     page_lookup[writelookup[c]]  = (page_t *) page_target;
                     writelookup_meta[c] |= MEM_META_TRACKED;
+                    writelookup_has_tracked = 1;
                 }
                 if (held >= 0) {
                     writelookup_held_page[held] = (page_t *) page_target;
                     writelookup_held_ptr[held]  = LOOKUP_INV;
                     writelookup_meta[c] |= MEM_META_TRACKED;
+                    writelookup_has_tracked = 1;
                 }
             }
         }

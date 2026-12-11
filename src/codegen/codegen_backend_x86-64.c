@@ -4912,12 +4912,12 @@ codegen_direct_clear_block(uint32_t src_nr)
     for (uint32_t c = 0; c < CODEGEN_LINK_SLOTS; c++) {
         const uint32_t site = src_nr * CODEGEN_LINK_SLOTS + c;
 
+        codegen_direct_tail_jmp[site] = NULL;
         if (codegen_direct_eligible[site >> 6] & (1ull << (site & 63))) {
             codegen_direct_unlink_site(site);
             codegen_direct_sites[site].patch_addr   = NULL;
             codegen_direct_sites[site].cmp_imm_addr = NULL;
             codegen_direct_sites[site].target_pc    = 0;
-            codegen_direct_tail_jmp[site]           = NULL;
             codegen_direct_eligible[site >> 6] &= ~(1ull << (site & 63));
             (&codegen_link_slots[0][0])[site].direct_need = 0;
         }
@@ -5317,10 +5317,10 @@ codegen_link_exit_slot(codeblock_t *block, int slot_idx, int can_direct)
     direct_exit_valid = 0;
     codegen_alloc(block, 24);
     host_x86_MOV64_REG_ADDR(block, REG_RAX, slot);
-    if (use_direct) {
+    {
         const uint32_t site = src_nr * CODEGEN_LINK_SLOTS + (uint32_t) slot_idx;
 
-        codegen_direct_tail_jmp[site] = &block_write_data[block_pos];
+        codegen_direct_tail_jmp[site] = use_direct ? &block_write_data[block_pos] : NULL;
     }
     /* Exits with use_direct==0 may have env_dirty==1 or !cycles_decreased
        (e.g. STI/IRET/POPF/INT/MOV CR0) and MUST always enter link_rout.
