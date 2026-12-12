@@ -27,6 +27,8 @@ static int codegen_unroll_first_instruction;
 static int codegen_unroll_branch;
 
 extern int codegen_get_loop_timing(int first_instruction);
+extern int x87_dyn_fdiv(uint32_t imm);
+extern int x87_dyn_ftst_nan(uint32_t imm);
 
 #ifdef CODEGEN_BACKEND_HAS_COLD_REGION
 /*Per uop, 1 for the inline ES test codegen_generate_call adds in front of a
@@ -1564,19 +1566,27 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
             }
 #    endif
             /* Interpreter/system calls may alter IF/TF/CR0/events/timers and
-               must always exit through link_rout rather than ibtc_link. */
-            if ((t == (UOP_CALL_INSTRUCTION_FUNC & UOP_MASK)) || (t == (UOP_CALL_FUNC_ORDERED & UOP_MASK))) {
-                ibtc_unsafe = 1;
+               must always exit through link_rout rather than ibtc_link.
+               x87_dyn_fdiv and x87_dyn_ftst_nan only update x87 state (and
+               disarm chain_stop via picint if FERR#/IRQ13 asserts). */
+            if (t == (UOP_CALL_INSTRUCTION_FUNC & UOP_MASK)) {
+                if ((u->p != (const void *) x87_dyn_fdiv)
+                    && (u->p != (const void *) x87_dyn_ftst_nan))
+                    ibtc_unsafe = 1;
                 continue;
             }
-            /* Ordered calls and pure flag-rebuild / FPU-postamble helpers never
-               alter CS, status, T/I flags, timers, or chain_stop. */
-            if ((t == (UOP_CALL_FUNC & UOP_MASK)) || (t == (UOP_CALL_FUNC_RESULT & UOP_MASK))) {
+            /* Ordered calls (e.g. jit_flags_rebuild_c_op[]) and pure flag-rebuild
+               or FPU-postamble helpers never alter CS, status, T/I flags, timers,
+               or chain_stop. */
+            if ((t == (UOP_CALL_FUNC_ORDERED & UOP_MASK))
+                || (t == (UOP_CALL_FUNC & UOP_MASK))
+                || (t == (UOP_CALL_FUNC_RESULT & UOP_MASK))) {
                 if (!codegen_flags_is_rebuild_c(u->p)
                     && (u->p != (const void *) jit_flags_rebuild)
                     && (u->p != (const void *) fpu_postamble)) {
-                    indirect_dirty = 1;
-                    ibtc_unsafe    = 1;
+                    if (t != (UOP_CALL_FUNC_ORDERED & UOP_MASK))
+                        indirect_dirty = 1;
+                    ibtc_unsafe = 1;
                 }
                 continue;
             }

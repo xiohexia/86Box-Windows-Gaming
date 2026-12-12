@@ -93,6 +93,7 @@ void  codegen_ir_emit_cold_regions(codeblock_t *block);
 #define CODEGEN_BACKEND_HAS_FPU_CALL_UOP
 extern int codegen_has_sse41;
 extern int codegen_has_fma;
+extern int codegen_has_avx2;
 extern void *(*codegen_enter_rout)(const void *entry);
 
 /* Blocks jump straight to their successor when nothing between them needs

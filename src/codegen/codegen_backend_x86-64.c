@@ -244,6 +244,7 @@ static void emit_disarm_if_events(codeblock_t *block);
 
 int codegen_has_sse41 = 0;
 int codegen_has_fma   = 0;
+int codegen_has_avx2  = 0;
 
 host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS] = {
   /*R12-R15 are callee-saved and already saved by the block prologue (R12 is
@@ -1697,6 +1698,15 @@ rx_emit_small_memcpy(codeblock_t *block, int shift, int32_t **done_out, int *nr_
     static const uint8_t movdqu_stm32_x2[6] = { 0xf3, 0x0f, 0x7f, 0x54, 0x0f, 0xe0 }; /*MOVDQU [RDI+RCX-32], XMM2*/
     static const uint8_t movdqu_stm16_x3[6] = { 0xf3, 0x0f, 0x7f, 0x5c, 0x0f, 0xf0 }; /*MOVDQU [RDI+RCX-16], XMM3*/
     static const uint8_t movdqu_stm16_x1[6] = { 0xf3, 0x0f, 0x7f, 0x4c, 0x0f, 0xf0 }; /*MOVDQU [RDI+RCX-16], XMM1*/
+    static const uint8_t vmovdqu_ld0[4]     = { 0xc5, 0xfe, 0x6f, 0x06 };             /*VMOVDQU YMM0, [RSI]*/
+    static const uint8_t vmovdqu_ld32_y1[5] = { 0xc5, 0xfe, 0x6f, 0x4e, 0x20 };       /*VMOVDQU YMM1, [RSI+32]*/
+    static const uint8_t vmovdqu_st0[4]     = { 0xc5, 0xfe, 0x7f, 0x07 };             /*VMOVDQU [RDI], YMM0*/
+    static const uint8_t vmovdqu_st32_y1[5] = { 0xc5, 0xfe, 0x7f, 0x4f, 0x20 };       /*VMOVDQU [RDI+32], YMM1*/
+    static const uint8_t vmovdqu_ldm64[6]   = { 0xc5, 0xfe, 0x6f, 0x44, 0x0e, 0xc0 }; /*VMOVDQU YMM0, [RSI+RCX-64]*/
+    static const uint8_t vmovdqu_ldm32[6]   = { 0xc5, 0xfe, 0x6f, 0x4c, 0x0e, 0xe0 }; /*VMOVDQU YMM1, [RSI+RCX-32]*/
+    static const uint8_t vmovdqu_stm64[6]   = { 0xc5, 0xfe, 0x7f, 0x44, 0x0f, 0xc0 }; /*VMOVDQU [RDI+RCX-64], YMM0*/
+    static const uint8_t vmovdqu_stm32[6]   = { 0xc5, 0xfe, 0x7f, 0x4c, 0x0f, 0xe0 }; /*VMOVDQU [RDI+RCX-32], YMM1*/
+    static const uint8_t vzeroupper[3]      = { 0xc5, 0xf8, 0x77 };                   /*VZEROUPPER*/
     static const uint8_t mov64_ld0[3]       = { 0x48, 0x8b, 0x06 };                   /*MOV RAX, [RSI]*/
     static const uint8_t mov64_ldm8[5]      = { 0x48, 0x8b, 0x54, 0x0e, 0xf8 };       /*MOV RDX, [RSI+RCX-8]*/
     static const uint8_t mov64_st0[3]       = { 0x48, 0x89, 0x07 };                   /*MOV [RDI], RAX*/
@@ -1764,23 +1774,31 @@ rx_emit_small_memcpy(codeblock_t *block, int shift, int32_t **done_out, int *nr_
     } else
         done_out[(*nr_done)++] = rx_jmp(block);
 
-    /*33..64 bytes: load all 4 XMMs before storing*/
+    /*33..64 bytes: load all before storing (2x 32B AVX2 or 4x 16B SSE2)*/
     rx_patch(copy_33_64, rx_here());
-    rx_bytes(block, movdqu_ld0, 4);
-    rx_bytes(block, movdqu_ld16_x1, 5);
-    rx_bytes(block, movdqu_ldm32_x2, 6);
-    rx_bytes(block, movdqu_ldm16_x3, 6);
-    rx_bytes(block, movdqu_st0, 4);
-    rx_bytes(block, movdqu_st16_x1, 5);
-    rx_bytes(block, movdqu_stm32_x2, 6);
-    rx_bytes(block, movdqu_stm16_x3, 6);
+    if (codegen_has_avx2) {
+        rx_bytes(block, vmovdqu_ld0, 4);
+        rx_bytes(block, vmovdqu_ldm32, 6);
+        rx_bytes(block, vmovdqu_st0, 4);
+        rx_bytes(block, vmovdqu_stm32, 6);
+        rx_bytes(block, vzeroupper, 3);
+    } else {
+        rx_bytes(block, movdqu_ld0, 4);
+        rx_bytes(block, movdqu_ld16_x1, 5);
+        rx_bytes(block, movdqu_ldm32_x2, 6);
+        rx_bytes(block, movdqu_ldm16_x3, 6);
+        rx_bytes(block, movdqu_st0, 4);
+        rx_bytes(block, movdqu_st16_x1, 5);
+        rx_bytes(block, movdqu_stm32_x2, 6);
+        rx_bytes(block, movdqu_stm16_x3, 6);
+    }
     if (inline_ret) {
         rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
         rx_bytes(block, &ret, 1);
     } else
         done_out[(*nr_done)++] = rx_jmp(block);
 
-    /*65..4096 bytes: 64-byte unrolled SSE2 loop + final overlapping 64-byte tail.
+    /*65..4096 bytes: 64-byte unrolled AVX2/SSE2 loop + final overlapping 64-byte tail.
       Reject forward overlap (0 <= RDI - RSI < RCX) and tight backward overlap
       (0 <= RSI - RDI < 64) to REP MOVSB.*/
     rx_patch(copy_gt64, rx_here());
@@ -1793,27 +1811,42 @@ rx_emit_small_memcpy(codeblock_t *block, int shift, int32_t **done_out, int *nr_
     rx_alu_ri(block, 1, 7, REG_RAX, 64);
     to_rep[3] = rx_jcc(block, RX_CC_B);
     loop64    = rx_here();
-    rx_bytes(block, movdqu_ld0, 4);
-    rx_bytes(block, movdqu_ld16_x1, 5);
-    rx_bytes(block, movdqu_ld32_x2, 5);
-    rx_bytes(block, movdqu_ld48_x3, 5);
-    rx_bytes(block, movdqu_st0, 4);
-    rx_bytes(block, movdqu_st16_x1, 5);
-    rx_bytes(block, movdqu_st32_x2, 5);
-    rx_bytes(block, movdqu_st48_x3, 5);
+    if (codegen_has_avx2) {
+        rx_bytes(block, vmovdqu_ld0, 4);
+        rx_bytes(block, vmovdqu_ld32_y1, 5);
+        rx_bytes(block, vmovdqu_st0, 4);
+        rx_bytes(block, vmovdqu_st32_y1, 5);
+    } else {
+        rx_bytes(block, movdqu_ld0, 4);
+        rx_bytes(block, movdqu_ld16_x1, 5);
+        rx_bytes(block, movdqu_ld32_x2, 5);
+        rx_bytes(block, movdqu_ld48_x3, 5);
+        rx_bytes(block, movdqu_st0, 4);
+        rx_bytes(block, movdqu_st16_x1, 5);
+        rx_bytes(block, movdqu_st32_x2, 5);
+        rx_bytes(block, movdqu_st48_x3, 5);
+    }
     rx_alu_ri(block, 1, 0, REG_RSI, 64);
     rx_alu_ri(block, 1, 0, REG_RDI, 64);
     rx_alu_ri(block, 1, 5, REG_RCX, 64);
     rx_alu_ri(block, 0, 7, REG_RCX, 64);
     rx_patch(rx_jcc(block, RX_CC_A), loop64);
-    rx_bytes(block, movdqu_ldm64_x0, 6);
-    rx_bytes(block, movdqu_ldm48_x1, 6);
-    rx_bytes(block, movdqu_ldm32_x2, 6);
-    rx_bytes(block, movdqu_ldm16_x3, 6);
-    rx_bytes(block, movdqu_stm64_x0, 6);
-    rx_bytes(block, movdqu_stm48_x1, 6);
-    rx_bytes(block, movdqu_stm32_x2, 6);
-    rx_bytes(block, movdqu_stm16_x3, 6);
+    if (codegen_has_avx2) {
+        rx_bytes(block, vmovdqu_ldm64, 6);
+        rx_bytes(block, vmovdqu_ldm32, 6);
+        rx_bytes(block, vmovdqu_stm64, 6);
+        rx_bytes(block, vmovdqu_stm32, 6);
+        rx_bytes(block, vzeroupper, 3);
+    } else {
+        rx_bytes(block, movdqu_ldm64_x0, 6);
+        rx_bytes(block, movdqu_ldm48_x1, 6);
+        rx_bytes(block, movdqu_ldm32_x2, 6);
+        rx_bytes(block, movdqu_ldm16_x3, 6);
+        rx_bytes(block, movdqu_stm64_x0, 6);
+        rx_bytes(block, movdqu_stm48_x1, 6);
+        rx_bytes(block, movdqu_stm32_x2, 6);
+        rx_bytes(block, movdqu_stm16_x3, 6);
+    }
     if (inline_ret) {
         rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
         rx_bytes(block, &ret, 1);
@@ -2059,8 +2092,62 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
                 rx_rm(block, 0, 0, 0x0fb6, REG_RAX, REG_RBP, rx_state(&AL));
             else if (size == 2)
                 rx_rm(block, 0, 0, 0x0fb7, REG_RAX, REG_RBP, rx_state(&AX));
-            else
+            else {
+                /*Fast SSE2 small-fill for 4..64 bytes (1..16 dwords) avoids REP STOSD
+                  microcode startup latency on small struct/buffer clears.*/
+                static const uint8_t movd_x0_eax[4]      = { 0x66, 0x0f, 0x6e, 0xc0 };
+                static const uint8_t pshufd_x0_0[5]      = { 0x66, 0x0f, 0x70, 0xc0, 0x00 };
+                static const uint8_t movdqu_st0[4]       = { 0xf3, 0x0f, 0x7f, 0x07 };
+                static const uint8_t movdqu_st16[5]      = { 0xf3, 0x0f, 0x7f, 0x47, 0x10 };
+                static const uint8_t movdqu_stm16_r10[7] = { 0xf3, 0x42, 0x0f, 0x7f, 0x44, 0x17, 0xf0 };
+                static const uint8_t movdqu_stm32_r10[7] = { 0xf3, 0x42, 0x0f, 0x7f, 0x44, 0x17, 0xe0 };
+                static const uint8_t movq_rax_x0[5]      = { 0x66, 0x48, 0x0f, 0x7e, 0xc0 };
+                static const uint8_t mov64_st0[3]        = { 0x48, 0x89, 0x07 };
+                static const uint8_t mov64_stm8_r10[5]   = { 0x4a, 0x89, 0x44, 0x17, 0xf8 };
+                static const uint8_t mov32_st0[2]        = { 0x89, 0x07 };
+                int32_t             *stos_big;
+                int32_t             *stos_lt16;
+                int32_t             *stos_gt32;
+                int32_t             *stos_eq4;
+
                 rx_rm(block, 0, 0, 0x8b, REG_RAX, REG_RBP, rx_state(&EAX));
+                rx_alu_ri(block, 0, 7, REG_R10, 64);
+                stos_big = rx_jcc(block, RX_CC_A);
+                rx_bytes(block, movd_x0_eax, 4);
+                rx_bytes(block, pshufd_x0_0, 5);
+                rx_alu_ri(block, 0, 7, REG_R10, 16);
+                stos_lt16 = rx_jcc(block, RX_CC_B);
+                rx_alu_ri(block, 0, 7, REG_R10, 32);
+                stos_gt32 = rx_jcc(block, RX_CC_A);
+                /*16..32 bytes*/
+                rx_bytes(block, movdqu_st0, 4);
+                rx_bytes(block, movdqu_stm16_r10, 7);
+                rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
+                rx_bytes(block, &ret, 1);
+                /*36..64 bytes*/
+                rx_patch(stos_gt32, rx_here());
+                rx_bytes(block, movdqu_st0, 4);
+                rx_bytes(block, movdqu_st16, 5);
+                rx_bytes(block, movdqu_stm32_r10, 7);
+                rx_bytes(block, movdqu_stm16_r10, 7);
+                rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
+                rx_bytes(block, &ret, 1);
+                /*4..12 bytes*/
+                rx_patch(stos_lt16, rx_here());
+                rx_alu_ri(block, 0, 7, REG_R10, 8);
+                stos_eq4 = rx_jcc(block, RX_CC_B);
+                rx_bytes(block, movq_rax_x0, 5);
+                rx_bytes(block, mov64_st0, 3);
+                rx_bytes(block, mov64_stm8_r10, 5);
+                rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
+                rx_bytes(block, &ret, 1);
+                /*4 bytes*/
+                rx_patch(stos_eq4, rx_here());
+                rx_bytes(block, mov32_st0, 2);
+                rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
+                rx_bytes(block, &ret, 1);
+                rx_patch(stos_big, rx_here());
+            }
             rx_bytes(block, stos[shift], (shift == 1) ? 3 : 2);
         }
         rx_rr(block, 0, 0, 0x31, REG_RAX, REG_RAX);
@@ -3871,6 +3958,12 @@ codegen_backend_init(void)
     uint8_t      large_block = 0;
     uint8_t      large_hash = 0;
 
+#if defined(__GNUC__) || defined(__clang__)
+    codegen_has_sse41 = __builtin_cpu_supports("sse4.1") ? 1 : 0;
+    codegen_has_fma   = __builtin_cpu_supports("fma") ? 1 : 0;
+    codegen_has_avx2  = __builtin_cpu_supports("avx2") ? 1 : 0;
+#endif
+
     codeblock      = plat_mmap(BLOCK_SIZE * sizeof(codeblock_t), 0, &large_block);
     codeblock_hash = plat_mmap(HASH_SIZE * sizeof(*codeblock_hash), 0, &large_hash);
 
@@ -4000,7 +4093,7 @@ codegen_backend_init(void)
     for (int is_stos = 0; is_stos < 2; is_stos++) {
         for (int shift = 0; shift < 3; shift++) {
             for (int a32 = 0; a32 < 2; a32++) {
-                codegen_rep_rout[is_stos][shift][a32] = routine_start(block, a32 ? 0x2c0 : 0x80);
+                codegen_rep_rout[is_stos][shift][a32] = routine_start(block, a32 ? 0x340 : 0x80);
                 build_rep_routine(block, is_stos, shift, a32, codegen_rep_run[is_stos][shift][a32]);
                 if (!is_stos && (shift == 2) && a32)
                     codegen_rep_movsl_end = rx_here();
@@ -4036,10 +4129,6 @@ codegen_backend_init(void)
 #    endif
 
     block_write_data = NULL;
-#if defined(__GNUC__) || defined(__clang__)
-    codegen_has_sse41 = __builtin_cpu_supports("sse4.1") ? 1 : 0;
-    codegen_has_fma   = __builtin_cpu_supports("fma") ? 1 : 0;
-#endif
 
     asm(
         "stmxcsr %0\n"
