@@ -80,6 +80,42 @@ static int         is_special                       = 0;
 
 static uint16_t    bat_counter                      = 0;
 
+#include <86box/snapshot.h>
+
+static int
+keyboard_at_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const atkbc_dev_t *dev = (const atkbc_dev_t *) priv;
+    if (snap_write(s, &dev->type, offsetof(atkbc_dev_t, scan) - offsetof(atkbc_dev_t, type)) < 0 ||
+        snap_write_pod(s, keyboard_set3_flags) < 0 ||
+        snap_write_pod(s, keyboard_set3_all_repeat) < 0 ||
+        snap_write_pod(s, keyboard_set3_all_break) < 0 ||
+        snap_write_pod(s, keyboard_mode) < 0 ||
+        snap_write_pod(s, inv_cmd_response) < 0 ||
+        snap_write_pod(s, is_special) < 0 ||
+        snap_write_pod(s, bat_counter) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+keyboard_at_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    atkbc_dev_t *dev = (atkbc_dev_t *) priv;
+    if (snap_read(s, &dev->type, offsetof(atkbc_dev_t, scan) - offsetof(atkbc_dev_t, type)) < 0 ||
+        snap_read_pod(s, keyboard_set3_flags) < 0 ||
+        snap_read_pod(s, keyboard_set3_all_repeat) < 0 ||
+        snap_read_pod(s, keyboard_set3_all_break) < 0 ||
+        snap_read_pod(s, keyboard_mode) < 0 ||
+        snap_read_pod(s, inv_cmd_response) < 0 ||
+        snap_read_pod(s, is_special) < 0 ||
+        snap_read_pod(s, bat_counter) < 0)
+        return -1;
+    return 0;
+}
+
 const scancode scancode_set1_at[512] = {
   // clang-format off
     { .mk = {            0 }, .brk = {                   0 } }, /* 000 */
@@ -6232,6 +6268,7 @@ keyboard_at_init(const device_t *info)
 #endif
 
     /* Return our private data to the I/O layer. */
+    snapshot_register("KBDAT", 1, keyboard_at_snapshot_save, keyboard_at_snapshot_load, dev);
     return dev;
 }
 

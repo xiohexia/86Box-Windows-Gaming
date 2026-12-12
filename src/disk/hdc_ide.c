@@ -50,6 +50,7 @@
 #include <86box/rdisk.h>
 #include <86box/thread.h>
 #include <86box/version.h>
+#include <86box/snapshot.h>
 
 /* Bits of 'atastat' */
 #define ERR_STAT     0x01 /* Error */
@@ -4364,6 +4365,174 @@ ide_unit_boards(const device_t *info)
     return (1 << first) | ((info->local & 1) ? (1 << (first + 1)) : 0);
 }
 
+static int
+ide_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const ide_unit_t *unit = (const ide_unit_t *) priv;
+    if (snap_write_u32(s, unit->boards) < 0)
+        return -1;
+
+    for (int b = 0; b < IDE_BUS_MAX; b++) {
+        if (!(unit->boards & (1u << b)))
+            continue;
+        const ide_board_t *brd = ide_boards[b];
+        uint8_t            has_brd = (brd != NULL) ? 1 : 0;
+        if (snap_write_u8(s, has_brd) < 0)
+            return -1;
+        if (!has_brd)
+            continue;
+        if (snap_write(s, brd, offsetof(ide_board_t, timer)) < 0)
+            return -1;
+
+        for (int d = 0; d < 2; d++) {
+            const int    ch  = (b << 1) | d;
+            const ide_t *ide = ide_drives[ch];
+            uint8_t      has_ide = (ide != NULL) ? 1 : 0;
+            if (snap_write_u8(s, has_ide) < 0)
+                return -1;
+            if (!has_ide)
+                continue;
+
+            /* Wait for any in-flight async HDD read so sector_buffer is coherent. */
+            ide_async_read_t *as = &ide_async_reads[ch];
+            if ((as->thread != NULL) && as->pending)
+                thread_wait_event(as->complete_event, -1);
+
+            if (snap_write(s, ide, offsetof(ide_t, cf)) < 0 ||
+                snap_write(s, &ide->drive, offsetof(ide_t, buffer) - offsetof(ide_t, drive)) < 0 ||
+                snap_write_pod(s, ide->interrupt_drq) < 0 ||
+                snap_write_pod(s, ide->pending_delay) < 0)
+                return -1;
+
+            uint8_t has_tf = (ide->tf != NULL) ? 1 : 0;
+            if (snap_write_u8(s, has_tf) < 0)
+                return -1;
+            if (has_tf && snap_write_pod(s, *ide->tf) < 0)
+                return -1;
+
+            uint8_t has_buf = (ide->buffer != NULL) ? 1 : 0;
+            if (snap_write_u8(s, has_buf) < 0)
+                return -1;
+            if (has_buf && snap_write(s, ide->buffer, 65536 * sizeof(uint16_t)) < 0)
+                return -1;
+
+            uint8_t has_sbuf = (ide->sector_buffer != NULL) ? 1 : 0;
+            if (snap_write_u8(s, has_sbuf) < 0)
+                return -1;
+            if (has_sbuf && snap_write(s, ide->sector_buffer, 256 * 512) < 0)
+                return -1;
+
+            uint8_t async_pending = ((as->thread != NULL) && as->pending) ? 1 : 0;
+            if (snap_write_u8(s, async_pending) < 0)
+                return -1;
+            if (async_pending) {
+                if (snap_write_u32(s, as->sector) < 0 ||
+                    snap_write_u32(s, as->count) < 0 ||
+                    snap_write_i32(s, as->result) < 0)
+                    return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int
+ide_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    const ide_unit_t *unit = (const ide_unit_t *) priv;
+    uint32_t          saved_boards = 0;
+    if (snap_read_u32(s, &saved_boards) < 0 || saved_boards != unit->boards)
+        return -1;
+
+    for (int b = 0; b < IDE_BUS_MAX; b++) {
+        if (!(unit->boards & (1u << b)))
+            continue;
+        uint8_t has_brd = 0;
+        if (snap_read_u8(s, &has_brd) < 0)
+            return -1;
+        ide_board_t *brd = ide_boards[b];
+        if (has_brd != (brd != NULL ? 1 : 0))
+            return -1;
+        if (!has_brd)
+            continue;
+        if (snap_read(s, brd, offsetof(ide_board_t, timer)) < 0)
+            return -1;
+
+        for (int d = 0; d < 2; d++) {
+            const int ch = (b << 1) | d;
+            uint8_t   has_ide = 0;
+            if (snap_read_u8(s, &has_ide) < 0)
+                return -1;
+            ide_t *ide = ide_drives[ch];
+            if (has_ide != (ide != NULL ? 1 : 0))
+                return -1;
+            if (!has_ide)
+                continue;
+
+            ide_async_read_discard(ide);
+
+            if (snap_read(s, ide, offsetof(ide_t, cf)) < 0 ||
+                snap_read(s, &ide->drive, offsetof(ide_t, buffer) - offsetof(ide_t, drive)) < 0 ||
+                snap_read_pod(s, ide->interrupt_drq) < 0 ||
+                snap_read_pod(s, ide->pending_delay) < 0)
+                return -1;
+
+            uint8_t has_tf = 0;
+            if (snap_read_u8(s, &has_tf) < 0)
+                return -1;
+            if (has_tf) {
+                if (ide->tf == NULL)
+                    return -1;
+                if (snap_read_pod(s, *ide->tf) < 0)
+                    return -1;
+            }
+
+            uint8_t has_buf = 0;
+            if (snap_read_u8(s, &has_buf) < 0)
+                return -1;
+            if (has_buf) {
+                if (ide->buffer == NULL)
+                    ide->buffer = (uint16_t *) calloc(65536, sizeof(uint16_t));
+                if (snap_read(s, ide->buffer, 65536 * sizeof(uint16_t)) < 0)
+                    return -1;
+            }
+
+            uint8_t has_sbuf = 0;
+            if (snap_read_u8(s, &has_sbuf) < 0)
+                return -1;
+            if (has_sbuf) {
+                if (ide->sector_buffer == NULL)
+                    ide->sector_buffer = (uint8_t *) calloc(256, 512);
+                if (snap_read(s, ide->sector_buffer, 256 * 512) < 0)
+                    return -1;
+            }
+
+            uint8_t async_pending = 0;
+            if (snap_read_u8(s, &async_pending) < 0)
+                return -1;
+            if (async_pending) {
+                ide_async_read_t *as = &ide_async_reads[ch];
+                uint32_t          sector = 0, count = 0;
+                int32_t           result = 0;
+                if (snap_read_u32(s, &sector) < 0 ||
+                    snap_read_u32(s, &count) < 0 ||
+                    snap_read_i32(s, &result) < 0)
+                    return -1;
+                if (as->thread != NULL) {
+                    as->sector  = sector;
+                    as->count   = count;
+                    as->result  = result;
+                    as->pending = 1;
+                    thread_set_event(as->complete_event);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static void *
 ide_init(const device_t *info)
 {
@@ -4385,6 +4554,10 @@ ide_init(const device_t *info)
 
         unit->boards |= 1 << board;
     }
+
+    char snap_tag[16];
+    snprintf(snap_tag, sizeof(snap_tag), "IDE_%03X", unit->boards & 0xfffu);
+    snapshot_register(snap_tag, 1, ide_snapshot_save, ide_snapshot_load, unit);
 
     return unit;
 }

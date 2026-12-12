@@ -42,6 +42,7 @@
 #include <86box/hdc_ide_sff8038i.h>
 #include <86box/rdisk.h>
 #include <86box/mo.h>
+#include <86box/snapshot.h>
 #include <86box/plat_unused.h>
 
 static int next_id = 0;
@@ -602,6 +603,31 @@ sff_close(void *priv)
         next_id = 0;
 }
 
+static int
+sff_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const sff8038i_t *dev = (const sff8038i_t *) priv;
+    return snap_write(s, dev, offsetof(sff8038i_t, ven_write));
+}
+
+static int
+sff_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    sff8038i_t *dev         = (sff8038i_t *) priv;
+    uint8_t     old_enabled = dev->enabled;
+    uint16_t    old_base    = dev->base;
+    if (snap_read(s, dev, offsetof(sff8038i_t, ven_write)) < 0)
+        return -1;
+    uint8_t  new_enabled = dev->enabled;
+    uint16_t new_base    = dev->base;
+    dev->enabled         = old_enabled;
+    dev->base            = old_base;
+    sff_bus_master_handler(dev, new_enabled, new_base);
+    return 0;
+}
+
 static void *
 sff_init(UNUSED(const device_t *info))
 {
@@ -631,6 +657,10 @@ sff_init(UNUSED(const device_t *info))
 
     dev->channel      = next_id;
     next_id++;
+
+    char snap_tag[16];
+    snprintf(snap_tag, sizeof(snap_tag), "SFFBM%d", dev->channel);
+    snapshot_register(snap_tag, 1, sff_snapshot_save, sff_snapshot_load, dev);
 
     return dev;
 }

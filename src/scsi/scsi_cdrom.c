@@ -37,6 +37,7 @@
 #include <86box/hdc_ide.h>
 #include <86box/hdd.h>
 #include <86box/scsi_cdrom.h>
+#include <86box/snapshot.h>
 #include <86box/ui.h>
 
 #define IDE_ATAPI_IS_EARLY             id->sc->pad0
@@ -6273,6 +6274,77 @@ cdrom_get_lpt_device(const uint8_t port)
     return (lpt_cdrom_devices[port].sc == NULL) ? NULL : &lpt_cdrom_devices[port];
 }
 
+static int
+scsi_cdrom_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const scsi_cdrom_t *dev = (const scsi_cdrom_t *) priv;
+    if (snap_write_pod(s, dev->ms_pages_saved) < 0 ||
+        snap_write_pod(s, dev->atapi_cdb) < 0 ||
+        snap_write_pod(s, dev->current_cdb) < 0 ||
+        snap_write_pod(s, dev->sense) < 0 ||
+        snap_write(s, &dev->id, offsetof(scsi_cdrom_t, ven_cmd) - offsetof(scsi_cdrom_t, id)) < 0 ||
+        snap_write(s, &dev->use_cdb_9, offsetof(scsi_cdrom_t, ms_pages_default) - offsetof(scsi_cdrom_t, use_cdb_9)) < 0)
+        return -1;
+    uint32_t bsz = (dev->buffer != NULL) ? (uint32_t) dev->buffer_sz : 0;
+    if (snap_write_u32(s, bsz) < 0)
+        return -1;
+    if (bsz > 0 && snap_write(s, dev->buffer, bsz) < 0)
+        return -1;
+    if (dev->drv != NULL) {
+        if (snap_write_pod(s, dev->drv->cd_status) < 0 ||
+            snap_write_pod(s, dev->drv->cur_speed) < 0 ||
+            snap_write_pod(s, dev->drv->sound_on) < 0 ||
+            snap_write_pod(s, dev->drv->seek_pos) < 0 ||
+            snap_write_pod(s, dev->drv->seek_diff) < 0 ||
+            snap_write_pod(s, dev->drv->cd_end) < 0 ||
+            snap_write_pod(s, dev->drv->cached_sector) < 0 ||
+            snap_write_pod(s, dev->drv->cd_buflen) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int
+scsi_cdrom_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    scsi_cdrom_t *dev = (scsi_cdrom_t *) priv;
+    if (snap_read_pod(s, dev->ms_pages_saved) < 0 ||
+        snap_read_pod(s, dev->atapi_cdb) < 0 ||
+        snap_read_pod(s, dev->current_cdb) < 0 ||
+        snap_read_pod(s, dev->sense) < 0 ||
+        snap_read(s, &dev->id, offsetof(scsi_cdrom_t, ven_cmd) - offsetof(scsi_cdrom_t, id)) < 0 ||
+        snap_read(s, &dev->use_cdb_9, offsetof(scsi_cdrom_t, ms_pages_default) - offsetof(scsi_cdrom_t, use_cdb_9)) < 0)
+        return -1;
+    uint32_t bsz = 0;
+    if (snap_read_u32(s, &bsz) < 0)
+        return -1;
+    if (bsz > 0) {
+        if (dev->buffer == NULL || dev->buffer_sz < bsz) {
+            uint8_t *nb = (uint8_t *) realloc(dev->buffer, bsz);
+            if (nb == NULL)
+                return -1;
+            dev->buffer    = nb;
+            dev->buffer_sz = bsz;
+        }
+        if (snap_read(s, dev->buffer, bsz) < 0)
+            return -1;
+    }
+    if (dev->drv != NULL) {
+        if (snap_read_pod(s, dev->drv->cd_status) < 0 ||
+            snap_read_pod(s, dev->drv->cur_speed) < 0 ||
+            snap_read_pod(s, dev->drv->sound_on) < 0 ||
+            snap_read_pod(s, dev->drv->seek_pos) < 0 ||
+            snap_read_pod(s, dev->drv->seek_diff) < 0 ||
+            snap_read_pod(s, dev->drv->cd_end) < 0 ||
+            snap_read_pod(s, dev->drv->cached_sector) < 0 ||
+            snap_read_pod(s, dev->drv->cd_buflen) < 0)
+            return -1;
+    }
+    return 0;
+}
+
 void
 scsi_cdrom_drive_reset(const int c)
 {
@@ -6509,6 +6581,10 @@ scsi_cdrom_drive_reset(const int c)
                        c, cdrom[c].ide_channel);
     }
 
-    if (valid)
+    if (valid) {
+        char snap_tag[16];
         scsi_cdrom_init(dev);
+        snprintf(snap_tag, sizeof(snap_tag), "SCDROM%d", dev->id);
+        snapshot_register(snap_tag, 1, scsi_cdrom_snapshot_save, scsi_cdrom_snapshot_load, dev);
+    }
 }

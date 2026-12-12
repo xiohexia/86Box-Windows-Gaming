@@ -7,6 +7,8 @@
 #include <86box/86box.h>
 #include "cpu.h"
 #include <86box/timer.h>
+#include <86box/snapshot.h>
+#include <86box/plat_unused.h>
 #include <86box/nv/vid_nv_rivatimer.h>
 
 uint64_t TIMER_USEC;
@@ -31,6 +33,12 @@ static uint32_t       timer_cap = TIMER_INLINE_CAP;
 
 /* Are we initialized? */
 int timer_inited = 0;
+
+/* Deterministic registry of every timer_add() call since last timer_close(),
+   allowing snapshots to save/restore all timers without storing raw pointers. */
+#define TIMER_REG_MAX 1024u
+static pc_timer_t *timer_reg[TIMER_REG_MAX];
+static uint32_t    timer_reg_cnt = 0;
 
 #ifdef USE_DYNAREC
 #    define timer_target_set(v)          \
@@ -202,7 +210,8 @@ timer_close(void)
         timer_cap = TIMER_INLINE_CAP;
     }
     timer_target_set(0);
-    timer_inited = 0;
+    timer_reg_cnt = 0;
+    timer_inited  = 0;
 }
 
 void
@@ -227,8 +236,80 @@ timer_add(pc_timer_t *timer, void (*callback)(void *priv), void *priv, int start
     timer->priv        = priv;
     timer->flags       = 0;
     timer->prev        = timer->next = NULL;
+    {
+        int found = 0;
+        for (uint32_t i = 0; i < timer_reg_cnt; i++) {
+            if (timer_reg[i] == timer) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found && timer_reg_cnt < TIMER_REG_MAX)
+            timer_reg[timer_reg_cnt++] = timer;
+    }
     if (start_timer)
         timer_set_delay_u64(timer, 0);
+}
+
+static int
+timer_snapshot_save(snapshot_stream_t *s, UNUSED(void *priv))
+{
+    if (snap_write_u32(s, timer_reg_cnt) < 0)
+        return -1;
+    if (snap_write_u64(s, timer_target) < 0)
+        return -1;
+    if (snap_write_u64(s, TIMER_USEC) < 0)
+        return -1;
+    for (uint32_t i = 0; i < timer_reg_cnt; i++) {
+        if (snap_write_timer(s, timer_reg[i]) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int
+timer_snapshot_load(snapshot_stream_t *s, UNUSED(void *priv), UNUSED(uint32_t version))
+{
+    uint32_t saved_cnt = 0;
+    uint64_t saved_target = 0;
+    uint64_t saved_usec = 0;
+
+    if (snap_read_u32(s, &saved_cnt) < 0 ||
+        snap_read_u64(s, &saved_target) < 0 ||
+        snap_read_u64(s, &saved_usec) < 0)
+        return -1;
+
+    if (saved_cnt != timer_reg_cnt) {
+        pclog("snapshot: TIMER count mismatch (file=%u, vm=%u)\n", saved_cnt, timer_reg_cnt);
+        return -1;
+    }
+
+    /* Disable all currently enabled timers before re-inserting saved ones. */
+    for (uint32_t i = 0; i < timer_cnt; i++) {
+        pc_timer_t *t = timer_arr[i].timer;
+        t->flags &= ~(TIMER_ENABLED | TIMER_SPLIT);
+        t->in_callback = 0;
+        t->prev = t->next = NULL;
+    }
+    timer_cnt  = 0;
+    TIMER_USEC = saved_usec;
+
+    for (uint32_t i = 0; i < saved_cnt; i++) {
+        if (snap_read_timer(s, timer_reg[i]) < 0)
+            return -1;
+    }
+    if (timer_cnt > 0)
+        timer_target_set(timer_arr[timer_cnt - 1].ts_integer);
+    else
+        timer_target_set(saved_target);
+
+    return 0;
+}
+
+void
+timer_snapshot_register(void)
+{
+    snapshot_register("TIMER", 1, timer_snapshot_save, timer_snapshot_load, NULL);
 }
 
 /* The API for big timer periods starts here. */

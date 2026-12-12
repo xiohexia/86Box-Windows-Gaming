@@ -28,6 +28,7 @@
 #include <86box/acpi.h>
 #include <86box/plat_unused.h>
 #include <86box/sio.h>
+#include <86box/snapshot.h>
 
 typedef struct w83977_gpio_t {
     uint8_t       id;
@@ -1442,6 +1443,70 @@ w83977_close(void *priv)
     free(dev);
 }
 
+static int
+w83977_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const w83977_t *dev = (const w83977_t *) priv;
+    if (snap_write_pod(s, dev->tries) < 0 ||
+        snap_write_pod(s, dev->lockreg) < 0 ||
+        snap_write_pod(s, dev->regs) < 0 ||
+        snap_write_pod(s, dev->ld_regs) < 0 ||
+        snap_write_pod(s, dev->locked) < 0 ||
+        snap_write_pod(s, dev->cur_reg) < 0 ||
+        snap_write_pod(s, dev->kbwk_key) < 0 ||
+        snap_write_pod(s, dev->kbwk_shift) < 0 ||
+        snap_write_pod(s, dev->mswk_byte) < 0 ||
+        snap_write_pod(s, dev->mswk_tsc) < 0 ||
+        snap_write_pod(s, dev->mswk_button) < 0 ||
+        snap_write_pod(s, dev->mswk_clicks) < 0)
+        return -1;
+    for (int i = 0; i < 3; i++) {
+        if (snap_write(s, &dev->gpio[i], offsetof(w83977_gpio_t, parent)) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int
+w83977_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    w83977_t *dev = (w83977_t *) priv;
+    if (snap_read_pod(s, dev->tries) < 0 ||
+        snap_read_pod(s, dev->lockreg) < 0 ||
+        snap_read_pod(s, dev->regs) < 0 ||
+        snap_read_pod(s, dev->ld_regs) < 0 ||
+        snap_read_pod(s, dev->locked) < 0 ||
+        snap_read_pod(s, dev->cur_reg) < 0 ||
+        snap_read_pod(s, dev->kbwk_key) < 0 ||
+        snap_read_pod(s, dev->kbwk_shift) < 0 ||
+        snap_read_pod(s, dev->mswk_byte) < 0 ||
+        snap_read_pod(s, dev->mswk_tsc) < 0 ||
+        snap_read_pod(s, dev->mswk_button) < 0 ||
+        snap_read_pod(s, dev->mswk_clicks) < 0)
+        return -1;
+    for (int i = 0; i < 3; i++) {
+        if (snap_read(s, &dev->gpio[i], offsetof(w83977_gpio_t, parent)) < 0)
+            return -1;
+    }
+    w83977_lpt_handler(dev);
+    w83977_serial_handler(dev, 0);
+    w83977_serial_handler(dev, 1);
+    if (dev->id != 1) {
+        if (dev->fdc != NULL)
+            w83977_fdc_handler(dev);
+        if ((dev->type == W83977F) && dev->has_nvr)
+            w83977_nvr_handler(dev);
+        w83977_kbc_handler(dev);
+    }
+    w83977_superio_handler(dev);
+    for (int i = 0; i < 3; i++)
+        w83977_gpio_handler(dev, i);
+    w83977_wake_takeover(dev);
+    return 0;
+}
+
 static void *
 w83977_init(const device_t *info)
 {
@@ -1512,6 +1577,10 @@ w83977_init(const device_t *info)
     }
 
     w83977_reset(dev);
+
+    char snap_tag[16];
+    snprintf(snap_tag, sizeof(snap_tag), "W83977_%d", dev->id);
+    snapshot_register(snap_tag, 1, w83977_snapshot_save, w83977_snapshot_load, dev);
 
     next_id++;
 

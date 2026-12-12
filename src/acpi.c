@@ -46,6 +46,8 @@
 #include <86box/hdc_ide_sff8038i.h>
 #include <86box/sis_55xx.h>
 #include <86box/runctl.h>
+#include <86box/snapshot.h>
+#include <86box/plat_unused.h>
 
 int        acpi_rtc_status     = 0;
 atomic_int acpi_pwrbut_pressed = 0;
@@ -65,6 +67,42 @@ static atomic_int acpi_pwrbut_hold_req = 0;
 
 static double cpu_to_acpi;
 static int    acpi_pmtmr_read_cycles;
+
+static int
+acpi_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const acpi_t *dev = (const acpi_t *) priv;
+    if (snap_write(s, dev, offsetof(acpi_t, timer)) < 0 ||
+        snap_write_pod(s, acpi_rtc_status) < 0 ||
+        snap_write_pod(s, acpi_enabled) < 0 ||
+        snap_write_pod(s, acpi_sleeping) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+acpi_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    acpi_t  *dev         = (acpi_t *) priv;
+    uint16_t old_io      = dev->io_base;
+    uint16_t old_aux_io  = dev->aux_io_base;
+    if (snap_read(s, dev, offsetof(acpi_t, timer)) < 0 ||
+        snap_read_pod(s, acpi_rtc_status) < 0 ||
+        snap_read_pod(s, acpi_enabled) < 0 ||
+        snap_read_pod(s, acpi_sleeping) < 0)
+        return -1;
+    uint16_t new_io     = dev->io_base;
+    uint16_t new_aux_io = dev->aux_io_base;
+    dev->io_base        = old_io;
+    dev->aux_io_base    = old_aux_io;
+    if (new_io != 0)
+        acpi_update_io_mapping(dev, new_io, 1);
+    if (new_aux_io != 0)
+        acpi_update_aux_io_mapping(dev, new_aux_io, 1);
+    return 0;
+}
 
 #ifdef ENABLE_ACPI_LOG
 int acpi_do_log = ENABLE_ACPI_LOG;
@@ -3612,6 +3650,8 @@ acpi_init(const device_t *info)
     acpi_active   = dev;
 
     machine_set_power_button(POWER_BUTTON_ACPI, acpi_power_button, NULL);
+
+    snapshot_register("ACPI", 1, acpi_snapshot_save, acpi_snapshot_load, dev);
 
     return dev;
 }

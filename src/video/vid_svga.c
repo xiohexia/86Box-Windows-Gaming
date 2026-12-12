@@ -41,6 +41,7 @@
 #include <86box/vid_8514a.h>
 #include <86box/vid_xga.h>
 #include <86box/vid_svga.h>
+#include <86box/snapshot.h>
 #include <86box/vid_svga_render.h>
 #include <86box/vid_xga_device.h>
 
@@ -1917,6 +1918,118 @@ svga_conv_16to32(UNUSED(struct svga_t *svga), uint16_t color, uint8_t bpp)
     return (bpp == 15) ? video_15to32[color] : video_16to32[color];
 }
 
+static int
+svga_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const svga_t *svga = (const svga_t *) priv;
+    if (snap_write(s, &svga->fast, offsetof(svga_t, map8) - offsetof(svga_t, fast)) < 0 ||
+        snap_write_pod(s, svga->pallook) < 0 ||
+        snap_write_pod(s, svga->vgapal) < 0 ||
+        snap_write_pod(s, svga->dispontime) < 0 ||
+        snap_write_pod(s, svga->dispofftime) < 0 ||
+        snap_write_pod(s, svga->latch) < 0 ||
+        snap_write_pod(s, svga->clock) < 0 ||
+        snap_write_pod(s, svga->clock_8514) < 0 ||
+        snap_write_pod(s, svga->clock_xga) < 0 ||
+        snap_write_pod(s, svga->multiplier) < 0 ||
+        snap_write_pod(s, svga->hwcursor) < 0 ||
+        snap_write_pod(s, svga->hwcursor_latch) < 0 ||
+        snap_write_pod(s, svga->dac_hwcursor) < 0 ||
+        snap_write_pod(s, svga->dac_hwcursor_latch) < 0 ||
+        snap_write_pod(s, svga->overlay) < 0 ||
+        snap_write_pod(s, svga->overlay_latch) < 0 ||
+        snap_write_pod(s, svga->vert_int) < 0 ||
+        snap_write_pod(s, svga->override) < 0 ||
+        snap_write_pod(s, svga->vga_enabled) < 0 ||
+        snap_write_pod(s, svga->cable_connected) < 0 ||
+        snap_write_pod(s, svga->genena) < 0 ||
+        snap_write_pod(s, svga->genvs) < 0 ||
+        snap_write_pod(s, svga->crtc) < 0 ||
+        snap_write_pod(s, svga->gdcreg) < 0 ||
+        snap_write_pod(s, svga->attrregs) < 0 ||
+        snap_write_pod(s, svga->seqregs) < 0 ||
+        snap_write_pod(s, svga->egapal) < 0 ||
+        snap_write(s, &svga->crtcreg, offsetof(svga_t, remap_func) - offsetof(svga_t, crtcreg)) < 0 ||
+        snap_write(s, &svga->lut_map, offsetof(svga_t, conv_16to32) - offsetof(svga_t, lut_map)) < 0 ||
+        snap_write_i32(s, svga->mapping.enable) < 0 ||
+        snap_write_u32(s, svga->mapping.base) < 0 ||
+        snap_write_u32(s, svga->mapping.size) < 0)
+        return -1;
+    uint32_t vram_sz = (svga->vram != NULL) ? svga->vram_max : 0;
+    if (snap_write_u32(s, vram_sz) < 0)
+        return -1;
+    if (vram_sz > 0 && snap_write(s, svga->vram, vram_sz) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+svga_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    svga_t  *svga     = (svga_t *) priv;
+    int32_t  map_en   = 0;
+    uint32_t map_base = 0;
+    uint32_t map_size = 0;
+    uint32_t vram_sz  = 0;
+
+    if (snap_read(s, &svga->fast, offsetof(svga_t, map8) - offsetof(svga_t, fast)) < 0 ||
+        snap_read_pod(s, svga->pallook) < 0 ||
+        snap_read_pod(s, svga->vgapal) < 0 ||
+        snap_read_pod(s, svga->dispontime) < 0 ||
+        snap_read_pod(s, svga->dispofftime) < 0 ||
+        snap_read_pod(s, svga->latch) < 0 ||
+        snap_read_pod(s, svga->clock) < 0 ||
+        snap_read_pod(s, svga->clock_8514) < 0 ||
+        snap_read_pod(s, svga->clock_xga) < 0 ||
+        snap_read_pod(s, svga->multiplier) < 0 ||
+        snap_read_pod(s, svga->hwcursor) < 0 ||
+        snap_read_pod(s, svga->hwcursor_latch) < 0 ||
+        snap_read_pod(s, svga->dac_hwcursor) < 0 ||
+        snap_read_pod(s, svga->dac_hwcursor_latch) < 0 ||
+        snap_read_pod(s, svga->overlay) < 0 ||
+        snap_read_pod(s, svga->overlay_latch) < 0 ||
+        snap_read_pod(s, svga->vert_int) < 0 ||
+        snap_read_pod(s, svga->override) < 0 ||
+        snap_read_pod(s, svga->vga_enabled) < 0 ||
+        snap_read_pod(s, svga->cable_connected) < 0 ||
+        snap_read_pod(s, svga->genena) < 0 ||
+        snap_read_pod(s, svga->genvs) < 0 ||
+        snap_read_pod(s, svga->crtc) < 0 ||
+        snap_read_pod(s, svga->gdcreg) < 0 ||
+        snap_read_pod(s, svga->attrregs) < 0 ||
+        snap_read_pod(s, svga->seqregs) < 0 ||
+        snap_read_pod(s, svga->egapal) < 0 ||
+        snap_read(s, &svga->crtcreg, offsetof(svga_t, remap_func) - offsetof(svga_t, crtcreg)) < 0 ||
+        snap_read(s, &svga->lut_map, offsetof(svga_t, conv_16to32) - offsetof(svga_t, lut_map)) < 0 ||
+        snap_read_i32(s, &map_en) < 0 ||
+        snap_read_u32(s, &map_base) < 0 ||
+        snap_read_u32(s, &map_size) < 0 ||
+        snap_read_u32(s, &vram_sz) < 0)
+        return -1;
+    if (vram_sz > 0) {
+        if (svga->vram == NULL || vram_sz != svga->vram_max)
+            return -1;
+        if (snap_read(s, svga->vram, vram_sz) < 0)
+            return -1;
+    }
+
+    svga->map8 = svga->pallook;
+    if (map_size > 0)
+        mem_mapping_set_addr(&svga->mapping, map_base, map_size);
+    if (map_en)
+        mem_mapping_enable(&svga->mapping);
+    else
+        mem_mapping_disable(&svga->mapping);
+
+    svga_recalctimings(svga);
+    if (svga->changedvram != NULL)
+        memset(svga->changedvram, 1, (svga->vram_max >> 12) + 1);
+    svga->fullchange = changeframecount;
+    return 0;
+}
+
 int
 svga_init(const device_t *info, svga_t *svga, void *priv, int memsize,
           void (*recalctimings_ex)(struct svga_t *svga),
@@ -2020,6 +2133,10 @@ svga_init(const device_t *info, svga_t *svga, void *priv, int memsize,
     svga->ramdac_type = RAMDAC_6BIT;
 
     svga->map8            = svga->pallook;
+
+    char snap_tag[16];
+    snprintf(snap_tag, sizeof(snap_tag), "SVGA%u", svga->monitor_index);
+    snapshot_register(snap_tag, 1, svga_snapshot_save, svga_snapshot_load, svga);
 
     return 0;
 }

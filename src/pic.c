@@ -38,6 +38,7 @@
 #include <86box/apm.h>
 #include <86box/nvr.h>
 #include <86box/acpi.h>
+#include <86box/snapshot.h>
 #include <86box/plat_unused.h>
 #ifdef USE_VFIO
 #    include <86box/vfio.h>
@@ -1471,4 +1472,60 @@ picinterrupt(void)
     }
 
     return ret;
+}
+
+static int
+pic_snapshot_save(snapshot_stream_t *s, UNUSED(void *priv))
+{
+    const size_t pod_len = offsetof(pic_t, slaves);
+    if (snap_write(s, &pic, pod_len) < 0 ||
+        snap_write(s, &pic2, pod_len) < 0 ||
+        snap_write_pod(s, cascade) < 0 ||
+        snap_write_pod(s, shadow) < 0 ||
+        snap_write_pod(s, elcr_enabled) < 0 ||
+        snap_write_pod(s, kbd_latch) < 0 ||
+        snap_write_pod(s, mouse_latch) < 0 ||
+        snap_write_pod(s, smi_irq_mask) < 0 ||
+        snap_write_pod(s, smi_irq_status) < 0 ||
+        snap_write_pod(s, latched_irqs) < 0 ||
+        snap_write_pod(s, irq_vector_override) < 0 ||
+        snap_write_pod(s, pic_pinned_irqs) < 0 ||
+        snap_write_pod(s, pic_ioapic_lines) < 0 ||
+        snap_write_pod(s, pic_intr_reported) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+pic_snapshot_load(snapshot_stream_t *s, UNUSED(void *priv), uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    const size_t pod_len = offsetof(pic_t, slaves);
+    if (snap_read(s, &pic, pod_len) < 0 ||
+        snap_read(s, &pic2, pod_len) < 0 ||
+        snap_read_pod(s, cascade) < 0 ||
+        snap_read_pod(s, shadow) < 0 ||
+        snap_read_pod(s, elcr_enabled) < 0 ||
+        snap_read_pod(s, kbd_latch) < 0 ||
+        snap_read_pod(s, mouse_latch) < 0 ||
+        snap_read_pod(s, smi_irq_mask) < 0 ||
+        snap_read_pod(s, smi_irq_status) < 0 ||
+        snap_read_pod(s, latched_irqs) < 0 ||
+        snap_read_pod(s, irq_vector_override) < 0 ||
+        snap_read_pod(s, pic_pinned_irqs) < 0 ||
+        snap_read_pod(s, pic_ioapic_lines) < 0 ||
+        snap_read_pod(s, pic_intr_reported) < 0)
+        return -1;
+    if (update_pending != NULL)
+        update_pending();
+    if (pic.int_pending)
+        cpu_events.irq = 1;
+    return 0;
+}
+
+void
+pic_snapshot_register(void)
+{
+    snapshot_register("PIC", 1, pic_snapshot_save, pic_snapshot_load, NULL);
 }

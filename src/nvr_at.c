@@ -236,6 +236,8 @@
 #include <86box/rom.h>
 #include <86box/device.h>
 #include <86box/nvr.h>
+#include <86box/snapshot.h>
+#include <86box/plat_unused.h>
 
 /* RTC registers and bit definitions. */
 #define RTC_SECONDS                  0
@@ -332,6 +334,70 @@ typedef struct local_t {
 } local_t;
 
 static uint8_t nvr_at_inited = 0;
+
+static int
+nvr_at_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const nvr_t   *nvr   = (const nvr_t *) priv;
+    const local_t *local = (const local_t *) nvr->data;
+    if (snap_write_pod(s, local->stat) < 0 ||
+        snap_write_pod(s, local->read_addr) < 0 ||
+        snap_write_pod(s, local->wp_0d) < 0 ||
+        snap_write_pod(s, local->wp_32) < 0 ||
+        snap_write_pod(s, local->irq_state) < 0 ||
+        snap_write_pod(s, local->smi_status) < 0 ||
+        snap_write_pod(s, local->wp) < 0 ||
+        snap_write_pod(s, local->bank) < 0 ||
+        snap_write_pod(s, local->rtc_bank_regs) < 0 ||
+        snap_write_pod(s, local->count) < 0 ||
+        snap_write_pod(s, local->state) < 0 ||
+        snap_write_pod(s, local->addr) < 0 ||
+        snap_write_pod(s, local->smi_enable) < 0 ||
+        snap_write_pod(s, local->ecount) < 0 ||
+        snap_write_pod(s, local->rtc_time) < 0)
+        return -1;
+    uint16_t lock_len = (local->lock != NULL) ? nvr->size : 0;
+    if (snap_write_u16(s, lock_len) < 0)
+        return -1;
+    if (lock_len > 0 && snap_write(s, local->lock, lock_len) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+nvr_at_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    nvr_t   *nvr   = (nvr_t *) priv;
+    local_t *local = (local_t *) nvr->data;
+    if (snap_read_pod(s, local->stat) < 0 ||
+        snap_read_pod(s, local->read_addr) < 0 ||
+        snap_read_pod(s, local->wp_0d) < 0 ||
+        snap_read_pod(s, local->wp_32) < 0 ||
+        snap_read_pod(s, local->irq_state) < 0 ||
+        snap_read_pod(s, local->smi_status) < 0 ||
+        snap_read_pod(s, local->wp) < 0 ||
+        snap_read_pod(s, local->bank) < 0 ||
+        snap_read_pod(s, local->rtc_bank_regs) < 0 ||
+        snap_read_pod(s, local->count) < 0 ||
+        snap_read_pod(s, local->state) < 0 ||
+        snap_read_pod(s, local->addr) < 0 ||
+        snap_read_pod(s, local->smi_enable) < 0 ||
+        snap_read_pod(s, local->ecount) < 0 ||
+        snap_read_pod(s, local->rtc_time) < 0)
+        return -1;
+    uint16_t lock_len = 0;
+    if (snap_read_u16(s, &lock_len) < 0)
+        return -1;
+    if (lock_len > 0) {
+        if (local->lock == NULL || lock_len != nvr->size)
+            return -1;
+        if (snap_read(s, local->lock, lock_len) < 0)
+            return -1;
+    }
+    return 0;
+}
 
 /* Get the current NVR time. */
 static void
@@ -1354,6 +1420,8 @@ nvr_at_init(const device_t *info)
 
     if (nvr->is_new && (local->flags & FLAG_BX6_HACK))
         nvr->regs[0x39] = 0x09;
+
+    snapshot_register("NVRAT", 1, nvr_at_snapshot_save, nvr_at_snapshot_load, nvr);
 
     return nvr;
 }

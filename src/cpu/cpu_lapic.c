@@ -29,6 +29,7 @@
 #include <86box/chipset.h>
 #include <86box/timer.h>
 #include <86box/video.h> /* cpuclock */
+#include <86box/snapshot.h>
 #include "../lapic_policy.h"
 
 /* CPU owns LAPIC state that drives priority, delivery, timers, and save/load. */
@@ -2506,4 +2507,79 @@ cpu_lapic_ven_reset(void)
     cpu_lapic_timer_divide_cfgs_sync();
     cpu_apic_base_msrs_reset();
     cpu_apic_base_msrs_sync();
+}
+
+int
+cpu_lapic_snapshot_save(snapshot_stream_t *s)
+{
+    if (snap_write_pod(s, cpu_lapic_ids) < 0 ||
+        snap_write_pod(s, cpu_lapic_svrs) < 0 ||
+        snap_write_pod(s, cpu_lapic_tprs) < 0 ||
+        snap_write_pod(s, cpu_lapic_ldrs) < 0 ||
+        snap_write_pod(s, cpu_lapic_dfrs) < 0 ||
+        snap_write_pod(s, cpu_lapic_versions) < 0 ||
+        snap_write_pod(s, cpu_lapic_arb_ids) < 0 ||
+        snap_write_pod(s, cpu_lapic_pprs) < 0 ||
+        snap_write_pod(s, cpu_lapic_esrs) < 0 ||
+        snap_write_pod(s, cpu_lapic_esr_errors) < 0 ||
+        snap_write_pod(s, cpu_lapic_icr_los) < 0 ||
+        snap_write_pod(s, cpu_lapic_icr_his) < 0 ||
+        snap_write_pod(s, cpu_lapic_rrrs) < 0 ||
+        snap_write_pod(s, cpu_lapic_lvt_timers) < 0 ||
+        snap_write_pod(s, cpu_lapic_lvt_thermals) < 0 ||
+        snap_write_pod(s, cpu_lapic_lvt_perfs) < 0 ||
+        snap_write_pod(s, cpu_lapic_lvt_lint0s) < 0 ||
+        snap_write_pod(s, cpu_lapic_lvt_lint1s) < 0 ||
+        snap_write_pod(s, cpu_lapic_lvt_errors) < 0 ||
+        snap_write_pod(s, cpu_lapic_irrs) < 0 ||
+        snap_write_pod(s, cpu_lapic_irr_live) < 0 ||
+        snap_write_pod(s, cpu_lapic_extint_live) < 0 ||
+        snap_write_pod(s, cpu_lapic_isrs) < 0 ||
+        snap_write_pod(s, cpu_lapic_tmrs) < 0 ||
+        snap_write_pod(s, cpu_lapic_timer_initials) < 0 ||
+        snap_write_pod(s, cpu_lapic_timer_reload_counts) < 0 ||
+        snap_write_pod(s, cpu_lapic_timer_start_tscs) < 0 ||
+        snap_write_pod(s, cpu_lapic_timer_enableds) < 0 ||
+        snap_write_pod(s, cpu_lapic_timer_divide_cfgs) < 0 ||
+        snap_write_pod(s, cpu_apic_base_msrs) < 0)
+        return -1;
+    return 0;
+}
+
+int
+cpu_lapic_snapshot_load(snapshot_stream_t *s)
+{
+    if (snap_read_pod(s, cpu_lapic_ids) < 0 ||
+        snap_read_pod(s, cpu_lapic_svrs) < 0 ||
+        snap_read_pod(s, cpu_lapic_tprs) < 0 ||
+        snap_read_pod(s, cpu_lapic_ldrs) < 0 ||
+        snap_read_pod(s, cpu_lapic_dfrs) < 0 ||
+        snap_read_pod(s, cpu_lapic_versions) < 0 ||
+        snap_read_pod(s, cpu_lapic_arb_ids) < 0 ||
+        snap_read_pod(s, cpu_lapic_pprs) < 0 ||
+        snap_read_pod(s, cpu_lapic_esrs) < 0 ||
+        snap_read_pod(s, cpu_lapic_esr_errors) < 0 ||
+        snap_read_pod(s, cpu_lapic_icr_los) < 0 ||
+        snap_read_pod(s, cpu_lapic_icr_his) < 0 ||
+        snap_read_pod(s, cpu_lapic_rrrs) < 0 ||
+        snap_read_pod(s, cpu_lapic_lvt_timers) < 0 ||
+        snap_read_pod(s, cpu_lapic_lvt_thermals) < 0 ||
+        snap_read_pod(s, cpu_lapic_lvt_perfs) < 0 ||
+        snap_read_pod(s, cpu_lapic_lvt_lint0s) < 0 ||
+        snap_read_pod(s, cpu_lapic_lvt_lint1s) < 0 ||
+        snap_read_pod(s, cpu_lapic_lvt_errors) < 0 ||
+        snap_read_pod(s, cpu_lapic_irrs) < 0 ||
+        snap_read_pod(s, cpu_lapic_irr_live) < 0 ||
+        snap_read_pod(s, cpu_lapic_extint_live) < 0 ||
+        snap_read_pod(s, cpu_lapic_isrs) < 0 ||
+        snap_read_pod(s, cpu_lapic_tmrs) < 0 ||
+        snap_read_pod(s, cpu_lapic_timer_initials) < 0 ||
+        snap_read_pod(s, cpu_lapic_timer_reload_counts) < 0 ||
+        snap_read_pod(s, cpu_lapic_timer_start_tscs) < 0 ||
+        snap_read_pod(s, cpu_lapic_timer_enableds) < 0 ||
+        snap_read_pod(s, cpu_lapic_timer_divide_cfgs) < 0 ||
+        snap_read_pod(s, cpu_apic_base_msrs) < 0)
+        return -1;
+    cpu_apic_base_msrs_sync();
+    return 0;
 }

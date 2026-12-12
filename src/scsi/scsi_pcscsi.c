@@ -44,6 +44,7 @@
 #include <86box/scsi.h>
 #include <86box/scsi_device.h>
 #include <86box/scsi_pcscsi.h>
+#include <86box/snapshot.h>
 #include <86box/fifo8.h>
 #include "cpu.h"
 
@@ -2234,6 +2235,99 @@ esp_pci_reset(void *priv)
         esp_log("NULL.\n");
 }
 
+static int
+esp_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const esp_t *dev = (const esp_t *) priv;
+    if (snap_write_pod(s, esp_pci_regs) < 0 ||
+        snap_write_pod(s, esp_pci_bar) < 0 ||
+        snap_write_pod(s, dev->PCIBase) < 0 ||
+        snap_write_pod(s, dev->MMIOBase) < 0 ||
+        snap_write_pod(s, dev->BIOSBase) < 0 ||
+        snap_write_pod(s, dev->rregs) < 0 ||
+        snap_write_pod(s, dev->wregs) < 0 ||
+        snap_write_pod(s, dev->irq) < 0 ||
+        snap_write_pod(s, dev->tchi_written) < 0 ||
+        snap_write_pod(s, dev->ti_size) < 0 ||
+        snap_write_pod(s, dev->status) < 0 ||
+        snap_write_pod(s, dev->dma) < 0 ||
+        snap_write_pod(s, dev->id) < 0 ||
+        snap_write_pod(s, dev->lun) < 0 ||
+        snap_write_pod(s, dev->cmdfifo_cdb_offset) < 0 ||
+        snap_write_pod(s, dev->asc_mode) < 0 ||
+        snap_write_pod(s, dev->data_ready) < 0 ||
+        snap_write_pod(s, dev->xfer_counter) < 0 ||
+        snap_write_pod(s, dev->dma_enabled) < 0 ||
+        snap_write_pod(s, dev->buffer_pos) < 0 ||
+        snap_write_pod(s, dev->dma_regs) < 0 ||
+        snap_write_pod(s, dev->sbac) < 0 ||
+        snap_write_pod(s, dev->period) < 0 ||
+        snap_write_pod(s, dev->irq_state) < 0)
+        return -1;
+    if (snap_write_u32(s, dev->fifo.capacity) < 0 ||
+        snap_write_u32(s, dev->fifo.head) < 0 ||
+        snap_write_u32(s, dev->fifo.num) < 0 ||
+        (dev->fifo.capacity > 0 && snap_write(s, dev->fifo.data, dev->fifo.capacity) < 0))
+        return -1;
+    if (snap_write_u32(s, dev->cmdfifo.capacity) < 0 ||
+        snap_write_u32(s, dev->cmdfifo.head) < 0 ||
+        snap_write_u32(s, dev->cmdfifo.num) < 0 ||
+        (dev->cmdfifo.capacity > 0 && snap_write(s, dev->cmdfifo.data, dev->cmdfifo.capacity) < 0))
+        return -1;
+    return 0;
+}
+
+static int
+esp_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    esp_t *dev = (esp_t *) priv;
+    int    old_pci_base = dev->PCIBase;
+    if (snap_read_pod(s, esp_pci_regs) < 0 ||
+        snap_read_pod(s, esp_pci_bar) < 0 ||
+        snap_read_pod(s, dev->PCIBase) < 0 ||
+        snap_read_pod(s, dev->MMIOBase) < 0 ||
+        snap_read_pod(s, dev->BIOSBase) < 0 ||
+        snap_read_pod(s, dev->rregs) < 0 ||
+        snap_read_pod(s, dev->wregs) < 0 ||
+        snap_read_pod(s, dev->irq) < 0 ||
+        snap_read_pod(s, dev->tchi_written) < 0 ||
+        snap_read_pod(s, dev->ti_size) < 0 ||
+        snap_read_pod(s, dev->status) < 0 ||
+        snap_read_pod(s, dev->dma) < 0 ||
+        snap_read_pod(s, dev->id) < 0 ||
+        snap_read_pod(s, dev->lun) < 0 ||
+        snap_read_pod(s, dev->cmdfifo_cdb_offset) < 0 ||
+        snap_read_pod(s, dev->asc_mode) < 0 ||
+        snap_read_pod(s, dev->data_ready) < 0 ||
+        snap_read_pod(s, dev->xfer_counter) < 0 ||
+        snap_read_pod(s, dev->dma_enabled) < 0 ||
+        snap_read_pod(s, dev->buffer_pos) < 0 ||
+        snap_read_pod(s, dev->dma_regs) < 0 ||
+        snap_read_pod(s, dev->sbac) < 0 ||
+        snap_read_pod(s, dev->period) < 0 ||
+        snap_read_pod(s, dev->irq_state) < 0)
+        return -1;
+    uint32_t cap = 0, head = 0, num = 0;
+    if (snap_read_u32(s, &cap) < 0 || snap_read_u32(s, &head) < 0 || snap_read_u32(s, &num) < 0 ||
+        cap != dev->fifo.capacity || (cap > 0 && snap_read(s, dev->fifo.data, cap) < 0))
+        return -1;
+    dev->fifo.head = head;
+    dev->fifo.num  = num;
+    if (snap_read_u32(s, &cap) < 0 || snap_read_u32(s, &head) < 0 || snap_read_u32(s, &num) < 0 ||
+        cap != dev->cmdfifo.capacity || (cap > 0 && snap_read(s, dev->cmdfifo.data, cap) < 0))
+        return -1;
+    dev->cmdfifo.head = head;
+    dev->cmdfifo.num  = num;
+
+    if (old_pci_base != 0)
+        esp_io_set(dev, old_pci_base, 0);
+    if ((esp_pci_regs[0x04] & 0x01) && (dev->PCIBase != 0))
+        esp_io_set(dev, dev->PCIBase, 1);
+    return 0;
+}
+
 static void *
 dc390_init(const device_t *info)
 {
@@ -2344,6 +2438,8 @@ dc390_init(const device_t *info)
     scsi_bus_set_speed(dev->bus, 10000000.0);
 
     *reset_state = *dev;
+
+    snapshot_register("PCSCSI", 1, esp_snapshot_save, esp_snapshot_load, dev);
 
     return dev;
 }

@@ -44,6 +44,8 @@
 #include <86box/smram.h>
 #include <86box/timer.h>
 #include <86box/gdbstub.h>
+#include <86box/ppi.h>
+#include <86box/snapshot.h>
 #include <86box/plat_fallthrough.h>
 #include <86box/plat_unused.h>
 
@@ -5839,4 +5841,147 @@ cpu_tr_write(int reg, uint32_t val)
             }
             break;
     }
+}
+
+extern void codegen_set_rounding_mode(int mode);
+extern int  cpu_lapic_snapshot_save(snapshot_stream_t *s);
+extern int  cpu_lapic_snapshot_load(snapshot_stream_t *s);
+extern int  mem_a20_key;
+extern int  mem_a20_alt;
+
+static int
+cpu_snapshot_save(snapshot_stream_t *s, UNUSED(void *priv))
+{
+    if (snap_write_pod(s, cpu_state) < 0 ||
+        snap_write_pod(s, fpu_state) < 0 ||
+        snap_write_pod(s, cpu_events) < 0 ||
+        snap_write_pod(s, tsc) < 0 ||
+        snap_write_pod(s, cr2) < 0 ||
+        snap_write_pod(s, cr3) < 0 ||
+        snap_write_pod(s, cr4) < 0 ||
+        snap_write_pod(s, dr) < 0 ||
+        snap_write_pod(s, _tr) < 0 ||
+        snap_write_pod(s, msr) < 0 ||
+        snap_write_pod(s, gdt) < 0 ||
+        snap_write_pod(s, ldt) < 0 ||
+        snap_write_pod(s, idt) < 0 ||
+        snap_write_pod(s, tr) < 0 ||
+        snap_write_pod(s, cpu_cur_status) < 0 ||
+        snap_write_pod(s, use32) < 0 ||
+        snap_write_pod(s, stack32) < 0 ||
+        snap_write_pod(s, oldcs) < 0 ||
+        snap_write_pod(s, oldcpl) < 0 ||
+        snap_write_pod(s, cpl_override) < 0 ||
+        snap_write_pod(s, cpl_override_wp_exempt) < 0 ||
+        snap_write_pod(s, trap) < 0 ||
+        snap_write_pod(s, nmi_mask) < 0 ||
+        snap_write_pod(s, nmi_enable) < 0 ||
+        snap_write_pod(s, smi_latched) < 0 ||
+        snap_write_pod(s, smm_in_hlt) < 0 ||
+        snap_write_pod(s, smi_block) < 0 ||
+        snap_write_pod(s, cpu_cache_int_enabled) < 0 ||
+        snap_write_pod(s, cpu_cache_ext_enabled) < 0 ||
+        snap_write_pod(s, cpu_old_paging) < 0 ||
+        snap_write_pod(s, cpu_alt_reset) < 0 ||
+        snap_write_pod(s, mem_a20_key) < 0 ||
+        snap_write_pod(s, mem_a20_alt) < 0 ||
+        snap_write_pod(s, ppi) < 0 ||
+        snap_write_pod(s, ppispeakon) < 0 ||
+        snap_write_pod(s, fpu_ignne) < 0 ||
+        snap_write_pod(s, fpu_ferr) < 0 ||
+        snap_write_pod(s, cpu_fast_off_count) < 0 ||
+        snap_write_pod(s, cpu_fast_off_val) < 0 ||
+        snap_write_pod(s, cpu_fast_off_flags) < 0 ||
+        snap_write_pod(s, pae_pdpte) < 0 ||
+        cpu_lapic_snapshot_save(s) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+cpu_snapshot_load(snapshot_stream_t *s, UNUSED(void *priv), uint32_t version)
+{
+    if (version != 1)
+        return -1;
+
+    /* Preserve host-specific FP control words across load. */
+#if (defined(__APPLE__) && defined(__aarch64__)) || defined(__aarch64__) || defined(__loongarch_lp64)
+    uint64_t saved_old_fp = cpu_state.old_fp_control;
+#else
+    uint32_t saved_old_fp = cpu_state.old_fp_control;
+#endif
+#if defined __amd64__ || defined _M_X64
+    uint32_t saved_trunc_fp = cpu_state.trunc_fp_control;
+#endif
+    int32_t saved_debugger = cpu_events.debugger;
+
+    if (snap_read_pod(s, cpu_state) < 0 ||
+        snap_read_pod(s, fpu_state) < 0 ||
+        snap_read_pod(s, cpu_events) < 0 ||
+        snap_read_pod(s, tsc) < 0 ||
+        snap_read_pod(s, cr2) < 0 ||
+        snap_read_pod(s, cr3) < 0 ||
+        snap_read_pod(s, cr4) < 0 ||
+        snap_read_pod(s, dr) < 0 ||
+        snap_read_pod(s, _tr) < 0 ||
+        snap_read_pod(s, msr) < 0 ||
+        snap_read_pod(s, gdt) < 0 ||
+        snap_read_pod(s, ldt) < 0 ||
+        snap_read_pod(s, idt) < 0 ||
+        snap_read_pod(s, tr) < 0 ||
+        snap_read_pod(s, cpu_cur_status) < 0 ||
+        snap_read_pod(s, use32) < 0 ||
+        snap_read_pod(s, stack32) < 0 ||
+        snap_read_pod(s, oldcs) < 0 ||
+        snap_read_pod(s, oldcpl) < 0 ||
+        snap_read_pod(s, cpl_override) < 0 ||
+        snap_read_pod(s, cpl_override_wp_exempt) < 0 ||
+        snap_read_pod(s, trap) < 0 ||
+        snap_read_pod(s, nmi_mask) < 0 ||
+        snap_read_pod(s, nmi_enable) < 0 ||
+        snap_read_pod(s, smi_latched) < 0 ||
+        snap_read_pod(s, smm_in_hlt) < 0 ||
+        snap_read_pod(s, smi_block) < 0 ||
+        snap_read_pod(s, cpu_cache_int_enabled) < 0 ||
+        snap_read_pod(s, cpu_cache_ext_enabled) < 0 ||
+        snap_read_pod(s, cpu_old_paging) < 0 ||
+        snap_read_pod(s, cpu_alt_reset) < 0 ||
+        snap_read_pod(s, mem_a20_key) < 0 ||
+        snap_read_pod(s, mem_a20_alt) < 0 ||
+        snap_read_pod(s, ppi) < 0 ||
+        snap_read_pod(s, ppispeakon) < 0 ||
+        snap_read_pod(s, fpu_ignne) < 0 ||
+        snap_read_pod(s, fpu_ferr) < 0 ||
+        snap_read_pod(s, cpu_fast_off_count) < 0 ||
+        snap_read_pod(s, cpu_fast_off_val) < 0 ||
+        snap_read_pod(s, cpu_fast_off_flags) < 0 ||
+        snap_read_pod(s, pae_pdpte) < 0 ||
+        cpu_lapic_snapshot_load(s) < 0)
+        return -1;
+
+    cpu_state.ea_seg         = &cpu_state.seg_ds;
+    cpu_state.old_fp_control = saved_old_fp;
+#if defined __amd64__ || defined _M_X64
+    cpu_state.trunc_fp_control = saved_trunc_fp;
+#endif
+    cpu_events.debugger = saved_debugger;
+
+    codegen_set_rounding_mode((cpu_state.npxc >> 10) & 3);
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64))
+    cpu_state.sse_fp_control = (cpu_state.old_fp_control & ~0xe000u) | (cpu_state.mxcsr & 0xe000u);
+#endif
+    pccache  = 0xffffffff;
+    pccache2 = NULL;
+
+    cpu_dr7_update();
+    mem_a20_recalc();
+    mem_wide_guard_update();
+    cpu_update_waitstates();
+    return 0;
+}
+
+void
+snapshot_register_cpu(void)
+{
+    snapshot_register("CPU", 1, cpu_snapshot_save, cpu_snapshot_load, NULL);
 }

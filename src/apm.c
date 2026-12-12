@@ -24,6 +24,8 @@
 #include <86box/device.h>
 #include <86box/io.h>
 #include <86box/apm.h>
+#include <86box/snapshot.h>
+#include <86box/plat_unused.h>
 
 #ifdef ENABLE_APM_LOG
 int apm_do_log = ENABLE_APM_LOG;
@@ -100,6 +102,22 @@ apm_close(void *priv)
     free(dev);
 }
 
+static int
+apm_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const apm_t *dev = (const apm_t *) priv;
+    return snap_write_pod(s, *dev);
+}
+
+static int
+apm_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    apm_t *dev = (apm_t *) priv;
+    return snap_read_pod(s, *dev);
+}
+
 static void *
 apm_init(const device_t *info)
 {
@@ -107,6 +125,8 @@ apm_init(const device_t *info)
 
     if (info->local == 0)
         io_sethandler(0x00b2, 0x0002, apm_in, NULL, NULL, apm_out, NULL, NULL, dev);
+
+    snapshot_register("APM", 1, apm_snapshot_save, apm_snapshot_load, dev);
 
     return dev;
 }

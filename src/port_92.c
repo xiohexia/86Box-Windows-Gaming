@@ -29,6 +29,7 @@
 #include <86box/port_92.h>
 #include <86box/plat_unused.h>
 #include <86box/machine.h>
+#include <86box/snapshot.h>
 
 #define PORT_92_INV   1
 #define PORT_92_WORD  2
@@ -210,6 +211,30 @@ port_92_close(void *priv)
     free(dev);
 }
 
+static int
+port_92_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const port_92_t *dev = (const port_92_t *) priv;
+    if (snap_write_pod(s, dev->reg) < 0 ||
+        snap_write_pod(s, dev->flags) < 0 ||
+        snap_write_pod(s, dev->pulse_period) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+port_92_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    port_92_t *dev = (port_92_t *) priv;
+    if (snap_read_pod(s, dev->reg) < 0 ||
+        snap_read_pod(s, dev->flags) < 0 ||
+        snap_read_pod(s, dev->pulse_period) < 0)
+        return -1;
+    return 0;
+}
+
 void *
 port_92_init(const device_t *info)
 {
@@ -232,6 +257,8 @@ port_92_init(const device_t *info)
     dev->pulse_period = (uint64_t) (4.0 * SYSCLK * (double) (1ULL << 32ULL));
 
     dev->flags |= (PORT_92_RESET | PORT_92_A20);
+
+    snapshot_register("PORT92", 1, port_92_snapshot_save, port_92_snapshot_load, dev);
 
     return dev;
 }

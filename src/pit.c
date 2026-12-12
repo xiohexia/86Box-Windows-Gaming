@@ -40,6 +40,7 @@
 #include <86box/sound.h>
 #include <86box/snd_speaker.h>
 #include <86box/video.h>
+#include <86box/snapshot.h>
 #include <86box/plat_unused.h>
 
 extern int    dma_xt8237_active(void);
@@ -2043,3 +2044,92 @@ const pit_intf_t pit_classic_intf = {
     .set_clock_div   = &pit_ctr_set_clock_div,
     .data            = NULL,
 };
+
+static int
+pit_snapshot_save(snapshot_stream_t *s, UNUSED(void *priv))
+{
+    for (int d = 0; d < 2; d++) {
+        uint8_t kind = 0;
+        if (pit_devs[d].data != NULL) {
+            if (pit_devs[d].read == pit_classic_intf.read)
+                kind = 1;
+            else if (pit_devs[d].read == pit_fast_intf.read)
+                kind = 2;
+        }
+        if (snap_write_u8(s, kind) < 0)
+            return -1;
+        if (kind == 1) {
+            const pit_t *p = (const pit_t *) pit_devs[d].data;
+            if (snap_write_pod(s, p->flags) < 0 ||
+                snap_write_pod(s, p->clock) < 0 ||
+                snap_write_pod(s, p->exact) < 0 ||
+                snap_write_pod(s, p->ctrl) < 0 ||
+                snap_write_pod(s, p->pit_const) < 0)
+                return -1;
+            for (int c = 0; c < NUM_COUNTERS; c++) {
+                if (snap_write(s, &p->counters[c], offsetof(ctr_t, load_func)) < 0)
+                    return -1;
+            }
+        } else if (kind == 2) {
+            const pitf_t *p = (const pitf_t *) pit_devs[d].data;
+            if (snap_write_pod(s, p->flags) < 0 ||
+                snap_write_pod(s, p->ctrl) < 0)
+                return -1;
+            for (int c = 0; c < NUM_COUNTERS; c++) {
+                if (snap_write(s, &p->counters[c], offsetof(ctrf_t, timer)) < 0)
+                    return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int
+pit_snapshot_load(snapshot_stream_t *s, UNUSED(void *priv), uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    for (int d = 0; d < 2; d++) {
+        uint8_t kind = 0;
+        if (snap_read_u8(s, &kind) < 0)
+            return -1;
+        uint8_t cur_kind = 0;
+        if (pit_devs[d].data != NULL) {
+            if (pit_devs[d].read == pit_classic_intf.read)
+                cur_kind = 1;
+            else if (pit_devs[d].read == pit_fast_intf.read)
+                cur_kind = 2;
+        }
+        if (kind != cur_kind)
+            return -1;
+        if (kind == 1) {
+            pit_t *p = (pit_t *) pit_devs[d].data;
+            if (snap_read_pod(s, p->flags) < 0 ||
+                snap_read_pod(s, p->clock) < 0 ||
+                snap_read_pod(s, p->exact) < 0 ||
+                snap_read_pod(s, p->ctrl) < 0 ||
+                snap_read_pod(s, p->pit_const) < 0)
+                return -1;
+            for (int c = 0; c < NUM_COUNTERS; c++) {
+                if (snap_read(s, &p->counters[c], offsetof(ctr_t, load_func)) < 0)
+                    return -1;
+            }
+        } else if (kind == 2) {
+            pitf_t *p = (pitf_t *) pit_devs[d].data;
+            if (snap_read_pod(s, p->flags) < 0 ||
+                snap_read_pod(s, p->ctrl) < 0)
+                return -1;
+            for (int c = 0; c < NUM_COUNTERS; c++) {
+                if (snap_read(s, &p->counters[c], offsetof(ctrf_t, timer)) < 0)
+                    return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+void
+pit_snapshot_register(void)
+{
+    snapshot_register("PIT", 1, pit_snapshot_save, pit_snapshot_load, NULL);
+}

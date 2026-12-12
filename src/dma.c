@@ -34,6 +34,7 @@
 #include <86box/dma.h>
 #include <86box/m_ibm5140.h>
 #include "808x_marty_86box.h"
+#include <86box/snapshot.h>
 #include <86box/plat_unused.h>
 
 dma_t   dma[8];
@@ -3607,4 +3608,70 @@ dma_bm_write(uint32_t PhysAddress, const uint8_t *DataWrite, uint32_t TotalSize,
             mem_write_phys((void *) bytes, PhysAddress + n, TransferSize);
         }
     }
+}
+
+static int
+dma_snapshot_save(snapshot_stream_t *s, UNUSED(void *priv))
+{
+    if (snap_write_pod(s, dma) < 0 ||
+        snap_write_pod(s, dma_e) < 0 ||
+        snap_write_pod(s, dma_m) < 0 ||
+        snap_write_pod(s, dmaregs) < 0 ||
+        snap_write_pod(s, dma_wp) < 0 ||
+        snap_write_pod(s, dma_stat) < 0 ||
+        snap_write_pod(s, dma_stat_rq) < 0 ||
+        snap_write_pod(s, dma_stat_rq_pc) < 0 ||
+        snap_write_pod(s, dma_sw_req) < 0 ||
+        snap_write_pod(s, dma_stat_adv_pend) < 0 ||
+        snap_write_pod(s, dma_command) < 0 ||
+        snap_write_pod(s, dma_req_is_soft) < 0 ||
+        snap_write_pod(s, dma_sg_base) < 0 ||
+        snap_write_pod(s, dma_sg_int) < 0 ||
+        snap_write_pod(s, dma_chain_mode) < 0 ||
+        snap_write_pod(s, dma_chain_int) < 0 ||
+        snap_write_pod(s, dma_stop) < 0 ||
+        snap_write_pod(s, dma_stop_en) < 0 ||
+        snap_write_pod(s, dma_mask) < 0 ||
+        snap_write_pod(s, dma_ps2) < 0 ||
+        snap_write_pod(s, dma_buffer) < 0 ||
+        snap_write_pod(s, dma16_buffer) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+dma_snapshot_load(snapshot_stream_t *s, UNUSED(void *priv), uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    if (snap_read_pod(s, dma) < 0 ||
+        snap_read_pod(s, dma_e) < 0 ||
+        snap_read_pod(s, dma_m) < 0 ||
+        snap_read_pod(s, dmaregs) < 0 ||
+        snap_read_pod(s, dma_wp) < 0 ||
+        snap_read_pod(s, dma_stat) < 0 ||
+        snap_read_pod(s, dma_stat_rq) < 0 ||
+        snap_read_pod(s, dma_stat_rq_pc) < 0 ||
+        snap_read_pod(s, dma_sw_req) < 0 ||
+        snap_read_pod(s, dma_stat_adv_pend) < 0 ||
+        snap_read_pod(s, dma_command) < 0 ||
+        snap_read_pod(s, dma_req_is_soft) < 0 ||
+        snap_read_pod(s, dma_sg_base) < 0 ||
+        snap_read_pod(s, dma_sg_int) < 0 ||
+        snap_read_pod(s, dma_chain_mode) < 0 ||
+        snap_read_pod(s, dma_chain_int) < 0 ||
+        snap_read_pod(s, dma_stop) < 0 ||
+        snap_read_pod(s, dma_stop_en) < 0 ||
+        snap_read_pod(s, dma_mask) < 0 ||
+        snap_read_pod(s, dma_ps2) < 0 ||
+        snap_read_pod(s, dma_buffer) < 0 ||
+        snap_read_pod(s, dma16_buffer) < 0)
+        return -1;
+    return 0;
+}
+
+void
+dma_snapshot_register(void)
+{
+    snapshot_register("DMA", 1, dma_snapshot_save, dma_snapshot_load, NULL);
 }

@@ -57,6 +57,7 @@
 #include <86box/dma.h>
 #include <86box/pci.h>
 #include <86box/timer.h>
+#include <86box/snapshot.h>
 #include <86box/device.h>
 #include <86box/pit.h>
 #include <86box/random.h>
@@ -1028,6 +1029,21 @@ usage:
         } else if (!strcasecmp(argv[c], "--automation-insecure")) {
             automation_insecure = 1;
 #endif
+        } else if (!strcasecmp(argv[c], "--snapshot-overlay")) {
+            hdd_overlay_set_enabled(1);
+        } else if (!strcasecmp(argv[c], "--snapshot-load")) {
+            if ((c + 1) == argc)
+                goto usage;
+            snapshot_set_startup_load(argv[++c]);
+        } else if (!strcasecmp(argv[c], "--snapshot-save-at")) {
+            if ((c + 2) >= argc)
+                goto usage;
+            uint64_t ms = strtoull(argv[++c], NULL, 0);
+            snapshot_set_auto_save_ms(ms, argv[++c]);
+        } else if (!strcasecmp(argv[c], "--run-ms")) {
+            if ((c + 1) == argc)
+                goto usage;
+            snapshot_set_run_limit_ms(strtoull(argv[++c], NULL, 0));
         } else if (!strcasecmp(argv[c], "--fullscreen") || !strcasecmp(argv[c], "-F")) {
             start_in_fullscreen = 1;
         } else if (!strcasecmp(argv[c], "--logfile") || !strcasecmp(argv[c], "-L")) {
@@ -1893,6 +1909,7 @@ pc_reset_hard_close(void)
 
     /* Close all the memory mappings. */
     mem_close();
+    snapshot_reset_registry();
 
     suppress_overscan = 0;
 
@@ -2155,6 +2172,18 @@ pc_reset_hard_init(void)
     if (test_mode)
         pc_test_mode_entry_point();
 
+    /* Register core VM snapshot sections and arm any startup --snapshot-load. */
+    snapshot_register_ram();
+    snapshot_register_cpu();
+    timer_snapshot_register();
+    hdd_overlay_register_snapshot();
+    pic_snapshot_register();
+    pit_snapshot_register();
+    dma_snapshot_register();
+    pci_snapshot_register();
+    nvr_snapshot_register();
+    snapshot_on_hard_reset_done();
+
     ui_hard_reset_completed();
 }
 
@@ -2184,6 +2213,7 @@ pc_close(UNUSED(thread_t *ptr))
 
     /* Close all the memory mappings. */
     mem_close();
+    snapshot_reset_registry();
 
     /* Turn off timer processing to avoid potential segmentation faults. */
     timer_close();
@@ -2244,6 +2274,8 @@ pc_run(void)
         debugger_reset_end();
     }
 
+    snapshot_process_pending();
+
     /* USB devices the user plugged in or unplugged since the last block. It
        runs here, between blocks and outside the blit lock, because a device
        that finds no free port is named in a message box. */
@@ -2284,6 +2316,9 @@ pc_run(void)
         framecountx = 0;
         frames      = 0;
     }
+
+    if (snapshot_tick_ms(force_10ms ? 10 : 1))
+        do_stop();
 }
 
 /* Handler for the 1-second timer: sample the emulation speed. */

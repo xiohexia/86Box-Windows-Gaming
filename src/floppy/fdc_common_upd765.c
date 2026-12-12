@@ -35,6 +35,7 @@
 #include <86box/fdd.h>
 #include <86box/fdd_tape.h>
 #include <86box/fdc.h>
+#include <86box/snapshot.h>
 #include <86box/fdc_ext.h>
 #include <86box/plat_fallthrough.h>
 #include <86box/plat_unused.h>
@@ -3244,6 +3245,28 @@ fdc_close(void *priv)
     free(fdc);
 }
 
+static int
+fdc_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const fdc_t *fdc = (const fdc_t *) priv;
+    if (snap_write(s, fdc, offsetof(fdc_t, fifo_p)) < 0 ||
+        snap_write(s, &fdc->fifointest, offsetof(fdc_t, timer) - offsetof(fdc_t, fifointest)) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+fdc_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    fdc_t *fdc = (fdc_t *) priv;
+    if (snap_read(s, fdc, offsetof(fdc_t, fifo_p)) < 0 ||
+        snap_read(s, &fdc->fifointest, offsetof(fdc_t, timer) - offsetof(fdc_t, fifointest)) < 0)
+        return -1;
+    return 0;
+}
+
 static void *
 fdc_init(const device_t *info)
 {
@@ -3281,6 +3304,10 @@ fdc_init(const device_t *info)
     fdc_reset(fdc);
 
     fdcinited = 1;
+
+    char snap_tag[16];
+    snprintf(snap_tag, sizeof(snap_tag), "FDC%u", fdc->bus);
+    snapshot_register(snap_tag, 1, fdc_snapshot_save, fdc_snapshot_load, fdc);
 
     return fdc;
 }

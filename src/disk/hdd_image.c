@@ -37,6 +37,7 @@
 #include <86box/plat.h>
 #include <86box/random.h>
 #include <86box/hdd.h>
+#include <86box/snapshot.h>
 #include "minivhd/minivhd.h"
 #include "minivhd/internal.h"
 
@@ -63,6 +64,189 @@ static char  empty_sector[512];
 #ifndef __unix__
 static char *empty_sector_1mb;
 #endif
+
+/* RAM-backed copy-on-write sector overlay per HDD slot.
+   When enabled, all writes/zeros go to RAM and never touch the underlying
+   .vhd / raw image on disk. */
+typedef struct hdd_ovl_slot_t {
+    uint32_t sector;
+    uint32_t used;
+    uint8_t *data;
+} hdd_ovl_slot_t;
+
+typedef struct hdd_ovl_table_t {
+    hdd_ovl_slot_t *slots;
+    uint32_t        cap;
+    uint32_t        count;
+} hdd_ovl_table_t;
+
+static int             hdd_overlay_enabled = 0;
+static hdd_ovl_table_t hdd_overlays[HDD_NUM];
+
+static uint32_t
+hdd_ovl_hash(uint32_t sec)
+{
+    sec ^= sec >> 16;
+    sec *= 0x7feb352du;
+    sec ^= sec >> 15;
+    sec *= 0x846ca68bu;
+    sec ^= sec >> 16;
+    return sec;
+}
+
+static void
+hdd_ovl_grow(hdd_ovl_table_t *t)
+{
+    const uint32_t  new_cap   = t->cap ? (t->cap * 2u) : 1024u;
+    const uint32_t  mask      = new_cap - 1u;
+    hdd_ovl_slot_t *new_slots = (hdd_ovl_slot_t *) calloc(new_cap, sizeof(hdd_ovl_slot_t));
+
+    if (!new_slots)
+        fatal("hdd_ovl_grow: out of memory\n");
+
+    for (uint32_t i = 0; i < t->cap; i++) {
+        if (!t->slots[i].used)
+            continue;
+        uint32_t idx = hdd_ovl_hash(t->slots[i].sector) & mask;
+        while (new_slots[idx].used)
+            idx = (idx + 1u) & mask;
+        new_slots[idx] = t->slots[i];
+    }
+
+    free(t->slots);
+    t->slots = new_slots;
+    t->cap   = new_cap;
+}
+
+static const uint8_t *
+hdd_ovl_find(uint8_t id, uint32_t sector)
+{
+    if (id >= HDD_NUM)
+        return NULL;
+    hdd_ovl_table_t *t = &hdd_overlays[id];
+    if (t->count == 0)
+        return NULL;
+    const uint32_t mask = t->cap - 1u;
+    uint32_t       idx  = hdd_ovl_hash(sector) & mask;
+    while (t->slots[idx].used) {
+        if (t->slots[idx].sector == sector)
+            return t->slots[idx].data;
+        idx = (idx + 1u) & mask;
+    }
+    return NULL;
+}
+
+static void
+hdd_ovl_put(uint8_t id, uint32_t sector, const uint8_t *src512)
+{
+    if (id >= HDD_NUM)
+        return;
+    hdd_ovl_table_t *t = &hdd_overlays[id];
+    if ((t->count + 1u) * 10u >= t->cap * 7u)
+        hdd_ovl_grow(t);
+    const uint32_t mask = t->cap - 1u;
+    uint32_t       idx  = hdd_ovl_hash(sector) & mask;
+    while (t->slots[idx].used) {
+        if (t->slots[idx].sector == sector) {
+            memcpy(t->slots[idx].data, src512, 512);
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    uint8_t *copy = (uint8_t *) malloc(512);
+    if (!copy)
+        fatal("hdd_ovl_put: out of memory\n");
+    memcpy(copy, src512, 512);
+    t->slots[idx].sector = sector;
+    t->slots[idx].used   = 1;
+    t->slots[idx].data   = copy;
+    t->count++;
+}
+
+static void
+hdd_ovl_clear_drive(uint8_t id)
+{
+    if (id >= HDD_NUM)
+        return;
+    hdd_ovl_table_t *t = &hdd_overlays[id];
+    for (uint32_t i = 0; i < t->cap; i++) {
+        if (t->slots[i].used)
+            free(t->slots[i].data);
+    }
+    free(t->slots);
+    t->slots = NULL;
+    t->cap   = 0;
+    t->count = 0;
+}
+
+void
+hdd_overlay_set_enabled(int enabled)
+{
+    hdd_overlay_enabled = enabled ? 1 : 0;
+    if (hdd_overlay_enabled)
+        pclog("hdd_image: RAM-backed copy-on-write overlay ENABLED (disk images protected)\n");
+}
+
+int
+hdd_overlay_is_enabled(void)
+{
+    return hdd_overlay_enabled;
+}
+
+void
+hdd_overlay_clear_all(void)
+{
+    for (uint8_t i = 0; i < HDD_NUM; i++)
+        hdd_ovl_clear_drive(i);
+}
+
+static int
+hdd_ovl_snapshot_save(snapshot_stream_t *s, UNUSED(void *priv))
+{
+    uint32_t total = 0;
+    for (uint8_t id = 0; id < HDD_NUM; id++)
+        total += hdd_overlays[id].count;
+    if (snap_write_u32(s, total) < 0)
+        return -1;
+    for (uint8_t id = 0; id < HDD_NUM; id++) {
+        hdd_ovl_table_t *t = &hdd_overlays[id];
+        for (uint32_t i = 0; i < t->cap; i++) {
+            if (!t->slots[i].used)
+                continue;
+            if (snap_write_u8(s, id) < 0 ||
+                snap_write_u32(s, t->slots[i].sector) < 0 ||
+                snap_write(s, t->slots[i].data, 512) < 0)
+                return -1;
+        }
+    }
+    return 0;
+}
+
+static int
+hdd_ovl_snapshot_load(snapshot_stream_t *s, UNUSED(void *priv), UNUSED(uint32_t version))
+{
+    uint32_t total = 0;
+    if (snap_read_u32(s, &total) < 0)
+        return -1;
+    hdd_overlay_clear_all();
+    for (uint32_t i = 0; i < total; i++) {
+        uint8_t  id     = 0;
+        uint32_t sector = 0;
+        uint8_t  buf[512];
+        if (snap_read_u8(s, &id) < 0 ||
+            snap_read_u32(s, &sector) < 0 ||
+            snap_read(s, buf, 512) < 0)
+            return -1;
+        hdd_ovl_put(id, sector, buf);
+    }
+    return 0;
+}
+
+void
+hdd_overlay_register_snapshot(void)
+{
+    snapshot_register("HDDOVL", 1, hdd_ovl_snapshot_save, hdd_ovl_snapshot_load, NULL);
+}
 
 #ifdef ENABLE_HDD_IMAGE_LOG
 int hdd_image_do_log = ENABLE_HDD_IMAGE_LOG;
@@ -358,7 +542,7 @@ hdd_image_load(int id)
         memset(hdd[id].fn, 0, sizeof(hdd[id].fn));
         goto fail_raw;
     }
-    hdd_images[id].file = plat_fopen(fn, "rb+");
+    hdd_images[id].file = plat_fopen(fn, hdd_overlay_enabled ? "rb" : "rb+");
     if (hdd_images[id].file == NULL) {
         /* Failed to open existing hard disk image */
         if (errno == ENOENT) {
@@ -525,7 +709,7 @@ fail_raw:
         } else if (is_vhd[1]) {
             fclose(hdd_images[id].file);
             hdd_images[id].file = NULL;
-            hdd_images[id].vhd  = mvhd_open(fn, (bool) 0, &vhd_error);
+            hdd_images[id].vhd  = mvhd_open(fn, (bool) (hdd_overlay_enabled ? 1 : 0), &vhd_error);
             if (hdd_images[id].vhd == NULL) {
                 if (vhd_error == MVHD_ERR_FILE)
                     fatal("hdd_image_load(): VHD: Error opening VHD file '%s': %s\n", fn, strerror(mvhd_errno));
@@ -615,6 +799,14 @@ hdd_image_read(uint8_t id, uint32_t sector, uint32_t count, uint8_t *buffer)
             return -1;
     }
 
+    if (hdd_overlay_enabled && id < HDD_NUM && hdd_overlays[id].count > 0) {
+        for (uint32_t i = 0; i < count; i++) {
+            const uint8_t *ovl = hdd_ovl_find(id, sector + i);
+            if (ovl)
+                memcpy(buffer + ((size_t) i << 9), ovl, 512);
+        }
+    }
+
     return 0;
 }
 
@@ -663,6 +855,13 @@ hdd_image_write(uint8_t id, uint32_t sector, uint32_t count, uint8_t *buffer)
         return rdisk_ata_write(id - HDD_NUM, sector, count, buffer);
 #endif
 
+    if (hdd_overlay_enabled && id < HDD_NUM) {
+        for (uint32_t i = 0; i < count; i++)
+            hdd_ovl_put(id, sector + i, buffer + ((size_t) i << 9));
+        hdd_images[id].pos = sector + count - 1;
+        return 0;
+    }
+
     if (hdd_images[id].type == HDD_IMAGE_VHD) {
         hdd_images[id].vhd->error = 0;
         non_transferred_sectors   = mvhd_write_sectors(hdd_images[id].vhd, sector, count, buffer);
@@ -709,6 +908,14 @@ hdd_image_zero(uint8_t id, uint32_t sector, uint32_t count)
     if (HDD_IS_RDISK_SLOT(id))
         return rdisk_ata_zero(id - HDD_NUM, sector, count);
 #endif
+
+    if (hdd_overlay_enabled && id < HDD_NUM) {
+        memset(empty_sector, 0, 512);
+        for (uint32_t i = 0; i < count; i++)
+            hdd_ovl_put(id, sector + i, (const uint8_t *) empty_sector);
+        hdd_images[id].pos = sector + count - 1;
+        return 0;
+    }
 
     if (hdd_images[id].type == HDD_IMAGE_VHD) {
         hdd_images[id].vhd->error   = 0;
@@ -812,6 +1019,8 @@ hdd_image_close(uint8_t id)
 
     memset(&hdd_images[id], 0, sizeof(hdd_image_t));
     hdd_images[id].loaded = 0;
+    if (id < HDD_NUM)
+        hdd_ovl_clear_drive(id);
 }
 
 void

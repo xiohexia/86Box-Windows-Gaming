@@ -42,6 +42,7 @@
 #include <86box/nvr.h>
 #include <86box/acpi.h>
 #include <86box/kbc_test.h>
+#include <86box/snapshot.h>
 
 #define STAT_PARITY        0x80
 #define STAT_RTIMEOUT      0x40
@@ -171,6 +172,48 @@ typedef struct atkbc_t {
 kbc_at_port_t  *kbc_at_ports[2] = { NULL, NULL };
 
 static void (*kbc_at_do_poll)(atkbc_t *dev);
+
+static int
+kbc_at_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const atkbc_t *dev = (const atkbc_t *) priv;
+    if (snap_write(s, dev, offsetof(atkbc_t, kbc_poll_timer)) < 0 ||
+        snap_write_pod(s, dev->wire_takeover) < 0)
+        return -1;
+    for (int i = 0; i < 2; i++) {
+        uint8_t has_port = (dev->ports[i] != NULL) ? 1 : 0;
+        if (snap_write_u8(s, has_port) < 0)
+            return -1;
+        if (has_port) {
+            if (snap_write(s, dev->ports[i], offsetof(kbc_at_port_t, priv)) < 0)
+                return -1;
+        }
+    }
+    return 0;
+}
+
+static int
+kbc_at_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    atkbc_t *dev = (atkbc_t *) priv;
+    if (snap_read(s, dev, offsetof(atkbc_t, kbc_poll_timer)) < 0 ||
+        snap_read_pod(s, dev->wire_takeover) < 0)
+        return -1;
+    for (int i = 0; i < 2; i++) {
+        uint8_t has_port = 0;
+        if (snap_read_u8(s, &has_port) < 0)
+            return -1;
+        if (has_port) {
+            if (dev->ports[i] == NULL)
+                return -1;
+            if (snap_read(s, dev->ports[i], offsetof(kbc_at_port_t, priv)) < 0)
+                return -1;
+        }
+    }
+    return 0;
+}
 
 /* Non-translated to translated scan codes. */
 static const uint8_t nont_to_t[256] = {
@@ -3285,6 +3328,8 @@ kbc_at_init(const device_t *info)
     fast_reset = 0x00;
 
     kbc_at_handler(1, 0x0060, dev);
+
+    snapshot_register("KBCAT", 1, kbc_at_snapshot_save, kbc_at_snapshot_load, dev);
 
     return dev;
 }

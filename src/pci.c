@@ -31,6 +31,7 @@
 #include <86box/pci.h>
 #include <86box/chipset.h>
 #include <86box/keyboard.h>
+#include <86box/snapshot.h>
 #include <86box/plat_unused.h>
 
 #define PCI_ENABLED 0x80000000
@@ -1458,4 +1459,58 @@ pci_init(int flags)
     }
 
     pic_set_pci_flag(1);
+}
+
+static int
+pci_snapshot_save(snapshot_stream_t *s, UNUSED(void *priv))
+{
+    if (snap_write_pod(s, pci_pmc) < 0 ||
+        snap_write_pod(s, pci_irqs) < 0 ||
+        snap_write_pod(s, pci_irq_level) < 0 ||
+        snap_write_pod(s, pci_apic_intin_route) < 0 ||
+        snap_write_pod(s, pci_apic_intin_level_count) < 0 ||
+        snap_write_pod(s, pci_apic_intin_level_asserted) < 0 ||
+        snap_write_pod(s, pci_irq_hold) < 0 ||
+        snap_write_pod(s, pci_mirqs) < 0 ||
+        snap_write_pod(s, pci_index) < 0 ||
+        snap_write_pod(s, pci_func) < 0 ||
+        snap_write_pod(s, pci_card) < 0 ||
+        snap_write_pod(s, pci_bus) < 0 ||
+        snap_write_pod(s, pci_key) < 0 ||
+        snap_write_pod(s, pci_trc_reg) < 0 ||
+        snap_write_pod(s, pci_access_len) < 0 ||
+        snap_write_pod(s, pci_enable) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+pci_snapshot_load(snapshot_stream_t *s, UNUSED(void *priv), uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    if (snap_read_pod(s, pci_pmc) < 0 ||
+        snap_read_pod(s, pci_irqs) < 0 ||
+        snap_read_pod(s, pci_irq_level) < 0 ||
+        snap_read_pod(s, pci_apic_intin_route) < 0 ||
+        snap_read_pod(s, pci_apic_intin_level_count) < 0 ||
+        snap_read_pod(s, pci_apic_intin_level_asserted) < 0 ||
+        snap_read_pod(s, pci_irq_hold) < 0 ||
+        snap_read_pod(s, pci_mirqs) < 0 ||
+        snap_read_pod(s, pci_index) < 0 ||
+        snap_read_pod(s, pci_func) < 0 ||
+        snap_read_pod(s, pci_card) < 0 ||
+        snap_read_pod(s, pci_bus) < 0 ||
+        snap_read_pod(s, pci_key) < 0 ||
+        snap_read_pod(s, pci_trc_reg) < 0 ||
+        snap_read_pod(s, pci_access_len) < 0 ||
+        snap_read_pod(s, pci_enable) < 0)
+        return -1;
+    return 0;
+}
+
+void
+pci_snapshot_register(void)
+{
+    snapshot_register("PCI", 1, pci_snapshot_save, pci_snapshot_load, NULL);
 }

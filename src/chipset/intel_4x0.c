@@ -31,6 +31,7 @@
 #include <86box/spd.h>
 #include <86box/machine.h>
 #include <86box/agpgart.h>
+#include <86box/snapshot.h>
 
 enum {
     INTEL_420TX,
@@ -1730,6 +1731,67 @@ i4x0_close(void *priv)
     free(dev);
 }
 
+static int
+i4x0_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const i4x0_t *dev = (const i4x0_t *) priv;
+    if (snap_write_pod(s, dev->pm2_cntrl) < 0 ||
+        snap_write_pod(s, dev->smram_locked) < 0 ||
+        snap_write_pod(s, dev->drb_row0_empty) < 0 ||
+        snap_write_pod(s, dev->drb_written) < 0 ||
+        snap_write_pod(s, dev->regs) < 0 ||
+        snap_write_pod(s, dev->regs_locked) < 0 ||
+        snap_write_pod(s, shadowbios) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+i4x0_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    i4x0_t *dev       = (i4x0_t *) priv;
+    uint8_t old_dramc = dev->regs[0x57];
+
+    i4x0_smram_handler_phase0(dev);
+
+    if (snap_read_pod(s, dev->pm2_cntrl) < 0 ||
+        snap_read_pod(s, dev->smram_locked) < 0 ||
+        snap_read_pod(s, dev->drb_row0_empty) < 0 ||
+        snap_read_pod(s, dev->drb_written) < 0 ||
+        snap_read_pod(s, dev->regs) < 0 ||
+        snap_read_pod(s, dev->regs_locked) < 0 ||
+        snap_read_pod(s, shadowbios) < 0)
+        return -1;
+
+    /* Force full PAM remap from restored regs[0x59..0x5f]. */
+    memset(dev->mem_state, 0xff, sizeof(dev->mem_state));
+    if (dev->type <= INTEL_430NX)
+        i4x0_map(dev, 0x80000, 0x20000, dev->regs[0x59] & 0x0f);
+    i4x0_map(dev, 0xf0000, 0x10000, dev->regs[0x59] >> 4);
+    i4x0_map(dev, 0xc0000, 0x04000, dev->regs[0x5a] & 0x0f);
+    i4x0_map(dev, 0xc4000, 0x04000, dev->regs[0x5a] >> 4);
+    i4x0_map(dev, 0xc8000, 0x04000, dev->regs[0x5b] & 0x0f);
+    i4x0_map(dev, 0xcc000, 0x04000, dev->regs[0x5b] >> 4);
+    i4x0_map(dev, 0xd0000, 0x04000, dev->regs[0x5c] & 0x0f);
+    i4x0_map(dev, 0xd4000, 0x04000, dev->regs[0x5c] >> 4);
+    i4x0_map(dev, 0xd8000, 0x04000, dev->regs[0x5d] & 0x0f);
+    i4x0_map(dev, 0xdc000, 0x04000, dev->regs[0x5d] >> 4);
+    i4x0_map(dev, 0xe0000, 0x04000, dev->regs[0x5e] & 0x0f);
+    i4x0_map(dev, 0xe4000, 0x04000, dev->regs[0x5e] >> 4);
+    i4x0_map(dev, 0xe8000, 0x04000, dev->regs[0x5f] & 0x0f);
+    i4x0_map(dev, 0xec000, 0x04000, dev->regs[0x5f] >> 4);
+
+    if (dev->type <= INTEL_430TX)
+        i4x0_dram_hole(old_dramc, dev->regs[0x57]);
+    i4x0_drb_row0_update(dev);
+    i4x0_smram_handler_phase1(dev);
+    if (dev->agpgart != NULL)
+        i4x0_mask_bar(dev->regs, dev->agpgart);
+    return 0;
+}
+
 static void *
 i4x0_init(const device_t *info)
 {
@@ -2087,6 +2149,8 @@ i4x0_init(const device_t *info)
         device_add(&i440lx_agp_device);
         dev->agpgart = device_add(&agpgart_device);
     }
+
+    snapshot_register("I4X0", 1, i4x0_snapshot_save, i4x0_snapshot_load, dev);
 
     return dev;
 }

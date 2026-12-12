@@ -58,6 +58,8 @@
 #include <86box/plat.h>
 #include <86box/rom.h>
 #include <86box/nvr.h>
+#include <86box/snapshot.h>
+#include <86box/plat_unused.h>
 
 int nvr_dosave; /* NVR is dirty, needs saved */
 
@@ -320,6 +322,12 @@ nvr_save(void)
     if (saved_nvr == NULL)
         return 0;
 
+    /* Protect host .nvr file when RAM snapshot overlay is active. */
+    if (hdd_overlay_is_enabled()) {
+        nvr_dosave = 0;
+        return 1;
+    }
+
     if (saved_nvr->size != 0) {
         path = nvr_path(saved_nvr->fn);
         nvr_log("NVR: saving to '%s'\n", path);
@@ -455,4 +463,49 @@ FILE *
 nvr_fopen(char *str, char *mode)
 {
     return (plat_fopen(nvr_path(str), mode));
+}
+
+static int
+nvr_snapshot_save(snapshot_stream_t *s, UNUSED(void *priv))
+{
+    uint8_t present = (saved_nvr != NULL) ? 1 : 0;
+    if (snap_write_u8(s, present) < 0 ||
+        snap_write_pod(s, intclk) < 0)
+        return -1;
+    if (present) {
+        if (snap_write_pod(s, saved_nvr->size) < 0 ||
+            snap_write_pod(s, saved_nvr->irq) < 0 ||
+            snap_write_pod(s, saved_nvr->onesec_cnt) < 0 ||
+            snap_write_pod(s, saved_nvr->regs) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int
+nvr_snapshot_load(snapshot_stream_t *s, UNUSED(void *priv), uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    uint8_t present = 0;
+    if (snap_read_u8(s, &present) < 0 ||
+        snap_read_pod(s, intclk) < 0)
+        return -1;
+    if (present) {
+        if (saved_nvr == NULL)
+            return -1;
+        if (snap_read_pod(s, saved_nvr->size) < 0 ||
+            snap_read_pod(s, saved_nvr->irq) < 0 ||
+            snap_read_pod(s, saved_nvr->onesec_cnt) < 0 ||
+            snap_read_pod(s, saved_nvr->regs) < 0)
+            return -1;
+    }
+    nvr_dosave = 0;
+    return 0;
+}
+
+void
+nvr_snapshot_register(void)
+{
+    snapshot_register("NVR", 1, nvr_snapshot_save, nvr_snapshot_load, NULL);
 }

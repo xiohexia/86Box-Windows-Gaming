@@ -50,6 +50,8 @@
 #include <86box/smbus.h>
 #include <86box/chipset.h>
 #include <86box/flash.h>
+#include <86box/snapshot.h>
+#include <86box/plat_unused.h>
 
 typedef struct piix_io_trap_t {
     struct _piix_ *dev;
@@ -1821,6 +1823,73 @@ piix_speed_changed(void *priv)
         timer_on_auto(&dev->fast_off_timer, ((double) cpu_fast_off_val + 1) * dev->fast_off_period);
 }
 
+static int
+piix_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const piix_t *dev = (const piix_t *) priv;
+    if (snap_write_pod(s, dev->regs) < 0 ||
+        snap_write_pod(s, dev->nvr_io_base) < 0 ||
+        snap_write_pod(s, dev->acpi_io_base) < 0 ||
+        snap_write_pod(s, dev->irq_state) < 0 ||
+        snap_write_pod(s, dev->usb_irq_level) < 0 ||
+        snap_write_pod(s, dev->usb_irq_state) < 0 ||
+        snap_write_pod(s, dev->usb_smi_level) < 0 ||
+        snap_write_pod(s, dev->usb_a20) < 0 ||
+        snap_write_pod(s, dev->fast_off_period) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+piix_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    piix_t *dev = (piix_t *) priv;
+    if (snap_read_pod(s, dev->regs) < 0 ||
+        snap_read_pod(s, dev->nvr_io_base) < 0 ||
+        snap_read_pod(s, dev->acpi_io_base) < 0 ||
+        snap_read_pod(s, dev->irq_state) < 0 ||
+        snap_read_pod(s, dev->usb_irq_level) < 0 ||
+        snap_read_pod(s, dev->usb_irq_state) < 0 ||
+        snap_read_pod(s, dev->usb_smi_level) < 0 ||
+        snap_read_pod(s, dev->usb_a20) < 0 ||
+        snap_read_pod(s, dev->fast_off_period) < 0)
+        return -1;
+
+    /* Re-apply all active I/O & PCI mappings from restored config registers. */
+    piix_ide_handlers(dev, 0x03);
+    piix_ide_bm_handlers(dev);
+    kbc_alias_update_io_mapping(dev);
+
+    if ((dev->type >= 3) && !dev->no_usb && (dev->usb != NULL)) {
+        if (dev->type < 5) {
+            uhci_update_io_mapping(dev->usb, dev->regs[2][0x20] & ~0x1f, dev->regs[2][0x21],
+                                   dev->regs[2][PCI_REG_COMMAND] & PCI_COMMAND_IO);
+            piix_usb_update_kbc_claim(dev);
+        } else {
+            ohci_update_mem_mapping(dev->usb, dev->regs[2][0x11], dev->regs[2][0x12], dev->regs[2][0x13],
+                                    dev->regs[2][PCI_REG_COMMAND] & PCI_COMMAND_MEM);
+        }
+    }
+
+    if (dev->type > 3) {
+        if (dev->smbus != NULL)
+            smbus_update_io_mapping(dev);
+        if (dev->nvr != NULL) {
+            nvr_update_io_mapping(dev);
+            nvr_read_addr_set(!!(dev->regs[2][0xff] & 0x10), dev->nvr);
+        }
+        if (dev->acpi != NULL) {
+            acpi_update_io_mapping(dev->acpi, dev->acpi_io_base, (dev->regs[3][0x80] & 0x01));
+            if (dev->acpi->apm != NULL)
+                apm_set_do_smi(dev->acpi->apm, !!(dev->regs[3][0x5b] & 0x02) && !!(dev->regs[3][0x04] & 0x01));
+            piix_trap_update(dev);
+        }
+    }
+    return 0;
+}
+
 static void *
 piix_init(const device_t *info)
 {
@@ -1945,6 +2014,8 @@ piix_init(const device_t *info)
 #if 0
     device_add(&i8254_sec_device);
 #endif
+
+    snapshot_register("PIIX", 1, piix_snapshot_save, piix_snapshot_load, dev);
 
     return dev;
 }
