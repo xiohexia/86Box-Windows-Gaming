@@ -243,6 +243,7 @@ static void emit_disarm_if_events(codeblock_t *block);
 #    endif
 
 int codegen_has_sse41 = 0;
+int codegen_has_fma   = 0;
 
 host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS] = {
   /*R12-R15 are callee-saved and already saved by the block prologue (R12 is
@@ -4037,6 +4038,7 @@ codegen_backend_init(void)
     block_write_data = NULL;
 #if defined(__GNUC__) || defined(__clang__)
     codegen_has_sse41 = __builtin_cpu_supports("sse4.1") ? 1 : 0;
+    codegen_has_fma   = __builtin_cpu_supports("fma") ? 1 : 0;
 #endif
 
     asm(

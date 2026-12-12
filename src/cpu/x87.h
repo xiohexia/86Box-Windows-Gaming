@@ -367,7 +367,19 @@ FPU_save_regi_tag(extFloat80_t reg, int tag, int stnr)
 int    x87_legacy_divide(double *dest, double numerator, double denominator, int empty);
 double x87_jit_f2xm1(double x);
 double x87_jit_fyl2x(double x, double y);
+double x87_jit_fyl2xp1(double x, double y);
 double x87_jit_fscale(double x, double y);
+double x87_jit_fsin(double x);
+double x87_jit_fcos(double x);
+double x87_jit_fptan(double x);
+double x87_jit_fpatan(double y, double x);
+double x87_jit_f2xm1_fma(double x);
+double x87_jit_fyl2x_fma(double x, double y);
+double x87_jit_fyl2xp1_fma(double x, double y);
+double x87_jit_fsin_fma(double x);
+double x87_jit_fcos_fma(double x);
+double x87_jit_fptan_fma(double x);
+double x87_jit_fpatan_fma(double y, double x);
 
 int x87_legacy_pending(void);
 int x87_legacy_pending_entry(void);

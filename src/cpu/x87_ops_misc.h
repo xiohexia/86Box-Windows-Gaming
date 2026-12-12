@@ -891,7 +891,7 @@ opFYL2XP1(UNUSED(uint32_t fetchdat))
     cpu_state.pc++;
     X87_CHECK_UNDERFLOW(X87_ST_EMPTY2(0, 1), 1, 1, fyl2xp1);
     X87_CHECK_DENORMAL(X87_ST_DENORMAL2(0, 1), sf_FYL2XP1);
-    ST(1) = ST(1) * (log1p(ST(0)) * 1.44269504088896340736);
+    ST(1) = x87_jit_fyl2xp1(ST(0), ST(1));
     FP_TAG_VALID_N;
     x87_pop();
     CLOCK_CYCLES_FPU((fpu_type >= FPU_487SX) ? (x87_timings.fyl2xp1) : (x87_timings.fyl2xp1 * cpu_multi));
@@ -916,7 +916,7 @@ opFPTAN(UNUSED(uint32_t fetchdat))
     X87_CHECK_STACK_PUSH(fptan);
     X87_CHECK_DENORMAL(X87_ST_DENORMAL(0), sf_FPTAN);
     X87_TRIG_RANGE();
-    ST(0) = tan(ST(0));
+    ST(0) = x87_jit_fptan(ST(0));
     FP_TAG_VALID;
     x87_push(1.0);
     CLOCK_CYCLES_FPU((fpu_type >= FPU_487SX) ? (x87_timings.fptan) : (x87_timings.fptan * cpu_multi));
@@ -931,7 +931,7 @@ opFPATAN(UNUSED(uint32_t fetchdat))
     cpu_state.pc++;
     X87_CHECK_UNDERFLOW(X87_ST_EMPTY2(0, 1), 1, 1, fpatan);
     X87_CHECK_DENORMAL(X87_ST_DENORMAL2(0, 1), sf_FPATAN);
-    ST(1) = atan2(ST(1), ST(0));
+    ST(1) = x87_jit_fpatan(ST(1), ST(0));
     FP_TAG_VALID_N;
     x87_pop();
     CLOCK_CYCLES_FPU((fpu_type >= FPU_487SX) ? (x87_timings.fpatan) : (x87_timings.fpatan * cpu_multi));
@@ -1077,9 +1077,9 @@ opFSINCOS(UNUSED(uint32_t fetchdat))
     X87_CHECK_DENORMAL(X87_ST_DENORMAL(0), sf_FSINCOS);
     X87_TRIG_RANGE();
     td    = ST(0);
-    ST(0) = sin(td);
+    ST(0) = x87_jit_fsin(td);
     FP_TAG_VALID;
-    x87_push(cos(td));
+    x87_push(x87_jit_fcos(td));
     CLOCK_CYCLES_FPU((fpu_type >= FPU_487SX) ? (x87_timings.fsincos) : (x87_timings.fsincos * cpu_multi));
     CONCURRENCY_CYCLES((fpu_type >= FPU_487SX) ? (x87_concurrency.fsincos) : (x87_concurrency.fsincos * cpu_multi));
     return 0;
@@ -1197,7 +1197,7 @@ opFSIN(UNUSED(uint32_t fetchdat))
     X87_CHECK_UNDERFLOW(X87_ST_EMPTY(0), 0, 0, fsin_cos);
     X87_CHECK_DENORMAL(X87_ST_DENORMAL(0), sf_FSIN);
     X87_TRIG_RANGE();
-    ST(0) = sin(ST(0));
+    ST(0) = x87_jit_fsin(ST(0));
     FP_TAG_VALID;
     CLOCK_CYCLES_FPU((fpu_type >= FPU_487SX) ? (x87_timings.fsin_cos) : (x87_timings.fsin_cos * cpu_multi));
     CONCURRENCY_CYCLES((fpu_type >= FPU_487SX) ? (x87_concurrency.fsin_cos) : (x87_concurrency.fsin_cos * cpu_multi));
@@ -1213,7 +1213,7 @@ opFCOS(UNUSED(uint32_t fetchdat))
     X87_CHECK_UNDERFLOW(X87_ST_EMPTY(0), 0, 0, fsin_cos);
     X87_CHECK_DENORMAL(X87_ST_DENORMAL(0), sf_FCOS);
     X87_TRIG_RANGE();
-    ST(0) = cos(ST(0));
+    ST(0) = x87_jit_fcos(ST(0));
     FP_TAG_VALID;
     CLOCK_CYCLES_FPU((fpu_type >= FPU_487SX) ? (x87_timings.fsin_cos) : (x87_timings.fsin_cos * cpu_multi));
     CONCURRENCY_CYCLES((fpu_type >= FPU_487SX) ? (x87_concurrency.fsin_cos) : (x87_concurrency.fsin_cos * cpu_multi));

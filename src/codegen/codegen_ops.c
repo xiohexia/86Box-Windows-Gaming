@@ -369,8 +369,8 @@ RecompOpFn recomp_opcodes_d9[512] = {
 
 /*c0*/  ropFLD,         ropFLD,         ropFLD,         ropFLD,         ropFLD,         ropFLD,         ropFLD,         ropFLD,         ropFXCH,        ropFXCH,        ropFXCH,        ropFXCH,        ropFXCH,        ropFXCH,        ropFXCH,        ropFXCH,
 /*d0*/  NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           ropFSTP,        ropFSTP,        ropFSTP,        ropFSTP,        ropFSTP,        ropFSTP,        ropFSTP,        ropFSTP,
-/*e0*/  ropFCHS,        ropFABS,        NULL,           NULL,           ropFTST,        NULL,           NULL,           NULL,           ropFLD1,        NULL,           NULL,           NULL,           NULL,           NULL,           ropFLDZ,        NULL,
-/*f0*/  ropF2XM1,       ropFYL2X,       NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           ropFSQRT,       NULL,           ropFRNDINT,     ropFSCALE,      NULL,           NULL,
+/*e0*/  ropFCHS,        ropFABS,        NULL,           NULL,           ropFTST,        NULL,           NULL,           NULL,           ropFLD1,        ropFLDL2T,      ropFLDL2E,      ropFLDPI,       ropFLDLG2,      ropFLDLN2,      ropFLDZ,        NULL,
+/*f0*/  ropF2XM1,       ropFYL2X,       ropFPTAN,       ropFPATAN,      NULL,           NULL,           NULL,           NULL,           NULL,           ropFYL2XP1,     ropFSQRT,       ropFSINCOS,     ropFRNDINT,     ropFSCALE,      ropFSIN,        ropFCOS,
 
         /*32-bit data*/
 /*      00              01              02              03              04              05              06              07              08              09              0a              0b              0c              0d              0e              0f*/
@@ -391,8 +391,8 @@ RecompOpFn recomp_opcodes_d9[512] = {
 
 /*c0*/  ropFLD,         ropFLD,         ropFLD,         ropFLD,         ropFLD,         ropFLD,         ropFLD,         ropFLD,         ropFXCH,        ropFXCH,        ropFXCH,        ropFXCH,        ropFXCH,        ropFXCH,        ropFXCH,        ropFXCH,
 /*d0*/  NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           ropFSTP,        ropFSTP,        ropFSTP,        ropFSTP,        ropFSTP,        ropFSTP,        ropFSTP,        ropFSTP,
-/*e0*/  ropFCHS,        ropFABS,        NULL,           NULL,           ropFTST,        NULL,           NULL,           NULL,           ropFLD1,        NULL,           NULL,           NULL,           NULL,           NULL,           ropFLDZ,        NULL,
-/*f0*/  ropF2XM1,       ropFYL2X,       NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           ropFSQRT,       NULL,           ropFRNDINT,     ropFSCALE,      NULL,           NULL,
+/*e0*/  ropFCHS,        ropFABS,        NULL,           NULL,           ropFTST,        NULL,           NULL,           NULL,           ropFLD1,        ropFLDL2T,      ropFLDL2E,      ropFLDPI,       ropFLDLG2,      ropFLDLN2,      ropFLDZ,        NULL,
+/*f0*/  ropF2XM1,       ropFYL2X,       ropFPTAN,       ropFPATAN,      NULL,           NULL,           NULL,           NULL,           NULL,           ropFYL2XP1,     ropFSQRT,       ropFSINCOS,     ropFRNDINT,     ropFSCALE,      ropFSIN,        ropFCOS,
     // clang-format on
 };
 
