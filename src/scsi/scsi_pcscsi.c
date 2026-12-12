@@ -2322,9 +2322,14 @@ esp_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
     dev->cmdfifo.num  = num;
 
     if (old_pci_base != 0)
-        esp_io_set(dev, old_pci_base, 0);
-    if ((esp_pci_regs[0x04] & 0x01) && (dev->PCIBase != 0))
-        esp_io_set(dev, dev->PCIBase, 1);
+        esp_io_remove(dev, old_pci_base, 0x80);
+    if ((esp_pci_regs[0x04] & PCI_COMMAND_IO) && (dev->PCIBase != 0))
+        esp_io_set(dev, dev->PCIBase, 0x80);
+    if (dev->has_bios) {
+        esp_bios_disable(dev);
+        if ((esp_pci_regs[0x04] & PCI_COMMAND_MEM) && (esp_pci_bar[1].addr & 0x00000001))
+            esp_bios_set_addr(dev, dev->BIOSBase);
+    }
     return 0;
 }
 

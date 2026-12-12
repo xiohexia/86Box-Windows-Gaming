@@ -34,6 +34,7 @@
 #include "qt_memoryviewer.hpp"
 
 #include <QPointer>
+#include <QFileDialog>
 
 #include "qt_rendererstack.hpp"
 #include "qt_renderercommon.hpp"
@@ -62,6 +63,7 @@ extern "C" {
 #include <86box/renderdefs.h>
 #include <86box/midi.h>
 #include <86box/midi_lcd.h>
+#include <86box/snapshot.h>
 #ifdef USE_RTMIDI
 #    include <86box/midi_rtmidi.h>
 #endif
@@ -373,6 +375,37 @@ MainWindow::MainWindow(QWidget *parent)
     if (vmname.at(vmname.size() - 1) == '"' || vmname.at(vmname.size() - 1) == '\'')
         vmname.truncate(vmname.size() - 1);
     this->setWindowTitle(QString("%1 - %2 %3").arg(vmname, EMU_NAME, EMU_VERSION_FULL));
+
+    /* Snapshot menu actions (RAM-overlay protected save/resume). */
+    ui->menuTools->addSeparator();
+    auto *act_snap_qsave = ui->menuTools->addAction(tr("Quick Save Snapshot"));
+    act_snap_qsave->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F5));
+    connect(act_snap_qsave, &QAction::triggered, this, []() {
+        QString path = QString::fromUtf8(usr_path) + QStringLiteral("quicksave.86snap");
+        snapshot_request_save(path.toUtf8().constData());
+    });
+    auto *act_snap_qload = ui->menuTools->addAction(tr("Quick Load Snapshot"));
+    act_snap_qload->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F7));
+    connect(act_snap_qload, &QAction::triggered, this, []() {
+        QString path = QString::fromUtf8(usr_path) + QStringLiteral("quicksave.86snap");
+        snapshot_request_load(path.toUtf8().constData());
+    });
+    auto *act_snap_save_as = ui->menuTools->addAction(tr("Save Snapshot As..."));
+    connect(act_snap_save_as, &QAction::triggered, this, [this]() {
+        QString def_path = QString::fromUtf8(usr_path) + QStringLiteral("snapshot.86snap");
+        QString path     = QFileDialog::getSaveFileName(this, tr("Save VM Snapshot"), def_path,
+                                                        tr("86Box Snapshots (*.86snap);;All files (*)"));
+        if (!path.isEmpty())
+            snapshot_request_save(path.toUtf8().constData());
+    });
+    auto *act_snap_load = ui->menuTools->addAction(tr("Load Snapshot..."));
+    connect(act_snap_load, &QAction::triggered, this, [this]() {
+        QString def_dir = QString::fromUtf8(usr_path);
+        QString path    = QFileDialog::getOpenFileName(this, tr("Load VM Snapshot"), def_dir,
+                                                       tr("86Box Snapshots (*.86snap);;All files (*)"));
+        if (!path.isEmpty())
+            snapshot_request_load(path.toUtf8().constData());
+    });
 
     connect(this, &MainWindow::forceInterpretationCompleted, this, [this]() {
         const auto fi_icon      = cpu_force_interpreter ? QIcon(":/menuicons/qt/icons/recompiler.ico") : QIcon(":/menuicons/qt/icons/interpreter.ico");

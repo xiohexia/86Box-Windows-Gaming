@@ -82,6 +82,7 @@
 #include <86box/plat.h>
 #include <86box/plat_unused.h>
 #include <86box/random.h>
+#include <86box/snapshot.h>
 
 #define IRQ_MASK ((1 << 5) >> dev->irq)
 
@@ -606,6 +607,22 @@ mouse_bus_set_irq(void *priv, int irq)
 }
 
 /* Initialize the device for use by the user. */
+static int
+bm_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const mouse_t *dev = (const mouse_t *) priv;
+    return snap_write(s, dev, offsetof(mouse_t, timer));
+}
+
+static int
+bm_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    mouse_t *dev = (mouse_t *) priv;
+    return snap_read(s, dev, offsetof(mouse_t, timer));
+}
+
 static void *
 bm_init(const device_t *info)
 {
@@ -679,6 +696,8 @@ bm_init(const device_t *info)
     mouse_set_sample_rate(0.0);
 
     mouse_set_poll(bm_poll, dev);
+
+    snapshot_register("BMOUSE", 1, bm_snapshot_save, bm_snapshot_load, dev);
 
     return dev;
 }

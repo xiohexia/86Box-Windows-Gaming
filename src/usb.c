@@ -54,6 +54,7 @@
 #include <86box/thread.h>
 #include <86box/ui.h>
 #include "cpu.h"
+#include <86box/snapshot.h>
 #include <86box/plat_unused.h>
 
 /* UHCI I/O registers and their bits (UHCI 1.1 Table 2 and s2.1, p. 10-17 /
@@ -4704,6 +4705,73 @@ usb_close(void *priv)
     free(dev);
 }
 
+static int
+usb_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const usb_t *dev = (const usb_t *) priv;
+    if (snap_write_pod(s, dev->uhci_io_base) < 0 ||
+        snap_write_pod(s, dev->uhci_enable) < 0 ||
+        snap_write_pod(s, dev->ohci_enable) < 0 ||
+        snap_write_pod(s, dev->ohci_mem_base) < 0)
+        return -1;
+    uint8_t has_uhci = (dev->uhci != NULL) ? 1 : 0;
+    if (snap_write_u8(s, has_uhci) < 0)
+        return -1;
+    if (has_uhci) {
+        const uhci_t *u = dev->uhci;
+        if (snap_write(s, u, offsetof(uhci_t, port)) < 0 ||
+            snap_write_pod(s, u->fgr_eop) < 0)
+            return -1;
+        for (int i = 0; i < UHCI_PORTS; i++) {
+            if (snap_write_pod(s, u->port[i].sc) < 0 ||
+                snap_write_pod(s, u->port[i].eop) < 0 ||
+                snap_write_pod(s, u->port[i].line) < 0)
+                return -1;
+        }
+    }
+    return 0;
+}
+
+static int
+usb_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    usb_t   *dev          = (usb_t *) priv;
+    uint16_t saved_u_base = 0;
+    int      saved_u_en   = 0;
+    int      saved_o_en   = 0;
+    uint32_t saved_o_base = 0;
+    if (snap_read_pod(s, saved_u_base) < 0 ||
+        snap_read_pod(s, saved_u_en) < 0 ||
+        snap_read_pod(s, saved_o_en) < 0 ||
+        snap_read_pod(s, saved_o_base) < 0)
+        return -1;
+    uint8_t has_uhci = 0;
+    if (snap_read_u8(s, &has_uhci) < 0)
+        return -1;
+    if (has_uhci) {
+        if (dev->uhci == NULL)
+            return -1;
+        uhci_t *u = dev->uhci;
+        if (snap_read(s, u, offsetof(uhci_t, port)) < 0 ||
+            snap_read_pod(s, u->fgr_eop) < 0)
+            return -1;
+        for (int i = 0; i < UHCI_PORTS; i++) {
+            if (snap_read_pod(s, u->port[i].sc) < 0 ||
+                snap_read_pod(s, u->port[i].eop) < 0 ||
+                snap_read_pod(s, u->port[i].line) < 0)
+                return -1;
+        }
+    }
+    uhci_update_io_mapping(dev, (uint8_t) (saved_u_base & 0xff), (uint8_t) (saved_u_base >> 8), saved_u_en);
+    if (saved_o_en && saved_o_base)
+        ohci_update_mem_mapping(dev, (uint8_t) ((saved_o_base >> 8) & 0xff),
+                                (uint8_t) ((saved_o_base >> 16) & 0xff),
+                                (uint8_t) ((saved_o_base >> 24) & 0xff), saved_o_en);
+    return 0;
+}
+
 static void *
 usb_init(UNUSED(const device_t *info))
 {
@@ -4748,6 +4816,8 @@ usb_init(UNUSED(const device_t *info))
                     ohci_mmio_writeb, ohci_mmio_writew, ohci_mmio_writel,
                     NULL, MEM_MAPPING_EXTERNAL, dev->ohci);
     usb_reset(dev);
+
+    snapshot_register("USB", 1, usb_snapshot_save, usb_snapshot_load, dev);
 
     return dev;
 }

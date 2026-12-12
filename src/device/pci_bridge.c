@@ -27,6 +27,7 @@
 #include <86box/mem.h>
 #include <86box/device.h>
 #include <86box/pci.h>
+#include <86box/snapshot.h>
 #include <86box/plat_fallthrough.h>
 #include <86box/plat_unused.h>
 
@@ -535,6 +536,31 @@ pci_bridge_reset(void *priv)
     }
 }
 
+static int
+pci_bridge_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    pci_bridge_t *dev = (pci_bridge_t *) priv;
+
+    if (snap_write_u8(s, dev->ctl) != 0)
+        return -1;
+    return snap_write(s, dev->regs, sizeof(dev->regs));
+}
+
+static int
+pci_bridge_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    pci_bridge_t *dev = (pci_bridge_t *) priv;
+    (void) version;
+
+    if (snap_read_u8(s, &dev->ctl) != 0)
+        return -1;
+    if (snap_read(s, dev->regs, sizeof(dev->regs)) != 0)
+        return -1;
+
+    pci_remap_bus(dev->bus_index, dev->regs[0x19]);
+    return 0;
+}
+
 static void *
 pci_bridge_init(const device_t *info)
 {
@@ -589,6 +615,10 @@ pci_bridge_init(const device_t *info)
                               interrupts[(i + 2) & interrupt_mask],
                               interrupts[(i + 3) & interrupt_mask]);
     }
+
+    char snap_tag[16];
+    snprintf(snap_tag, sizeof(snap_tag), "PCIBR%u", (unsigned) dev->bus_index);
+    snapshot_register(snap_tag, 1, pci_bridge_snapshot_save, pci_bridge_snapshot_load, dev);
 
     return dev;
 }

@@ -462,6 +462,9 @@ nvr_time_set_date(void *priv)
 FILE *
 nvr_fopen(char *str, char *mode)
 {
+    if (hdd_overlay_is_enabled() && mode &&
+        (strchr(mode, 'w') || strchr(mode, 'a') || strchr(mode, '+')))
+        return NULL;
     return (plat_fopen(nvr_path(str), mode));
 }
 

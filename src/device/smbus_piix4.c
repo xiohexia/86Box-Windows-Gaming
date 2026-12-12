@@ -25,6 +25,7 @@
 #include <86box/timer.h>
 #include <86box/i2c.h>
 #include <86box/smbus.h>
+#include <86box/snapshot.h>
 #include <86box/plat_fallthrough.h>
 #include "cpu.h"
 
@@ -358,6 +359,63 @@ smbus_piix4_setclock(smbus_piix4_t *dev, int clock)
     dev->bit_period = 1000000.0 / dev->clock;
 }
 
+static int
+smbus_piix4_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    smbus_piix4_t *dev = (smbus_piix4_t *) priv;
+
+    if (snap_write_i32(s, dev->clock) != 0)
+        return -1;
+    if (snap_write_f64(s, dev->bit_period) != 0)
+        return -1;
+    if (snap_write_u8(s, dev->stat) != 0)
+        return -1;
+    if (snap_write_u8(s, dev->next_stat) != 0)
+        return -1;
+    if (snap_write_u8(s, dev->ctl) != 0)
+        return -1;
+    if (snap_write_u8(s, dev->cmd) != 0)
+        return -1;
+    if (snap_write_u8(s, dev->addr) != 0)
+        return -1;
+    if (snap_write_u8(s, dev->data0) != 0)
+        return -1;
+    if (snap_write_u8(s, dev->data1) != 0)
+        return -1;
+    if (snap_write_u8(s, dev->index) != 0)
+        return -1;
+    return snap_write(s, dev->data, sizeof(dev->data));
+}
+
+static int
+smbus_piix4_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    smbus_piix4_t *dev = (smbus_piix4_t *) priv;
+    (void) version;
+
+    if (snap_read_i32(s, &dev->clock) != 0)
+        return -1;
+    if (snap_read_f64(s, &dev->bit_period) != 0)
+        return -1;
+    if (snap_read_u8(s, &dev->stat) != 0)
+        return -1;
+    if (snap_read_u8(s, &dev->next_stat) != 0)
+        return -1;
+    if (snap_read_u8(s, &dev->ctl) != 0)
+        return -1;
+    if (snap_read_u8(s, &dev->cmd) != 0)
+        return -1;
+    if (snap_read_u8(s, &dev->addr) != 0)
+        return -1;
+    if (snap_read_u8(s, &dev->data0) != 0)
+        return -1;
+    if (snap_read_u8(s, &dev->data1) != 0)
+        return -1;
+    if (snap_read_u8(s, &dev->index) != 0)
+        return -1;
+    return snap_read(s, dev->data, sizeof(dev->data));
+}
+
 static void *
 smbus_piix4_init(const device_t *info)
 {
@@ -371,6 +429,8 @@ smbus_piix4_init(const device_t *info)
     timer_add(&dev->response_timer, smbus_piix4_response, dev, 0);
 
     smbus_piix4_setclock(dev, 16384); /* default to 16.384 KHz */
+
+    snapshot_register("SMBUS", 1, smbus_piix4_snapshot_save, smbus_piix4_snapshot_load, dev);
 
     return dev;
 }

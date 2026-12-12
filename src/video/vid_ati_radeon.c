@@ -39,6 +39,8 @@
 #include <86box/vid_ddc.h>
 #include "cpu.h"
 #include <86box/vid_ati_radeon.h>
+#include <86box/snapshot.h>
+#include <86box/plat_unused.h>
 
 #ifdef ENABLE_RADEON_LOG
 int radeon_do_log = ENABLE_RADEON_LOG;
@@ -1430,6 +1432,164 @@ radeon_reset(void *priv)
     radeon_vga_decode_update(dev);
 }
 
+static int
+radeon_pm4_stream_save(snapshot_stream_t *s, const radeon_pm4_stream_t *st)
+{
+    if (snap_write_pod(s, st->state) < 0 ||
+        snap_write_pod(s, st->reg) < 0 ||
+        snap_write_pod(s, st->reg1) < 0 ||
+        snap_write_pod(s, st->one_reg) < 0 ||
+        snap_write_pod(s, st->opcode) < 0 ||
+        snap_write_pod(s, st->remain) < 0 ||
+        snap_write_pod(s, st->count) < 0 ||
+        snap_write_pod(s, st->idx) < 0)
+        return -1;
+    uint32_t save_n = (st->buf != NULL && st->idx <= RADEON_PM4_MAX_PAYLOAD) ? st->idx : 0;
+    if (snap_write_u32(s, save_n) < 0)
+        return -1;
+    if (save_n > 0 && snap_write(s, st->buf, (size_t) save_n * sizeof(uint32_t)) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+radeon_pm4_stream_load(snapshot_stream_t *s, radeon_pm4_stream_t *st)
+{
+    uint32_t save_n = 0;
+    if (snap_read_pod(s, st->state) < 0 ||
+        snap_read_pod(s, st->reg) < 0 ||
+        snap_read_pod(s, st->reg1) < 0 ||
+        snap_read_pod(s, st->one_reg) < 0 ||
+        snap_read_pod(s, st->opcode) < 0 ||
+        snap_read_pod(s, st->remain) < 0 ||
+        snap_read_pod(s, st->count) < 0 ||
+        snap_read_pod(s, st->idx) < 0 ||
+        snap_read_u32(s, &save_n) < 0)
+        return -1;
+    if (save_n > RADEON_PM4_MAX_PAYLOAD)
+        return -1;
+    if (save_n > 0) {
+        if (st->buf == NULL)
+            return -1;
+        if (snap_read(s, st->buf, (size_t) save_n * sizeof(uint32_t)) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static void
+radeon_snapshot_pre_save(void *priv)
+{
+    radeon_t *dev = (radeon_t *) priv;
+    /* Drain scanout worker + Vulkan async/direct_fb/fast-clear/RT so svga.vram is 100% coherent. */
+    radeon_display_scanout_wait(dev);
+    radeon_3d_finish_async(dev);
+    radeon_3d_materialize_direct_fb(dev);
+    radeon_2d_materialize_fast_clear(dev);
+    radeon_3d_flush_vram(dev);
+}
+
+static void
+radeon_snapshot_post_load(void *priv)
+{
+    radeon_t *dev = (radeon_t *) priv;
+    if (dev->r3d.vk != NULL)
+        radeon_vk_reset(dev->r3d.vk);
+    radeon_mark_vram_dirty_blocks(dev, 0, dev->vram_size);
+    dev->r3d.rt_dirty_from_vram = 1;
+    dev->r3d.zb_dirty_from_vram = 1;
+    dev->r3d.tex_gen++;
+    dev->r3d.ubo_gen++;
+    dev->svga.fullchange = dev->svga.monitor->mon_changeframecount;
+}
+
+static int
+radeon_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const radeon_t *dev = (const radeon_t *) priv;
+
+    if (snap_write_pod(s, dev->pci_regs) < 0 ||
+        snap_write_pod(s, dev->pci_subsys_vendor) < 0 ||
+        snap_write_pod(s, dev->pci_subsys_id) < 0 ||
+        snap_write_pod(s, dev->vga_disabled) < 0 ||
+        snap_write_pod(s, dev->lfb_base) < 0 ||
+        snap_write_pod(s, dev->io_base) < 0 ||
+        snap_write_pod(s, dev->mmio_base) < 0 ||
+        snap_write(s, &dev->mm_index, offsetof(radeon_t, i2c) - offsetof(radeon_t, mm_index)) < 0 ||
+        snap_write_pod(s, dev->i2c_cntl_0) < 0 ||
+        snap_write_pod(s, dev->i2c_cntl_1) < 0 ||
+        snap_write(s, &dev->clock_cntl_index, offsetof(radeon_t, vline_timer) - offsetof(radeon_t, clock_cntl_index)) < 0 ||
+        snap_write(s, &dev->cp_rb_base, offsetof(radeon_t, cp_ring_stream) - offsetof(radeon_t, cp_rb_base)) < 0 ||
+        radeon_pm4_stream_save(s, &dev->cp_ring_stream) < 0 ||
+        radeon_pm4_stream_save(s, &dev->cp_pri_stream) < 0 ||
+        radeon_pm4_stream_save(s, &dev->cp_ind_stream) < 0 ||
+        radeon_pm4_stream_save(s, &dev->cp_ib_stream) < 0 ||
+        snap_write(s, &dev->default_offset, offsetof(radeon_t, r3d) - offsetof(radeon_t, default_offset)) < 0 ||
+        snap_write(s, &dev->r3d.pp_cntl, offsetof(radeon_t, r3d.scratch_verts) - offsetof(radeon_t, r3d.pp_cntl)) < 0 ||
+        snap_write(s, &dev->r3d.rt_dirty_from_vram,
+                   offsetof(radeon_t, r3d.perf_hostdata_bytes) - offsetof(radeon_t, r3d.rt_dirty_from_vram)) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+radeon_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    radeon_t *dev = (radeon_t *) priv;
+
+    radeon_display_scanout_wait(dev);
+    if (dev->r3d.vk != NULL)
+        radeon_vk_reset(dev->r3d.vk);
+
+    if (snap_read_pod(s, dev->pci_regs) < 0 ||
+        snap_read_pod(s, dev->pci_subsys_vendor) < 0 ||
+        snap_read_pod(s, dev->pci_subsys_id) < 0 ||
+        snap_read_pod(s, dev->vga_disabled) < 0 ||
+        snap_read_pod(s, dev->lfb_base) < 0 ||
+        snap_read_pod(s, dev->io_base) < 0 ||
+        snap_read_pod(s, dev->mmio_base) < 0 ||
+        snap_read(s, &dev->mm_index, offsetof(radeon_t, i2c) - offsetof(radeon_t, mm_index)) < 0 ||
+        snap_read_pod(s, dev->i2c_cntl_0) < 0 ||
+        snap_read_pod(s, dev->i2c_cntl_1) < 0 ||
+        snap_read(s, &dev->clock_cntl_index, offsetof(radeon_t, vline_timer) - offsetof(radeon_t, clock_cntl_index)) < 0 ||
+        snap_read(s, &dev->cp_rb_base, offsetof(radeon_t, cp_ring_stream) - offsetof(radeon_t, cp_rb_base)) < 0 ||
+        radeon_pm4_stream_load(s, &dev->cp_ring_stream) < 0 ||
+        radeon_pm4_stream_load(s, &dev->cp_pri_stream) < 0 ||
+        radeon_pm4_stream_load(s, &dev->cp_ind_stream) < 0 ||
+        radeon_pm4_stream_load(s, &dev->cp_ib_stream) < 0 ||
+        snap_read(s, &dev->default_offset, offsetof(radeon_t, r3d) - offsetof(radeon_t, default_offset)) < 0 ||
+        snap_read(s, &dev->r3d.pp_cntl, offsetof(radeon_t, r3d.scratch_verts) - offsetof(radeon_t, r3d.pp_cntl)) < 0 ||
+        snap_read(s, &dev->r3d.rt_dirty_from_vram,
+                  offsetof(radeon_t, r3d.perf_hostdata_bytes) - offsetof(radeon_t, r3d.rt_dirty_from_vram)) < 0)
+        return -1;
+
+    /* Re-apply PCI BAR, ROM BAR, I/O, VGA decode, banking, DAC, and IRQ state. */
+    radeon_update_mappings(dev);
+    radeon_io_set(dev);
+    if (dev->has_bios_rom) {
+        if (dev->pci_regs[PCI_REG_ROM_BAR_BYTE0] & 0x01) {
+            uint32_t romaddr = ((uint32_t) dev->pci_regs[PCI_REG_ROM_BAR_BYTE3] << 24)
+                | ((uint32_t) dev->pci_regs[PCI_REG_ROM_BAR_BYTE2] << 16);
+            mem_mapping_set_addr(&dev->bios_rom.mapping, romaddr, RADEON_ROM_SIZE);
+            mem_mapping_enable(&dev->bios_rom.mapping);
+        } else {
+            mem_mapping_disable(&dev->bios_rom.mapping);
+        }
+    }
+    radeon_vga_decode_update(dev);
+    radeon_update_banking(dev);
+    radeon_dac_mask_apply(dev);
+    radeon_gen_int_update(dev);
+    radeon_3d_update_rt_bounds(dev);
+    dev->r3d.direct_fb[0].valid = 0;
+    dev->r3d.direct_fb[1].valid = 0;
+    dev->r3d.async_rb_pending   = 0;
+    svga_recalctimings(&dev->svga);
+    return 0;
+}
+
 static void *
 radeon_init(const device_t *info)
 {
@@ -1499,6 +1659,9 @@ radeon_init(const device_t *info)
 
     pci_add_card(dev->is_agp ? PCI_ADD_AGP : PCI_ADD_NORMAL,
                  radeon_pci_read, radeon_pci_write, dev, &dev->pci_slot);
+
+    snapshot_register("RADEON", 1, radeon_snapshot_save, radeon_snapshot_load, dev);
+    snapshot_register_quiesce(radeon_snapshot_pre_save, radeon_snapshot_post_load, dev);
 
     radeon_log("RADEON R100: initialized (%s, %d MB VRAM, PCI %04x:%04x subsys %04x:%04x)\n",
                dev->is_agp ? "AGP" : "PCI", cfg_vram_mb,

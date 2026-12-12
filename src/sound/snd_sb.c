@@ -47,6 +47,7 @@
 #include "cpu.h"
 #include <86box/timer.h>
 #include <86box/snd_sb.h>
+#include <86box/snapshot.h>
 #include <86box/plat_unused.h>
 #include <86box/snd_azt2316a.h>
 
@@ -5666,6 +5667,52 @@ sb_pro_compat_init(UNUSED(const device_t *info))
     return sb;
 }
 
+static int
+sb16_snapshot_save(snapshot_stream_t *s, void *priv)
+{
+    const sb_t     *sb  = (const sb_t *) priv;
+    const sb_dsp_t *dsp = &sb->dsp;
+    if (snap_write(s, &dsp->sb_8_length, offsetof(sb_dsp_t, dma_readb) - offsetof(sb_dsp_t, sb_8_length)) < 0 ||
+        snap_write(s, &dsp->sb_read_data, offsetof(sb_dsp_t, irq_update) - offsetof(sb_dsp_t, sb_read_data)) < 0 ||
+        snap_write(s, &dsp->sbe2, offsetof(sb_dsp_t, output_timer) - offsetof(sb_dsp_t, sbe2)) < 0 ||
+        snap_write_pod(s, dsp->sblatcho) < 0 ||
+        snap_write_pod(s, dsp->sblatchi) < 0 ||
+        snap_write_pod(s, dsp->sb_addr) < 0 ||
+        snap_write_pod(s, dsp->stereo) < 0 ||
+        snap_write_pod(s, dsp->stereoi) < 0 ||
+        snap_write_pod(s, dsp->asp_data_len) < 0 ||
+        snap_write_pod(s, dsp->wb_full) < 0 ||
+        snap_write_pod(s, dsp->busy_count) < 0 ||
+        snap_write_pod(s, sb->mixer_sb16) < 0)
+        return -1;
+    return 0;
+}
+
+static int
+sb16_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
+{
+    if (version != 1)
+        return -1;
+    sb_t     *sb  = (sb_t *) priv;
+    sb_dsp_t *dsp = &sb->dsp;
+    if (snap_read(s, &dsp->sb_8_length, offsetof(sb_dsp_t, dma_readb) - offsetof(sb_dsp_t, sb_8_length)) < 0 ||
+        snap_read(s, &dsp->sb_read_data, offsetof(sb_dsp_t, irq_update) - offsetof(sb_dsp_t, sb_read_data)) < 0 ||
+        snap_read(s, &dsp->sbe2, offsetof(sb_dsp_t, output_timer) - offsetof(sb_dsp_t, sbe2)) < 0 ||
+        snap_read_pod(s, dsp->sblatcho) < 0 ||
+        snap_read_pod(s, dsp->sblatchi) < 0 ||
+        snap_read_pod(s, dsp->sb_addr) < 0 ||
+        snap_read_pod(s, dsp->stereo) < 0 ||
+        snap_read_pod(s, dsp->stereoi) < 0 ||
+        snap_read_pod(s, dsp->asp_data_len) < 0 ||
+        snap_read_pod(s, dsp->wb_full) < 0 ||
+        snap_read_pod(s, dsp->busy_count) < 0 ||
+        snap_read_pod(s, sb->mixer_sb16) < 0)
+        return -1;
+    dsp->pos = 0;
+    memset(dsp->buffer, 0, sizeof(dsp->buffer));
+    return 0;
+}
+
 static void *
 sb_16_init(UNUSED(const device_t *info))
 {
@@ -5739,6 +5786,8 @@ sb_16_init(UNUSED(const device_t *info))
             sb->gameport_addr = 0x200;
         }
     }
+
+    snapshot_register("SB16", 1, sb16_snapshot_save, sb16_snapshot_load, sb);
 
     return sb;
 }
