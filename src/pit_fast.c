@@ -150,7 +150,7 @@ pitf_sync_lazy_refresh(ctrf_t *ctr, int exit_lazy)
     uint128_t      now_fp = (uint128_t) now << 32;
     uint128_t      nxt_fp = ((uint128_t) ctr->lazy_next_int << 32) | (uint128_t) ctr->lazy_next_frac;
 
-    if (TIMER_VAL_LESS_THAN_VAL(ctr->lazy_next_int, now) && (ctr->pit_const > 0ULL)) {
+    if ((now_fp >= nxt_fp) && (ctr->pit_const > 0ULL)) {
         if (ctr->m == 2) {
             const uint64_t period = (uint64_t) l * ctr->pit_const;
             if (period > 0ULL) {
@@ -172,7 +172,7 @@ pitf_sync_lazy_refresh(ctrf_t *ctr, int exit_lazy)
                     if (refresh_at_enable && (full_n & 1ULL))
                         ppi.pb ^= 0x10;
                 }
-                while (nxt_fp < now_fp) {
+                while (nxt_fp <= now_fp) {
                     if (ctr->out) {
                         ctr->out = 0;
                         nxt_fp += (uint128_t) h_hi;
