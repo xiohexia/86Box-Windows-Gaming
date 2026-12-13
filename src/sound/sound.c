@@ -953,26 +953,35 @@ sound_pos_global_get(void)
 }
 
 uint64_t
-sound_poll_remaining_u64(void)
+sound_poll_remaining_from_ts(uint64_t ts_int, uint32_t ts_frac)
 {
     if (sound_in_flush || !sound_cur_latch || (sound_cur_len <= 0) || (sound_buf_len <= 0)
         || !timer_is_enabled(&sound_poll_timer))
         return 0ULL;
-    return timer_get_remaining_u64(&sound_poll_timer);
+
+    const uint128_t end_fp = ((uint128_t) sound_poll_timer.ts_integer << 32) | (uint128_t) sound_poll_timer.ts_frac;
+    const uint128_t cur_fp = ((uint128_t) ts_int << 32) | (uint128_t) ts_frac;
+
+    if (end_fp <= cur_fp)
+        return 0ULL;
+
+    const uint128_t rem = end_fp - cur_fp;
+    return (rem > (uint128_t) UINT64_MAX) ? UINT64_MAX : (uint64_t) rem;
 }
 
 int
-sound_pos_at_offset(uint64_t delta_fp)
+sound_pos_at_ts(uint64_t ts_int, uint32_t ts_frac)
 {
     if (sound_in_flush)
         return sound_buf_len;
     if (!sound_cur_latch || (sound_cur_len <= 0) || (sound_buf_len <= 0) || !timer_is_enabled(&sound_poll_timer))
         return 0;
 
-    uint128_t rem = timer_get_remaining_u64(&sound_poll_timer);
-    uint128_t tot = (uint128_t) sound_cur_latch * (uint128_t) (uint32_t) sound_cur_len;
+    const uint128_t end_fp = ((uint128_t) sound_poll_timer.ts_integer << 32) | (uint128_t) sound_poll_timer.ts_frac;
+    const uint128_t cur_fp = ((uint128_t) ts_int << 32) | (uint128_t) ts_frac;
+    const uint128_t tot    = (uint128_t) sound_cur_latch * (uint128_t) (uint32_t) sound_cur_len;
+    const uint128_t rem    = (end_fp > cur_fp) ? (end_fp - cur_fp) : 0;
 
-    rem = (rem > (uint128_t) delta_fp) ? (rem - (uint128_t) delta_fp) : 0;
     if (rem >= tot)
         return 0;
 

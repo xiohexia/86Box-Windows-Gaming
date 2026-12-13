@@ -108,8 +108,8 @@ extern int midi_freq;
 extern int midi_buf_size;
 
 extern int      sound_pos_global_get(void);
-extern uint64_t sound_poll_remaining_u64(void);
-extern int      sound_pos_at_offset(uint64_t delta_fp);
+extern uint64_t sound_poll_remaining_from_ts(uint64_t ts_int, uint32_t ts_frac);
+extern int      sound_pos_at_ts(uint64_t ts_int, uint32_t ts_frac);
 extern int music_pos_global_get(void);
 extern int ym2151_pos_global_get(void);
 extern int wavetable_pos_global_get(void);

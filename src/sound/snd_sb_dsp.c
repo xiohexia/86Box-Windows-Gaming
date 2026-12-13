@@ -2956,8 +2956,8 @@ pollsb(void *priv)
         const int      step      = is_stereo ? 2 : 1;
         const uint64_t latch     = (uint64_t) dsp->sblatcho;
         const int      avail_irq = (dsp->sb_16_length >= step) ? (dsp->sb_16_length / step) : 0;
-        const uint64_t rem_snd   = sound_poll_remaining_u64();
-        const int      avail_buf = (latch && (rem_snd > latch)) ? (int) ((rem_snd - latch) / latch) : 0;
+        const uint64_t rem_snd   = sound_poll_remaining_from_ts(dsp->output_timer.ts_integer, dsp->output_timer.ts_frac);
+        const int      avail_buf = (latch && (rem_snd > latch)) ? (int) ((rem_snd - 1ULL) / latch) : 0;
         int            batch     = 16;
 
         if (batch > avail_irq)
@@ -2966,9 +2966,22 @@ pollsb(void *priv)
             batch = avail_buf;
 
         if (batch >= 2) {
-            int done = 0;
+            uint128_t cur_fp = ((uint128_t) dsp->output_timer.ts_integer << 32) | (uint128_t) dsp->output_timer.ts_frac;
+            int       done   = 0;
 
-            sb_dsp_update(dsp);
+            /* Fill up to this scheduled output_timer tick with the previous sample
+               (exact phase-locked grid, immune to tsc block-end jitter). */
+            {
+                const int t0 = sound_pos_at_ts((uint64_t) (cur_fp >> 32), (uint32_t) cur_fp);
+                if (dsp->muted) {
+                    dsp->sbdatl = 0;
+                    dsp->sbdatr = 0;
+                }
+                for (; dsp->pos < t0; dsp->pos++) {
+                    dsp->buffer[dsp->pos * 2]     = dsp->sbdatl;
+                    dsp->buffer[dsp->pos * 2 + 1] = dsp->sbdatr;
+                }
+            }
             for (int k = 0; k < batch; k++) {
                 if (is_stereo) {
                     data[0] = dsp->dma_readw(dsp->dma_priv);
@@ -2995,14 +3008,20 @@ pollsb(void *priv)
                     dsp->ess_dma_counter += 2;
                 }
                 done++;
-                if (dsp->muted) {
-                    dsp->sbdatl = 0;
-                    dsp->sbdatr = 0;
-                }
-                const int target = sound_pos_at_offset((uint64_t) done * latch);
-                for (; dsp->pos < target; dsp->pos++) {
-                    dsp->buffer[dsp->pos * 2]     = dsp->sbdatl;
-                    dsp->buffer[dsp->pos * 2 + 1] = dsp->sbdatr;
+                cur_fp += (uint128_t) latch;
+                /* Leave the last sample in sbdatl/sbdatr to be filled up to
+                   T_out + batch*latch on the next pollsb (or sound_poll flush),
+                   matching unbatched pollsb without stretching/dropping samples. */
+                if ((k + 1) < batch) {
+                    if (dsp->muted) {
+                        dsp->sbdatl = 0;
+                        dsp->sbdatr = 0;
+                    }
+                    const int target = sound_pos_at_ts((uint64_t) (cur_fp >> 32), (uint32_t) cur_fp);
+                    for (; dsp->pos < target; dsp->pos++) {
+                        dsp->buffer[dsp->pos * 2]     = dsp->sbdatl;
+                        dsp->buffer[dsp->pos * 2 + 1] = dsp->sbdatr;
+                    }
                 }
             }
             if (done > 0) {
