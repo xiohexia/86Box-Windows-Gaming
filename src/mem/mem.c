@@ -395,7 +395,7 @@ static int            mem_ap_used;
    flush_write_lookup / resetreadlookup, and checked against mem_mapping_gen
    and CPL on every hit. CPU thread fills/reads; device threads may bump
    epochs/gen. */
-#define MEM_MMIO_ENTRIES 512
+#define MEM_MMIO_ENTRIES 1024
 #define MEM_MMIO_VALID   0x00100000u
 
 typedef struct mem_mmio_w_entry_t {
@@ -575,6 +575,12 @@ static uint8_t writelookup_ring3[MEM_LOOKUP_SIZE];
 #define MEM_META_TRACKED 2u
 static uint32_t readlookup_meta[MEM_LOOKUP_SIZE];
 static uint32_t writelookup_meta[MEM_LOOKUP_SIZE];
+/* Reverse map vpage -> ring slot for readlookup[0..MEM_LOOKUP_SIZE-1] and
+   writelookup[0..MEM_LOOKUP_SIZE-1] so re-inserting an invalidated page reuses
+   its existing slot (preventing duplicate ghost entries and false evictions
+   once readl_used/writel_used reaches 65,536). */
+static uint16_t readlookup_slot[1048576];
+static uint16_t writelookup_slot[1048576];
 
 /* The slots of the entries ring 3 may not use, added since the last flush,
    so that entering ring 3 visits only those and not the whole tables. A
@@ -1183,8 +1189,10 @@ drop_ring0_read_entry(int c)
         const int pg = readlookup[c];
 
         if (c < MEM_LOOKUP_SIZE) {
-            readlookup2[pg]      = LOOKUP_INV;
-            readlookup_fetch[pg] = 0;
+            if (readlookup_slot[pg] == (uint16_t) c) {
+                readlookup2[pg]      = LOOKUP_INV;
+                readlookup_fetch[pg] = 0;
+            }
         } else {
             readlookup2[pg | 1048576] = LOOKUP_INV;
         }
@@ -1196,9 +1204,12 @@ static void
 drop_ring0_write_entry(int c)
 {
     if ((writelookup[c] != (int) 0xffffffff) && !writelookup_ring3[c]) {
-        page_lookup[writelookup[c]]  = NULL;
-        writelookup2[writelookup[c]] = LOOKUP_INV;
-        writelookup[c]               = 0xffffffff;
+        const int pg = writelookup[c];
+        if (writelookup_slot[pg] == (uint16_t) c) {
+            page_lookup[pg]  = NULL;
+            writelookup2[pg] = LOOKUP_INV;
+        }
+        writelookup[c] = 0xffffffff;
     }
 }
 
@@ -1820,7 +1831,7 @@ flushmmucache_cr3_revalidate(void)
     uint64_t unchanged_pidx[16];
     uint32_t arm_pfns[1024];
     uint32_t arm_cnt             = 0u;
-    int      all_read_unchanged  = (readl_used[1] == 0);
+    int      all_read_unchanged  = 1;
     int      all_write_unchanged = (writelookup_tracked_num <= MEM_WRITELOOKUP_TRACKED_MAX);
 
     for (uint32_t w = 0; w < 16u; w++) {
@@ -1911,6 +1922,12 @@ flushmmucache_cr3_revalidate(void)
                     mem_write_pidx_mask[w] &= ~bbit;
                     unch |= bbit;
                 } else {
+                    if (!full_reset) {
+                        mem_cr3_clear_pidx_direct(pidx, &held_locked);
+                        mem_read_pidx_mask[w] &= ~bbit;
+                        mem_write_pidx_mask[w] &= ~bbit;
+                        unch |= bbit;
+                    }
                     if (rmask & bbit)
                         cr3_read_inval = 1;
                     if (xmask & bbit)
@@ -2022,6 +2039,22 @@ flushmmucache_cr3_revalidate(void)
         writelookup_has_tracked = 0;
     }
 
+    if (UNLIKELY(readl_used[1] > 0)) {
+        if (!held_locked) {
+            mem_held_lock_take();
+            held_locked = 1;
+        }
+        for (int c = MEM_LOOKUP_SIZE; c < (MEM_LOOKUP_SIZE + readl_used[1]); c++) {
+            const int pg = readlookup[c];
+            if (pg != (int) 0xffffffff) {
+                readlookup2[pg | 1048576] = LOOKUP_INV;
+                readlookup[c]             = 0xffffffff;
+            }
+        }
+        readl_used[1] = 0;
+        readlnext[1]  = 0;
+    }
+
     if (LIKELY(all_read_unchanged && all_write_unchanged)) {
         if (held_locked)
             mem_held_lock_drop();
@@ -2057,6 +2090,8 @@ flushmmucache_cr3_revalidate(void)
                 readlookup_meta[c]  = readlookup_meta[end];
                 readlookup_ring3[c] = readlookup_ring3[end];
                 readlookup[end]     = 0xffffffff;
+                if (readlookup[c] != (int) 0xffffffff)
+                    readlookup_slot[readlookup[c]] = (uint16_t) c;
                 continue;
             }
             const uint32_t meta = readlookup_meta[c];
@@ -2088,21 +2123,11 @@ flushmmucache_cr3_revalidate(void)
             readlookup_meta[c]  = readlookup_meta[end];
             readlookup_ring3[c] = readlookup_ring3[end];
             readlookup[end]     = 0xffffffff;
+            if (readlookup[c] != (int) 0xffffffff)
+                readlookup_slot[readlookup[c]] = (uint16_t) c;
         }
         readl_used[0] = end;
         readlnext[0]  = (end < MEM_LOOKUP_SIZE) ? end : 0;
-
-        if (UNLIKELY(readl_used[1] > 0)) {
-            for (int c = MEM_LOOKUP_SIZE; c < (MEM_LOOKUP_SIZE + readl_used[1]); c++) {
-                const int pg = readlookup[c];
-                if (pg != (int) 0xffffffff) {
-                    readlookup2[pg | 1048576] = LOOKUP_INV;
-                    readlookup[c]             = 0xffffffff;
-                }
-            }
-            readl_used[1] = 0;
-            readlnext[1]  = 0;
-        }
     }
 
     /* Revalidate active plain untracked RAM write TLB entries (skipped
@@ -2136,6 +2161,8 @@ flushmmucache_cr3_revalidate(void)
                 writelookup_meta[c]  = writelookup_meta[end];
                 writelookup_ring3[c] = writelookup_ring3[end];
                 writelookup[end]     = 0xffffffff;
+                if (writelookup[c] != (int) 0xffffffff)
+                    writelookup_slot[writelookup[c]] = (uint16_t) c;
                 continue;
             }
             const uint32_t meta = writelookup_meta[c];
@@ -2147,6 +2174,8 @@ flushmmucache_cr3_revalidate(void)
                 writelookup_meta[c]  = writelookup_meta[end];
                 writelookup_ring3[c] = writelookup_ring3[end];
                 writelookup[end]     = 0xffffffff;
+                if (writelookup[c] != (int) 0xffffffff)
+                    writelookup_slot[writelookup[c]] = (uint16_t) c;
                 continue;
             }
             const uint32_t r3   = meta & 1u;
@@ -2175,6 +2204,8 @@ flushmmucache_cr3_revalidate(void)
             writelookup_meta[c]  = writelookup_meta[end];
             writelookup_ring3[c] = writelookup_ring3[end];
             writelookup[end]     = 0xffffffff;
+            if (writelookup[c] != (int) 0xffffffff)
+                writelookup_slot[writelookup[c]] = (uint16_t) c;
         }
         writel_used = end;
         writelnext  = (end < MEM_LOOKUP_SIZE) ? end : 0;
@@ -2632,13 +2663,16 @@ addreadlookup(uint32_t virt, uint32_t phys)
     if (readlookup[cur_rln] != (int) 0xffffffff) {
         /* An entry a string instruction saved for this page goes with it
            (386_common.h). */
-        if (is_cpu_thread && ((uint32_t) readlookup[cur_rln] == (is_compare ? mmut_hit_r2_page : mmut_hit_r_page)))
-            *(is_compare ? &mmut_hit_r2 : &mmut_hit_r) = (uintptr_t) LOOKUP_INV;
-        readlookup2[large_offset | readlookup[cur_rln]] = LOOKUP_INV;
-        if (!large_offset)
-            readlookup_fetch[readlookup[cur_rln]] = 0;
-        if (mem_held_num)
-            readlookup_held[large_offset | readlookup[cur_rln]] = 0;
+        const int old_pg = readlookup[cur_rln];
+        if (large_offset || (readlookup_slot[old_pg] == (uint16_t) cur_rln)) {
+            if (is_cpu_thread && ((uint32_t) old_pg == (is_compare ? mmut_hit_r2_page : mmut_hit_r_page)))
+                *(is_compare ? &mmut_hit_r2 : &mmut_hit_r) = (uintptr_t) LOOKUP_INV;
+            readlookup2[large_offset | old_pg] = LOOKUP_INV;
+            if (!large_offset)
+                readlookup_fetch[old_pg] = 0;
+            if (mem_held_num)
+                readlookup_held[large_offset | old_pg] = 0;
+        }
     }
 
     /* Held when the page's own walk says ring 3 may not read it; the bit
@@ -2665,6 +2699,7 @@ addreadlookup(uint32_t virt, uint32_t phys)
         const uint32_t pg   = virt >> 12;
         const uint32_t pidx = pg >> 10;
 
+        readlookup_slot[pg]      = (uint16_t) cur_rln;
         readlookup_meta[cur_rln] = (phys & ~0xfffu) | (uint32_t) readlookup_ring3[cur_rln];
         mem_read_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
@@ -2698,13 +2733,22 @@ addreadlookup_fast(uint32_t virt, uint32_t phys)
             return;
         if (UNLIKELY(readlookup2[index] != (uintptr_t) LOOKUP_INV))
             return;
-        const int cur_rln = readlnext[0];
-        const int old_pg  = readlookup[cur_rln];
-        if (UNLIKELY(old_pg != (int) 0xffffffff)) {
-            if (is_cpu_thread && ((uint32_t) old_pg == mmut_hit_r_page))
-                mmut_hit_r = (uintptr_t) LOOKUP_INV;
-            readlookup2[old_pg]      = LOOKUP_INV;
-            readlookup_fetch[old_pg] = 0;
+        const uint32_t prev_s = readlookup_slot[index];
+        int            cur_rln;
+        int            reused = 0;
+        if ((prev_s < (uint32_t) readl_used[0]) && (readlookup[prev_s] == (int) index)) {
+            cur_rln = (int) prev_s;
+            reused  = 1;
+        } else {
+            cur_rln          = readlnext[0];
+            const int old_pg = readlookup[cur_rln];
+            if (UNLIKELY(old_pg != (int) 0xffffffff) && (readlookup_slot[old_pg] == (uint16_t) cur_rln)) {
+                if (is_cpu_thread && ((uint32_t) old_pg == mmut_hit_r_page))
+                    mmut_hit_r = (uintptr_t) LOOKUP_INV;
+                readlookup2[old_pg]      = LOOKUP_INV;
+                readlookup_fetch[old_pg] = 0;
+            }
+            readlookup_slot[index] = (uint16_t) cur_rln;
         }
         const uintptr_t ptr = (uintptr_t) &ram[(uintptr_t) (phys & ~0xFFF) - (uintptr_t) (virt & ~0xfff)];
         readlookup_fetch[index]   = (cr0 >> 31) && (mmu_walk_frame_of(virt) == (uint64_t) (phys & ~0xfffu));
@@ -2722,9 +2766,11 @@ addreadlookup_fast(uint32_t virt, uint32_t phys)
                 readlookup_ring0[readlookup_ring0_num] = cur_rln;
             readlookup_ring0_num++;
         }
-        readlnext[0] = (cur_rln + 1) & (MEM_LOOKUP_SIZE - 1);
-        if (UNLIKELY(readl_used[0] < MEM_LOOKUP_SIZE))
-            readl_used[0]++;
+        if (LIKELY(!reused)) {
+            readlnext[0] = (cur_rln + 1) & (MEM_LOOKUP_SIZE - 1);
+            if (UNLIKELY(readl_used[0] < MEM_LOOKUP_SIZE))
+                readl_used[0]++;
+        }
         cycles -= 9;
         return;
     }
@@ -2747,13 +2793,22 @@ addwritelookup_fast_untracked(uint32_t virt, uint32_t phys)
             return;
         if (UNLIKELY(page_lookup[index] != NULL))
             return;
-        const int cur_wln = writelnext;
-        const int old_pg  = writelookup[cur_wln];
-        if (UNLIKELY(old_pg != -1)) {
-            if (is_cpu_thread && ((uint32_t) old_pg == mmut_hit_w_page))
-                mmut_hit_w = (uintptr_t) LOOKUP_INV;
-            page_lookup[old_pg]  = NULL;
-            writelookup2[old_pg] = LOOKUP_INV;
+        const uint32_t prev_s = writelookup_slot[index];
+        int            cur_wln;
+        int            reused = 0;
+        if ((prev_s < (uint32_t) writel_used) && (writelookup[prev_s] == (int) index)) {
+            cur_wln = (int) prev_s;
+            reused  = 1;
+        } else {
+            cur_wln          = writelnext;
+            const int old_pg = writelookup[cur_wln];
+            if (UNLIKELY(old_pg != -1) && (writelookup_slot[old_pg] == (uint16_t) cur_wln)) {
+                if (is_cpu_thread && ((uint32_t) old_pg == mmut_hit_w_page))
+                    mmut_hit_w = (uintptr_t) LOOKUP_INV;
+                page_lookup[old_pg]  = NULL;
+                writelookup2[old_pg] = LOOKUP_INV;
+            }
+            writelookup_slot[index] = (uint16_t) cur_wln;
         }
         writelookup2[index]        = (uintptr_t) &ram[(uintptr_t) (phys & ~0xFFF) - (uintptr_t) (virt & ~0xfff)];
         const int r3               = mmu_ring3_may_use(virt, 6);
@@ -2772,9 +2827,11 @@ addwritelookup_fast_untracked(uint32_t virt, uint32_t phys)
             writelookup_ring0_num++;
         }
         writelookup[cur_wln] = (int) index;
-        writelnext           = (cur_wln + 1) & (MEM_LOOKUP_SIZE - 1);
-        if (UNLIKELY(writel_used < MEM_LOOKUP_SIZE))
-            writel_used++;
+        if (LIKELY(!reused)) {
+            writelnext = (cur_wln + 1) & (MEM_LOOKUP_SIZE - 1);
+            if (UNLIKELY(writel_used < MEM_LOOKUP_SIZE))
+                writel_used++;
+        }
         cycles -= 9;
         return;
     }
@@ -2837,12 +2894,15 @@ addwritelookup_remapped(uint32_t virt, uint32_t phys, uint32_t ram_addr)
     if (writelookup[writelnext] != -1) {
         /* An entry a string instruction saved for this page goes with it
            (386_common.h). */
-        if (is_cpu_thread && ((uint32_t) writelookup[writelnext] == mmut_hit_w_page))
-            mmut_hit_w = (uintptr_t) LOOKUP_INV;
-        page_lookup[writelookup[writelnext]]  = NULL;
-        writelookup2[writelookup[writelnext]] = LOOKUP_INV;
-        if (mem_held_num)
-            writelookup_held[writelookup[writelnext]] = 0;
+        const int old_pg = writelookup[writelnext];
+        if (writelookup_slot[old_pg] == (uint16_t) writelnext) {
+            if (is_cpu_thread && ((uint32_t) old_pg == mmut_hit_w_page))
+                mmut_hit_w = (uintptr_t) LOOKUP_INV;
+            page_lookup[old_pg]  = NULL;
+            writelookup2[old_pg] = LOOKUP_INV;
+            if (mem_held_num)
+                writelookup_held[old_pg] = 0;
+        }
     }
     if ((carry != (uintptr_t) LOOKUP_INV) && (writelookup_held_at(virt >> 12) < 0))
         carry = (uintptr_t) LOOKUP_INV;
@@ -2897,6 +2957,7 @@ addwritelookup_remapped(uint32_t virt, uint32_t phys, uint32_t ram_addr)
         const uint32_t pg      = virt >> 12;
         const uint32_t pidx    = pg >> 10;
 
+        writelookup_slot[pg]         = (uint16_t) writelnext;
         writelookup_meta[writelnext] = (phys & ~0xfffu) | (uint32_t) writelookup_ring3[writelnext] | tracked;
         mem_write_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
         if (tracked)

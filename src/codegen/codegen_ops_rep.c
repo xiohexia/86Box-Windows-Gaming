@@ -266,7 +266,10 @@ rep_run_room(x86seg *seg, int is_stos, int shift, uint32_t mask, uint32_t cnt, u
        avoids 64-bit segment-limit math and flag/descriptor checks on every MMIO run. */
     if (__builtin_expect(!(cpu_cur_status & (CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTFLATES))
                              && !(cpu_state.flags & D_FLAG) && !cpu_dr_armed
-                             && (mask == 0xffffffffu) && (is_stos || (seg == &cpu_state.seg_ds)),
+                             && (mask == 0xffffffffu)
+                             && (is_stos || (seg == &cpu_state.seg_ds)
+                                 || ((seg->base == 0u) && (seg->limit_low == 0u)
+                                     && (seg->limit_high == 0xffffffffu) && (seg->access & 0x80))),
                          1)) {
         if (__builtin_expect(!cnt, 0))
             return 0;
