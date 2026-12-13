@@ -597,9 +597,21 @@ SSE_DEF_A16_A32(MOVSS_rm_xmm, {
         body                                                                         \
     }
 
-SSE_MMX_DEF_A16_A32(CVTPI2PS, {
+/* Intel SDM Vol. 2A: CVTPI2PS xmm, mm transitions x87 FPU to MMX state,
+   but CVTPI2PS xmm, m64 does NOT transition x87 FPU to MMX state (nor does
+   it check pending x87 exceptions). */
+SSE_DEF_A16_A32(CVTPI2PS, {
     MMX_REG  src;
     uint32_t exc = 0u;
+    if (cpu_mod == 3) {
+        if (fpu_softfloat) {
+            FPU_check_pending_exceptions();
+        } else if (x87_legacy_pending())
+            return 1;
+        if ((cpu_state.TOP & 7) || !cpu_state.ismmx)
+            CPU_BLOCK_END();
+        x87_set_mmx();
+    }
     MMX_GETSRC();
     float r0 = sse_cvt_i32_to_f32(src.sl[0], &exc);
     float r1 = sse_cvt_i32_to_f32(src.sl[1], &exc);

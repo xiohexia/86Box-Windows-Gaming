@@ -791,14 +791,17 @@ ropSSE_CVTPI2PS(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint3
         return 0;
     if (cpu_cur_status & CPU_STATUS_SSE_NONDEF)
         return 0;
+    if (((fetchdat & 0xc0) != 0xc0) && !(op_32 & 0x200))
+        return 0;
 
     uop_SSE_ENTER(ir);
-    uop_MMX_ENTER(ir);
     codegen_mark_code_present(block, cs + op_pc, 1);
     if ((fetchdat & 0xc0) == 0xc0) {
         int src_reg = fetchdat & 7;
+        uop_MMX_ENTER(ir);
         uop_SSE_LANE2(ir, IREG_XMM(dest_reg), IREG_XMM(dest_reg), IREG_MM(src_reg), SSE_LANE_CVTPI2PS);
     } else {
+        /* Intel SDM: CVTPI2PS xmm, m64 does NOT transition x87 FPU to MMX state. */
         x86seg *target_seg;
         uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
         target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, &op_pc, op_32, 0);
