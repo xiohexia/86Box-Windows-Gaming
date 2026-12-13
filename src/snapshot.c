@@ -87,6 +87,7 @@ static uint64_t snap_auto_save_ms   = 0;
 static int      snap_auto_save_done = 0;
 static uint64_t snap_run_limit_ms   = 0;
 static uint64_t snap_elapsed_ms     = 0;
+static uint64_t snap_run_start_ns   = 0;
 static int      snap_quit_requested = 0;
 
 void
@@ -516,6 +517,8 @@ snapshot_load_now(const char *path)
     }
 
     device_force_redraw();
+    snap_elapsed_ms   = 0;
+    snap_run_start_ns = plat_get_ns();
     pclog("snapshot: loaded '%s' (%d/%u sections, tsc=%llu, CS:EIP=%04X:%08X)\n",
           path, loaded_count, fhdr.num_sections,
           (unsigned long long) tsc, CS, cpu_state.pc);
@@ -611,8 +614,10 @@ snapshot_tick_ms(uint32_t elapsed_ms)
     }
     if (snap_run_limit_ms && snap_elapsed_ms >= snap_run_limit_ms) {
         snap_quit_requested = 1;
-        pclog("snapshot: run limit reached (%llu ms, tsc=%llu, CS:EIP=%04X:%08X, halted=%d)\n",
-              (unsigned long long) snap_elapsed_ms, (unsigned long long) tsc,
+        double wall_ms = snap_run_start_ns ? (double) (plat_get_ns() - snap_run_start_ns) / 1e6 : 0.0;
+        double pct     = (wall_ms > 0.0) ? (100.0 * (double) snap_elapsed_ms / wall_ms) : 0.0;
+        pclog("snapshot: run limit reached (%llu ms, wall=%.1f ms, rate=%.2f%%, tsc=%llu, CS:EIP=%04X:%08X, halted=%d)\n",
+              (unsigned long long) snap_elapsed_ms, wall_ms, pct, (unsigned long long) tsc,
               CS, cpu_state.pc, cpu_halted);
         return 1;
     }

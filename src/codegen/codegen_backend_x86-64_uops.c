@@ -2304,6 +2304,7 @@ typedef struct mem_slow_t {
     int                  add;
     uint8_t              mem_guard;
     uint8_t              mxcsr_state;
+    uint8_t              align16;
 } mem_slow_t;
 
 static mem_slow_t mem_slow[MEM_SLOW_MAX];
@@ -2420,7 +2421,22 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
                 host_x86_CALL(block, miss_rout);
             }
         } else {
-            if (slow->misaligned_p)
+            if (slow->align16 && slow->misaligned_p) {
+                jump_here(slow->misaligned_p);
+                if (slow->mxcsr_state == 2)
+                    host_x86_LDMXCSR(block, &cpu_state.old_fp_control);
+                if (codegen_lazy_site && codegen_lazy_site->nr) {
+                    codegen_lazy_exit(slow->add, host_x86_JMP_long(block), codegen_gpf_rout);
+                } else {
+                    void *dest = codegen_exit_dest(codegen_gpf_rout, slow->add);
+                    if (dest)
+                        host_x86_JMP(block, dest);
+                    else {
+                        codegen_alloc(block, EXIT_ARM_SIZE);
+                        codegen_exit_arm(block, slow->add, codegen_gpf_rout);
+                    }
+                }
+            } else if (slow->misaligned_p)
                 jump_here(slow->misaligned_p);
             jump_here(slow->miss_p);
             if (slow->mxcsr_state == 2)
@@ -2432,7 +2448,22 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
     } else {
         const int check_reg = (slow->addr_reg >= 0) ? slow->addr_reg : REG_EDI;
 
-        if (slow->misaligned_p)
+        if (slow->align16 && slow->misaligned_p) {
+            jump_here(slow->misaligned_p);
+            if (slow->mxcsr_state == 2)
+                host_x86_LDMXCSR(block, &cpu_state.old_fp_control);
+            if (codegen_lazy_site && codegen_lazy_site->nr) {
+                codegen_lazy_exit(slow->add, host_x86_JMP_long(block), codegen_gpf_rout);
+            } else {
+                void *dest = codegen_exit_dest(codegen_gpf_rout, slow->add);
+                if (dest)
+                    host_x86_JMP(block, dest);
+                else {
+                    codegen_alloc(block, EXIT_ARM_SIZE);
+                    codegen_exit_arm(block, slow->add, codegen_gpf_rout);
+                }
+            }
+        } else if (slow->misaligned_p)
             jump_here(slow->misaligned_p);
         jump_here(slow->miss_p);
         if (slow->mxcsr_state == 2)
@@ -2522,6 +2553,7 @@ codegen_mem_slow_add(codeblock_t *block, uop_t *uop, uint32_t *misaligned_p, uin
     slow->mxcsr_state  = (uint8_t) codegen_mxcsr_is_new;
     slow->add          = uop->imm_data2;
     slow->mem_guard    = uop->mem_guard;
+    slow->align16      = uop->mem_align16;
     if (slow != &inline_slow) {
         slow->ret = &block_write_data[block_pos];
         return;
@@ -2562,11 +2594,17 @@ codegen_mem_load_tail(codeblock_t *block, uop_t *uop, int kind, int dest_reg, in
         host_x86_SHR32_IMM(block, REG_ESI, 12);
         host_x86_MOV64_REG_TABLE_INDEX(block, REG_RSI, REG_RDI, readlookup2, REG_RSI);
         if (mem_access_size(kind) == 16) {
-            /* Only bail on a true 4 KB page crossing (((addr + 15) ^ addr) & 0x1000). */
-            host_x86_LEA_REG_IMM(block, REG_EDI, idx_reg, 15);
-            host_x86_XOR32_REG_REG(block, REG_EDI, idx_reg);
-            host_x86_TEST32_REG_IMM(block, REG_EDI, 0x1000);
-            misaligned_p = host_x86_JNZ_long(block);
+            if (uop->mem_align16) {
+                /* 16-byte alignment check also guarantees no 4 KB page crossing. */
+                host_x86_TEST8_REG_IMM(block, idx_reg, 0x0f);
+                misaligned_p = host_x86_JNZ_long(block);
+            } else {
+                /* Only bail on a true 4 KB page crossing (((addr + 15) ^ addr) & 0x1000). */
+                host_x86_LEA_REG_IMM(block, REG_EDI, idx_reg, 15);
+                host_x86_XOR32_REG_REG(block, REG_EDI, idx_reg);
+                host_x86_TEST32_REG_IMM(block, REG_EDI, 0x1000);
+                misaligned_p = host_x86_JNZ_long(block);
+            }
         } else if (mem_access_size(kind) == 8) {
             /*On 32-bit x86, doubles are commonly 4-byte aligned: only bail on a
               true 4 KB page crossing (((addr + 7) ^ addr) & 0x1000).*/
@@ -2623,10 +2661,15 @@ codegen_mem_store_tail(codeblock_t *block, uop_t *uop, int kind, int idx_reg, in
         host_x86_SHR32_IMM(block, REG_ESI, 12);
         host_x86_MOV64_REG_TABLE_INDEX(block, REG_RSI, REG_R8, writelookup2, REG_RSI);
         if (mem_access_size(kind) == 16) {
-            host_x86_LEA_REG_IMM(block, REG_R8, idx_reg, 15);
-            host_x86_XOR32_REG_REG(block, REG_R8, idx_reg);
-            host_x86_TEST32_REG_IMM(block, REG_R8, 0x1000);
-            misaligned_p = host_x86_JNZ_long(block);
+            if (uop->mem_align16) {
+                host_x86_TEST8_REG_IMM(block, idx_reg, 0x0f);
+                misaligned_p = host_x86_JNZ_long(block);
+            } else {
+                host_x86_LEA_REG_IMM(block, REG_R8, idx_reg, 15);
+                host_x86_XOR32_REG_REG(block, REG_R8, idx_reg);
+                host_x86_TEST32_REG_IMM(block, REG_R8, 0x1000);
+                misaligned_p = host_x86_JNZ_long(block);
+            }
         } else if (mem_access_size(kind) == 8) {
             host_x86_LEA_REG_IMM(block, REG_R8, idx_reg, 7);
             host_x86_XOR32_REG_REG(block, REG_R8, idx_reg);

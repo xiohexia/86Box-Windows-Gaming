@@ -323,7 +323,7 @@ static uint64_t           mem_read_pidx_mask[16];
 static uint64_t           mem_write_pidx_mask[16];
 static int                writelookup_has_tracked;
 #define MEM_WRITELOOKUP_TRACKED_MAX 256u
-static uint16_t           writelookup_tracked[MEM_WRITELOOKUP_TRACKED_MAX];
+static uint32_t           writelookup_tracked[MEM_WRITELOOKUP_TRACKED_MAX];
 static uint32_t           writelookup_tracked_num;
 static _Atomic uint64_t   mem_mmio_w_epoch = 1;
 static _Atomic uint64_t   mem_mmio_r_epoch = 1;
@@ -333,7 +333,7 @@ mem_writelookup_note_tracked(int slot)
 {
     writelookup_has_tracked = 1;
     if (writelookup_tracked_num < MEM_WRITELOOKUP_TRACKED_MAX)
-        writelookup_tracked[writelookup_tracked_num++] = (uint16_t) slot;
+        writelookup_tracked[writelookup_tracked_num++] = (uint32_t) slot;
     else
         writelookup_tracked_num = MEM_WRITELOOKUP_TRACKED_MAX + 1u;
 }
@@ -385,10 +385,8 @@ mem_ap_clear(void)
    a flush, which may come from a device thread, ends an entry by clearing
    its slot as it always has, and writes nothing here. A write entry holds
    what writelookup2 and page_lookup would. */
-_Static_assert(MEM_READLOOKUP_SIZE + MEM_LOOKUP_SIZE <= 65535,
-               "read/write lookup slot indices must fit in uint16_t");
-static uint16_t  readlookup_held[2097152];
-static uint16_t  writelookup_held[1048576];
+static uint32_t  readlookup_held[2097152];
+static uint32_t  writelookup_held[1048576];
 static uint8_t   readlookup_held_slot[MEM_READLOOKUP_SIZE];
 static uint8_t   writelookup_held_slot[MEM_LOOKUP_SIZE];
 static uintptr_t readlookup_held_ptr[MEM_READLOOKUP_SIZE];
@@ -401,7 +399,7 @@ static page_t   *writelookup_held_page[MEM_LOOKUP_SIZE];
    slots (write slots from 512) for mem_held_promote(); one more than the
    size means the list overflowed and the slots get scanned. */
 int              mem_held_num;
-static uint16_t  mem_held_list[64];
+static uint32_t  mem_held_list[64];
 static int       mem_held_list_num;
 
 void
@@ -473,9 +471,9 @@ static uint32_t writelookup_meta[MEM_LOOKUP_SIZE];
    so that entering ring 3 visits only those and not the whole tables. A
    slot may have been reused since, so its bit is checked again. One more
    than the size means the list overflowed and the tables get scanned. */
-static uint16_t readlookup_ring0[MEM_READLOOKUP_SIZE];
+static uint32_t readlookup_ring0[MEM_READLOOKUP_SIZE];
 static int      readlookup_ring0_num;
-static uint16_t writelookup_ring0[MEM_LOOKUP_SIZE];
+static uint32_t writelookup_ring0[MEM_LOOKUP_SIZE];
 static int      writelookup_ring0_num;
 
 /* The page of the last successful walk and its combined user (bit 2) and
@@ -1833,7 +1831,7 @@ flushmmucache_cr3_revalidate(void)
 
             if (LIKELY(((unchanged_pidx[pidx >> 6] >> (pidx & 63)) & 1u))) {
                 if (UNLIKELY(!r3) && (readlookup_ring0_num < MEM_READLOOKUP_SIZE))
-                    readlookup_ring0[readlookup_ring0_num++] = (uint16_t) c;
+                    readlookup_ring0[readlookup_ring0_num++] = (uint32_t) c;
                 c++;
                 continue;
             }
@@ -1844,7 +1842,7 @@ flushmmucache_cr3_revalidate(void)
                 if (LIKELY((((pte ^ meta) & ~0xfffu) | (~pte & need)) == 0u)) {
                     mem_read_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
                     if (UNLIKELY(!r3) && (readlookup_ring0_num < MEM_READLOOKUP_SIZE))
-                        readlookup_ring0[readlookup_ring0_num++] = (uint16_t) c;
+                        readlookup_ring0[readlookup_ring0_num++] = (uint32_t) c;
                     c++;
                     continue;
                 }
@@ -1922,7 +1920,7 @@ flushmmucache_cr3_revalidate(void)
 
             if (LIKELY(((unchanged_pidx[pidx >> 6] >> (pidx & 63)) & 1u))) {
                 if (UNLIKELY(!r3) && (writelookup_ring0_num < MEM_LOOKUP_SIZE))
-                    writelookup_ring0[writelookup_ring0_num++] = (uint16_t) c;
+                    writelookup_ring0[writelookup_ring0_num++] = (uint32_t) c;
                 c++;
                 continue;
             }
@@ -1932,7 +1930,7 @@ flushmmucache_cr3_revalidate(void)
                 if (LIKELY((((pte ^ meta) & ~0xfffu) | (~pte & w_pte[r3])) == 0u)) {
                     mem_write_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
                     if (UNLIKELY(!r3) && (writelookup_ring0_num < MEM_LOOKUP_SIZE))
-                        writelookup_ring0[writelookup_ring0_num++] = (uint16_t) c;
+                        writelookup_ring0[writelookup_ring0_num++] = (uint32_t) c;
                     c++;
                     continue;
                 }

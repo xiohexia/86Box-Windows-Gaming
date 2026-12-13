@@ -32,14 +32,6 @@
 #ifdef CODEGEN_BACKEND_HAS_SSE
 
 static inline void
-sse_check_align16(ir_data_t *ir)
-{
-    uop_AND_IMM(ir, IREG_temp0, IREG_eaaddr, 0xf);
-    uop_MOV_IMM(ir, IREG_temp1, 0);
-    uop_CMP_JNBE(ir, IREG_temp0, IREG_temp1, codegen_gpf_rout);
-}
-
-static inline void
 sse_load_128(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32_t *op_pc, int dst_xmm, int aligned, int has_imm)
 {
     x86seg *target_seg;
@@ -48,11 +40,11 @@ sse_load_128(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_3
     target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, op_pc, op_32, 0);
     if (has_imm)
         codegen_fetch_walk_mark(block, cs + *op_pc + 1, 1);
-    if (aligned)
-        sse_check_align16(ir);
     codegen_check_seg_read(block, ir, target_seg);
     CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 15);
     uop_MEM_LOAD_REG(ir, dst_xmm, ireg_seg_base(target_seg), IREG_eaaddr);
+    if (aligned)
+        ir->uops[ir->wr_pos - 1].mem_align16 = 1;
 }
 
 static inline void
@@ -62,10 +54,10 @@ sse_store_128_aligned(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint
 
     uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
     target_seg = codegen_generate_ea(ir, op_ea_seg, fetchdat, op_ssegs, op_pc, op_32, 0);
-    sse_check_align16(ir);
     codegen_check_seg_write(block, ir, target_seg);
     CHECK_SEG_LIMITS(block, ir, target_seg, IREG_eaaddr, 15);
     uop_MEM_STORE_REG(ir, ireg_seg_base(target_seg), IREG_eaaddr, src_xmm);
+    ir->uops[ir->wr_pos - 1].mem_align16 = 1;
 }
 
 static inline void
