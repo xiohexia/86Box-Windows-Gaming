@@ -238,23 +238,23 @@ mem_pt_on_write(uint32_t pfn)
         mem_pt_dirty_bm[pfn >> 6] |= (1ull << (pfn & 63u));
 }
 
-static void
-mem_pt_watch_arm(uint32_t pt_pfn)
+static int
+mem_pt_watch_arm_one(uint32_t pt_pfn)
 {
     if (UNLIKELY((mem_pt_watch_bm == NULL) || (pt_pfn < 256u) || (pt_pfn >= mem_page_tracked_sz)))
-        return;
+        return 0;
 
     const uint64_t bit = 1ull << (pt_pfn & 63u);
     if ((mem_pt_watch_bm[pt_pfn >> 6] & bit) && (pages[pt_pfn].write_l == mem_write_pt_raml_page)) {
         mem_pt_dirty_bm[pt_pfn >> 6] &= ~bit;
-        return;
+        return 0;
     }
 
     if (UNLIKELY((pages[pt_pfn].mem != &ram[(uintptr_t) pt_pfn << 12])
                  || (pages[pt_pfn].write_b != mem_write_ramb_page)
                  || (pages[pt_pfn].write_w != mem_write_ramw_page)
                  || (pages[pt_pfn].write_l != mem_write_raml_page)))
-        return;
+        return 0;
 
     mem_pt_dirty_bm[pt_pfn >> 6] &= ~bit;
     if (!(mem_pt_watch_bm[pt_pfn >> 6] & bit)) {
@@ -267,7 +267,27 @@ mem_pt_watch_arm(uint32_t pt_pfn)
     pages[pt_pfn].write_w         = mem_write_pt_ramw_page;
     pages[pt_pfn].write_l         = mem_write_pt_raml_page;
     mem_page_track_set(pt_pfn);
-    mem_flush_write_page(pt_pfn << 12, 0);
+    return 1;
+}
+
+static void mem_flush_write_pt_watched(void);
+
+static void
+mem_pt_watch_arm_batch(const uint32_t *pfns, uint32_t cnt)
+{
+    uint32_t newly_armed  = 0u;
+    uint32_t last_new_pfn = 0u;
+
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (UNLIKELY(mem_pt_watch_arm_one(pfns[i]))) {
+            newly_armed++;
+            last_new_pfn = pfns[i];
+        }
+    }
+    if (UNLIKELY(newly_armed == 1u))
+        mem_flush_write_page(last_new_pfn << 12, 0);
+    else if (UNLIKELY(newly_armed > 1u))
+        mem_flush_write_pt_watched();
 }
 
 static void
@@ -1275,6 +1295,45 @@ mem_flush_write_page(uint32_t addr, UNUSED(uint32_t virt))
     }
 }
 
+/* Single-pass equivalent of mem_flush_write_page() for a batch of newly armed
+   watched PT pages: converts any surviving direct writelookup2 entries for
+   watched PFNs to tracked page_lookup entries in one writel_used scan. */
+static void
+mem_flush_write_pt_watched(void)
+{
+    mmut_hit_w = (uintptr_t) LOOKUP_INV;
+
+    for (int c = 0; c < writel_used; c++) {
+        const int vpg = writelookup[c];
+        if (vpg == (int) 0xffffffff)
+            continue;
+        const uint32_t meta = writelookup_meta[c];
+        const uint32_t pfn  = meta >> 12;
+        if (!mem_pt_is_watched(pfn))
+            continue;
+        page_t *const page_target = &pages[pfn];
+        if ((writelookup2[vpg] != (uintptr_t) LOOKUP_INV) || (page_lookup[vpg] != NULL)) {
+            writelookup2[vpg] = LOOKUP_INV;
+            page_lookup[vpg]  = page_target;
+            if (!(meta & MEM_META_TRACKED)) {
+                writelookup_meta[c] |= MEM_META_TRACKED;
+                mem_writelookup_note_tracked(c);
+            }
+        }
+        if (UNLIKELY(mem_held_num)) {
+            const int held = writelookup_held_at(vpg);
+            if (held >= 0) {
+                writelookup_held_page[held] = page_target;
+                writelookup_held_ptr[held]  = LOOKUP_INV;
+                if (!(writelookup_meta[c] & MEM_META_TRACKED)) {
+                    writelookup_meta[c] |= MEM_META_TRACKED;
+                    mem_writelookup_note_tracked(c);
+                }
+            }
+        }
+    }
+}
+
 #define mmutranslate_read(addr)  mmutranslatereal(addr, 0)
 #define mmutranslate_write(addr) mmutranslatereal(addr, 1)
 /* A page-table walk can legitimately land on a physical page with no RAM behind it:
@@ -1706,37 +1765,13 @@ flushmmucache_cr3_revalidate(void)
     int            held_locked    = 0;
 
     if (UNLIKELY(!mem_cr3_shadow_ready || (mem_exec_gen != mem_cr3_shadow_exec_gen)
-                 || (wp_on != mem_cr3_shadow_wp) || (guard_pages != mem_cr3_shadow_guard))) {
+                 || (wp_on != mem_cr3_shadow_wp))) {
 #ifdef MEM_CR3_HAVE_AVX2_DISPATCH
         if (UNLIKELY(mem_cr3_has_avx2 < 0))
             mem_cr3_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
 #endif
         memset(mem_cr3_pidx_to_slot, 0xff, sizeof(mem_cr3_pidx_to_slot));
-        if (mem_pt_watch_bm != NULL && mem_pt_watched_cnt) {
-            const uint32_t nw = (mem_page_tracked_sz + 63u) >> 6;
-            for (uint32_t i = 0; i < nw; i++) {
-                uint64_t m = mem_pt_watch_bm[i];
-                if (m) {
-                    mem_pt_watch_bm[i] = 0u;
-                    mem_pt_dirty_bm[i] = 0u;
-                    while (m) {
-                        const uint32_t b   = (uint32_t) __builtin_ctzll(m);
-                        const uint32_t pfn = (i << 6) | b;
-                        m &= m - 1u;
-                        if (pfn < mem_page_tracked_sz) {
-                            if (pages[pfn].write_b == mem_write_pt_ramb_page)
-                                pages[pfn].write_b = mem_write_ramb_page;
-                            if (pages[pfn].write_w == mem_write_pt_ramw_page)
-                                pages[pfn].write_w = mem_write_ramw_page;
-                            if (pages[pfn].write_l == mem_write_pt_raml_page)
-                                pages[pfn].write_l = mem_write_raml_page;
-                            mem_page_track_update(pfn);
-                        }
-                    }
-                }
-            }
-            mem_pt_watched_cnt = 0u;
-        }
+        mem_pt_watch_mark_all_dirty();
         mem_cr3_shadow_used     = 0u;
         mem_cr3_shadow_exec_gen = mem_exec_gen;
         mem_cr3_shadow_wp       = wp_on;
@@ -1744,6 +1779,20 @@ flushmmucache_cr3_revalidate(void)
         mem_cr3_shadow_ready    = 1;
         cr3_read_inval          = 1;
         xpage_dirty             = 1;
+    } else if (UNLIKELY(guard_pages != mem_cr3_shadow_guard)) {
+        /* mem_wide_guard_update() already cleared readlookup2/writelookup2 for
+           any newly guarded low pages, and addreadlookup/addwritelookup reject
+           them; only track the new watermark without wiping all PT shadows or
+           re-arming watched page tables. */
+        if (guard_pages > mem_cr3_shadow_guard) {
+            const uint32_t gpdes = (guard_pages + 1023u) >> 10;
+            for (uint32_t gp = 0; gp < gpdes && gp < 1024u; gp++) {
+                const uint32_t s = mem_cr3_pidx_to_slot[gp];
+                if (s != 0xffffu)
+                    mem_cr3_shadow_pde[s] = 0xffffffffu;
+            }
+        }
+        mem_cr3_shadow_guard = guard_pages;
     }
 
     /* Check ONLY active PDEs (typically 15-40 of 1024) via collision-free shadow
@@ -1853,8 +1902,8 @@ flushmmucache_cr3_revalidate(void)
             all_write_unchanged = 0;
     }
 
-    for (uint32_t i = 0; i < arm_cnt; i++)
-        mem_pt_watch_arm(arm_pfns[i]);
+    if (UNLIKELY(arm_cnt > 0u))
+        mem_pt_watch_arm_batch(arm_pfns, arm_cnt);
 
     if (cr3_read_inval)
         codegen_ras_flush();
