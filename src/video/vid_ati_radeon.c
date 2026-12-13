@@ -312,6 +312,10 @@ radeon_lfb_writel(uint32_t addr, uint32_t val, void *priv)
 static __inline void
 radeon_lfb_copy_dwords(void *dst, const void *src, uint32_t len)
 {
+    if (len == 8u) {
+        memcpy(dst, src, 8);
+        return;
+    }
 #ifdef RADEON_LFB_SSE2
     if (len <= 128u) {
         uint8_t       *d = (uint8_t *) dst;

@@ -454,6 +454,12 @@ void
 main_thread_fn()
 {
     QThread::currentThread()->setPriority(QThread::HighestPriority);
+#ifdef Q_OS_WINDOWS
+    /* Explicitly raise the Win32 thread priority on the std::thread CPU worker
+       (QThread::setPriority on an adopted std::thread can be a no-op in Qt5)
+       so realtime pacing resists normal-priority background host loads. */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
 #ifdef Q_OS_MACOS
     /* QoS class, not just pthread priority: without it this thread is
        E-core-eligible and its sleeps are coalescible, which measurably

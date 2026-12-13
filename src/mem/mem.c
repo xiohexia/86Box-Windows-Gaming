@@ -154,6 +154,47 @@ uint64_t mem_page_dirty_bitmap[MEM_PAGE_DIRTY_MAX_BITS >> 6] __attribute__((alig
 static uint64_t *mem_page_tracked_bm = NULL;
 static uint32_t  mem_page_tracked_sz = 0;
 
+/* Per-physical-page write-watch / dirty bitmaps for shadowed guest Page Tables.
+   While mem_pt_watch_bm[pfn] is set, pfn is marked in mem_page_tracked_bm and
+   its page write handlers are swapped to mem_write_pt_ram*_page (with
+   store_fast_mask/store_full_mask cleared) so both direct writelookup2 and the
+   JIT's inline build_store_tracked() fast path trap through C -> mem_pt_on_write,
+   marking mem_pt_dirty_bm[pfn] while keeping the watch armed so
+   mem_flush_write_page() is only called once per PT page lifetime.  Clean
+   watched PTs skip the 4 KB AVX2 diff in flushmmucache_cr3_revalidate(). */
+static uint64_t *mem_pt_watch_bm    = NULL;
+static uint64_t *mem_pt_dirty_bm    = NULL;
+static uint32_t  mem_pt_watched_cnt = 0;
+
+static void mem_write_pt_ramb_page(uint32_t addr, uint8_t val, page_t *page);
+static void mem_write_pt_ramw_page(uint32_t addr, uint16_t val, page_t *page);
+static void mem_write_pt_raml_page(uint32_t addr, uint32_t val, page_t *page);
+
+static inline int
+mem_pt_is_watched(uint32_t pfn)
+{
+    if (UNLIKELY((mem_pt_watch_bm == NULL) || (pfn >= mem_page_tracked_sz)))
+        return 0;
+    return ((mem_pt_watch_bm[pfn >> 6] & (1ull << (pfn & 63u))) != 0)
+        && (pages[pfn].write_l == mem_write_pt_raml_page);
+}
+
+static inline int
+mem_pt_is_dirty(uint32_t pfn)
+{
+    if (UNLIKELY((mem_pt_dirty_bm == NULL) || (pfn >= mem_page_tracked_sz)))
+        return 1;
+    return (mem_pt_dirty_bm[pfn >> 6] & (1ull << (pfn & 63u))) != 0;
+}
+
+static inline void
+mem_pt_mark_dirty_only(uint32_t pfn)
+{
+    if (UNLIKELY((mem_pt_watch_bm != NULL) && (pfn < mem_page_tracked_sz)
+                 && ((mem_pt_watch_bm[pfn >> 6] & (1ull << (pfn & 63u))) != 0)))
+        mem_pt_dirty_bm[pfn >> 6] |= (1ull << (pfn & 63u));
+}
+
 static inline int
 mem_page_is_tracked(uint32_t pfn)
 {
@@ -176,6 +217,7 @@ mem_page_track_update(uint32_t pfn)
         return;
 
     const int tracked = (pfn < 256u) || pages[pfn].block || pages[pfn].block_2
+        || mem_pt_is_watched(pfn)
         || !pages[pfn].byte_masks_own
         || (pages[pfn].mem != &ram[(uintptr_t) pfn << 12])
         || (pages[pfn].write_b != mem_write_ramb_page)
@@ -186,6 +228,53 @@ mem_page_track_update(uint32_t pfn)
         mem_page_tracked_bm[pfn >> 6] |= (1ull << (pfn & 63u));
     else
         mem_page_tracked_bm[pfn >> 6] &= ~(1ull << (pfn & 63u));
+}
+
+static inline void
+mem_pt_on_write(uint32_t pfn)
+{
+    if (UNLIKELY((mem_pt_watch_bm != NULL) && (pfn < mem_page_tracked_sz)
+                 && ((mem_pt_watch_bm[pfn >> 6] & (1ull << (pfn & 63u))) != 0)))
+        mem_pt_dirty_bm[pfn >> 6] |= (1ull << (pfn & 63u));
+}
+
+static void
+mem_pt_watch_arm(uint32_t pt_pfn)
+{
+    if (UNLIKELY((mem_pt_watch_bm == NULL) || (pt_pfn < 256u) || (pt_pfn >= mem_page_tracked_sz)))
+        return;
+
+    const uint64_t bit = 1ull << (pt_pfn & 63u);
+    if ((mem_pt_watch_bm[pt_pfn >> 6] & bit) && (pages[pt_pfn].write_l == mem_write_pt_raml_page)) {
+        mem_pt_dirty_bm[pt_pfn >> 6] &= ~bit;
+        return;
+    }
+
+    if (UNLIKELY((pages[pt_pfn].mem != &ram[(uintptr_t) pt_pfn << 12])
+                 || (pages[pt_pfn].write_b != mem_write_ramb_page)
+                 || (pages[pt_pfn].write_w != mem_write_ramw_page)
+                 || (pages[pt_pfn].write_l != mem_write_raml_page)))
+        return;
+
+    mem_pt_dirty_bm[pt_pfn >> 6] &= ~bit;
+    if (!(mem_pt_watch_bm[pt_pfn >> 6] & bit)) {
+        mem_pt_watch_bm[pt_pfn >> 6] |= bit;
+        mem_pt_watched_cnt++;
+    }
+    pages[pt_pfn].store_fast_mask = 0;
+    pages[pt_pfn].store_full_mask = 0;
+    pages[pt_pfn].write_b         = mem_write_pt_ramb_page;
+    pages[pt_pfn].write_w         = mem_write_pt_ramw_page;
+    pages[pt_pfn].write_l         = mem_write_pt_raml_page;
+    mem_page_track_set(pt_pfn);
+    mem_flush_write_page(pt_pfn << 12, 0);
+}
+
+static void
+mem_pt_watch_mark_all_dirty(void)
+{
+    if (mem_pt_watched_cnt && mem_pt_dirty_bm != NULL && mem_pt_watch_bm != NULL && mem_page_tracked_sz > 0u)
+        memcpy(mem_pt_dirty_bm, mem_pt_watch_bm, (((size_t) mem_page_tracked_sz + 63u) >> 6) * sizeof(uint64_t));
 }
 
 uint32_t purgable_page_list_head = 0;
@@ -832,6 +921,8 @@ extern void codegen_direct_unlink_xpage(void);
 extern void codegen_direct_unlink_xpage_vpage(uint32_t vpage);
 extern void codegen_direct_revalidate_xpage(const uint32_t *const *pde_pt, const uint8_t *pde_fl);
 extern void codegen_ras_flush(void);
+extern uint64_t codegen_xpage_pidx_mask[16];
+extern int      codegen_xpage_new_since_cr3;
 #endif
 
 static void
@@ -961,6 +1052,7 @@ mem_wide_guard_update(void)
 void
 flushmmucache(void)
 {
+    mem_pt_watch_mark_all_dirty();
     flush_read_lookup();
     flush_write_lookup();
     mmuflush++;
@@ -1545,11 +1637,12 @@ mem_cr3_decode_pde(uint32_t idx, uint32_t pde)
 }
 
 static int
-mem_cr3_pde_prepare(void)
+mem_cr3_pde_prepare(int *out_pde_changed)
 {
     const uint32_t pd_phys = cr3 & ~0xfffu;
     uint8_t       *pd_base = mem_exec_ptr_fast(pd_phys);
 
+    *out_pde_changed = 1;
     if (UNLIKELY(pd_base == NULL)) {
         mem_cr3_cache_ready = 0;
         return 0;
@@ -1570,11 +1663,13 @@ mem_cr3_pde_prepare(void)
 
     /* SSE2 16-byte diff of pd[0..1023] against mem_cr3_prev_pd[0..1023]:
        256 compares (~60 ns) when CR3 or shared PDEs are unchanged. */
+    int changed = 0;
     for (uint32_t i = 0; i < 1024u; i += 4u) {
         const __m128i cur  = _mm_loadu_si128((const __m128i *) &pd[i]);
         const __m128i prev = _mm_load_si128((const __m128i *) &mem_cr3_prev_pd[i]);
 
         if (UNLIKELY(_mm_movemask_epi8(_mm_cmpeq_epi32(cur, prev)) != 0xffff)) {
+            changed = 1;
             _mm_store_si128((__m128i *) &mem_cr3_prev_pd[i], cur);
             mem_cr3_decode_pde(i + 0u, pd[i + 0u]);
             mem_cr3_decode_pde(i + 1u, pd[i + 1u]);
@@ -1582,16 +1677,17 @@ mem_cr3_pde_prepare(void)
             mem_cr3_decode_pde(i + 3u, pd[i + 3u]);
         }
     }
+    *out_pde_changed = changed;
     return 1;
 }
 
-static void
+static int
 flushmmucache_cr3_revalidate(void)
 {
     if (UNLIKELY((readl_used[0] > MEM_LOOKUP_SIZE) || (writel_used > MEM_LOOKUP_SIZE))) {
         flush_read_lookup_body(0);
         flush_write_lookup();
-        return;
+        return 1;
     }
 
     mem_ap_clear();
@@ -1603,9 +1699,10 @@ flushmmucache_cr3_revalidate(void)
         mmut_hit_w  = (uintptr_t) LOOKUP_INV;
     }
 
-    const int      wp_on       = ((is486 || isibm486) && (cr0 & WP_FLAG));
-    const uint32_t guard_pages = mem_wide_guard_pages;
+    const int      wp_on          = ((is486 || isibm486) && (cr0 & WP_FLAG));
+    const uint32_t guard_pages    = mem_wide_guard_pages;
     int            cr3_read_inval = (readl_used[1] > 0);
+    int            xpage_dirty    = 0;
     int            held_locked    = 0;
 
     if (UNLIKELY(!mem_cr3_shadow_ready || (mem_exec_gen != mem_cr3_shadow_exec_gen)
@@ -1615,24 +1712,53 @@ flushmmucache_cr3_revalidate(void)
             mem_cr3_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
 #endif
         memset(mem_cr3_pidx_to_slot, 0xff, sizeof(mem_cr3_pidx_to_slot));
+        if (mem_pt_watch_bm != NULL && mem_pt_watched_cnt) {
+            const uint32_t nw = (mem_page_tracked_sz + 63u) >> 6;
+            for (uint32_t i = 0; i < nw; i++) {
+                uint64_t m = mem_pt_watch_bm[i];
+                if (m) {
+                    mem_pt_watch_bm[i] = 0u;
+                    mem_pt_dirty_bm[i] = 0u;
+                    while (m) {
+                        const uint32_t b   = (uint32_t) __builtin_ctzll(m);
+                        const uint32_t pfn = (i << 6) | b;
+                        m &= m - 1u;
+                        if (pfn < mem_page_tracked_sz) {
+                            if (pages[pfn].write_b == mem_write_pt_ramb_page)
+                                pages[pfn].write_b = mem_write_ramb_page;
+                            if (pages[pfn].write_w == mem_write_pt_ramw_page)
+                                pages[pfn].write_w = mem_write_ramw_page;
+                            if (pages[pfn].write_l == mem_write_pt_raml_page)
+                                pages[pfn].write_l = mem_write_raml_page;
+                            mem_page_track_update(pfn);
+                        }
+                    }
+                }
+            }
+            mem_pt_watched_cnt = 0u;
+        }
         mem_cr3_shadow_used     = 0u;
         mem_cr3_shadow_exec_gen = mem_exec_gen;
         mem_cr3_shadow_wp       = wp_on;
         mem_cr3_shadow_guard    = guard_pages;
         mem_cr3_shadow_ready    = 1;
         cr3_read_inval          = 1;
+        xpage_dirty             = 1;
     }
 
     /* Check ONLY active PDEs (typically 15-40 of 1024) via collision-free shadow
        PT pool and per-PTE SSE2 diff. Matching PDEs with partial PTE edits are
        invalidated directly in O(changed_ptes) without 4 KB memcpy or 32K scans. */
     uint64_t unchanged_pidx[16];
+    uint32_t arm_pfns[1024];
+    uint32_t arm_cnt             = 0u;
     int      all_read_unchanged  = (readl_used[1] == 0);
     int      all_write_unchanged = (writelookup_tracked_num <= MEM_WRITELOOKUP_TRACKED_MAX);
 
     for (uint32_t w = 0; w < 16u; w++) {
         const uint64_t rmask  = mem_read_pidx_mask[w];
-        uint64_t       active = rmask | mem_write_pidx_mask[w];
+        const uint64_t xmask  = codegen_xpage_pidx_mask[w];
+        uint64_t       active = rmask | mem_write_pidx_mask[w] | xmask;
         uint64_t       unch   = 0u;
 
         while (active) {
@@ -1647,9 +1773,15 @@ flushmmucache_cr3_revalidate(void)
                 uint32_t              s   = mem_cr3_pidx_to_slot[pidx];
 
                 if (LIKELY((s != 0xffffu) && (mem_cr3_shadow_pde[s] == pde))) {
-                    if (UNLIKELY(mem_cr3_diff_pt_sse2(pidx, pt, mem_cr3_shadow_pt[s], &held_locked))) {
-                        if (rmask & bbit)
-                            cr3_read_inval = 1;
+                    const uint32_t pt_pfn = pde >> 12;
+                    if (UNLIKELY(!mem_pt_is_watched(pt_pfn) || mem_pt_is_dirty(pt_pfn))) {
+                        if (UNLIKELY(mem_cr3_diff_pt_sse2(pidx, pt, mem_cr3_shadow_pt[s], &held_locked))) {
+                            if (rmask & bbit)
+                                cr3_read_inval = 1;
+                        }
+                        if (xmask & bbit)
+                            xpage_dirty = 1;
+                        arm_pfns[arm_cnt++] = pt_pfn;
                     }
                     unch |= bbit;
                 } else if ((s != 0xffffu) && (mem_cr3_shadow_pde[s] != 0xffffffffu) && (mem_cr3_shadow_pde[s] != 0u)) {
@@ -1668,7 +1800,10 @@ flushmmucache_cr3_revalidate(void)
                                 cr3_read_inval = 1;
                         }
                     }
+                    if (xmask & bbit)
+                        xpage_dirty = 1;
                     mem_cr3_shadow_pde[s] = pde;
+                    arm_pfns[arm_cnt++]   = pde >> 12;
                     unch |= bbit;
                 } else {
                     if (s == 0xffffu) {
@@ -1683,8 +1818,11 @@ flushmmucache_cr3_revalidate(void)
                     }
                     mem_cr3_shadow_pde[s] = pde;
                     memcpy(mem_cr3_shadow_pt[s], pt, 4096);
+                    arm_pfns[arm_cnt++] = pde >> 12;
                     if (rmask & bbit)
                         cr3_read_inval = 1;
+                    if (xmask & bbit)
+                        xpage_dirty = 1;
                 }
             } else {
                 const uint32_t s = mem_cr3_pidx_to_slot[pidx];
@@ -1694,12 +1832,17 @@ flushmmucache_cr3_revalidate(void)
                         if (rmask & bbit)
                             cr3_read_inval = 1;
                     }
+                    if (xmask & bbit)
+                        xpage_dirty = 1;
                     mem_cr3_shadow_pde[s] = 0u;
                     mem_read_pidx_mask[w] &= ~bbit;
                     mem_write_pidx_mask[w] &= ~bbit;
                     unch |= bbit;
-                } else if (rmask & bbit) {
-                    cr3_read_inval = 1;
+                } else {
+                    if (rmask & bbit)
+                        cr3_read_inval = 1;
+                    if (xmask & bbit)
+                        xpage_dirty = 1;
                 }
             }
         }
@@ -1709,6 +1852,9 @@ flushmmucache_cr3_revalidate(void)
         if (mem_write_pidx_mask[w] & ~unch)
             all_write_unchanged = 0;
     }
+
+    for (uint32_t i = 0; i < arm_cnt; i++)
+        mem_pt_watch_arm(arm_pfns[i]);
 
     if (cr3_read_inval)
         codegen_ras_flush();
@@ -1807,7 +1953,7 @@ flushmmucache_cr3_revalidate(void)
     if (LIKELY(all_read_unchanged && all_write_unchanged)) {
         if (held_locked)
             mem_held_lock_drop();
-        return;
+        return xpage_dirty;
     }
 
     if (!held_locked)
@@ -1963,6 +2109,7 @@ flushmmucache_cr3_revalidate(void)
     }
 
     mem_held_lock_drop();
+    return xpage_dirty;
 }
 #endif
 
@@ -1970,11 +2117,13 @@ void
 flushmmucache_cr3(void)
 {
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
-    const int can_reval = ((cr0 >> 31) && !(cr4 & (CR4_PSE | CR4_PAE)) && !mem_held_num);
-    const int pde_ok    = can_reval ? mem_cr3_pde_prepare() : 0;
+    int       pde_changed = 1;
+    const int can_reval   = ((cr0 >> 31) && !(cr4 & (CR4_PSE | CR4_PAE)) && !mem_held_num);
+    const int pde_ok      = can_reval ? mem_cr3_pde_prepare(&pde_changed) : 0;
+    int       xpage_dirty = 1;
 
     if (LIKELY(pde_ok && !cpu_dr_armed && !cpl_override && !mem_a20_reset_line_fetch)) {
-        flushmmucache_cr3_revalidate();
+        xpage_dirty = flushmmucache_cr3_revalidate();
     } else {
         flush_read_lookup_body(!can_reval);
         flush_write_lookup();
@@ -1986,10 +2135,14 @@ flushmmucache_cr3(void)
 
     codegen_flush();
     if (can_reval) {
-        if (LIKELY(pde_ok))
-            codegen_direct_revalidate_xpage(mem_cr3_pt, mem_cr3_fl);
-        else
+        if (LIKELY(pde_ok)) {
+            if (UNLIKELY(pde_changed || xpage_dirty || codegen_xpage_new_since_cr3)) {
+                codegen_direct_revalidate_xpage(mem_cr3_pt, mem_cr3_fl);
+                codegen_xpage_new_since_cr3 = 0;
+            }
+        } else {
             codegen_direct_unlink_xpage();
+        }
     }
 #else
     flushmmucache();
@@ -2115,12 +2268,16 @@ mmutranslatereal_normal(uint32_t addr, int rw)
         return 0xffffffffffffffffULL;
     }
 
-    if (!(temp2 & 0x20u))
+    if (!(temp2 & 0x20u)) {
         *pde_p = temp2 | 0x20u;
+        mem_pt_mark_dirty_only(cr3 >> 12);
+    }
     {
         const uint32_t ad = rw ? 0x60u : 0x20u;
-        if ((temp & ad) != ad)
+        if ((temp & ad) != ad) {
             *pte_p = temp | ad;
+            mem_pt_mark_dirty_only(temp2 >> 12);
+        }
     }
     mmu_walk_prev_page  = mmu_walk_page;
     mmu_walk_prev_flags = mmu_walk_flags;
@@ -2626,7 +2783,7 @@ addwritelookup_remapped(uint32_t virt, uint32_t phys, uint32_t ram_addr)
         const uint32_t pfn = phys >> 12;
 #ifdef USE_DYNAREC
         if (UNLIKELY(mem_page_is_tracked(pfn) || ((phys & ~0xfffu) == recomp_page))) {
-            if (pages[pfn].block || pages[pfn].block_2 || ((phys & ~0xfffu) == recomp_page))
+            if (pages[pfn].block || pages[pfn].block_2 || ((phys & ~0xfffu) == recomp_page) || mem_pt_is_watched(pfn))
                 pl = &pages[pfn];
             else
                 ptr = (uintptr_t) &ram[(uintptr_t) (ram_addr & ~0xFFF) - (uintptr_t) (virt & ~0xfff)];
@@ -4224,6 +4381,26 @@ readmemql(uint32_t addr)
     if (UNLIKELY(mem_held_num) && mem_held_before_call(addr, 7) && ((mem_held_hit = mem_held_r(addr)) != (uintptr_t) LOOKUP_INV))
         return *(uint64_t *) (mem_held_hit + addr);
 
+#ifndef USE_GDBSTUB
+    if (LIKELY(!(addr & 3) && ((addr & 0xfff) <= 0xff8) && !is_compare && !cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
+        const uint32_t mslot = (addr >> 12) & (MEM_MMIO_ENTRIES - 1);
+        if (UNLIKELY((mem_mmio_r_present[mslot >> 6] >> (mslot & 63)) & 1u)) {
+            const mem_mmio_r_entry_t *mr = &mem_mmio_r[mslot];
+            if ((mr->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+                (mr->epoch == atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed)) &&
+                (mr->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+                ((CPL != 3) || mr->ring3_ok) &&
+                mr->read_l) {
+                if (addr & 7)
+                    cycles -= timing_misaligned;
+                high_page = 0;
+                const uint32_t pa = mr->phys_base | (addr & 0xfff);
+                return (uint64_t) mr->read_l(pa, mr->priv) | ((uint64_t) mr->read_l(pa + 4, mr->priv) << 32);
+            }
+        }
+    }
+#endif
+
 #ifdef USE_GDBSTUB
     for (i = 0; i < 8; i++)
         addr64a[i] = (uint64_t) (addr + i);
@@ -4305,9 +4482,20 @@ readmemql(uint32_t addr)
 #endif
     map = read_mapping[addr >> MEM_GRANULARITY_BITS];
 
-    if (map && map->read_l)
-        return map->read_l(addr, map->priv) |
-               ((uint64_t) map->read_l(addr + 4, map->priv) << 32);
+    if (map && map->read_l) {
+#ifndef USE_GDBSTUB
+        uint32_t r_ok = ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31) && !cpu_dr_armed && !cpl_override
+                         && !mem_a20_reset_line_fetch && (mmu_walk_page == (va >> 12)))
+            ? (((mmu_walk_flags & 4) == 4) ? 2 : 1)
+            : 0;
+#endif
+        uint64_t ret = map->read_l(addr, map->priv) | ((uint64_t) map->read_l(addr + 4, map->priv) << 32);
+#ifndef USE_GDBSTUB
+        if (UNLIKELY(r_ok) && !agpgart_is_aperture(map))
+            mem_mmio_r_fill(va, addr, map, r_ok == 2);
+#endif
+        return ret;
+    }
 
     if (map && map->read_w)
         return map->read_w(addr, map->priv) |
@@ -4341,6 +4529,33 @@ writememql(uint32_t addr, uint64_t val)
         *(uint64_t *) (mem_held_hit + addr) = val;
         return;
     }
+
+#ifndef USE_GDBSTUB
+    if (LIKELY(!(addr & 3) && ((addr & 0xfff) <= 0xff8) && !cpu_dr_armed && !cpu_state.abrt && !cpl_override && (cr0 >> 31))) {
+        const uint32_t mslot = (addr >> 12) & (MEM_MMIO_ENTRIES - 1);
+        if (UNLIKELY((mem_mmio_w_present[mslot >> 6] >> (mslot & 63)) & 1u)) {
+            const mem_mmio_w_entry_t *mw = &mem_mmio_w[mslot];
+            if ((mw->tag == ((addr >> 12) | MEM_MMIO_VALID)) &&
+                (mw->epoch == atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed)) &&
+                (mw->gen == atomic_load_explicit(&mem_mapping_gen, memory_order_relaxed)) &&
+                ((CPL != 3) || mw->ring3_ok) &&
+                mw->write_l) {
+                if (addr & 7)
+                    cycles -= timing_misaligned;
+                high_page = 0;
+                const uint32_t pa = mw->phys_base | (addr & 0xfff);
+                if (mw->map && mw->map->write_l_run) {
+                    const uint32_t dws[2] = { (uint32_t) val, (uint32_t) (val >> 32) };
+                    if (mw->map->write_l_run(pa, dws, 2u, mw->priv) == 2u)
+                        return;
+                }
+                mw->write_l(pa, (uint32_t) val, mw->priv);
+                mw->write_l(pa + 4, (uint32_t) (val >> 32), mw->priv);
+                return;
+            }
+        }
+    }
+#endif
 
 #ifdef USE_GDBSTUB
     for (i = 0; i < 8; i++)
@@ -4460,8 +4675,27 @@ writememql(uint32_t addr, uint64_t val)
     map = write_mapping[addr >> MEM_GRANULARITY_BITS];
 
     if (map && map->write_l) {
-        map->write_l(addr, val, map->priv);
-        map->write_l(addr + 4, val >> 32, map->priv);
+#ifndef USE_GDBSTUB
+        uint32_t w_ok = ((map->flags & MEM_MAPPING_EXTERNAL) && (cr0 >> 31) && !cpu_dr_armed && !cpl_override
+                         && !mem_a20_reset_line_fetch && (mmu_walk_page == (va >> 12))
+                         && (mmu_walk_flags & 2) && !mmu_walk_wp_exempted(va))
+            ? (((mmu_walk_flags & 6) == 6) ? 2 : 1)
+            : 0;
+#endif
+        if (map->write_l_run) {
+            const uint32_t dws[2] = { (uint32_t) val, (uint32_t) (val >> 32) };
+            if (map->write_l_run(addr, dws, 2u, map->priv) != 2u) {
+                map->write_l(addr, (uint32_t) val, map->priv);
+                map->write_l(addr + 4, (uint32_t) (val >> 32), map->priv);
+            }
+        } else {
+            map->write_l(addr, (uint32_t) val, map->priv);
+            map->write_l(addr + 4, (uint32_t) (val >> 32), map->priv);
+        }
+#ifndef USE_GDBSTUB
+        if (UNLIKELY(w_ok) && !agpgart_is_aperture(map))
+            mem_mmio_w_fill(va, addr, map, w_ok == 2);
+#endif
         return;
     }
     if (map && map->write_w) {
@@ -5077,6 +5311,7 @@ mem_phys_written(uint32_t addr, uint32_t len)
     }
     if ((addr >> 12) < pages_sz) {
         page_t *page = &pages[addr >> 12];
+        mem_pt_on_write(addr >> 12);
 
         if ((page->mem != NULL) && (page->mem != page_ff) && (page->byte_dirty_mask != NULL)) {
             uint32_t c     = (addr >> PAGE_BYTE_MASK_SHIFT) & PAGE_BYTE_MASK_OFFSET_MASK;
@@ -5422,6 +5657,7 @@ mem_write_ramb_page(uint32_t addr, uint8_t val, page_t *page)
         uint64_t byte_mask   = (uint64_t) 1 << (addr & PAGE_BYTE_MASK_MASK);
 
         page->mem[addr & 0xfff] = val;
+        mem_pt_on_write((uint32_t) (page - pages));
         page->dirty_mask |= mask;
         mem_page_dirty_set(page->dirty_bit);
         if (page->code_present_mask & mask) {
@@ -5460,6 +5696,7 @@ mem_write_ramw_page(uint32_t addr, uint16_t val, page_t *page)
         if ((addr & PAGE_BYTE_MASK_MASK) == PAGE_BYTE_MASK_MASK)
             mask |= (mask << 1);
         *(uint16_t *) &page->mem[addr & 0xfff] = val;
+        mem_pt_on_write((uint32_t) (page - pages));
         page->dirty_mask |= mask;
         mem_page_dirty_set(page->dirty_bit);
         if (page->code_present_mask & mask) {
@@ -5511,6 +5748,7 @@ mem_write_raml_page(uint32_t addr, uint32_t val, page_t *page)
         if ((addr & PAGE_BYTE_MASK_MASK) > (PAGE_BYTE_MASK_MASK - 3))
             mask |= (mask << 1);
         *(uint32_t *) &page->mem[addr & 0xfff] = val;
+        mem_pt_on_write((uint32_t) (page - pages));
         page->dirty_mask |= mask;
         mem_page_dirty_set(page->dirty_bit);
         page->byte_dirty_mask[byte_offset] |= byte_mask;
@@ -5536,6 +5774,27 @@ mem_write_raml_page(uint32_t addr, uint32_t val, page_t *page)
     }
 }
 
+static void
+mem_write_pt_ramb_page(uint32_t addr, uint8_t val, page_t *page)
+{
+    mem_pt_on_write((uint32_t) (page - pages));
+    mem_write_ramb_page(addr, val, page);
+}
+
+static void
+mem_write_pt_ramw_page(uint32_t addr, uint16_t val, page_t *page)
+{
+    mem_pt_on_write((uint32_t) (page - pages));
+    mem_write_ramw_page(addr, val, page);
+}
+
+static void
+mem_write_pt_raml_page(uint32_t addr, uint32_t val, page_t *page)
+{
+    mem_pt_on_write((uint32_t) (page - pages));
+    mem_write_raml_page(addr, val, page);
+}
+
 /* A device or the emulator wrote len bytes of RAM at physical addr straight
    to memory: mark them dirty as a processor write would, so that code
    compiled from them is not run again. A real processor snoops every write
@@ -5551,6 +5810,7 @@ mem_phys_written_range(uint32_t addr, uint32_t len)
             n = len;
         if ((addr >> 12) < pages_sz) {
             page_t *page = &pages[addr >> 12];
+            mem_pt_on_write(addr >> 12);
 
             if ((page->mem != NULL) && (page->mem != page_ff) && (page->byte_dirty_mask != NULL)) {
                 uint32_t first = off >> PAGE_BYTE_MASK_SHIFT;
@@ -5875,6 +6135,7 @@ mem_invalidate_range(uint32_t start_addr, uint32_t end_addr)
     for (; start_addr <= end_addr; start_addr += 0x1000) {
         if ((start_addr >> 12) >= pages_sz)
             break;
+        mem_pt_on_write(start_addr >> 12);
 
         page = &pages[start_addr >> 12];
         if (page) {
@@ -6761,6 +7022,15 @@ mem_reset(void)
         mem_page_tracked_bm = NULL;
         mem_page_tracked_sz = 0;
     }
+    if (mem_pt_watch_bm) {
+        free(mem_pt_watch_bm);
+        mem_pt_watch_bm = NULL;
+    }
+    if (mem_pt_dirty_bm) {
+        free(mem_pt_dirty_bm);
+        mem_pt_dirty_bm = NULL;
+    }
+    mem_pt_watched_cnt = 0;
 
     /* Free the old pages array, if necessary. */
     if (pages) {
@@ -6824,6 +7094,8 @@ mem_reset(void)
 
     mem_page_tracked_sz = pages_sz;
     mem_page_tracked_bm = (uint64_t *) calloc(((size_t) pages_sz + 63u) >> 6, sizeof(uint64_t));
+    mem_pt_watch_bm     = (uint64_t *) calloc(((size_t) pages_sz + 63u) >> 6, sizeof(uint64_t));
+    mem_pt_dirty_bm     = (uint64_t *) calloc(((size_t) pages_sz + 63u) >> 6, sizeof(uint64_t));
 
     memset(mem_page_dirty_bitmap, 0x00, sizeof(mem_page_dirty_bitmap));
     mem_page_dirty_bitmap[0] = 1ULL;

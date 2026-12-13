@@ -193,6 +193,8 @@ typedef struct codegen_xpage_page_t {
 } codegen_xpage_page_t;
 static codegen_xpage_hot_t      codegen_xpage_hot[CODEGEN_XPAGE_MAX_PAGES] __attribute__((aligned(64)));
 static uint16_t                 codegen_xpage_active_cnt = 0;
+uint64_t                        codegen_xpage_pidx_mask[16];
+int                             codegen_xpage_new_since_cr3 = 0;
 static codegen_xpage_page_t     codegen_xpage_pages[CODEGEN_XPAGE_MAX_PAGES];
 static codegen_xpage_src_node_t codegen_xpage_src_pool[CODEGEN_XPAGE_SRC_POOL];
 static uint16_t                 codegen_xpage_src_free_head = CODEGEN_XPAGE_SRC_NONE;
@@ -4673,6 +4675,8 @@ codegen_direct_init(void)
         codegen_ras[i].pad     = 0;
     }
     codegen_xpage_active_cnt    = 0;
+    codegen_xpage_new_since_cr3 = 0;
+    memset(codegen_xpage_pidx_mask, 0, sizeof(codegen_xpage_pidx_mask));
     codegen_xpage_free_head     = 0;
     codegen_xpage_src_free_head = 0;
     for (uint32_t i = 0; i < CODEGEN_XPAGE_SRC_POOL; i++) {
@@ -4758,6 +4762,11 @@ codegen_xpage_page_get_or_alloc(uint32_t vpage, uint32_t phys_page, int sup_only
     codegen_xpage_hot[pos].phys_page    = phys_page;
     codegen_xpage_hot[pos].page_idx     = idx | (sup_only ? CODEGEN_XPAGE_SUP_BIT : 0u);
     codegen_xpage_hot[pos].sole_src_pde = 0xffffu;
+    {
+        const uint32_t xp_pidx = vpage >> 10;
+        codegen_xpage_pidx_mask[xp_pidx >> 6] |= (1ull << (xp_pidx & 63u));
+        codegen_xpage_new_since_cr3 = 1;
+    }
 
     p->prev_vhash = CODEGEN_XPAGE_PAGE_NONE;
     p->next_vhash = codegen_xpage_vhash[b];
@@ -4940,6 +4949,8 @@ codegen_direct_unlink_xpage(void)
 {
     while (codegen_xpage_active_cnt > 0)
         codegen_xpage_unlink_page_idx(codegen_xpage_hot[codegen_xpage_active_cnt - 1].page_idx & CODEGEN_XPAGE_IDX_MASK);
+    memset(codegen_xpage_pidx_mask, 0, sizeof(codegen_xpage_pidx_mask));
+    codegen_xpage_new_since_cr3 = 0;
 }
 
 void
@@ -4960,6 +4971,8 @@ static inline void
 codegen_xpage_record_src(codegen_xpage_page_t *p, uint32_t src_vp, uint32_t src_pp)
 {
     const uint16_t spde = (uint16_t) (src_vp >> 10);
+    codegen_xpage_pidx_mask[spde >> 6] |= (1ull << (spde & 63u));
+    codegen_xpage_new_since_cr3 = 1;
 
     if (p->nr_pde <= CODEGEN_XPAGE_INLINE_PDE) {
         int found = 0;
