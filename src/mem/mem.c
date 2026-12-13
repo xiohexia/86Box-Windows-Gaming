@@ -431,7 +431,7 @@ static uint64_t           mem_mmio_r_present[MEM_MMIO_ENTRIES / 64];
 static uint64_t           mem_read_pidx_mask[16];
 static uint64_t           mem_write_pidx_mask[16];
 static int                writelookup_has_tracked;
-#define MEM_WRITELOOKUP_TRACKED_MAX 256u
+#define MEM_WRITELOOKUP_TRACKED_MAX 2048u
 static uint32_t           writelookup_tracked[MEM_WRITELOOKUP_TRACKED_MAX];
 static uint32_t           writelookup_tracked_num;
 static _Atomic uint64_t   mem_mmio_w_epoch = 1;
@@ -1496,7 +1496,7 @@ mem_cr3_diff_pt_avx2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *held
                             writelookup2[pg] = LOOKUP_INV;
                             page_lookup[pg]  = NULL;
                         }
-                        if ((old & 0x01u) && mem_page_is_tracked(old >> 12))
+                        if ((old & 0x01u) ? mem_page_is_tracked(old >> 12) : (cur & 0x01u))
                             any_code_inval = 1;
                     }
                 }
@@ -1559,7 +1559,7 @@ mem_cr3_diff_pt_sse2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *held
                             writelookup2[pg] = LOOKUP_INV;
                             page_lookup[pg]  = NULL;
                         }
-                        if ((old & 0x01u) && mem_page_is_tracked(old >> 12))
+                        if ((old & 0x01u) ? mem_page_is_tracked(old >> 12) : (cur & 0x01u))
                             any_code_inval = 1;
                     }
                 }
@@ -1667,6 +1667,31 @@ mem_cr3_clear_pt_sse2(uint32_t pidx, uint32_t *shd, int *held_locked)
     return any_code_inval;
 }
 
+/* Clear all cached TLB entries belonging to a single 4 MB PDE `pidx` directly
+   in O(1024) (~0.3 us), avoiding a 131,072-entry readlookup/writelookup scan
+   when a single PDE is first shadowed or invalidated by mem_cr3_shadow_note_insert. */
+static void
+mem_cr3_clear_pidx_direct(uint32_t pidx, int *held_locked)
+{
+    const uint32_t base = pidx << 10;
+
+    if (!*held_locked) {
+        mem_held_lock_take();
+        *held_locked = 1;
+    }
+    for (uint32_t j = 0; j < 1024u; j++) {
+        const uint32_t pg = base | j;
+        if (readlookup2[pg] != (uintptr_t) LOOKUP_INV) {
+            readlookup2[pg]      = LOOKUP_INV;
+            readlookup_fetch[pg] = 0;
+        }
+        if ((writelookup2[pg] != (uintptr_t) LOOKUP_INV) || (page_lookup[pg] != NULL)) {
+            writelookup2[pg] = LOOKUP_INV;
+            page_lookup[pg]  = NULL;
+        }
+    }
+}
+
 static __inline void
 mem_cr3_decode_pde(uint32_t idx, uint32_t pde)
 {
@@ -1728,7 +1753,8 @@ mem_cr3_pde_prepare(int *out_pde_changed)
         const __m128i prev = _mm_load_si128((const __m128i *) &mem_cr3_prev_pd[i]);
 
         if (UNLIKELY(_mm_movemask_epi8(_mm_cmpeq_epi32(cur, prev)) != 0xffff)) {
-            changed = 1;
+            if ((codegen_xpage_pidx_mask[i >> 6] >> (i & 63u)) & 0xfu)
+                changed = 1;
             _mm_store_si128((__m128i *) &mem_cr3_prev_pd[i], cur);
             mem_cr3_decode_pde(i + 0u, pd[i + 0u]);
             mem_cr3_decode_pde(i + 1u, pd[i + 1u]);
@@ -1763,6 +1789,7 @@ flushmmucache_cr3_revalidate(void)
     int            cr3_read_inval = (readl_used[1] > 0);
     int            xpage_dirty    = 0;
     int            held_locked    = 0;
+    int            full_reset     = 0;
 
     if (UNLIKELY(!mem_cr3_shadow_ready || (mem_exec_gen != mem_cr3_shadow_exec_gen)
                  || (wp_on != mem_cr3_shadow_wp))) {
@@ -1779,19 +1806,11 @@ flushmmucache_cr3_revalidate(void)
         mem_cr3_shadow_ready    = 1;
         cr3_read_inval          = 1;
         xpage_dirty             = 1;
+        full_reset              = 1;
     } else if (UNLIKELY(guard_pages != mem_cr3_shadow_guard)) {
         /* mem_wide_guard_update() already cleared readlookup2/writelookup2 for
            any newly guarded low pages, and addreadlookup/addwritelookup reject
-           them; only track the new watermark without wiping all PT shadows or
-           re-arming watched page tables. */
-        if (guard_pages > mem_cr3_shadow_guard) {
-            const uint32_t gpdes = (guard_pages + 1023u) >> 10;
-            for (uint32_t gp = 0; gp < gpdes && gp < 1024u; gp++) {
-                const uint32_t s = mem_cr3_pidx_to_slot[gp];
-                if (s != 0xffffu)
-                    mem_cr3_shadow_pde[s] = 0xffffffffu;
-            }
-        }
+           them; simply update the watermark without invalidating PT shadows. */
         mem_cr3_shadow_guard = guard_pages;
     }
 
@@ -1827,9 +1846,9 @@ flushmmucache_cr3_revalidate(void)
                         if (UNLIKELY(mem_cr3_diff_pt_sse2(pidx, pt, mem_cr3_shadow_pt[s], &held_locked))) {
                             if (rmask & bbit)
                                 cr3_read_inval = 1;
+                            if (xmask & bbit)
+                                xpage_dirty = 1;
                         }
-                        if (xmask & bbit)
-                            xpage_dirty = 1;
                         arm_pfns[arm_cnt++] = pt_pfn;
                     }
                     unch |= bbit;
@@ -1868,6 +1887,10 @@ flushmmucache_cr3_revalidate(void)
                     mem_cr3_shadow_pde[s] = pde;
                     memcpy(mem_cr3_shadow_pt[s], pt, 4096);
                     arm_pfns[arm_cnt++] = pde >> 12;
+                    if (!full_reset) {
+                        mem_cr3_clear_pidx_direct(pidx, &held_locked);
+                        unch |= bbit;
+                    }
                     if (rmask & bbit)
                         cr3_read_inval = 1;
                     if (xmask & bbit)
