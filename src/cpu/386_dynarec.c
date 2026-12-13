@@ -1669,7 +1669,16 @@ exec386_dynarec_common(int32_t cycs, const int dbg)
     uint64_t oldtsc;
     uint64_t delta;
 
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    /* Direct chaining enforces timer_target via chain_stop and async events
+       via chain_stop = INT32_MAX, so 5 us slicing only adds redundant JIT<->C
+       exits. Keep 5 us slices when debugging, throttling, or interpreting. */
+    int32_t cyc_period = (!dbg && !cpu_force_interpreter && !cpu_override_dynarec && !cpu_throttle_run)
+        ? (force_10ms ? (cycs / 10) : cycs)
+        : (cycs / (force_10ms ? 2000 : 200)); /*5us*/
+#    else
     int32_t cyc_period = cycs / (force_10ms ? 2000 : 200); /*5us*/
+#    endif
 
     cycles_main += cycs;
     while (cycles_main > 0) {

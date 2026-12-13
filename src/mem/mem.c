@@ -1307,7 +1307,7 @@ static int mem_cr3_has_avx2 = -1;
 static __attribute__((target("avx2"), noinline)) int
 mem_cr3_diff_pt_avx2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *held_locked)
 {
-    int any_inval = 0;
+    int any_code_inval = 0;
 
     for (uint32_t outer = 0; outer < 1024u; outer += 64u) {
         __m256i acc = _mm256_set1_epi32(-1);
@@ -1345,13 +1345,14 @@ mem_cr3_diff_pt_avx2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *held
                             writelookup2[pg] = LOOKUP_INV;
                             page_lookup[pg]  = NULL;
                         }
-                        any_inval = 1;
+                        if ((old & 0x01u) && mem_page_is_tracked(old >> 12))
+                            any_code_inval = 1;
                     }
                 }
             }
         }
     }
-    return any_inval;
+    return any_code_inval;
 }
 #endif
 
@@ -1369,7 +1370,7 @@ mem_cr3_diff_pt_sse2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *held
     if (LIKELY(mem_cr3_has_avx2 > 0))
         return mem_cr3_diff_pt_avx2(pidx, pt, shd, held_locked);
 #endif
-    int any_inval = 0;
+    int any_code_inval = 0;
 
     for (uint32_t outer = 0; outer < 1024u; outer += 64u) {
         __m128i acc = _mm_set1_epi32(-1);
@@ -1407,21 +1408,23 @@ mem_cr3_diff_pt_sse2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *held
                             writelookup2[pg] = LOOKUP_INV;
                             page_lookup[pg]  = NULL;
                         }
-                        any_inval = 1;
+                        if ((old & 0x01u) && mem_page_is_tracked(old >> 12))
+                            any_code_inval = 1;
                     }
                 }
             }
         }
     }
-    return any_inval;
+    return any_code_inval;
 }
 
 /* PDE permission bits changed on a shadowed PDE: invalidate every previously
    present PTE in O(1) while copying the new 4 KB page table into `shd`. */
-static void
+static int
 mem_cr3_replace_pt_sse2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *held_locked)
 {
-    const __m128i zero = _mm_setzero_si128();
+    const __m128i zero           = _mm_setzero_si128();
+    int           any_code_inval = 0;
 
     for (uint32_t outer = 0; outer < 1024u; outer += 64u) {
         __m128i acc = _mm_setzero_si128();
@@ -1435,7 +1438,8 @@ mem_cr3_replace_pt_sse2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *h
         }
         if (_mm_movemask_epi8(_mm_cmpeq_epi32(acc, zero)) != 0xffff) {
             for (uint32_t j = outer; j < (outer + 64u); j++) {
-                if (shd[j] & 0x01u) {
+                const uint32_t old = shd[j];
+                if (old & 0x01u) {
                     const uint32_t pg = (pidx << 10) | j;
 
                     if (!*held_locked) {
@@ -1450,6 +1454,8 @@ mem_cr3_replace_pt_sse2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *h
                         writelookup2[pg] = LOOKUP_INV;
                         page_lookup[pg]  = NULL;
                     }
+                    if (mem_page_is_tracked(old >> 12))
+                        any_code_inval = 1;
                 }
             }
         }
@@ -1460,15 +1466,17 @@ mem_cr3_replace_pt_sse2(uint32_t pidx, const uint32_t *pt, uint32_t *shd, int *h
             _mm_store_si128((__m128i *) &shd[i + 12u], _mm_loadu_si128((const __m128i *) &pt[i + 12u]));
         }
     }
+    return any_code_inval;
 }
 
 /* Shadowed PDE became not-present (e.g. context switch out of user process):
    invalidate every previously present PTE in O(1) and zero `shd` without
    scanning the 32,768-entry readlookup/writelookup arrays. */
-static void
+static int
 mem_cr3_clear_pt_sse2(uint32_t pidx, uint32_t *shd, int *held_locked)
 {
-    const __m128i zero = _mm_setzero_si128();
+    const __m128i zero           = _mm_setzero_si128();
+    int           any_code_inval = 0;
 
     for (uint32_t outer = 0; outer < 1024u; outer += 64u) {
         __m128i acc = _mm_setzero_si128();
@@ -1482,7 +1490,8 @@ mem_cr3_clear_pt_sse2(uint32_t pidx, uint32_t *shd, int *held_locked)
         }
         if (_mm_movemask_epi8(_mm_cmpeq_epi32(acc, zero)) != 0xffff) {
             for (uint32_t j = outer; j < (outer + 64u); j++) {
-                if (shd[j] & 0x01u) {
+                const uint32_t old = shd[j];
+                if (old & 0x01u) {
                     const uint32_t pg = (pidx << 10) | j;
 
                     if (!*held_locked) {
@@ -1497,11 +1506,14 @@ mem_cr3_clear_pt_sse2(uint32_t pidx, uint32_t *shd, int *held_locked)
                         writelookup2[pg] = LOOKUP_INV;
                         page_lookup[pg]  = NULL;
                     }
+                    if (mem_page_is_tracked(old >> 12))
+                        any_code_inval = 1;
                 }
                 shd[j] = 0u;
             }
         }
     }
+    return any_code_inval;
 }
 
 static __inline void
@@ -1651,9 +1663,10 @@ flushmmucache_cr3_revalidate(void)
                                 cr3_read_inval = 1;
                         }
                     } else {
-                        mem_cr3_replace_pt_sse2(pidx, pt, mem_cr3_shadow_pt[s], &held_locked);
-                        if (rmask & bbit)
-                            cr3_read_inval = 1;
+                        if (mem_cr3_replace_pt_sse2(pidx, pt, mem_cr3_shadow_pt[s], &held_locked)) {
+                            if (rmask & bbit)
+                                cr3_read_inval = 1;
+                        }
                     }
                     mem_cr3_shadow_pde[s] = pde;
                     unch |= bbit;
@@ -1677,14 +1690,17 @@ flushmmucache_cr3_revalidate(void)
                 const uint32_t s = mem_cr3_pidx_to_slot[pidx];
 
                 if ((s != 0xffffu) && (mem_cr3_shadow_pde[s] != 0xffffffffu) && (mem_cr3_shadow_pde[s] != 0u)) {
-                    mem_cr3_clear_pt_sse2(pidx, mem_cr3_shadow_pt[s], &held_locked);
+                    if (mem_cr3_clear_pt_sse2(pidx, mem_cr3_shadow_pt[s], &held_locked)) {
+                        if (rmask & bbit)
+                            cr3_read_inval = 1;
+                    }
                     mem_cr3_shadow_pde[s] = 0u;
                     mem_read_pidx_mask[w] &= ~bbit;
                     mem_write_pidx_mask[w] &= ~bbit;
                     unch |= bbit;
-                }
-                if (rmask & bbit)
+                } else if (rmask & bbit) {
                     cr3_read_inval = 1;
+                }
             }
         }
         unchanged_pidx[w] = unch;
@@ -4841,7 +4857,7 @@ mem_rep_movsl_mmio(uint32_t src_lin, uint32_t dst_lin, uint32_t n)
     const uintptr_t w_ram  = *(volatile uintptr_t *) &writelookup2[dst_pg];
 
     if ((r_ram != (uintptr_t) LOOKUP_INV) && (w_ram == (uintptr_t) LOOKUP_INV)) {
-        if ((dst_lin & 3u) || (timing_misaligned && (src_lin & 3u)))
+        if ((dst_lin & 3u) || (cpu_cyrix_alignment && (src_lin & 3u)))
             return 0u;
         const mem_mmio_w_entry_t *mw = &mem_mmio_w[dst_pg & (MEM_MMIO_ENTRIES - 1)];
         if (LIKELY((mw->tag == (dst_pg | MEM_MMIO_VALID))
@@ -4856,7 +4872,7 @@ mem_rep_movsl_mmio(uint32_t src_lin, uint32_t dst_lin, uint32_t n)
     }
 
     if ((r_ram == (uintptr_t) LOOKUP_INV) && (w_ram != (uintptr_t) LOOKUP_INV)) {
-        if ((src_lin & 3u) || (timing_misaligned && (dst_lin & 3u)))
+        if ((src_lin & 3u) || (cpu_cyrix_alignment && (dst_lin & 3u)))
             return 0u;
         const mem_mmio_r_entry_t *mr = &mem_mmio_r[src_pg & (MEM_MMIO_ENTRIES - 1)];
         if (LIKELY((mr->tag == (src_pg | MEM_MMIO_VALID))

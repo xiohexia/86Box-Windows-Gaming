@@ -2232,6 +2232,43 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
     if (!is_stos)
         rx_seg_check(block, RX_SEG, 0, 0);
 
+    if (size > 1) {
+        /*For forward misaligned runs on non-Cyrix CPUs (486/Pentium/PPro/PII/PIII),
+          (base + offset) & (size - 1) is invariant across the entire instruction
+          because step == size; bake any per-element timing_misaligned penalty into
+          RX_ELEMCYC once here so the fast ASM loop keeps exact cycle timing.*/
+        int32_t *skip_misalign_bwd;
+        int32_t *skip_misalign_cyrix;
+        int32_t *skip_misalign_dst;
+
+        rx_rr(block, 0, 0, 0x85, RX_STEP, RX_STEP);
+        skip_misalign_bwd = rx_jcc(block, RX_CC_S);
+        rx_mov_ri64(block, REG_RAX, (uint64_t) (uintptr_t) &cpu_cyrix_alignment);
+        rx_rm(block, 0, 0, 0x8b, REG_RAX, REG_RAX, 0);
+        rx_rr(block, 0, 0, 0x85, REG_RAX, REG_RAX);
+        skip_misalign_cyrix = rx_jcc(block, RX_CC_NZ);
+        rx_mov_ri64(block, REG_RAX, (uint64_t) (uintptr_t) &timing_misaligned);
+        rx_rm(block, 0, 0, 0x8b, REG_RDX, REG_RAX, 0);
+        rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, es_disp + (int32_t) offsetof(x86seg, base));
+        rx_rr(block, 0, 0, 0x01, RX_DST, REG_RCX);
+        rx_test_ri(block, REG_RCX, size - 1);
+        skip_misalign_dst = rx_jcc(block, RX_CC_Z);
+        rx_rr(block, 0, 0, 0x01, REG_RDX, RX_ELEMCYC);
+        rx_patch(skip_misalign_dst, rx_here());
+        if (!is_stos) {
+            int32_t *skip_misalign_src;
+
+            rx_rm(block, 0, 0, 0x8b, REG_RCX, RX_SEG, (int32_t) offsetof(x86seg, base));
+            rx_rr(block, 0, 0, 0x01, RX_SRC, REG_RCX);
+            rx_test_ri(block, REG_RCX, size - 1);
+            skip_misalign_src = rx_jcc(block, RX_CC_Z);
+            rx_rr(block, 0, 0, 0x01, REG_RDX, RX_ELEMCYC);
+            rx_patch(skip_misalign_src, rx_here());
+        }
+        rx_patch(skip_misalign_bwd, rx_here());
+        rx_patch(skip_misalign_cyrix, rx_here());
+    }
+
     /*Top of the loop*/
     loop = rx_here();
     rx_rr(block, 0, 0, 0x85, RX_CNT, RX_CNT);
@@ -2299,9 +2336,9 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
     rx_rm(block, 0, 0, 0x8b, REG_RDI, REG_RBP, es_disp + (int32_t) offsetof(x86seg, base));
     rx_rr(block, 0, 0, 0x01, RX_DST, REG_RDI);
     if (size > 1) {
-        /*Misaligned forward elements stay on the fast path when
-          timing_misaligned == 0 (Pentium/PPro/PII/PIII); backward or
-          penalized misaligned elements take the interpreter's slow path.*/
+        /*Misaligned forward elements stay on the fast path on non-Cyrix CPUs
+          (RX_ELEMCYC already includes timing_misaligned above); backward or
+          Cyrix misaligned elements take the interpreter's slow path.*/
         int32_t *aligned;
 
         rx_rr(block, 0, 0, 0x89, REG_RDI, REG_RCX);
@@ -2311,7 +2348,8 @@ build_rep_routine(codeblock_t *block, int is_stos, int shift, int a32, int (*run
         aligned = rx_jcc(block, RX_CC_Z);
         rx_rr(block, 0, 0, 0x85, RX_STEP, RX_STEP);
         slow[nr_slow++] = rx_jcc(block, RX_CC_S);
-        lx_abs(block, 0, 0, 0x8b, REG_RCX, &timing_misaligned);
+        rx_mov_ri64(block, REG_RCX, (uint64_t) (uintptr_t) &cpu_cyrix_alignment);
+        rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RCX, 0);
         rx_rr(block, 0, 0, 0x85, REG_RCX, REG_RCX);
         slow[nr_slow++] = rx_jcc(block, RX_CC_NZ);
         rx_patch(aligned, rx_here());
@@ -4093,7 +4131,7 @@ codegen_backend_init(void)
     for (int is_stos = 0; is_stos < 2; is_stos++) {
         for (int shift = 0; shift < 3; shift++) {
             for (int a32 = 0; a32 < 2; a32++) {
-                codegen_rep_rout[is_stos][shift][a32] = routine_start(block, a32 ? 0x340 : 0x80);
+                codegen_rep_rout[is_stos][shift][a32] = routine_start(block, a32 ? 0x400 : 0x100);
                 build_rep_routine(block, is_stos, shift, a32, codegen_rep_run[is_stos][shift][a32]);
                 if (!is_stos && (shift == 2) && a32)
                     codegen_rep_movsl_end = rx_here();

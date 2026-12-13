@@ -209,7 +209,7 @@ static __inline int
 rep_direct(x86seg *seg, int is_stos, int shift, uint32_t src, uint32_t dst)
 {
     const uint32_t size        = 1u << shift;
-    const int      allow_unalg = (!timing_misaligned && !(cpu_state.flags & D_FLAG));
+    const int      allow_unalg = (!cpu_cyrix_alignment && !(cpu_state.flags & D_FLAG));
     const uint32_t dst_lin     = es + dst;
 
     if (writelookup2[dst_lin >> 12] == (uintptr_t) LOOKUP_INV)
@@ -343,7 +343,7 @@ rep_movsl_block(x86seg *seg, uint32_t src, uint32_t dst, uint32_t n)
     if (cpu_state.abrt || high_page || mem_held_num)
         return 0;
 
-    if (!(dst_lin & 3u) && (!timing_misaligned || !(src_lin & 3u))
+    if (!(dst_lin & 3u) && (!cpu_cyrix_alignment || !(src_lin & 3u))
         && (mmut_hit_w == (uintptr_t) LOOKUP_INV) && !mem_page_lookup(dst_lin >> 12)) {
         if (cr0 >> 31)
             phys = ((addr64a_2[0] & ~0xfff) | (dst_lin & 0xfff)) & rammask;
@@ -357,7 +357,7 @@ rep_movsl_block(x86seg *seg, uint32_t src, uint32_t dst, uint32_t n)
         }
     }
 
-    if (!(src_lin & 3u) && (!timing_misaligned || !(dst_lin & 3u))
+    if (!(src_lin & 3u) && (!cpu_cyrix_alignment || !(dst_lin & 3u))
         && (mmut_hit_r == (uintptr_t) LOOKUP_INV) && !mem_page_lookup(src_lin >> 12)
         && !((cr0 >> 31) && (cr4 & CR4_PAE))) {
         if (cr0 >> 31)
@@ -422,20 +422,27 @@ rep_check_chain_stop(void)
             uint32_t       left = run ? run : 1;                                                   \
                                                                                                    \
             if (!(is_stos) && ((shift) == 2) && run && (step > 0) && pg) {                         \
+                const uint32_t src_lin_c = seg->base + SRC_REG;                                    \
+                const uint32_t dst_lin_c = es + DEST_REG;                                          \
+                const uint32_t eff_cyc   = (uint32_t) elem_cycles                                  \
+                    + ((!cpu_cyrix_alignment && timing_misaligned)                                 \
+                           ? (((src_lin_c & 3u) ? (uint32_t) timing_misaligned : 0u)               \
+                              + ((dst_lin_c & 3u) ? (uint32_t) timing_misaligned : 0u))            \
+                           : 0u);                                                                  \
                 uint32_t more = (run < CNT_REG) ? run : CNT_REG;                                   \
                 if (__builtin_expect(cycles < cycles_end, 0)) {                                    \
                     more = 1u;                                                                     \
                 } else {                                                                           \
                     const uint32_t budget = (uint32_t) (cycles - cycles_end);                      \
-                    if (__builtin_expect((more - 1u) * (uint32_t) elem_cycles > budget, 0))        \
-                        more = budget / (uint32_t) elem_cycles + 1u;                               \
+                    if (__builtin_expect((more - 1u) * eff_cyc > budget, 0))                       \
+                        more = budget / eff_cyc + 1u;                                              \
                 }                                                                                  \
-                const uint32_t k = mem_rep_movsl_mmio(seg->base + SRC_REG, es + DEST_REG, more);   \
+                const uint32_t k = mem_rep_movsl_mmio(src_lin_c, dst_lin_c, more);                 \
                 if (k) {                                                                           \
                     SRC_REG += k << 2;                                                             \
                     DEST_REG += k << 2;                                                            \
                     CNT_REG -= k;                                                                  \
-                    cycles -= (int) k * elem_cycles;                                               \
+                    cycles -= (int) (k * eff_cyc);                                                 \
                     if (!CNT_REG || (cycles < cycles_end) || smi_line                              \
                         || rep_direct(seg, is_stos, shift, SRC_REG, DEST_REG)) {                   \
                         rep_check_chain_stop();                                                    \
@@ -461,7 +468,14 @@ rep_check_chain_stop(void)
                     return 0;                                                                      \
                 }                                                                                  \
                 if (!(is_stos) && ((shift) == 2) && run && (step > 0) && (left > 1)) {             \
-                    uint32_t more = (uint32_t) (cycles - cycles_end) / elem_cycles + 1;            \
+                    const uint32_t src_lin_c = seg->base + SRC_REG;                                \
+                    const uint32_t dst_lin_c = es + DEST_REG;                                      \
+                    const uint32_t eff_cyc   = (uint32_t) elem_cycles                              \
+                        + ((!cpu_cyrix_alignment && timing_misaligned)                             \
+                               ? (((src_lin_c & 3u) ? (uint32_t) timing_misaligned : 0u)           \
+                                  + ((dst_lin_c & 3u) ? (uint32_t) timing_misaligned : 0u))        \
+                               : 0u);                                                              \
+                    uint32_t more = (uint32_t) (cycles - cycles_end) / eff_cyc + 1;                \
                                                                                                    \
                     if (more > (left - 1))                                                         \
                         more = left - 1;                                                           \
@@ -474,7 +488,7 @@ rep_check_chain_stop(void)
                             SRC_REG += k << 2;                                                     \
                             DEST_REG += k << 2;                                                    \
                             CNT_REG -= k;                                                          \
-                            cycles -= (int) k * elem_cycles;                                       \
+                            cycles -= (int) (k * eff_cyc);                                         \
                             left -= k;                                                             \
                             if (!CNT_REG || (cycles < cycles_end)) {                               \
                                 rep_check_chain_stop();                                            \

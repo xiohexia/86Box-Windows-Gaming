@@ -621,6 +621,22 @@ codegen_CALL_INSTRUCTION_FUNC(codeblock_t *block, uop_t *uop)
 static int
 codegen_CALL_REP_STRING(codeblock_t *block, uop_t *uop)
 {
+    uint32_t *skip_zero = NULL;
+    int       is_a32    = 0;
+
+    for (int s = 0; (s < 2) && !is_a32; s++) {
+        for (int sh = 0; sh < 3; sh++) {
+            if (uop->p == codegen_rep_rout[s][sh][1]) {
+                is_a32 = 1;
+                break;
+            }
+        }
+    }
+    if (is_a32) {
+        host_x86_MOV32_REG_ABS(block, REG_ESI, &ECX);
+        host_x86_TEST32_REG(block, REG_ESI, REG_ESI);
+        skip_zero = host_x86_JZ_long(block);
+    }
     host_x86_PUSH(block, REG_RAX);
     host_x86_PUSH(block, REG_RDX);
     host_x86_PUSH(block, REG_R10);
@@ -642,6 +658,8 @@ codegen_CALL_REP_STRING(codeblock_t *block, uop_t *uop)
     host_x86_POP(block, REG_RAX);
     host_x86_TEST32_REG(block, REG_ESI, REG_ESI);
     codegen_exit_Jcc(block, uop, codegen_exit_rout, host_x86_JNZ_long, host_x86_JZ_long);
+    if (skip_zero)
+        *skip_zero = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) skip_zero) - 4;
 
     return 0;
 }
