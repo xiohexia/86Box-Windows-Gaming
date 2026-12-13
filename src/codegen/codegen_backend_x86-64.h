@@ -145,20 +145,32 @@ typedef struct codegen_ras_entry_t {
 } codegen_ras_entry_t;
 typedef struct codegen_ras_state_t {
     codegen_ras_entry_t entries[CODEGEN_RAS_SIZE];
-    uint32_t            tos; /* byte offset into entries[] (0..CODEGEN_RAS_BYTE_MASK, step 32) */
-    uint32_t            pad[15];
+    uint32_t            tos;         /* byte offset into entries[] (0..CODEGEN_RAS_BYTE_MASK, step 32) */
+    uint32_t            pad0;        /* align link_status + ibtc_gen pair to 8 bytes */
+    uint32_t            link_status; /* (cpu_cur_status & ~(PC24|RC_NZ)) | ((npxc & 0x0f00) << 16) | ((cpl) << 21) */
+    uint32_t            ibtc_gen;    /* codegen_ibtc_gen epoch (paired with link_status as 64-bit word) */
+    uint32_t            pad[12];
 } codegen_ras_state_t;
 extern uint64_t            codegen_direct_eligible[];
 extern uint64_t            codegen_direct_patched[];
 extern codegen_ras_state_t codegen_ras_state;
-#    define codegen_ras     (codegen_ras_state.entries)
-#    define codegen_ras_tos (codegen_ras_state.tos)
+#    define codegen_ras      (codegen_ras_state.entries)
+#    define codegen_ras_tos  (codegen_ras_state.tos)
+#    define codegen_ibtc_gen (codegen_ras_state.ibtc_gen)
 static inline codegen_ras_entry_t *
 codegen_ras_top(void)
 {
     return (codegen_ras_entry_t *) ((uint8_t *) codegen_ras_state.entries + codegen_ras_state.tos);
 }
+void codegen_ras_flush(void);
 void codegen_ras_try_bind(codeblock_t *block, uint32_t nr);
+static inline void
+codegen_prepare_chain_state(void)
+{
+    codegen_ras_state.link_status = ((uint32_t) cpu_cur_status & ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ))
+                                    | ((uint32_t) (cpu_state.npxc & 0x0f00u) << 16)
+                                    | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
+}
 /* 0: blocks end with the plain return and the loop never links them. */
 extern int codegen_block_link;
 #endif

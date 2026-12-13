@@ -33,6 +33,7 @@
 #include <86box/snd_speaker.h>
 #include <86box/pic.h>
 #include <86box/pit.h>
+#include <86box/pit_fast.h>
 #include <86box/ppi.h>
 #include <86box/video.h>
 #include <86box/port_6x.h>
@@ -86,6 +87,7 @@ port_6x_write(uint16_t port, uint8_t val, void *priv)
 static uint8_t
 port_61_read_simple(UNUSED(uint16_t port), UNUSED(void *priv))
 {
+    pitf_refresh_sync();
     uint8_t ret = ppi.pb & 0x1f;
 
     cycles -= cycles_sub;
@@ -102,6 +104,7 @@ port_61_read(UNUSED(uint16_t port), void *priv)
     const port_6x_t *dev = (port_6x_t *) priv;
     uint8_t          ret = 0xff;
 
+    pitf_refresh_sync();
     cycles -= cycles_sub;
 
     if (dev->flags & PORT_6X_EXT_REF) {

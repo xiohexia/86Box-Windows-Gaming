@@ -111,6 +111,111 @@ pitf_ctr_get_count(void *data, int counter_id)
     return (uint16_t) ctr->l;
 }
 
+static ctrf_t *pitf_lazy_ctr = NULL;
+
+static __inline int
+pitf_can_lazy_refresh(ctrf_t *ctr)
+{
+    return (ctr->out_func == pit_refresh_timer_at)
+        && ctr->running && ctr->using_timer && ctr->enabled && !ctr->disabled && ctr->gate
+        && ((ctr->m == 2) || (ctr->m == 3))
+        && (ctr->pit_const > 0ULL)
+        && (ctr->load_func == NULL)
+        && timer_is_enabled(&ctr->timer);
+}
+
+static void
+pitf_enter_lazy_refresh(ctrf_t *ctr)
+{
+    if (!pitf_can_lazy_refresh(ctr))
+        return;
+
+    ctr->lazy_next_int  = ctr->timer.ts_integer;
+    ctr->lazy_next_frac = ctr->timer.ts_frac;
+    timer_disable(&ctr->timer);
+    ctr->lazy_refresh   = 1;
+    pitf_lazy_ctr       = ctr;
+}
+
+static void
+pitf_sync_lazy_refresh(ctrf_t *ctr, int exit_lazy)
+{
+    if (!ctr->lazy_refresh)
+        return;
+
+    pitf_sync_tsc();
+
+    const uint32_t l      = ctr->l ? ctr->l : 0x10000u;
+    const uint64_t now    = (uint64_t) tsc;
+    uint128_t      now_fp = (uint128_t) now << 32;
+    uint128_t      nxt_fp = ((uint128_t) ctr->lazy_next_int << 32) | (uint128_t) ctr->lazy_next_frac;
+
+    if (TIMER_VAL_LESS_THAN_VAL(ctr->lazy_next_int, now) && (ctr->pit_const > 0ULL)) {
+        if (ctr->m == 2) {
+            const uint64_t period = (uint64_t) l * ctr->pit_const;
+            if (period > 0ULL) {
+                const uint64_t n = (uint64_t) ((now_fp - nxt_fp) / (uint128_t) period) + 1ULL;
+                nxt_fp += (uint128_t) n * (uint128_t) period;
+                ctr->count += (int32_t) (n * (uint64_t) l);
+                if (refresh_at_enable && (n & 1ULL))
+                    ppi.pb ^= 0x10;
+                ctr->out = 1;
+            }
+        } else if (ctr->m == 3) {
+            const uint64_t h_hi = (uint64_t) (l >> 1) * ctr->pit_const;
+            const uint64_t h_lo = (uint64_t) ((l + 1u) >> 1) * ctr->pit_const;
+            const uint64_t full = h_hi + h_lo;
+            if (full > 0ULL) {
+                const uint64_t full_n = (uint64_t) ((now_fp - nxt_fp) / (uint128_t) full);
+                if (full_n > 0ULL) {
+                    nxt_fp += (uint128_t) full_n * (uint128_t) full;
+                    if (refresh_at_enable && (full_n & 1ULL))
+                        ppi.pb ^= 0x10;
+                }
+                while (nxt_fp < now_fp) {
+                    if (ctr->out) {
+                        ctr->out = 0;
+                        nxt_fp += (uint128_t) h_hi;
+                    } else {
+                        if (refresh_at_enable)
+                            ppi.pb ^= 0x10;
+                        ctr->out = 1;
+                        nxt_fp += (uint128_t) h_lo;
+                    }
+                }
+            }
+        }
+        ctr->lazy_next_int  = (uint64_t) (nxt_fp >> 32);
+        ctr->lazy_next_frac = (uint32_t) nxt_fp;
+    }
+
+    if (exit_lazy) {
+        ctr->lazy_refresh = 0;
+        if (pitf_lazy_ctr == ctr)
+            pitf_lazy_ctr = NULL;
+        if (ctr->running && ctr->using_timer) {
+            const uint64_t rem = (nxt_fp > now_fp) ? (uint64_t) (nxt_fp - now_fp) : 1ULL;
+            timer_set_delay_u64(&ctr->timer, rem);
+        }
+    }
+}
+
+void
+pitf_refresh_sync(void)
+{
+    if (pitf_lazy_ctr != NULL)
+        pitf_sync_lazy_refresh(pitf_lazy_ctr, 0);
+}
+
+void
+pitf_snapshot_prepare(pitf_t *dev)
+{
+    if (dev == NULL)
+        return;
+    for (int i = 0; i < NUM_COUNTERS; i++)
+        pitf_sync_lazy_refresh(&dev->counters[i], 1);
+}
+
 void
 pitf_ctr_set_out_func(void *data, int counter_id, void (*func)(int new_out, int old_out, void *priv))
 {
@@ -120,6 +225,7 @@ pitf_ctr_set_out_func(void *data, int counter_id, void (*func)(int new_out, int 
     pitf_t *pit = (pitf_t *) data;
     ctrf_t *ctr = &pit->counters[counter_id];
 
+    pitf_sync_lazy_refresh(ctr, 1);
     ctr->out_func = func;
 }
 
@@ -131,12 +237,31 @@ pitf_ctr_set_using_timer(void *data, int counter_id, int using_timer)
 
     pitf_t *pit      = (pitf_t *) data;
     ctrf_t *ctr      = &pit->counters[counter_id];
+    pitf_sync_lazy_refresh(ctr, 1);
     ctr->using_timer = using_timer;
 }
 
 static int
 pitf_read_timer(ctrf_t *ctr)
 {
+    if (ctr->lazy_refresh) {
+        pitf_sync_lazy_refresh(ctr, 0);
+        if (ctr->pit_const == 0)
+            return 0x10000;
+        const uint128_t now_fp = (uint128_t) (uint64_t) tsc << 32;
+        const uint128_t nxt_fp = ((uint128_t) ctr->lazy_next_int << 32) | (uint128_t) ctr->lazy_next_frac;
+        const uint64_t  rem    = (nxt_fp > now_fp) ? (uint64_t) (nxt_fp - now_fp) : 0ULL;
+        int             read   = (int) (rem / ctr->pit_const);
+        if (ctr->m == 2)
+            read++;
+        if (read < 0)
+            read = 0;
+        if (read > 0x10000)
+            read = 0x10000;
+        if (ctr->m == 3)
+            read <<= 1;
+        return read;
+    }
     if (ctr->using_timer && !(ctr->m == 3 && !ctr->gate) && timer_is_enabled(&ctr->timer)) {
         if (ctr->pit_const == 0)
             return 0x10000;
@@ -175,6 +300,7 @@ pitf_ctr_load(ctrf_t *ctr, void *priv)
     pitf_t *pit = (pitf_t *)priv;
     int l = ctr->l ? ctr->l : 0x10000;
 
+    pitf_sync_lazy_refresh(ctr, 1);
     ctr->newcount = 0;
     ctr->disabled = 0;
 
@@ -239,6 +365,8 @@ pitf_ctr_load(ctrf_t *ctr, void *priv)
     ctr->running = ctr->enabled && ctr->using_timer && !ctr->disabled;
     if (ctr->using_timer && !ctr->running)
         pitf_dump_and_disable_timer(ctr);
+    else
+        pitf_enter_lazy_refresh(ctr);
 }
 
 static void
@@ -247,6 +375,7 @@ pitf_set_gate_no_timer(ctrf_t *ctr, int gate, void *priv)
     pitf_t *pit = (pitf_t *)priv;
     int l = ctr->l ? ctr->l : 0x10000;
 
+    pitf_sync_lazy_refresh(ctr, 1);
     if (ctr->disabled) {
         ctr->gate = gate;
         return;
@@ -300,6 +429,8 @@ pitf_set_gate_no_timer(ctrf_t *ctr, int gate, void *priv)
     ctr->running = ctr->enabled && ctr->using_timer && !ctr->disabled;
     if (ctr->using_timer && !ctr->running)
         pitf_dump_and_disable_timer(ctr);
+    else
+        pitf_enter_lazy_refresh(ctr);
 }
 
 void
@@ -405,6 +536,8 @@ pitf_over(ctrf_t *ctr, void *priv)
     ctr->running = ctr->enabled && ctr->using_timer && !ctr->disabled;
     if (ctr->using_timer && !ctr->running)
         pitf_dump_and_disable_timer(ctr);
+    else
+        pitf_enter_lazy_refresh(ctr);
 }
 
 static __inline void
@@ -478,6 +611,7 @@ pitf_write(uint16_t addr, uint8_t val, void *priv)
                     pit_fast_log("PIT %i: Initiated latched read, %i bytes latched\n",
                             t, ctr->latched);
                 } else {
+                    pitf_sync_lazy_refresh(ctr, 1);
                     ctr->ctrl = val;
                     ctr->rm = ctr->wm = (ctr->ctrl >> 4) & 3;
                     ctr->m            = (val >> 1) & 7;
@@ -688,6 +822,10 @@ ctr_reset(ctrf_t *ctr)
 static void
 pitf_reset(pitf_t *dev)
 {
+    for (uint8_t i = 0; i < NUM_COUNTERS; i++) {
+        if (pitf_lazy_ctr == &dev->counters[i])
+            pitf_lazy_ctr = NULL;
+    }
     memset(dev, 0, sizeof(pitf_t));
 
     for (uint8_t i = 0; i < NUM_COUNTERS; i++)
@@ -705,7 +843,9 @@ pitf_set_pit_const(void *data, uint64_t pit_const)
 
     for (uint8_t i = 0; i < NUM_COUNTERS; i++) {
         ctr = &pit->counters[i];
+        pitf_sync_lazy_refresh(ctr, 1);
         ctr->pit_const = pit_const * (uint64_t) ((ctr->clock_div > 1) ? ctr->clock_div : 1);
+        pitf_enter_lazy_refresh(ctr);
     }
 }
 
@@ -719,8 +859,10 @@ pitf_ctr_set_clock_div(void *data, int counter_id, int div)
     ctrf_t *ctr = &pit->counters[counter_id];
     int     old = (ctr->clock_div > 1) ? ctr->clock_div : 1;
 
+    pitf_sync_lazy_refresh(ctr, 1);
     ctr->clock_div = (div > 1) ? div : 1;
     ctr->pit_const = (ctr->pit_const / (uint64_t) old) * (uint64_t) ctr->clock_div;
+    pitf_enter_lazy_refresh(ctr);
 }
 
 static void
@@ -742,8 +884,13 @@ pitf_close(void *priv)
     if (dev == pit_ps2_watchdog)
         pit_ps2_watchdog = NULL;
 
-    if (dev != NULL)
+    if (dev != NULL) {
+        for (uint8_t i = 0; i < NUM_COUNTERS; i++) {
+            if (pitf_lazy_ctr == &dev->counters[i])
+                pitf_lazy_ctr = NULL;
+        }
         free(dev);
+    }
 }
 
 void

@@ -1563,6 +1563,12 @@ codegen_FP_CONTROL_SET(codeblock_t *block, uop_t *uop)
         host_x86_AND32_REG_IMM(block, REG_ESI, ~0x6000);
         host_x86_OR32_REG_REG(block, REG_ECX, REG_ESI);
         host_x86_MOV32_ABS_REG(block, &cpu_state.new_fp_control, REG_ECX);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        host_x86_MOVZX_REG_32_16(block, REG_ECX, src_reg);
+        host_x86_SHR32_IMM(block, REG_ECX, 8);
+        host_x86_AND32_REG_IMM(block, REG_ECX, 0x0f);
+        host_x86_MOV8_ABS_REG(block, (uint8_t *) &codegen_ras_state.link_status + 3, REG_ECX);
+#    endif
         host_x86_MOV32_ABS_IMM(block, &fpu_ferr, 0);
         host_x86_MOV32_ABS_IMM(block, &fpu_ignne, 0);
         /* Note: FLDCW never raises events/IRQs/timers; env_dirty=1 already routes
@@ -1621,12 +1627,18 @@ codegen_mxcsr_use_sse(codeblock_t *block)
 }
 
 int
-codegen_backend_mxcsr_uop_preserves(uint32_t type)
+codegen_backend_mxcsr_uop_preserves(const uop_t *uop)
 {
+    uint32_t type = uop->type;
+
     if (type & (UOP_TYPE_BARRIER | UOP_TYPE_JUMP | UOP_TYPE_JUMP_DEST | UOP_TYPE_COLD))
         return 0;
-    if (((type & UOP_MASK) == (UOP_MEM_STORE_SINGLE & UOP_MASK))
-        || ((type & UOP_MASK) == (UOP_MOV_INT_DOUBLE & UOP_MASK)))
+    if ((type & UOP_MASK) == (UOP_MEM_STORE_SINGLE & UOP_MASK)) {
+        if (REG_IS_X(IREG_GET_SIZE(uop->src_reg_c.reg)))
+            return codegen_mxcsr_is_new == 2;
+        return codegen_mxcsr_is_new != 2; /* x87 flushes right after conversion */
+    }
+    if ((type & UOP_MASK) == (UOP_MOV_INT_DOUBLE & UOP_MASK))
         return codegen_mxcsr_is_new != 2; /* x87 flushes right after conversion */
     if (type & UOP_TYPE_ORDER_BARRIER) {
         if (codegen_mxcsr_is_new == 2) {
@@ -1639,6 +1651,8 @@ codegen_backend_mxcsr_uop_preserves(uint32_t type)
                 case UOP_MEM_STORE_ABS & UOP_MASK:
                 case UOP_MEM_STORE_REG & UOP_MASK:
                     return 1;
+                case UOP_MEM_LOAD_SINGLE & UOP_MASK:
+                    return REG_IS_X(IREG_GET_SIZE(uop->dest_reg_a.reg));
                 default:
                     return 0;
             }
@@ -2203,13 +2217,14 @@ enum {
     MEM_Q,
     MEM_SINGLE,
     MEM_DOUBLE,
-    MEM_X
+    MEM_X,
+    MEM_SS
 };
 
 static inline int
 mem_access_size(int kind)
 {
-    static const int sizes[] = { 1, 2, 4, 8, 4, 8, 16 };
+    static const int sizes[] = { 1, 2, 4, 8, 4, 8, 16, 4 };
 
     return sizes[kind];
 }
@@ -2498,6 +2513,9 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
                 case MEM_L:
                     host_x86_MOV32_REG_REG(block, REG_ECX, slow->src_reg);
                     break;
+                case MEM_SS:
+                    host_x86_MOVD_REG_XREG(block, REG_ECX, slow->src_reg);
+                    break;
                 case MEM_X:
                     host_x86_MOVAPS_XREG_XREG(block, REG_XMM_TEMP, slow->src_reg);
                     break;
@@ -2537,6 +2555,9 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
                 break;
             case MEM_L:
                 host_x86_MOV32_REG_REG(block, slow->dest_reg, REG_ECX);
+                break;
+            case MEM_SS:
+                host_x86_MOVD_XREG_REG(block, slow->dest_reg, REG_ECX);
                 break;
             case MEM_X:
                 host_x86_MOVAPS_XREG_XREG(block, slow->dest_reg, REG_XMM_TEMP);
@@ -2650,6 +2671,9 @@ codegen_mem_load_tail(codeblock_t *block, uop_t *uop, int kind, int dest_reg, in
         case MEM_SINGLE:
             host_x86_CVTSS2SD_XREG_BASE_INDEX(block, dest_reg, REG_RSI, idx_reg);
             break;
+        case MEM_SS:
+            host_x86_MOVSS_XREG_BASE_INDEX(block, dest_reg, REG_RSI, idx_reg);
+            break;
         case MEM_X:
             host_x86_MOVUPS_XREG_BASE_INDEX(block, dest_reg, REG_RSI, idx_reg);
             break;
@@ -2672,6 +2696,8 @@ codegen_mem_store_tail(codeblock_t *block, uop_t *uop, int kind, int idx_reg, in
         slow_src_reg = (val_reg == REG_ECX) ? -1 : val_reg;
     else if (kind == MEM_SINGLE)
         slow_src_reg = -1;
+    else if (kind == MEM_SS)
+        slow_src_reg = val_reg;
     else
         slow_src_reg = (val_reg == REG_XMM_TEMP) ? -1 : val_reg;
 
@@ -2712,6 +2738,9 @@ codegen_mem_store_tail(codeblock_t *block, uop_t *uop, int kind, int idx_reg, in
             break;
         case MEM_SINGLE:
             host_x86_MOVD_BASE_INDEX_XREG(block, REG_RSI, idx_reg, REG_XMM_TEMP);
+            break;
+        case MEM_SS:
+            host_x86_MOVSS_BASE_INDEX_XREG(block, REG_RSI, idx_reg, val_reg);
             break;
         case MEM_X:
             host_x86_MOVUPS_BASE_INDEX_XREG(block, REG_RSI, idx_reg, val_reg);
@@ -2890,22 +2919,24 @@ codegen_MEM_LOAD_REG_EA(codeblock_t *block, uop_t *uop)
 static int
 codegen_MEM_LOAD_SINGLE(codeblock_t *block, uop_t *uop)
 {
-    int dest_reg = HOST_REG_GET(uop->dest_reg_a_real);
+    int   dest_reg  = HOST_REG_GET(uop->dest_reg_a_real);
+    int   dest_size = IREG_GET_SIZE(uop->dest_reg_a_real);
+    int   kind      = REG_IS_X(dest_size) ? MEM_SS : MEM_SINGLE;
+    void *rout      = REG_IS_X(dest_size) ? codegen_mem_load_long : codegen_mem_load_single;
 
 #    ifdef RECOMPILER_DEBUG
-    int dest_size = IREG_GET_SIZE(uop->dest_reg_a_real);
-    if (!REG_IS_D(dest_size))
+    if (!REG_IS_D(dest_size) && !REG_IS_X(dest_size))
         fatal("MEM_LOAD_SINGLE - %02x\n", uop->dest_reg_a_real);
 #    endif
     if (ir_reg_is_invalid(uop->src_reg_b) && ir_reg_is_invalid(uop->src_reg_a)) {
         host_x86_MOV32_REG_IMM(block, REG_ECX, uop->imm_data);
         host_x86_MOV64_REG_ABS(block, REG_RSI, &readlookup2[uop->imm_data >> 12]);
-        codegen_mem_load_tail(block, uop, MEM_SINGLE, dest_reg, REG_ECX, codegen_mem_load_single, 1);
+        codegen_mem_load_tail(block, uop, kind, dest_reg, REG_ECX, rout, 1);
     } else {
         int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
-        int idx_reg  = codegen_mem_load_addr_setup(block, uop, MEM_SINGLE, dest_reg, addr_reg);
+        int idx_reg  = codegen_mem_load_addr_setup(block, uop, kind, dest_reg, addr_reg);
 
-        codegen_mem_load_tail(block, uop, MEM_SINGLE, dest_reg, idx_reg, codegen_mem_load_single, 0);
+        codegen_mem_load_tail(block, uop, kind, dest_reg, idx_reg, rout, 0);
     }
 
     return 0;
@@ -3054,25 +3085,37 @@ codegen_MEM_STORE_REG(codeblock_t *block, uop_t *uop)
 static int
 codegen_MEM_STORE_SINGLE(codeblock_t *block, uop_t *uop)
 {
-    int src_reg = HOST_REG_GET(uop->src_reg_c_real);
+    int   src_reg  = HOST_REG_GET(uop->src_reg_c_real);
+    int   src_size = IREG_GET_SIZE(uop->src_reg_c_real);
+    int   kind;
+    int   val_reg;
+    void *rout;
 
+    if (REG_IS_X(src_size)) {
+        kind    = MEM_SS;
+        val_reg = src_reg;
+        rout    = codegen_mem_store_long;
+    } else {
 #    ifdef RECOMPILER_DEBUG
-    int src_size = IREG_GET_SIZE(uop->src_reg_c_real);
-    if (!REG_IS_D(src_size))
-        fatal("MEM_STORE_SINGLE - %02x\n", uop->src_reg_b_real);
+        if (!REG_IS_D(src_size))
+            fatal("MEM_STORE_SINGLE - %02x\n", uop->src_reg_c_real);
 #    endif
-    codegen_mxcsr_use_new(block);
-    host_x86_CVTSD2SS_XREG_XREG(block, REG_XMM_TEMP, src_reg);
-    codegen_backend_mxcsr_flush(block);
+        codegen_mxcsr_use_new(block);
+        host_x86_CVTSD2SS_XREG_XREG(block, REG_XMM_TEMP, src_reg);
+        codegen_backend_mxcsr_flush(block);
+        kind    = MEM_SINGLE;
+        val_reg = REG_XMM_TEMP;
+        rout    = codegen_mem_store_single;
+    }
     if (ir_reg_is_invalid(uop->src_reg_b) && ir_reg_is_invalid(uop->src_reg_a)) {
         host_x86_MOV32_REG_IMM(block, REG_EDI, uop->imm_data);
         host_x86_MOV64_REG_ABS(block, REG_RSI, &writelookup2[uop->imm_data >> 12]);
-        codegen_mem_store_tail(block, uop, MEM_SINGLE, REG_EDI, REG_XMM_TEMP, codegen_mem_store_single, 1);
+        codegen_mem_store_tail(block, uop, kind, REG_EDI, val_reg, rout, 1);
     } else {
         int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
         int idx_reg  = codegen_mem_store_addr_setup(block, uop, addr_reg, 1);
 
-        codegen_mem_store_tail(block, uop, MEM_SINGLE, idx_reg, REG_XMM_TEMP, codegen_mem_store_single, 0);
+        codegen_mem_store_tail(block, uop, kind, idx_reg, val_reg, rout, 0);
     }
 
     return 0;

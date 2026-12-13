@@ -2948,6 +2948,70 @@ pollsb(void *priv)
     int       ref;
     int       data[2];
 
+    if (!dsp->sb_8_enable && dsp->sb_16_enable && !dsp->sb_16_pause && (dsp->sb_pausetime < 0LL)
+        && dsp->sb_16_output && !dsp->ess_playback_mode && !IS_ESS(dsp) && !IS_MV1216(dsp)
+        && ((dsp->sb_16_format == 0x30) || (dsp->sb_16_format == 0x36) || (dsp->sb_16_format == 0x20)
+            || (dsp->sb_16_format == 0x10) || (dsp->sb_16_format == 0x00))) {
+        const int      is_stereo = (dsp->sb_16_format >= 0x20);
+        const int      step      = is_stereo ? 2 : 1;
+        const uint64_t latch     = (uint64_t) dsp->sblatcho;
+        const int      avail_irq = (dsp->sb_16_length >= step) ? (dsp->sb_16_length / step) : 0;
+        const uint64_t rem_snd   = sound_poll_remaining_u64();
+        const int      avail_buf = (latch && (rem_snd > latch)) ? (int) ((rem_snd - latch) / latch) : 0;
+        int            batch     = 16;
+
+        if (batch > avail_irq)
+            batch = avail_irq;
+        if (batch > avail_buf)
+            batch = avail_buf;
+
+        if (batch >= 2) {
+            int done = 0;
+
+            sb_dsp_update(dsp);
+            for (int k = 0; k < batch; k++) {
+                if (is_stereo) {
+                    data[0] = dsp->dma_readw(dsp->dma_priv);
+                    data[1] = dsp->dma_readw(dsp->dma_priv);
+                    if ((data[0] == DMA_NODATA) || (data[1] == DMA_NODATA))
+                        break;
+                    if (dsp->sb_16_format == 0x20) {
+                        dsp->sbdatl = (int16_t) ((data[0] & 0xffff) ^ 0x8000);
+                        dsp->sbdatr = (int16_t) ((data[1] & 0xffff) ^ 0x8000);
+                    } else {
+                        dsp->sbdatl = (int16_t) (data[0] & 0xffff);
+                        dsp->sbdatr = (int16_t) (data[1] & 0xffff);
+                    }
+                    dsp->sb_16_length -= 2;
+                    dsp->ess_dma_counter += 4;
+                } else {
+                    data[0] = dsp->dma_readw(dsp->dma_priv);
+                    if (data[0] == DMA_NODATA)
+                        break;
+                    dsp->sbdatl = dsp->sbdatr = (dsp->sb_16_format == 0x00)
+                        ? (int16_t) ((data[0] & 0xffff) ^ 0x8000)
+                        : (int16_t) (data[0] & 0xffff);
+                    dsp->sb_16_length--;
+                    dsp->ess_dma_counter += 2;
+                }
+                done++;
+                if (dsp->muted) {
+                    dsp->sbdatl = 0;
+                    dsp->sbdatr = 0;
+                }
+                const int target = sound_pos_at_offset((uint64_t) done * latch);
+                for (; dsp->pos < target; dsp->pos++) {
+                    dsp->buffer[dsp->pos * 2]     = dsp->sbdatl;
+                    dsp->buffer[dsp->pos * 2 + 1] = dsp->sbdatr;
+                }
+            }
+            if (done > 0) {
+                timer_advance_u64(&dsp->output_timer, (uint64_t) done * latch);
+                return;
+            }
+        }
+    }
+
     timer_advance_u64(&dsp->output_timer, (uint64_t) dsp->sblatcho);
     if (dsp->sb_8_enable && dsp->sb_pausetime < 0 && dsp->sb_8_output) {
         sb_dsp_update(dsp);

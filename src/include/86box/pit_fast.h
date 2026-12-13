@@ -62,6 +62,11 @@ typedef struct ctrf_t {
     void (*load_func)(uint8_t new_m, int new_count);
     void (*out_func)(int new_out, int old_out, void *priv);
     void *priv;
+
+    /* Runtime-only lazy AT DRAM refresh state (after timer so snapshots stay unchanged). */
+    int      lazy_refresh;
+    uint64_t lazy_next_int;
+    uint32_t lazy_next_frac;
 } ctrf_t;
 
 typedef struct pitf_t {
@@ -86,6 +91,9 @@ extern void pitf_ctr_set_gate(void *data, int counter_id, int gate);
 extern void pitf_ctr_clock(void *data, int counter_id);
 
 extern uint8_t pitf_read_reg(void *priv, uint8_t reg);
+
+extern void pitf_refresh_sync(void);
+extern void pitf_snapshot_prepare(pitf_t *dev);
 
 extern const pit_intf_t pit_fast_intf;
 

@@ -952,6 +952,36 @@ sound_pos_global_get(void)
     return sound_calc_pos(&sound_poll_timer, sound_cur_latch, sound_cur_len, sound_buf_len, sound_in_flush);
 }
 
+uint64_t
+sound_poll_remaining_u64(void)
+{
+    if (sound_in_flush || !sound_cur_latch || (sound_cur_len <= 0) || (sound_buf_len <= 0)
+        || !timer_is_enabled(&sound_poll_timer))
+        return 0ULL;
+    return timer_get_remaining_u64(&sound_poll_timer);
+}
+
+int
+sound_pos_at_offset(uint64_t delta_fp)
+{
+    if (sound_in_flush)
+        return sound_buf_len;
+    if (!sound_cur_latch || (sound_cur_len <= 0) || (sound_buf_len <= 0) || !timer_is_enabled(&sound_poll_timer))
+        return 0;
+
+    uint128_t rem = timer_get_remaining_u64(&sound_poll_timer);
+    uint128_t tot = (uint128_t) sound_cur_latch * (uint128_t) (uint32_t) sound_cur_len;
+
+    rem = (rem > (uint128_t) delta_fp) ? (rem - (uint128_t) delta_fp) : 0;
+    if (rem >= tot)
+        return 0;
+
+    int pos = (int) ((uint64_t) (tot - rem) / sound_cur_latch);
+    if (pos >= sound_buf_len)
+        pos = sound_buf_len - 1;
+    return pos;
+}
+
 int
 music_pos_global_get(void)
 {

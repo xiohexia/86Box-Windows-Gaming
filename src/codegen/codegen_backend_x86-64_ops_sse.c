@@ -155,6 +155,16 @@ host_x86_MOVD_XREG_REG(codeblock_t *block, int dst_reg, int src_reg)
 {
     emit_rr(block, 0x66, 0, 0, 2, 0x0f6e, dst_reg, src_reg); /*MOVD XMMx, src_reg*/
 }
+void
+host_x86_MOVSS_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int idx_reg)
+{
+    emit_mem(block, 0xf3, 0, 0, 2, 0x0f10, dst_reg, base_reg, idx_reg, 0, 0, DISP_AUTO, 0, 0); /*MOVSS XMMx, [base_reg + idx_reg]*/
+}
+void
+host_x86_MOVSS_BASE_INDEX_XREG(codeblock_t *block, int base_reg, int idx_reg, int src_reg)
+{
+    emit_mem(block, 0xf3, 0, 0, 2, 0x0f11, src_reg, base_reg, idx_reg, 0, 0, DISP_AUTO, 0, 0); /*MOVSS [base_reg + idx_reg], XMMx*/
+}
 
 void
 host_x86_MOVQ_ABS_XREG(codeblock_t *block, void *p, int src_reg)

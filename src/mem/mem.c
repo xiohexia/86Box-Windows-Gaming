@@ -5886,6 +5886,9 @@ mem_invalidate_range(uint32_t start_addr, uint32_t end_addr)
 
             if (!page_in_evict_list(page))
                 page_add_to_evict_list(page);
+#ifdef USE_DYNAREC
+            cpu_state.chain_stop = INT32_MAX;
+#endif
         }
     }
 }

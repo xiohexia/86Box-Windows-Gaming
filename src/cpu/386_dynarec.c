@@ -857,6 +857,7 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
                         cpu_state.chain_stop = 0;
                     }
                 }
+                codegen_prepare_chain_state();
                 inrecomp  = 1;
 #    ifdef CODEGEN_BACKEND_HAS_ENTER_ROUT
                 link_from = (codegen_link_slot_t *) codegen_enter_rout(code_entry);
@@ -1284,6 +1285,7 @@ exec386_dynarec_dyn(const int dbg)
                 cpu_state.chain_stop = 0;
             }
         }
+        codegen_prepare_chain_state();
 #    endif
         inrecomp = 1;
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK

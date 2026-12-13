@@ -994,7 +994,7 @@ codegen_ir_emit_cold_regions(codeblock_t *block)
             }
             if ((uop->type & UOP_MASK) == UOP_INVALID)
                 continue;
-            if (!codegen_backend_mxcsr_uop_preserves(uop->type))
+            if (!codegen_backend_mxcsr_uop_preserves(uop))
                 codegen_backend_mxcsr_flush(block);
 
 #    ifdef CODEGEN_BACKEND_HAS_MOV_IMM
@@ -1490,7 +1490,8 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
     int      ibtc_unsafe      = 0;
     int      pc_known         = 0;
     uint32_t pc_val           = 0;
-    int      cycles_decreased = 0;
+    int      cycles_decreased   = 0;
+    int      end_jump_cycles_ok = 1;
 #endif
 
     flags_unroll_nr = 0;
@@ -1739,7 +1740,7 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
             }
         }
 #endif
-        if (!codegen_backend_mxcsr_uop_preserves(uop->type))
+        if (!codegen_backend_mxcsr_uop_preserves(uop))
             codegen_backend_mxcsr_flush(block);
 #if defined(CODEGEN_BACKEND_HAS_COLD_REGION) && !defined(RELEASE_BUILD)
         codegen_cold_check(ir, uop, c, cold_start, cold_dest);
@@ -1878,6 +1879,10 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 
         if (uop->type & UOP_TYPE_JUMP) {
             if (uop->jump_dest_uop == ir->wr_pos) {
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+                if (!cycles_decreased)
+                    end_jump_cycles_ok = 0;
+#endif
                 if (jump_target_at_end == -1)
                     jump_target_at_end = c;
                 else {
@@ -1918,10 +1923,12 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
     {
         const int ras_call_ok = (jump_target_at_end == -1);
         const int ras_ret_ok  = !ras_flags_dirty && (jump_target_at_end == -1) && cycles_decreased;
-        const int direct_ok   = !env_dirty && (jump_target_at_end == -1) && cycles_decreased;
-        const int ibtc_ok     = !ibtc_unsafe && (jump_target_at_end == -1) && cycles_decreased;
-        const int mode        = direct_ok ? (pc_known ? 1 : (indirect_dirty ? (ibtc_ok ? 3 : 0) : 2))
-                                          : (ibtc_ok ? 3 : 0);
+        const int end_cyc_ok  = cycles_decreased && ((jump_target_at_end == -1) || end_jump_cycles_ok);
+        const int direct_ok   = !env_dirty && end_cyc_ok;
+        const int ibtc_ok     = !ibtc_unsafe && end_cyc_ok;
+        const int mode        = direct_ok
+            ? (((jump_target_at_end == -1) && pc_known) ? 1 : (indirect_dirty ? (ibtc_ok ? 3 : 0) : 2))
+            : (ibtc_ok ? 3 : 0);
         codegen_direct_exit_set(mode, pc_val);
         codegen_ras_exit_ok(ras_call_ok, ras_ret_ok);
     }

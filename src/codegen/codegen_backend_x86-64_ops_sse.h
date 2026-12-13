@@ -123,6 +123,8 @@ void host_x86_MOVUPS_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_r
 void host_x86_MOVUPS_BASE_INDEX_XREG(codeblock_t *block, int base_reg, int idx_reg, int src_reg);
 void host_x86_MOVAPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_MOVSS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_MOVSS_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int idx_reg);
+void host_x86_MOVSS_BASE_INDEX_XREG(codeblock_t *block, int base_reg, int idx_reg, int src_reg);
 void host_x86_MOVSD_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_MOVHLPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_MOVLHPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);

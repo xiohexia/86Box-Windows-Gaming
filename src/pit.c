@@ -2071,7 +2071,8 @@ pit_snapshot_save(snapshot_stream_t *s, UNUSED(void *priv))
                     return -1;
             }
         } else if (kind == 2) {
-            const pitf_t *p = (const pitf_t *) pit_devs[d].data;
+            pitf_t *p = (pitf_t *) pit_devs[d].data;
+            pitf_snapshot_prepare(p);
             if (snap_write_pod(s, p->flags) < 0 ||
                 snap_write_pod(s, p->ctrl) < 0)
                 return -1;

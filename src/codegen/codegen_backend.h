@@ -15,19 +15,19 @@ void codegen_backend_init(void);
 void codegen_backend_prologue(codeblock_t *block);
 void codegen_backend_epilogue(codeblock_t *block);
 
+struct ir_data_t;
+struct uop_t;
+
 #if defined __amd64__ || defined _M_X64
 #    define CODEGEN_BACKEND_HAS_FPU_RC
 void codegen_backend_mxcsr_reset(void);
 void codegen_backend_mxcsr_flush(codeblock_t *block);
-int  codegen_backend_mxcsr_uop_preserves(uint32_t type);
+int  codegen_backend_mxcsr_uop_preserves(const struct uop_t *uop);
 #else
 static __inline void codegen_backend_mxcsr_reset(void) { }
 static __inline void codegen_backend_mxcsr_flush(codeblock_t *block) { (void) block; }
-static __inline int  codegen_backend_mxcsr_uop_preserves(uint32_t type) { (void) type; return 1; }
+static __inline int  codegen_backend_mxcsr_uop_preserves(const struct uop_t *uop) { (void) uop; return 1; }
 #endif
-
-struct ir_data_t;
-struct uop_t;
 
 struct ir_data_t *codegen_get_ir_data(void);
 
