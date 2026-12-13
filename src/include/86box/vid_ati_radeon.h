@@ -210,6 +210,7 @@ typedef struct radeon_t {
     int             scan_stop;
     int             scan_busy;
     int             scan_frame_active;
+    int             scan_hwcursor_deferred;
     int             scan_dfb_slot;
     const uint32_t *scan_src;
     uint32_t        scan_src_w;

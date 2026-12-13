@@ -6,6 +6,9 @@
 #define fplog 0
 #include <math.h>
 #include <float.h>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__amd64__) || defined(_M_X64))
+#    include <immintrin.h>
+#endif
 #define HAVE_STDARG_H
 #include <86box/86box.h>
 #include "cpu.h"
@@ -912,61 +915,117 @@ static const double x87_atan_tab[33] = {
     0.78539816339744828
 };
 
+#if defined(__GNUC__) || defined(__clang__)
+#    define X87_COLD_FN static __attribute__((noinline, cold))
+#else
+#    define X87_COLD_FN static
+#endif
+
+X87_COLD_FN double
+x87_f2xm1_slow(double x)
+{
+    return pow(2.0, x) - 1.0;
+}
+
+X87_COLD_FN double
+x87_fyl2x_slow(double x, double y)
+{
+    return y * log2(x);
+}
+
+X87_COLD_FN double
+x87_fyl2xp1_slow(double x, double y)
+{
+    return y * (log1p(x) * 1.44269504088896340736);
+}
+
+X87_COLD_FN double
+x87_fsin_slow(double x)
+{
+    return sin(x);
+}
+
+X87_COLD_FN double
+x87_fcos_slow(double x)
+{
+    return cos(x);
+}
+
+X87_COLD_FN double
+x87_fptan_slow(double x)
+{
+    return tan(x);
+}
+
+X87_COLD_FN double
+x87_fpatan_slow(double y, double x)
+{
+    return atan2(y, x);
+}
+
+X87_COLD_FN double
+x87_fscale_slow(double x, double y)
+{
+    return x * pow(2.0, (double) (int64_t) y);
+}
+
 /* Shared bodies so both baseline SSE2 and runtime-dispatched FMA3 variants
    compile from one single definition with zero target-mismatch warnings. */
+#define X87_F2XM1_EVAL(x, idx, r)                                                       \
+    do {                                                                                \
+        const double r2  = (r) * (r);                                                   \
+        const double pe  = ((1.5252733804059838e-05 * r2 + 0.0013333558146428441) * r2  \
+                            + 0.055504108664821576) * r2 + 0.69314718055994529;         \
+        const double po  = ((1.3215486790144305e-06 * r2 + 0.00015403530393381606) * r2 \
+                            + 0.0096181291076284769) * r2 + 0.24022650695910069;        \
+        const double t   = (r) * (pe + (r) * po);                                       \
+        return x87_e2_tab[(idx)].a + x87_e2_tab[(idx)].b * t;                           \
+    } while (0)
+
 #define X87_F2XM1_BODY(x)                                                               \
     do {                                                                                \
-        if (fabs(x) <= 1.0) {                                                           \
+        if (__builtin_expect(fabs(x) <= 1.0, 1)) {                                      \
             const int    idx = (int) ((x) * 16.0 + 16.5);                               \
             const double r   = (x) - (double) (idx - 16) * 0.0625;                      \
-            const double r2  = r * r;                                                   \
-            const double r4  = r2 * r2;                                                 \
-            const double p01 = 0.69314718055994529 + r * 0.24022650695910069;           \
-            const double p23 = 0.055504108664821576 + r * 0.0096181291076284769;        \
-            const double p45 = 0.0013333558146428441 + r * 0.00015403530393381606;      \
-            const double p67 = 1.5252733804059838e-05 + r * 1.3215486790144305e-06;     \
-            const double t   = r * ((p01 + r2 * p23) + r4 * (p45 + r2 * p67));          \
-            return x87_e2_tab[idx].a + x87_e2_tab[idx].b * t;                           \
+            X87_F2XM1_EVAL(x, idx, r);                                                  \
         }                                                                               \
-        return pow(2.0, (x)) - 1.0;                                                     \
+        return x87_f2xm1_slow(x);                                                       \
     } while (0)
 
 #define X87_FYL2X_BODY(x, y)                                                            \
     do {                                                                                \
         uint64_t u;                                                                     \
         memcpy(&u, &(x), sizeof(u));                                                    \
-        if ((u - 0x0010000000000000ULL) >= 0x7fe0000000000000ULL)                       \
-            return (y) * log2(x);                                                       \
+        if (__builtin_expect((u - 0x0010000000000000ULL) >= 0x7fe0000000000000ULL, 0))  \
+            return x87_fyl2x_slow((x), (y));                                            \
         const int      e    = (int) ((u >> 52) & 0x7ffu) - 1023;                        \
         const uint64_t frac = u & 0x000fffffffffffffULL;                                \
         const uint64_t mu   = frac | 0x3ff0000000000000ULL;                             \
         const uint32_t k    = (uint32_t) ((frac + (1ULL << 46)) >> 47);                 \
         double         m;                                                               \
         memcpy(&m, &mu, sizeof(m));                                                     \
-        const double r   = (m - (1.0 + (double) k * 0.03125)) * x87_log2_tab[k].a;      \
-        const double r2  = r * r;                                                       \
-        const double r4  = r2 * r2;                                                     \
-        const double p01 = 1.4426950408889634 - r * 0.72134752044448169;                \
-        const double p23 = 0.48089834696298778 - r * 0.36067376022224085;               \
-        const double p45 = 0.28853900817779266 - r * 0.24044917348149389;               \
-        const double p67 = 0.20609929155556619 - r * 0.18033688011112042;               \
-        const double p   = r * ((p01 + r2 * p23) + r4 * (p45 + r2 * p67));              \
+        const double r  = (m - (1.0 + (double) k * 0.03125)) * x87_log2_tab[k].a;       \
+        const double r2 = r * r;                                                        \
+        const double pe = ((0.20609929155556619 * r2 + 0.28853900817779266) * r2        \
+                           + 0.48089834696298778) * r2 + 1.4426950408889634;            \
+        const double po = ((-0.18033688011112042 * r2 - 0.24044917348149389) * r2       \
+                           - 0.36067376022224085) * r2 - 0.72134752044448169;           \
+        const double p  = r * (pe + r * po);                                            \
         return (y) * (((double) e + x87_log2_tab[k].b) + p);                            \
     } while (0)
 
 #define X87_FYL2XP1_BODY(x, y)                                                          \
     do {                                                                                \
-        if (fabs(x) <= 0.015625) {                                                      \
-            const double r   = (x);                                                     \
-            const double r2  = r * r;                                                   \
-            const double r4  = r2 * r2;                                                 \
-            const double p01 = 1.4426950408889634 - r * 0.72134752044448169;            \
-            const double p23 = 0.48089834696298778 - r * 0.36067376022224085;           \
-            const double p45 = 0.28853900817779266 - r * 0.24044917348149389;           \
-            const double p67 = 0.20609929155556619 - r * 0.18033688011112042;           \
-            return (y) * (r * ((p01 + r2 * p23) + r4 * (p45 + r2 * p67)));              \
+        if (__builtin_expect(fabs(x) <= 0.015625, 1)) {                                 \
+            const double r  = (x);                                                      \
+            const double r2 = r * r;                                                    \
+            const double pe = ((0.20609929155556619 * r2 + 0.28853900817779266) * r2    \
+                               + 0.48089834696298778) * r2 + 1.4426950408889634;        \
+            const double po = ((-0.18033688011112042 * r2 - 0.24044917348149389) * r2   \
+                               - 0.36067376022224085) * r2 - 0.72134752044448169;       \
+            return (y) * (r * (pe + r * po));                                           \
         }                                                                               \
-        return (y) * (log1p(x) * 1.44269504088896340736);                               \
+        return x87_fyl2xp1_slow((x), (y));                                              \
     } while (0)
 
 #define X87_SIN_POLY(r, r2, r4)                                                         \
@@ -998,7 +1057,7 @@ static const double x87_atan_tab[33] = {
             const double v  = (k & 1) ? X87_COS_POLY(r2, r4) : X87_SIN_POLY(r, r2, r4); \
             return (k & 2) ? -v : v;                                                    \
         }                                                                               \
-        return sin(x);                                                                  \
+        return x87_fsin_slow(x);                                                        \
     } while (0)
 
 #define X87_FCOS_BODY(x)                                                                \
@@ -1016,7 +1075,7 @@ static const double x87_atan_tab[33] = {
             const double v  = (q & 1) ? X87_SIN_POLY(r, r2, r4) : X87_COS_POLY(r2, r4); \
             return ((q == 1) || (q == 2)) ? -v : v;                                     \
         }                                                                               \
-        return cos(x);                                                                  \
+        return x87_fcos_slow(x);                                                        \
     } while (0)
 
 #define X87_FPTAN_BODY(x)                                                               \
@@ -1037,7 +1096,7 @@ static const double x87_atan_tab[33] = {
             if (sp != 0.0)                                                              \
                 return -cp / sp;                                                        \
         }                                                                               \
-        return tan(x);                                                                  \
+        return x87_fptan_slow(x);                                                       \
     } while (0)
 
 #define X87_FPATAN_BODY(y, x)                                                           \
@@ -1060,7 +1119,7 @@ static const double x87_atan_tab[33] = {
                 a = 3.1415926535897932 - a;                                             \
             return ((y) < 0.0) ? -a : a;                                                \
         }                                                                               \
-        return atan2((y), (x));                                                         \
+        return x87_fpatan_slow((y), (x));                                               \
     } while (0)
 
 double
@@ -1109,7 +1168,14 @@ x87_jit_fpatan(double y, double x)
 __attribute__((target("fma"))) double
 x87_jit_f2xm1_fma(double x)
 {
-    X87_F2XM1_BODY(x);
+    if (__builtin_expect(fabs(x) <= 1.0, 1)) {
+        const __m128d vs  = _mm_mul_sd(_mm_set_sd(x), _mm_set_sd(16.0));
+        const __m128d vk  = _mm_round_sd(vs, vs, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const int     idx = _mm_cvtsd_si32(vk) + 16;
+        const double  r   = x - _mm_cvtsd_f64(vk) * 0.0625;
+        X87_F2XM1_EVAL(x, idx, r);
+    }
+    return x87_f2xm1_slow(x);
 }
 
 __attribute__((target("fma"))) double
@@ -1163,7 +1229,7 @@ x87_jit_fscale(double x, double y)
 {
     if (x == 0.0)
         return x;
-    if (fabs(y) <= 1022.0) {
+    if (__builtin_expect(fabs(y) <= 1022.0, 1)) {
         const int      n = (int) y;
         const uint64_t u = ((uint64_t) (uint32_t) (n + 1023)) << 52;
         double         s;
@@ -1171,5 +1237,5 @@ x87_jit_fscale(double x, double y)
         memcpy(&s, &u, sizeof(s));
         return x * s;
     }
-    return x * pow(2.0, (double) (int64_t) y);
+    return x87_fscale_slow(x, y);
 }

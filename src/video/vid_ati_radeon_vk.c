@@ -3478,7 +3478,9 @@ rvk_finish_inflight(radeon_t *dev)
 
         if (vk->inflight_rb_mc == scanout_mc
             && vk->inflight_rb_fmt == RADEON_COLOR_FORMAT_ARGB8888
-            && rb_stride == vk->inflight_rb_w * 4u
+            && rb_stride >= vk->inflight_rb_w * 4u
+            && vk->inflight_rb_w >= (uint32_t) dev->svga.hdisp
+            && vk->inflight_rb_h >= (uint32_t) dev->svga.dispend
             && rb_vram + vk->inflight_rb_h * rb_stride <= dev->vram_size
             && (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
             && dev->svga.bpp == 32) {

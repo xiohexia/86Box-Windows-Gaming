@@ -1656,11 +1656,12 @@ svga_poll(void *priv)
             svga->displine = 0;
     } else {
         if (UNLIKELY(svga->fast_scan_skip)) {
-            svga->fast_scan_skip = 0;
+            const int skip_hwcursor = (svga->fast_scan_skip == 2);
+            svga->fast_scan_skip    = 0;
             if (svga->dispon && !svga->interlace && !svga->linedbl && !svga->vertical_linedbl
                 && svga->rowcount == 0 && svga->split >= svga->dispend && !svga->line_callback
                 && !(svga->crtc[0x17] & 4) && !(svga->cgastat & 8)
-                && !svga->hwcursor_latch.ena && !svga->dac_hwcursor_latch.ena && !svga->overlay_latch.ena
+                && (skip_hwcursor || !svga->hwcursor_latch.ena) && !svga->dac_hwcursor_latch.ena && !svga->overlay_latch.ena
                 && !svga->hwcursor_on && !svga->dac_hwcursor_on && !svga->overlay_on
                 && svga->dispend > 2 && (svga->vc + 2) <= svga->dispend) {
                 const int      skip      = (svga->dispend - 1) - (svga->vc + 1);

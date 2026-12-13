@@ -343,7 +343,8 @@ radeon_vsync_callback(svga_t *svga)
     radeon_t *dev = (radeon_t *) svga->priv;
 
     radeon_display_scanout_wait(dev);
-    dev->scan_frame_active = 0;
+    dev->scan_frame_active      = 0;
+    dev->scan_hwcursor_deferred = 0;
 
     dev->crtc_crnt_frame       = (dev->crtc_crnt_frame + 1) & 0x000fffffu;
     dev->crtc_pflip_pending    = 0;
@@ -490,7 +491,8 @@ void
 radeon_display_close(radeon_t *dev)
 {
     radeon_display_scanout_wait(dev);
-    dev->scan_frame_active = 0;
+    dev->scan_frame_active      = 0;
+    dev->scan_hwcursor_deferred = 0;
     if (dev->scan_thread != NULL) {
         dev->scan_stop = 1;
         thread_set_event(dev->scan_wake);
@@ -556,6 +558,20 @@ radeon_vblank_start(svga_t *svga)
     radeon_t *dev = (radeon_t *) svga->priv;
 
     radeon_display_scanout_wait(dev);
+    if (dev->scan_hwcursor_deferred) {
+        dev->scan_hwcursor_deferred = 0;
+        if (svga->hwcursor_latch.ena && !svga->override && svga->hwcursor_draw) {
+            int start_y = (svga->hwcursor_latch.y < 0) ? 0 : svga->hwcursor_latch.y;
+            int rows    = svga->hwcursor_latch.cur_ysize - svga->hwcursor_latch.yoff;
+            int y_bias  = (svga->hwcursor_latch.y >= 0) ? 0 : svga->hwcursor_latch.y;
+            for (int r = 0; r < rows; r++) {
+                int dl = start_y + r;
+                if (dl >= svga->dispend)
+                    break;
+                svga->hwcursor_draw(svga, (dl + svga->y_add + y_bias) & 2047);
+            }
+        }
+    }
     dev->scan_frame_active = 0;
     svga->fast_scan_skip   = 0;
     dev->crtc_status |= RADEON_CRTC_VBLANK_SAVE;
@@ -578,6 +594,8 @@ radeon_render_32bpp_ext(svga_t *svga)
     if (dev->scan_frame_active) {
         if (y > 0 && y < dev->scan_lines) {
             int count = svga->hdisp + svga->scrollcache + 1;
+            if (dev->scan_hwcursor_deferred)
+                svga->hwcursor_on = 0;
             if (svga->hwcursor_on || svga->dac_hwcursor_on || svga->overlay_on)
                 radeon_display_scanout_wait(dev);
             if (svga->firstline_draw == 2000)
@@ -617,7 +635,7 @@ radeon_render_32bpp_ext(svga_t *svga)
                 && !dev->scan_busy
                 && !svga->interlace && !svga->vertical_linedbl && !svga->linedbl
                 && svga->rowcount == 0 && svga->split >= svga->dispend
-                && !svga->hwcursor_on && !svga->dac_hwcursor_on && !svga->overlay_on
+                && !svga->dac_hwcursor_on && !svga->overlay_on
                 && svga->dispend > 0 && (uint32_t) svga->dispend <= dfb->h
                 && svga->monitor != NULL && svga->monitor->target_buffer != NULL
                 && svga->y_add >= 0 && svga->y_add + svga->dispend <= svga->monitor->target_buffer->h
@@ -634,12 +652,21 @@ radeon_render_32bpp_ext(svga_t *svga)
                                             svga->monitor->target_buffer,
                                             svga->x_add, svga->y_add, svga->dispend,
                                             n, count, svga->lut_map)) {
+                        dev->scan_hwcursor_deferred = 0;
                         if (svga->vc == 0 && svga->dispon && !svga->line_callback
-                            && !svga->hwcursor_latch.ena && !svga->dac_hwcursor_latch.ena
-                            && !svga->overlay_latch.ena
+                            && !svga->dac_hwcursor_latch.ena && !svga->overlay_latch.ena
                             && !(svga->crtc[0x17] & 4) && !(svga->cgastat & 8)
-                            && svga->dispend > 2)
-                            svga->fast_scan_skip = 1;
+                            && svga->dispend > 2) {
+                            if (svga->hwcursor_latch.ena) {
+                                dev->scan_hwcursor_deferred = 1;
+                                svga->hwcursor_on           = 0;
+                                svga->fast_scan_skip        = 2;
+                            } else {
+                                svga->fast_scan_skip = 1;
+                            }
+                        } else if (svga->hwcursor_on) {
+                            radeon_display_scanout_wait(dev);
+                        }
                         if (svga->firstline_draw == 2000)
                             svga->firstline_draw = 0;
                         svga->lastline_draw = 0;
@@ -684,7 +711,8 @@ radeon_recalctimings(svga_t *svga)
     uint32_t  hblank_strt;
 
     radeon_display_scanout_wait(dev);
-    dev->scan_frame_active = 0;
+    dev->scan_frame_active      = 0;
+    dev->scan_hwcursor_deferred = 0;
 
     radeon_update_hwcursor(dev);
     radeon_dac_mask_apply(dev);
@@ -801,8 +829,9 @@ void
 radeon_display_reset(radeon_t *dev)
 {
     radeon_display_scanout_wait(dev);
-    dev->scan_frame_active = 0;
-    dev->scan_dfb_slot     = -1;
+    dev->scan_frame_active      = 0;
+    dev->scan_hwcursor_deferred = 0;
+    dev->scan_dfb_slot          = -1;
 
     dev->clock_cntl_index = 0;
     memset(dev->pll_regs, 0, sizeof(dev->pll_regs));
