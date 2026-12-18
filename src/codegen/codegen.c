@@ -1083,6 +1083,31 @@ codegen_fpu_guard_stack(ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32
     if (!regs)
         return;
 
+#ifdef CODEGEN_BACKEND_HAS_COLD_REGION
+    if (regs == FPU_GUARD_PUSH) {
+        /* Fast path for FLD / single push guard: test the byte tag directly
+           without MOVZX/AND/temp0 clobber. */
+        jump_uop = uop_TEST_IMM_JZ_DEST_COLD(ir, IREG_tag_B(-1), TAG_VALID | TAG_DENORMAL);
+    } else {
+        /*temp0 collects what is wrong: TAG_VALID clear or TAG_DENORMAL set in a
+          register read (tag ^ TAG_VALID), TAG_VALID set in the push destination*/
+        for (int i = 0; i < 8; i++) {
+            if (!(regs & FPU_GUARD_ST(i)))
+                continue;
+            uop_MOVZX(ir, have ? IREG_temp1 : IREG_temp0, IREG_tag_B(i));
+            uop_XOR_IMM(ir, have ? IREG_temp1 : IREG_temp0, have ? IREG_temp1 : IREG_temp0, TAG_VALID);
+            if (have)
+                uop_OR(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+            have = 1;
+        }
+        if (regs & FPU_GUARD_PUSH) {
+            uop_MOVZX(ir, have ? IREG_temp1 : IREG_temp0, IREG_tag_B(-1));
+            if (have)
+                uop_OR(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+        }
+        jump_uop = uop_TEST_IMM_JZ_DEST_COLD(ir, IREG_temp0, TAG_VALID | TAG_DENORMAL);
+    }
+#else
     /*temp0 collects what is wrong: TAG_VALID clear or TAG_DENORMAL set in a
       register read (tag ^ TAG_VALID), TAG_VALID set in the push destination*/
     for (int i = 0; i < 8; i++) {
@@ -1101,6 +1126,7 @@ codegen_fpu_guard_stack(ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32
     }
     uop_AND_IMM(ir, IREG_temp0, IREG_temp0, TAG_VALID | TAG_DENORMAL);
     jump_uop = uop_GUARD_JZ_DEST(ir, IREG_temp0, 0);
+#endif
     codegen_fpu_handover(ir, fetchdat, op_32, interp_pc, target_seg);
     uop_set_jump_dest(ir, jump_uop);
     /*The block goes on only with them valid, and a push's ST(7) empty*/

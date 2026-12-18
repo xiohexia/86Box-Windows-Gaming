@@ -56,6 +56,11 @@ host_reg_assign(host_reg_set_t *reg_set, int c, ir_reg_t ir_reg)
 }
 
 uint64_t dirty_ir_regs[2] = { 0, 0 };
+/* Per-block bitmask of IR registers accessed as byte (IREG_SIZE_B / IREG_SIZE_BH)
+   or having native byte storage; keeps only actually byte-accessed registers out
+   of HOST_REG_FLAG_NO_BYTE host registers (R10-R15 on x86-64). */
+static uint64_t ireg_native_byte_mask[2];
+static uint64_t ireg_block_byte_mask[2];
 
 #ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
 /*Immediates not stored yet, oldest first. Each is stored before anything
@@ -331,30 +336,44 @@ codegen_reg_mark_as_required(void)
     dirty_ir_regs[0] = dirty_ir_regs[1] = 0;
 }
 
-/*IR registers that some uOP reads or writes by byte: the guest's AL-BH,
-  the flags operands, the temporaries, the byte-sized state, and the
-  registers with a byte view defined (IREG_fpu_op_b, IREG_sf_exc_b).*/
+/*IR registers that the current block reads or writes by byte (or whose native
+  storage is byte-sized). Computed per block by codegen_reg_scan_byte_access()
+  so 32-bit blocks can allocate EAX/ECX/EDX/EBX/flags/temps into all 9 host
+  integer registers instead of only the 3 byte-capable ones.*/
 int
 ireg_is_byte_accessed(int ireg)
 {
-    switch (ireg) {
-        case IREG_EAX:
-        case IREG_ECX:
-        case IREG_EDX:
-        case IREG_EBX:
-        case IREG_flags_res:
-        case IREG_flags_op1:
-        case IREG_flags_op2:
-        case IREG_temp0:
-        case IREG_temp1:
-        case IREG_temp2:
-        case IREG_temp3:
-        case IREG_fpu_op:
-        case IREG_sf_exc:
-            return 1;
+    return (int) ((ireg_block_byte_mask[ireg >> 6] >> (ireg & 0x3f)) & 1u);
+}
 
-        default:
-            return (ireg_data[ireg].native_size == REG_BYTE) || (ireg_data[ireg].native_size == REG_FPU_ST_BYTE);
+static inline void
+ireg_mark_if_byte(ir_reg_t r)
+{
+    if (!ir_reg_is_invalid(r)) {
+        const int sz = IREG_GET_SIZE(r.reg);
+
+        if ((sz == IREG_SIZE_B) || (sz == IREG_SIZE_BH)) {
+            const int id = IREG_GET_REG(r.reg);
+
+            ireg_block_byte_mask[id >> 6] |= 1ull << (id & 0x3f);
+        }
+    }
+}
+
+void
+codegen_reg_scan_byte_access(const ir_data_t *ir)
+{
+    ireg_block_byte_mask[0] = ireg_native_byte_mask[0];
+    ireg_block_byte_mask[1] = ireg_native_byte_mask[1];
+    for (int c = 0; c < ir->wr_pos; c++) {
+        const uop_t *u = &ir->uops[c];
+
+        if ((u->type & UOP_MASK) == UOP_INVALID)
+            continue;
+        ireg_mark_if_byte(u->dest_reg_a);
+        ireg_mark_if_byte(u->src_reg_a);
+        ireg_mark_if_byte(u->src_reg_b);
+        ireg_mark_if_byte(u->src_reg_c);
     }
 }
 
@@ -378,12 +397,17 @@ codegen_check_regs(void)
 {
     int i = 0;
 
-    ireg_permanent_mask[0] = ireg_permanent_mask[1] = 0;
+    ireg_permanent_mask[0]   = ireg_permanent_mask[1]   = 0;
+    ireg_native_byte_mask[0] = ireg_native_byte_mask[1] = 0;
     for (i = 0; i < IREG_USED_COUNT; i++) {
         if (ireg_data[i].is_volatile == REG_PERMANENT)
             ireg_permanent_mask[i >> 6] |= 1ull << (i & 0x3f);
+        if ((ireg_data[i].native_size == REG_BYTE) || (ireg_data[i].native_size == REG_FPU_ST_BYTE))
+            ireg_native_byte_mask[i >> 6] |= 1ull << (i & 0x3f);
         ireg_mark_bytes[i] = ((i >= IREG_ESP) && (ireg_data[i].is_volatile == REG_PERMANENT)) ? 0xff : 0;
     }
+    ireg_block_byte_mask[0] = ireg_native_byte_mask[0];
+    ireg_block_byte_mask[1] = ireg_native_byte_mask[1];
     for (; i < IREG_COUNT; i++)
         ireg_mark_bytes[i] = 0;
 #ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK

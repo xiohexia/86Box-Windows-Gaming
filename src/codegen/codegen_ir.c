@@ -836,8 +836,109 @@ codegen_cold_drop_written(ir_data_t *ir, codeblock_t *block, int c)
 #endif
 
 #ifdef CODEGEN_BACKEND_HAS_OOL_COLD
-#    define COLD_DEFER_MAX 32
+#    define COLD_DEFER_MAX 64
 #    define COLD_REF_MAX   48
+
+static int
+codegen_cold_jcc_eligible(uint32_t t)
+{
+    switch (t) {
+        case UOP_CMP_JB_DEST & UOP_MASK:
+        case UOP_CMP_JNB_DEST & UOP_MASK:
+        case UOP_CMP_JBE_DEST & UOP_MASK:
+        case UOP_CMP_JNBE_DEST & UOP_MASK:
+        case UOP_CMP_JL_DEST & UOP_MASK:
+        case UOP_CMP_JNL_DEST & UOP_MASK:
+        case UOP_CMP_JLE_DEST & UOP_MASK:
+        case UOP_CMP_JNLE_DEST & UOP_MASK:
+        case UOP_CMP_JO_DEST & UOP_MASK:
+        case UOP_CMP_JNO_DEST & UOP_MASK:
+        case UOP_CMP_JZ_DEST & UOP_MASK:
+        case UOP_CMP_JNZ_DEST & UOP_MASK:
+        case UOP_CMP_IMM_JZ_DEST & UOP_MASK:
+        case UOP_CMP_IMM_JNZ_DEST & UOP_MASK:
+        case UOP_TEST_JS_DEST & UOP_MASK:
+        case UOP_TEST_JNS_DEST & UOP_MASK:
+        case UOP_TEST_JP_DEST & UOP_MASK:
+        case UOP_TEST_JNP_DEST & UOP_MASK:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* Promote mid-block conditional branch exits (MOV_IMM IREG_pc + JMP exit_rout)
+   to out-of-line UOP_TYPE_COLD regions so the hot fallthrough path stays
+   straight-line without flushing dirty registers, flags, or pc/oldpc/cycles. */
+static void
+codegen_cold_jcc_promote(ir_data_t *ir)
+{
+    uint8_t dest_cnt[UOP_NR_MAX + 1];
+    int     cur_cold_end = -1;
+
+    memset(dest_cnt, 0, (size_t) (ir->wr_pos + 1));
+    for (int c = 0; c < ir->wr_pos; c++) {
+        const uop_t *u = &ir->uops[c];
+
+        if (((u->type & UOP_MASK) != UOP_INVALID) && (u->type & UOP_TYPE_JUMP)
+            && (u->jump_dest_uop >= 0) && (u->jump_dest_uop <= ir->wr_pos)) {
+            if (dest_cnt[u->jump_dest_uop] < 255)
+                dest_cnt[u->jump_dest_uop]++;
+        }
+    }
+
+    for (int c = 0; c < ir->wr_pos; c++) {
+        uop_t         *u = &ir->uops[c];
+        const uint32_t t = u->type & UOP_MASK;
+
+        if (t == UOP_INVALID)
+            continue;
+        if (c < cur_cold_end)
+            continue;
+        if (u->type & UOP_TYPE_COLD) {
+            cur_cold_end = u->jump_dest_uop;
+            continue;
+        }
+        if (!codegen_cold_jcc_eligible(t))
+            continue;
+
+        const int end = u->jump_dest_uop;
+        if ((end <= (c + 1)) || (end >= ir->wr_pos) || (dest_cnt[end] != 1))
+            continue;
+
+        int ok      = 1;
+        int has_jmp = 0;
+        for (int k = c + 1; k < end; k++) {
+            const uop_t   *ku = &ir->uops[k];
+            const uint32_t kt = ku->type & UOP_MASK;
+
+            if (dest_cnt[k] != 0) {
+                ok = 0;
+                break;
+            }
+            if (kt == UOP_INVALID)
+                continue;
+            if (has_jmp) {
+                ok = 0;
+                break;
+            }
+            if ((kt == (UOP_MOV_IMM & UOP_MASK)) && ir_reg_is(ku->dest_reg_a, IREG_pc)
+                && (reg_version[IREG_GET_REG(ku->dest_reg_a.reg)][ku->dest_reg_a.version].refcount == 0)) {
+                continue;
+            }
+            if ((kt == (UOP_JMP & UOP_MASK)) && (ku->p == codegen_exit_rout)) {
+                has_jmp = 1;
+                continue;
+            }
+            ok = 0;
+            break;
+        }
+        if (ok && has_jmp) {
+            u->type      = (u->type & ~UOP_TYPE_ORDER_BARRIER) | UOP_TYPE_COLD;
+            cur_cold_end = end;
+        }
+    }
+}
 
 typedef struct cold_ref_save_t {
     uint8_t reg;
@@ -1154,9 +1255,9 @@ codegen_ir_emit_cold_regions(codeblock_t *block)
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
                 if (((uop->type & UOP_MASK) == (UOP_JMP & UOP_MASK)) && (uop->p == codegen_exit_rout)) {
                     const int cyc_ok = (cold_cyc_dec || (uop->imm_data2 < 0));
-                    const int mode   = (!cold_env_dirty && !cold_ibtc_unsafe && cold_pc_known && cyc_ok) ? 1
-                                     : (!cold_ibtc_unsafe && cyc_ok)                                     ? 3
-                                                                                                         : 0;
+                    const int mode   = (!cold_env_dirty && cold_pc_known && cyc_ok) ? 1
+                                     : (!cold_ibtc_unsafe && cyc_ok)                ? 3
+                                                                                    : 0;
                     codegen_direct_exit_set(mode, cold_pc_val);
                 }
 #    endif
@@ -1665,6 +1766,10 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 #if (defined __amd64__ || defined _M_X64) && defined CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
     codegen_mem_peephole_pass(ir);
 #endif
+#ifdef CODEGEN_BACKEND_HAS_OOL_COLD
+    codegen_cold_jcc_promote(ir);
+#endif
+    codegen_reg_scan_byte_access(ir);
 #ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     if (!env_dirty || !ras_flags_dirty || !indirect_dirty || !ibtc_unsafe) {
         for (c = 0; c < ir->wr_pos; c++) {
@@ -1696,8 +1801,12 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
     memset(cold_mark, 0, ir->wr_pos + 1);
 #endif
 #ifdef CODEGEN_BACKEND_HAS_OOL_COLD
-    nr_cold_defers = 0;
-    cold_defer_ir  = ir;
+    int cur_env_dirty   = (block->flags & CODEBLOCK_NO_IMMEDIATES) ? 1 : 0;
+    int cur_ibtc_unsafe = 0;
+    int cur_dummy_ras   = 0;
+    int cur_dummy_ind   = 0;
+    nr_cold_defers      = 0;
+    cold_defer_ir       = ir;
 #endif
     for (c = 0; c < ir->wr_pos; c++) {
         uop_t *uop = &ir->uops[c];
@@ -1774,6 +1883,10 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 
         if ((uop->type & UOP_MASK) == UOP_INVALID)
             continue;
+#ifdef CODEGEN_BACKEND_HAS_OOL_COLD
+        if (cold_dest == -1)
+            codegen_direct_scan_uop(uop, &cur_env_dirty, &cur_dummy_ras, &cur_dummy_ind, &cur_ibtc_unsafe);
+#endif
 #ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
         if (!ir_reg_is_invalid(uop->dest_reg_a)) {
             if (ir_reg_is(uop->dest_reg_a, IREG_pc)) {
@@ -1865,7 +1978,7 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
                 else if (cold_defer_try(ir, block, c, rejoin
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
                                         ,
-                                        env_dirty, ibtc_unsafe, cycles_decreased
+                                        cur_env_dirty, cur_ibtc_unsafe, cycles_decreased
 #        endif
                                         )) {
 #        ifndef RELEASE_BUILD
