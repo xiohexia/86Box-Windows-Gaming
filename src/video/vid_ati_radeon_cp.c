@@ -728,6 +728,7 @@ radeon_cp_ring_drain(radeon_t *dev)
     dev->cp_wait_pflip = 0;
 
     dev->cp_in_ring = 1;
+    dev->r3d.lfb_last_dirty_block = 0xffffffffu;
     uint64_t t_cp0   = radeon_do_log ? plat_get_ns() : 0u;
     uint32_t rb_base = dev->cp_rb_base & ~3u;
     uint32_t rb_chunk[256];

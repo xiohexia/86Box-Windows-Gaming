@@ -1660,6 +1660,7 @@ r100_2d_do_blit(radeon_t *dev, int sx, int sy, int dx, int dy, int w, int h)
 int
 radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
 {
+    dev->r3d.lfb_last_dirty_block = 0xffffffffu;
     if (count == 0)
         return 1;
 

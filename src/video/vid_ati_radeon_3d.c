@@ -55,7 +55,8 @@ r100_f32_to_u32(float f)
 void
 radeon_3d_init(radeon_t *dev)
 {
-    dev->r3d.vk = radeon_vk_init(dev);
+    dev->r3d.lfb_last_dirty_block = 0xffffffffu;
+    dev->r3d.vk                   = radeon_vk_init(dev);
 }
 
 void
@@ -113,6 +114,7 @@ radeon_3d_reset(radeon_t *dev)
 void
 radeon_3d_flush(radeon_t *dev)
 {
+    dev->r3d.lfb_last_dirty_block = 0xffffffffu;
     if (dev->r3d.vk)
         radeon_vk_flush(dev);
 }
@@ -2403,6 +2405,7 @@ r100_3d_draw(radeon_t *dev, uint32_t op, uint32_t vtx_fmt, uint32_t vf_cntl,
 int
 radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
 {
+    dev->r3d.lfb_last_dirty_block = 0xffffffffu;
     switch (op) {
         case RADEON_PKT3_3D_LOAD_VBPNTR: {
             if (count < 1u)

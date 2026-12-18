@@ -172,8 +172,12 @@ static inline void
 radeon_lfb_sync_rt(radeon_t *dev, uint32_t off, int is_write)
 {
     if (is_write) {
-        dev->r3d.vram_block_gen[(off >> 16) & 1023u]++;
-        dev->r3d.tex_gen++;
+        const uint32_t blk = (off >> 16) & 1023u;
+        if (dev->r3d.lfb_last_dirty_block != blk) {
+            dev->r3d.lfb_last_dirty_block = blk;
+            dev->r3d.vram_block_gen[blk]++;
+            dev->r3d.tex_gen++;
+        }
     }
     /* Fast guard: unsigned (off - start) < len halves comparisons per check. */
     if (__builtin_expect(
@@ -369,12 +373,24 @@ radeon_lfb_write_l_run(uint32_t addr, const uint32_t *src, uint32_t n, void *pri
     radeon_lfb_sync_rt_range(dev, off, end, 1);
 
     radeon_lfb_copy_dwords(&dev->svga.vram[off], src, len);
-    uint32_t p0 = off >> 12;
-    uint32_t p1 = (end - 1u) >> 12;
-    for (uint32_t p = p0; p <= p1; p++)
-        dev->svga.changedvram[p] = changeframecount;
-    radeon_mark_vram_dirty_blocks(dev, off, len);
-    dev->r3d.tex_gen++;
+    const uint32_t p0 = off >> 12;
+    const uint32_t p1 = (end - 1u) >> 12;
+    if (__builtin_expect(p0 == p1, 1)) {
+        if (dev->svga.changedvram[p0] != changeframecount)
+            dev->svga.changedvram[p0] = changeframecount;
+        const uint32_t blk = (off >> 16) & 1023u;
+        if (dev->r3d.lfb_last_dirty_block != blk) {
+            dev->r3d.lfb_last_dirty_block = blk;
+            dev->r3d.vram_block_gen[blk]++;
+            dev->r3d.tex_gen++;
+        }
+    } else {
+        for (uint32_t p = p0; p <= p1; p++)
+            dev->svga.changedvram[p] = changeframecount;
+        dev->r3d.lfb_last_dirty_block = 0xffffffffu;
+        radeon_mark_vram_dirty_blocks(dev, off, len);
+        dev->r3d.tex_gen++;
+    }
     return n;
 }
 
@@ -1499,6 +1515,7 @@ radeon_snapshot_post_load(void *priv)
     radeon_t *dev = (radeon_t *) priv;
     if (dev->r3d.vk != NULL)
         radeon_vk_reset(dev->r3d.vk);
+    dev->r3d.lfb_last_dirty_block = 0xffffffffu;
     radeon_mark_vram_dirty_blocks(dev, 0, dev->vram_size);
     dev->r3d.rt_dirty_from_vram = 1;
     dev->r3d.zb_dirty_from_vram = 1;

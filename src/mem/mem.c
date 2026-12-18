@@ -428,6 +428,11 @@ static mem_mmio_w_entry_t mem_mmio_w[MEM_MMIO_ENTRIES];
 static mem_mmio_r_entry_t mem_mmio_r[MEM_MMIO_ENTRIES];
 static uint64_t           mem_mmio_w_present[MEM_MMIO_ENTRIES / 64];
 static uint64_t           mem_mmio_r_present[MEM_MMIO_ENTRIES / 64];
+static uint64_t           mem_mmio_w_pidx_mask[16];
+static uint64_t           mem_mmio_r_pidx_mask[16];
+static uint32_t           mem_mmio_prev_pde[1024];
+static uint64_t           mem_mmio_prev_re;
+static uint64_t           mem_mmio_prev_we;
 static uint64_t           mem_read_pidx_mask[16];
 static uint64_t           mem_write_pidx_mask[16];
 static int                writelookup_has_tracked;
@@ -460,6 +465,7 @@ static __inline void
 mem_mmio_w_invalidate(void)
 {
     memset(mem_mmio_w_present, 0, sizeof(mem_mmio_w_present));
+    memset(mem_mmio_w_pidx_mask, 0, sizeof(mem_mmio_w_pidx_mask));
     atomic_fetch_add_explicit(&mem_mmio_w_epoch, 1, memory_order_relaxed);
 }
 
@@ -467,6 +473,7 @@ static __inline void
 mem_mmio_r_invalidate(void)
 {
     memset(mem_mmio_r_present, 0, sizeof(mem_mmio_r_present));
+    memset(mem_mmio_r_pidx_mask, 0, sizeof(mem_mmio_r_pidx_mask));
     atomic_fetch_add_explicit(&mem_mmio_r_epoch, 1, memory_order_relaxed);
 }
 
@@ -1824,6 +1831,9 @@ flushmmucache_cr3_revalidate(void)
 #endif
         memset(mem_cr3_pidx_to_slot, 0xff, sizeof(mem_cr3_pidx_to_slot));
         memset(mem_cr3_np_pidx_mask, 0, sizeof(mem_cr3_np_pidx_mask));
+        memset(mem_mmio_prev_pde, 0xff, sizeof(mem_mmio_prev_pde));
+        mem_mmio_prev_re        = 0u;
+        mem_mmio_prev_we        = 0u;
         mem_pt_watch_mark_all_dirty();
         mem_cr3_shadow_used     = 0u;
         mem_cr3_shadow_exec_gen = mem_exec_gen;
@@ -1844,7 +1854,7 @@ flushmmucache_cr3_revalidate(void)
        PT pool and per-PTE SSE2 diff. Matching PDEs with partial PTE edits are
        invalidated directly in O(changed_ptes) without 4 KB memcpy or 32K scans. */
     uint64_t unchanged_pidx[16];
-    uint32_t arm_pfns[1024];
+    uint32_t arm_pfns[2048];
     uint32_t arm_cnt             = 0u;
     int      all_read_unchanged  = 1;
     int      all_write_unchanged = (writelookup_tracked_num <= MEM_WRITELOOKUP_TRACKED_MAX);
@@ -1988,18 +1998,43 @@ flushmmucache_cr3_revalidate(void)
             all_write_unchanged = 0;
     }
 
-    if (UNLIKELY(arm_cnt > 0u))
-        mem_pt_watch_arm_batch(arm_pfns, arm_cnt);
+    /* Check whether all active MMIO/LFB read/write PDEs are unchanged and
+       their watched page tables are clean BEFORE arm_pfns clears dirty bits.
+       In Win98SE 3D workloads, Radeon LFB/VRAM populates hundreds of MMIO
+       slots inside steady kernel PDEs; skipping the 1024-slot scatter scan on
+       every CR3 switch eliminates the #1 C hotspot. */
+    const uint64_t re           = atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed);
+    const uint64_t we           = atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed);
+    int            mmio_r_clean = (!full_reset && (re == mem_mmio_prev_re));
+    int            mmio_w_clean = (!full_reset && (we == mem_mmio_prev_we));
+    if (mmio_r_clean || mmio_w_clean) {
+        for (uint32_t w = 0; w < 16u; w++) {
+            uint64_t mm = (mmio_r_clean ? mem_mmio_r_pidx_mask[w] : 0u)
+                        | (mmio_w_clean ? mem_mmio_w_pidx_mask[w] : 0u);
+            while (mm) {
+                const uint32_t bit  = (uint32_t) __builtin_ctzll(mm);
+                const uint32_t pidx = (w << 6) | bit;
+                const uint64_t bbit = 1ull << bit;
 
-    if (cr3_read_inval)
-        codegen_ras_flush();
+                mm &= mm - 1u;
+                const uint32_t pde = mem_cr3_prev_pd[pidx];
+                if (!((mem_cr3_fl[pidx] & 0x02u) && (pde == mem_mmio_prev_pde[pidx])
+                      && mem_pt_is_watched(pde >> 12) && !mem_pt_is_dirty(pde >> 12))) {
+                    if (mem_mmio_r_pidx_mask[w] & bbit)
+                        mmio_r_clean = 0;
+                    if (mem_mmio_w_pidx_mask[w] & bbit)
+                        mmio_w_clean = 0;
+                    if (!mmio_r_clean && !mmio_w_clean)
+                        break;
+                }
+            }
+            if (!mmio_r_clean && !mmio_w_clean)
+                break;
+        }
+    }
 
-    /* Directly revalidate populated MMIO/LFB read & write cache entries against
-       mem_cr3_pt[]/mem_cr3_fl[] (typically 5-30 slots total, ~15 ns) without
-       running 4 KB shadow-PT compares on MMIO PDEs, keeping Radeon LFB hot even
-       when a new page is mapped in the same 4 MB LFB region. */
-    {
-        const uint64_t re = atomic_load_explicit(&mem_mmio_r_epoch, memory_order_relaxed);
+    if (!mmio_r_clean) {
+        memset(mem_mmio_r_pidx_mask, 0, sizeof(mem_mmio_r_pidx_mask));
         for (uint32_t w = 0; w < (MEM_MMIO_ENTRIES / 64u); w++) {
             uint64_t bits = mem_mmio_r_present[w];
             uint64_t keep = bits;
@@ -2025,14 +2060,20 @@ flushmmucache_cr3_revalidate(void)
                 if (!ok) {
                     mr->tag = 0;
                     keep &= ~(1ull << bit);
+                } else {
+                    mem_mmio_r_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
                 }
             }
             mem_mmio_r_present[w] = keep;
         }
+        mem_mmio_prev_re = re;
+    }
 
-        const uint64_t we       = atomic_load_explicit(&mem_mmio_w_epoch, memory_order_relaxed);
+    if (!mmio_w_clean) {
         const uint8_t  w_fl[2]  = { (uint8_t) (wp_on ? 0x08u : 0x02u), 0x0cu };
         const uint32_t w_pte[2] = { wp_on ? 0x63u : 0x61u, 0x67u };
+
+        memset(mem_mmio_w_pidx_mask, 0, sizeof(mem_mmio_w_pidx_mask));
         for (uint32_t w = 0; w < (MEM_MMIO_ENTRIES / 64u); w++) {
             uint64_t bits = mem_mmio_w_present[w];
             uint64_t keep = bits;
@@ -2057,11 +2098,40 @@ flushmmucache_cr3_revalidate(void)
                 if (!ok) {
                     mw->tag = 0;
                     keep &= ~(1ull << bit);
+                } else {
+                    mem_mmio_w_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
                 }
             }
             mem_mmio_w_present[w] = keep;
         }
+        mem_mmio_prev_we = we;
     }
+
+    if (!mmio_r_clean || !mmio_w_clean) {
+        for (uint32_t w = 0; w < 16u; w++) {
+            uint64_t mm = mem_mmio_r_pidx_mask[w] | mem_mmio_w_pidx_mask[w];
+            while (mm) {
+                const uint32_t bit  = (uint32_t) __builtin_ctzll(mm);
+                const uint32_t pidx = (w << 6) | bit;
+
+                mm &= mm - 1u;
+                if (mem_cr3_fl[pidx] & 0x02u) {
+                    const uint32_t pde = mem_cr3_prev_pd[pidx];
+                    mem_mmio_prev_pde[pidx] = pde;
+                    if (arm_cnt < 2048u)
+                        arm_pfns[arm_cnt++] = pde >> 12;
+                } else {
+                    mem_mmio_prev_pde[pidx] = 0xffffffffu;
+                }
+            }
+        }
+    }
+
+    if (UNLIKELY(arm_cnt > 0u))
+        mem_pt_watch_arm_batch(arm_pfns, arm_cnt);
+
+    if (cr3_read_inval)
+        codegen_ras_flush();
 
     if (LIKELY(all_write_unchanged) && (writelookup_tracked_num > 0u)) {
         if (!held_locked) {
@@ -5225,6 +5295,10 @@ mem_mmio_w_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t rin
         e->priv      = map->priv;
         e->map       = map;
         mem_mmio_w_present[slot >> 6] |= (1ull << (slot & 63));
+        {
+            const uint32_t pidx = va >> 22;
+            mem_mmio_w_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
+        }
     }
     mem_mapping_unlock();
 }
@@ -5250,6 +5324,10 @@ mem_mmio_r_fill(uint32_t va, uint32_t pa, const mem_mapping_t *map, uint32_t rin
         e->priv      = map->priv;
         e->map       = map;
         mem_mmio_r_present[slot >> 6] |= (1ull << (slot & 63));
+        {
+            const uint32_t pidx = va >> 22;
+            mem_mmio_r_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
+        }
     }
     mem_mapping_unlock();
 }

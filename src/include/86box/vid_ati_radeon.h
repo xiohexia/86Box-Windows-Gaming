@@ -426,6 +426,7 @@ typedef struct radeon_t {
         uint32_t rt_dirty_from_vram;
         uint32_t zb_dirty_from_vram;
         uint32_t tex_gen;
+        uint32_t lfb_last_dirty_block; /* Coalesced 64KB VRAM block already bumped since last CP/3D/2D consumer */
         uint32_t vram_block_gen[1024]; /* 64KB block write generation (covers up to 64MB VRAM) */
         uint32_t ubo_gen;
         uint64_t draw_count;
