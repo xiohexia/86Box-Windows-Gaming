@@ -1885,6 +1885,17 @@ mem_l0_assign_span(ir_data_t *ir, const mem_l0_op_t *ops, int nr)
 }
 
 static void
+mem_l0_reset_regs(uint16_t *reg_group, int32_t *reg_delta, uint8_t *reg_delta_ok, uint16_t *next_group)
+{
+    for (int r = 0; r < IREG_COUNT; r++) {
+        reg_group[r]    = (uint16_t) r;
+        reg_delta[r]    = 0;
+        reg_delta_ok[r] = 1;
+    }
+    *next_group = IREG_COUNT;
+}
+
+static void
 codegen_mem_l0_tlb_pass(ir_data_t *ir)
 {
     mem_l0_op_t ops[MEM_L0_SPAN_MAX];
@@ -1913,11 +1924,7 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
         }
     }
 
-    for (int r = 0; r < IREG_COUNT; r++) {
-        reg_group[r]    = (uint16_t) r;
-        reg_delta[r]    = 0;
-        reg_delta_ok[r] = 1;
-    }
+    mem_l0_reset_regs(reg_group, reg_delta, reg_delta_ok, &next_group);
 
     for (int c = 0; c < ir->wr_pos; c++) {
         uop_t         *u = &ir->uops[c];
@@ -1927,6 +1934,7 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
             if (nr_ops >= 2)
                 mem_l0_assign_span(ir, ops, nr_ops);
             nr_ops = 0;
+            mem_l0_reset_regs(reg_group, reg_delta, reg_delta_ok, &next_group);
         }
         if (t == UOP_INVALID)
             continue;
@@ -1944,6 +1952,7 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
             if (nr_ops >= 2)
                 mem_l0_assign_span(ir, ops, nr_ops);
             nr_ops = 0;
+            mem_l0_reset_regs(reg_group, reg_delta, reg_delta_ok, &next_group);
             continue;
         }
 
@@ -1961,6 +1970,7 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
             if (nr_ops == MEM_L0_SPAN_MAX) {
                 mem_l0_assign_span(ir, ops, nr_ops);
                 nr_ops = 0;
+                mem_l0_reset_regs(reg_group, reg_delta, reg_delta_ok, &next_group);
             }
             mem_l0_op_t   *op   = &ops[nr_ops++];
             const int      dir  = (is_store_reg || is_store_abs) ? 2 : 1;
@@ -2027,6 +2037,7 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
             if (nr_ops >= 2)
                 mem_l0_assign_span(ir, ops, nr_ops);
             nr_ops = 0;
+            mem_l0_reset_regs(reg_group, reg_delta, reg_delta_ok, &next_group);
             continue;
         }
 
