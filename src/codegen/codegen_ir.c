@@ -845,10 +845,76 @@ typedef struct cold_ref_save_t {
     uint8_t refcount;
 } cold_ref_save_t;
 
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+static int
+codegen_direct_scan_uop(const uop_t *u, int *env_dirty, int *ras_flags_dirty, int *indirect_dirty, int *ibtc_unsafe)
+{
+    const uint32_t t = u->type & UOP_MASK;
+
+    if (t == (UOP_CALL_INSTRUCTION_FUNC & UOP_MASK)) {
+        if ((u->p != (const void *) x87_dyn_fdiv)
+            && (u->p != (const void *) x87_dyn_ftst_nan))
+            *ibtc_unsafe = 1;
+        return 0;
+    }
+    if ((t == (UOP_CALL_FUNC_ORDERED & UOP_MASK))
+        || (t == (UOP_CALL_FUNC & UOP_MASK))
+        || (t == (UOP_CALL_FUNC_RESULT & UOP_MASK))) {
+        if (!codegen_flags_is_rebuild_c(u->p)
+            && (u->p != (const void *) jit_flags_rebuild)
+            && (u->p != (const void *) fpu_postamble)) {
+            if (t != (UOP_CALL_FUNC_ORDERED & UOP_MASK))
+                *indirect_dirty = 1;
+            *ibtc_unsafe = 1;
+        }
+        return 0;
+    }
+    if ((t == (UOP_FP_CONTROL_SET & UOP_MASK)) || (t == (UOP_LOAD_SEG & UOP_MASK))) {
+        *env_dirty = 1;
+        return 0;
+    }
+    if (!ir_reg_is_invalid(u->dest_reg_a)) {
+        if (ir_reg_is(u->dest_reg_a, IREG_CS_base) || ir_reg_is(u->dest_reg_a, IREG_CS_seg)) {
+            *env_dirty      = 1;
+            *indirect_dirty = 1;
+            return 0;
+        }
+        if (ir_reg_is(u->dest_reg_a, IREG_NPXC)) {
+            *env_dirty = 1;
+            return 0;
+        }
+        if (ir_reg_is(u->dest_reg_a, IREG_flags)) {
+            if (((t == (UOP_MOV & UOP_MASK)) && !ir_reg_is(u->src_reg_a, IREG_flags))
+                || ((t == (UOP_OR_IMM & UOP_MASK)) && (u->imm_data & (T_FLAG | I_FLAG)))
+                || ((t == (UOP_AND_IMM & UOP_MASK)) && ((~u->imm_data) & (T_FLAG | I_FLAG)))
+                || ((t == (UOP_XOR_IMM & UOP_MASK)) && (u->imm_data & (T_FLAG | I_FLAG)))) {
+                *env_dirty       = 1;
+                *ras_flags_dirty = 1;
+                *ibtc_unsafe     = 1;
+                return 1;
+            }
+        } else if (ir_reg_is(u->dest_reg_a, IREG_eflags)) {
+            if (!((t == (UOP_AND_IMM & UOP_MASK)) && ((u->imm_data & 0xffffu) == ((uint16_t) ~RF_FLAG)))) {
+                *env_dirty       = 1;
+                *ras_flags_dirty = 1;
+                *ibtc_unsafe     = 1;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+#endif
+
 typedef struct cold_defer_t {
     int                      start;
     int                      end;
     int                      rejoin;
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    int                      env_dirty;
+    int                      ibtc_unsafe;
+    int                      cycles_decreased;
+#endif
     uint32_t                *patch1;
     uint32_t                *patch2;
     void                    *rejoin_addr;
@@ -885,7 +951,12 @@ cold_defer_add_ref(cold_defer_t *d, ir_reg_t r)
 }
 
 static int
-cold_defer_try(ir_data_t *ir, codeblock_t *block, int c, int rejoin)
+cold_defer_try(ir_data_t *ir, codeblock_t *block, int c, int rejoin
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+               ,
+               int env_dirty, int ibtc_unsafe, int cycles_decreased
+#endif
+)
 {
     const uop_t  *uop   = &ir->uops[c];
     const int     start = c + 1;
@@ -949,6 +1020,11 @@ cold_defer_try(ir_data_t *ir, codeblock_t *block, int c, int rejoin)
     d->start       = start;
     d->end         = end;
     d->rejoin      = rejoin;
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    d->env_dirty        = env_dirty;
+    d->ibtc_unsafe      = ibtc_unsafe;
+    d->cycles_decreased = cycles_decreased;
+#endif
     d->rejoin_addr = codegen_cold_cur_addr();
     nr_cold_defers++;
     return 1;
@@ -969,6 +1045,15 @@ codegen_ir_emit_cold_regions(codeblock_t *block)
         for (int r = 0; r < d->nr_refs; r++)
             reg_version[d->refs[r].reg][d->refs[r].ver].refcount = d->refs[r].refcount;
         codegen_reg_cold_load(&d->reg_state);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        int      cold_pc_known    = 0;
+        uint32_t cold_pc_val      = 0;
+        int      cold_cyc_dec     = d->cycles_decreased;
+        int      cold_env_dirty   = d->env_dirty;
+        int      cold_ibtc_unsafe = d->ibtc_unsafe;
+        int      cold_dummy_ras   = 0;
+        int      cold_dummy_ind   = 0;
+#    endif
 
         for (int c = d->start; c < d->end; c++) {
             uop_t *uop = &ir->uops[c];
@@ -976,6 +1061,9 @@ codegen_ir_emit_cold_regions(codeblock_t *block)
             if (uop->type & UOP_TYPE_BARRIER) {
                 codegen_backend_mxcsr_flush(block);
                 codegen_reg_flush_invalidate(ir, block);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+                cold_pc_known = 0;
+#    endif
             }
 #    ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
             else if (uop->type & UOP_TYPE_JUMP_DEST) {
@@ -987,6 +1075,9 @@ codegen_ir_emit_cold_regions(codeblock_t *block)
                 uop_t *uop_dest = uop;
 
                 codegen_backend_mxcsr_flush(block);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+                cold_pc_known = 0;
+#    endif
                 while (uop_dest->jump_list_next != -1) {
                     uop_dest = &ir->uops[uop_dest->jump_list_next];
                     codegen_set_jump_dest(block, uop_dest->p);
@@ -994,6 +1085,23 @@ codegen_ir_emit_cold_regions(codeblock_t *block)
             }
             if ((uop->type & UOP_MASK) == UOP_INVALID)
                 continue;
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+            codegen_direct_scan_uop(uop, &cold_env_dirty, &cold_dummy_ras, &cold_dummy_ind, &cold_ibtc_unsafe);
+            if (!ir_reg_is_invalid(uop->dest_reg_a)) {
+                if (ir_reg_is(uop->dest_reg_a, IREG_pc)) {
+                    if ((uop->type & UOP_MASK) == (UOP_MOV_IMM & UOP_MASK)) {
+                        cold_pc_known = 1;
+                        cold_pc_val   = (uint32_t) uop->imm_data;
+                    } else {
+                        cold_pc_known = 0;
+                    }
+                } else if (ir_reg_is(uop->dest_reg_a, IREG_cycles)) {
+                    if ((((uop->type & UOP_MASK) == (UOP_ADD_IMM & UOP_MASK)) && ((int32_t) uop->imm_data < 0))
+                        || (((uop->type & UOP_MASK) == (UOP_SUB_IMM & UOP_MASK)) && ((int32_t) uop->imm_data > 0)))
+                        cold_cyc_dec = 1;
+                }
+            }
+#    endif
             if (!codegen_backend_mxcsr_uop_preserves(uop))
                 codegen_backend_mxcsr_flush(block);
 
@@ -1044,8 +1152,13 @@ codegen_ir_emit_cold_regions(codeblock_t *block)
                         uop->dest_reg_a_real = codegen_reg_alloc_write_reg(block, uop->dest_reg_a);
                 }
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-                if (((uop->type & UOP_MASK) == (UOP_JMP & UOP_MASK)) && (uop->p == codegen_exit_rout))
-                    codegen_direct_exit_set(0, 0);
+                if (((uop->type & UOP_MASK) == (UOP_JMP & UOP_MASK)) && (uop->p == codegen_exit_rout)) {
+                    const int cyc_ok = (cold_cyc_dec || (uop->imm_data2 < 0));
+                    const int mode   = (!cold_env_dirty && !cold_ibtc_unsafe && cold_pc_known && cyc_ok) ? 1
+                                     : (!cold_ibtc_unsafe && cyc_ok)                                     ? 3
+                                                                                                         : 0;
+                    codegen_direct_exit_set(mode, cold_pc_val);
+                }
 #    endif
                 uop_handlers[uop->type & UOP_MASK](block, uop);
 #    ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
@@ -1567,67 +1680,8 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
                 continue;
             }
 #    endif
-            /* Interpreter/system calls may alter IF/TF/CR0/events/timers and
-               must always exit through link_rout rather than ibtc_link.
-               x87_dyn_fdiv and x87_dyn_ftst_nan only update x87 state (and
-               disarm chain_stop via picint if FERR#/IRQ13 asserts). */
-            if (t == (UOP_CALL_INSTRUCTION_FUNC & UOP_MASK)) {
-                if ((u->p != (const void *) x87_dyn_fdiv)
-                    && (u->p != (const void *) x87_dyn_ftst_nan))
-                    ibtc_unsafe = 1;
-                continue;
-            }
-            /* Ordered calls (e.g. jit_flags_rebuild_c_op[]) and pure flag-rebuild
-               or FPU-postamble helpers never alter CS, status, T/I flags, timers,
-               or chain_stop. */
-            if ((t == (UOP_CALL_FUNC_ORDERED & UOP_MASK))
-                || (t == (UOP_CALL_FUNC & UOP_MASK))
-                || (t == (UOP_CALL_FUNC_RESULT & UOP_MASK))) {
-                if (!codegen_flags_is_rebuild_c(u->p)
-                    && (u->p != (const void *) jit_flags_rebuild)
-                    && (u->p != (const void *) fpu_postamble)) {
-                    if (t != (UOP_CALL_FUNC_ORDERED & UOP_MASK))
-                        indirect_dirty = 1;
-                    ibtc_unsafe = 1;
-                }
-                continue;
-            }
-            if ((t == (UOP_FP_CONTROL_SET & UOP_MASK)) || (t == (UOP_LOAD_SEG & UOP_MASK))) {
-                env_dirty = 1;
-                continue;
-            }
-            if (!ir_reg_is_invalid(u->dest_reg_a)) {
-                if (ir_reg_is(u->dest_reg_a, IREG_CS_base) || ir_reg_is(u->dest_reg_a, IREG_CS_seg)) {
-                    env_dirty      = 1;
-                    indirect_dirty = 1;
-                    continue;
-                }
-                if (ir_reg_is(u->dest_reg_a, IREG_NPXC)) {
-                    env_dirty = 1;
-                    continue;
-                }
-                if (ir_reg_is(u->dest_reg_a, IREG_flags)) {
-                    /* Only flag writes that can modify T_FLAG or I_FLAG matter for
-                       direct chaining (POPF, IRET, STI, CLI); inline flags_rebuild,
-                       SAHF, STC/CLC/STD/CLD/BT/IMUL only touch arithmetic/D flags. */
-                    if ((t == (UOP_MOV & UOP_MASK)) ||
-                        ((t == (UOP_OR_IMM & UOP_MASK)) && (u->imm_data & (T_FLAG | I_FLAG))) ||
-                        ((t == (UOP_AND_IMM & UOP_MASK)) && ((~u->imm_data) & (T_FLAG | I_FLAG))) ||
-                        ((t == (UOP_XOR_IMM & UOP_MASK)) && (u->imm_data & (T_FLAG | I_FLAG)))) {
-                        env_dirty       = 1;
-                        ras_flags_dirty = 1;
-                        ibtc_unsafe     = 1;
-                        break;
-                    }
-                } else if (ir_reg_is(u->dest_reg_a, IREG_eflags)) {
-                    if (!((t == (UOP_AND_IMM & UOP_MASK)) && ((u->imm_data & 0xffffu) == ((uint16_t) ~RF_FLAG)))) {
-                        env_dirty       = 1;
-                        ras_flags_dirty = 1;
-                        ibtc_unsafe     = 1;
-                        break;
-                    }
-                }
-            }
+            if (codegen_direct_scan_uop(u, &env_dirty, &ras_flags_dirty, &indirect_dirty, &ibtc_unsafe))
+                break;
         }
     }
 #endif
@@ -1808,7 +1862,12 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
                     codegen_reg_flush(ir, block);
                 }
 #    ifdef CODEGEN_BACKEND_HAS_OOL_COLD
-                else if (cold_defer_try(ir, block, c, rejoin)) {
+                else if (cold_defer_try(ir, block, c, rejoin
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+                                        ,
+                                        env_dirty, ibtc_unsafe, cycles_decreased
+#        endif
+                                        )) {
 #        ifndef RELEASE_BUILD
                     uint32_t last_type = 0;
 
