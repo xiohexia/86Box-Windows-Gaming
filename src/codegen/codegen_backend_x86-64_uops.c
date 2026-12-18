@@ -2462,6 +2462,7 @@ typedef struct mem_slow_t {
     int                  kind;
     int                  dest_reg;
     int                  addr_reg;
+    int32_t              addr_disp;
     int                  src_reg;
     int                  store;
     int                  add;
@@ -2553,12 +2554,21 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
             misal_rout = codegen_mem_load_double_misaligned;
         }
 
-        if (slow->l0_mode == MEM_L0_CONSUME) {
+        if ((slow->l0_mode == MEM_L0_CONSUME) || (slow->l0_mode == MEM_L0_RANGE_CONSUME)) {
+            int eff_reg = check_reg;
+
             jump_here(slow->miss_p);
             if (slow->mxcsr_state == 2)
                 host_x86_LDMXCSR(block, &cpu_state.old_fp_control);
-            codegen_mem_slow_guard(block, slow, check_reg, 0, NULL);
-            host_x86_MOV32_REG_REG(block, REG_ESI, (slow->addr_reg >= 0) ? slow->addr_reg : REG_ECX);
+            if (slow->l0_mode == MEM_L0_RANGE_CONSUME) {
+                if (slow->addr_disp)
+                    host_x86_LEA_REG_IMM(block, REG_ECX, slow->addr_reg, (uint32_t) slow->addr_disp);
+                else
+                    host_x86_MOV32_REG_REG(block, REG_ECX, slow->addr_reg);
+                eff_reg = REG_ECX;
+            }
+            codegen_mem_slow_guard(block, slow, eff_reg, 0, NULL);
+            host_x86_MOV32_REG_REG(block, REG_ESI, eff_reg);
             host_x86_CALL(block, slow->rout);
         } else if (miss_rout != NULL) {
             if (slow->fused_align && (misal_rout != NULL)) {
@@ -2704,7 +2714,15 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
             if (slow->mxcsr_state == 2)
                 host_x86_LDMXCSR(block, &cpu_state.old_fp_control);
         }
-        codegen_mem_slow_guard(block, slow, check_reg, 0, NULL);
+        int eff_reg = check_reg;
+        if (slow->l0_mode == MEM_L0_RANGE_CONSUME) {
+            if (slow->addr_disp)
+                host_x86_LEA_REG_IMM(block, REG_EDI, slow->addr_reg, (uint32_t) slow->addr_disp);
+            else
+                host_x86_MOV32_REG_REG(block, REG_EDI, slow->addr_reg);
+            eff_reg = REG_EDI;
+        }
+        codegen_mem_slow_guard(block, slow, eff_reg, 0, NULL);
         if (slow->src_reg >= 0) {
             switch (slow->kind) {
                 case MEM_B:
@@ -2730,20 +2748,21 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
         /*A byte, word or long store goes straight to its routine's entry behind
           the writelookup2 test, which the block has just done (except L0-TLB
           consume misses, which haven't probed writelookup2 yet).*/
-        if ((slow->l0_mode != MEM_L0_CONSUME) && (slow->rout == codegen_mem_store_byte) && codegen_mem_store_byte_tracked) {
+        const int probed_tlb = (slow->l0_mode != MEM_L0_CONSUME) && (slow->l0_mode != MEM_L0_RANGE_CONSUME);
+        if (probed_tlb && (slow->rout == codegen_mem_store_byte) && codegen_mem_store_byte_tracked) {
             if (slow->addr_reg >= 0)
                 host_x86_MOV32_REG_REG(block, REG_EDI, slow->addr_reg);
             host_x86_CALL(block, codegen_mem_store_byte_tracked);
-        } else if ((slow->l0_mode != MEM_L0_CONSUME) && (slow->rout == codegen_mem_store_word) && codegen_mem_store_word_tracked) {
+        } else if (probed_tlb && (slow->rout == codegen_mem_store_word) && codegen_mem_store_word_tracked) {
             if (slow->addr_reg >= 0)
                 host_x86_MOV32_REG_REG(block, REG_EDI, slow->addr_reg);
             host_x86_CALL(block, codegen_mem_store_word_tracked);
-        } else if ((slow->l0_mode != MEM_L0_CONSUME) && (slow->rout == codegen_mem_store_long) && codegen_mem_store_long_tracked) {
+        } else if (probed_tlb && (slow->rout == codegen_mem_store_long) && codegen_mem_store_long_tracked) {
             if (slow->addr_reg >= 0)
                 host_x86_MOV32_REG_REG(block, REG_EDI, slow->addr_reg);
             host_x86_CALL(block, codegen_mem_store_long_tracked);
         } else {
-            host_x86_MOV32_REG_REG(block, REG_ESI, (slow->addr_reg >= 0) ? slow->addr_reg : REG_EDI);
+            host_x86_MOV32_REG_REG(block, REG_ESI, eff_reg);
             host_x86_CALL(block, slow->rout);
         }
     }
@@ -2773,14 +2792,18 @@ codegen_mem_slow(codeblock_t *block, const mem_slow_t *slow)
     }
     if (slow->mxcsr_state == 2)
         host_x86_LDMXCSR(block, &cpu_state.sse_fp_control);
-    if (slow->l0_mode != MEM_L0_NONE)
-        host_x86_MOV32_REG_IMM(block, REG_R8, 0xffffffffu);
+    if (slow->l0_mode != MEM_L0_NONE) {
+        if ((slow->l0_mode == MEM_L0_PRODUCE) || (slow->l0_mode == MEM_L0_CONSUME) || (slow->l0_mode == MEM_L0_CLOBBER_SLOW))
+            host_x86_MOV32_REG_IMM(block, REG_R8, 0xffffffffu);
+        if ((slow->l0_mode == MEM_L0_RANGE_PRODUCE) || (slow->l0_mode == MEM_L0_RANGE_CONSUME) || (slow->l0_mode == MEM_L0_CLOBBER_SLOW))
+            host_x86_XOR32_REG_REG(block, REG_R9, REG_R9);
+    }
 }
 
 /*The fast path ends here: the slow path goes behind the block, or inline
   with a jump over it*/
 static void
-codegen_mem_slow_add(codeblock_t *block, uop_t *uop, uint32_t *misaligned_p, uint32_t *miss_p, int kind, int dest_reg, int addr_reg, int src_reg, int store, int fused_align, int l0_mode, void *rout)
+codegen_mem_slow_add(codeblock_t *block, uop_t *uop, uint32_t *misaligned_p, uint32_t *miss_p, int kind, int dest_reg, int addr_reg, int32_t addr_disp, int src_reg, int store, int fused_align, int l0_mode, void *rout)
 {
     mem_slow_t  inline_slow;
     mem_slow_t *slow = (nr_mem_slow < MEM_SLOW_MAX) ? &mem_slow[nr_mem_slow++] : &inline_slow;
@@ -2793,6 +2816,7 @@ codegen_mem_slow_add(codeblock_t *block, uop_t *uop, uint32_t *misaligned_p, uin
     slow->kind         = kind;
     slow->dest_reg     = dest_reg;
     slow->addr_reg     = addr_reg;
+    slow->addr_disp    = addr_disp;
     slow->src_reg      = src_reg;
     slow->store        = store;
     slow->mxcsr_state  = (uint8_t) codegen_mxcsr_is_new;
@@ -2839,6 +2863,96 @@ codegen_mem_slow_emit(codeblock_t *block)
 }
 
 static void
+codegen_mem_range_produce(codeblock_t *block, const uop_t *uop, int idx_reg, int rsi_dead)
+{
+    const uint32_t lo    = (uint32_t) (uint16_t) uop->mem_l0_off;
+    const uint32_t hi_ok = 0x1000u - (uint32_t) uop->mem_l0_span;
+
+    /* R9 = host_ptr(addr_p), cleared branchlessly to 0 if [addr_p - lo ..
+       addr_p - lo + span - 1] could cross the 4 KB page boundary. */
+    host_x86_LEA64_REG_BASE_INDEX(block, REG_R9, REG_RSI, idx_reg);
+    if (lo)
+        host_x86_LEA_REG_IMM(block, REG_R8, idx_reg, (uint32_t) (-(int32_t) lo));
+    else
+        host_x86_MOV32_REG_REG(block, REG_R8, idx_reg);
+    host_x86_AND32_REG_IMM(block, REG_R8, 0xfffu);
+    if (rsi_dead) {
+        host_x86_XOR32_REG_REG(block, REG_ESI, REG_ESI);
+        host_x86_CMP32_REG_IMM(block, REG_R8, hi_ok);
+        host_x86_CMOVA64_REG_REG(block, REG_R9, REG_RSI);
+    } else {
+        host_x86_CMP32_REG_IMM(block, REG_R8, hi_ok);
+        host_x86_MOV32_REG_IMM(block, REG_R8, 0);
+        host_x86_CMOVA64_REG_REG(block, REG_R9, REG_R8);
+    }
+}
+
+static void
+codegen_mem_load_range_consume(codeblock_t *block, uop_t *uop, int kind, int dest_reg, int addr_reg, int32_t addr_disp, void *rout)
+{
+    const int32_t delta = (int32_t) uop->mem_l0_off;
+    uint32_t     *miss_p;
+
+    host_x86_TEST64_REG(block, REG_R9, REG_R9);
+    miss_p = host_x86_JZ_long(block);
+    switch (kind) {
+        case MEM_B:
+            host_x86_MOV8_REG_BASE_DISP(block, dest_reg, REG_R9, delta);
+            break;
+        case MEM_W:
+            host_x86_MOV16_REG_BASE_DISP(block, dest_reg, REG_R9, delta);
+            break;
+        case MEM_L:
+            host_x86_MOV32_REG_BASE_DISP(block, dest_reg, REG_R9, delta);
+            break;
+        case MEM_SINGLE:
+            host_x86_CVTSS2SD_XREG_BASE_DISP(block, dest_reg, REG_R9, delta);
+            break;
+        default: /* MEM_SS */
+            host_x86_MOVSS_XREG_BASE_DISP(block, dest_reg, REG_R9, delta);
+            break;
+    }
+    codegen_mem_slow_add(block, uop, NULL, miss_p, kind, dest_reg, addr_reg, addr_disp, -1, 0, 0, MEM_L0_RANGE_CONSUME, rout);
+}
+
+static void
+codegen_mem_store_range_consume(codeblock_t *block, uop_t *uop, int kind, int addr_reg, int32_t addr_disp, int val_reg, void *rout)
+{
+    const int32_t delta      = (int32_t) uop->mem_l0_off;
+    const int     val_is_gpr = (kind == MEM_B) || (kind == MEM_W) || (kind == MEM_L);
+    int           slow_src_reg;
+    uint32_t     *miss_p;
+
+    if (val_is_gpr)
+        slow_src_reg = (val_reg == REG_ECX) ? -1 : val_reg;
+    else if (kind == MEM_SINGLE)
+        slow_src_reg = -1;
+    else
+        slow_src_reg = val_reg; /* MEM_SS */
+
+    host_x86_TEST64_REG(block, REG_R9, REG_R9);
+    miss_p = host_x86_JZ_long(block);
+    switch (kind) {
+        case MEM_B:
+            host_x86_MOV8_BASE_DISP_REG(block, REG_R9, delta, val_reg);
+            break;
+        case MEM_W:
+            host_x86_MOV16_BASE_DISP_REG(block, REG_R9, delta, val_reg);
+            break;
+        case MEM_L:
+            host_x86_MOV32_BASE_DISP_REG(block, REG_R9, delta, val_reg);
+            break;
+        case MEM_SINGLE:
+            host_x86_MOVD_BASE_DISP_XREG(block, REG_R9, delta, REG_XMM_TEMP);
+            break;
+        default: /* MEM_SS */
+            host_x86_MOVSS_BASE_DISP_XREG(block, REG_R9, delta, val_reg);
+            break;
+    }
+    codegen_mem_slow_add(block, uop, NULL, miss_p, kind, -1, addr_reg, addr_disp, slow_src_reg, 1, 0, MEM_L0_RANGE_CONSUME, rout);
+}
+
+static void
 codegen_mem_load_tail(codeblock_t *block, uop_t *uop, int kind, int dest_reg, int idx_reg, void *rout, int const_aligned)
 {
     uint32_t *misaligned_p  = NULL;
@@ -2848,7 +2962,8 @@ codegen_mem_load_tail(codeblock_t *block, uop_t *uop, int kind, int dest_reg, in
         ? MEM_L0_NONE
         : (int) uop->mem_l0_tlb;
     int       base_reg      = REG_RSI;
-    int       slow_addr_reg = (idx_reg == REG_ECX) ? -1 : idx_reg;
+    const int dst_clobbers_idx = ((kind == MEM_B) || (kind == MEM_W) || (kind == MEM_L)) && (dest_reg == idx_reg);
+    int       slow_addr_reg    = (idx_reg == REG_ECX) ? -1 : idx_reg;
 
     if (!const_aligned) {
         const int sz = mem_access_size(kind);
@@ -2900,6 +3015,8 @@ codegen_mem_load_tail(codeblock_t *block, uop_t *uop, int kind, int dest_reg, in
             }
             if (l0_mode == MEM_L0_PRODUCE)
                 host_x86_MOV64_REG_REG(block, REG_R9, REG_RSI);
+            else if ((l0_mode == MEM_L0_RANGE_PRODUCE) && dst_clobbers_idx)
+                codegen_mem_range_produce(block, uop, idx_reg, 0);
         }
     } else {
         host_x86_CMP64_REG_IMM(block, REG_RSI, (uint32_t) -1);
@@ -2928,7 +3045,9 @@ codegen_mem_load_tail(codeblock_t *block, uop_t *uop, int kind, int dest_reg, in
             host_x86_MOVQ_XREG_BASE_INDEX(block, dest_reg, base_reg, idx_reg);
             break;
     }
-    codegen_mem_slow_add(block, uop, misaligned_p, miss_p, kind, dest_reg, slow_addr_reg, -1, 0, fused_align, l0_mode, rout);
+    if (!const_aligned && (l0_mode == MEM_L0_RANGE_PRODUCE) && !dst_clobbers_idx)
+        codegen_mem_range_produce(block, uop, idx_reg, 1);
+    codegen_mem_slow_add(block, uop, misaligned_p, miss_p, kind, dest_reg, slow_addr_reg, 0, -1, 0, fused_align, l0_mode, rout);
 }
 
 static void
@@ -3033,7 +3152,9 @@ codegen_mem_store_tail(codeblock_t *block, uop_t *uop, int kind, int idx_reg, in
             host_x86_MOVQ_BASE_INDEX_XREG(block, base_reg, idx_reg, val_reg);
             break;
     }
-    codegen_mem_slow_add(block, uop, misaligned_p, miss_p, kind, -1, slow_addr_reg, slow_src_reg, 1, fused_align, l0_mode, rout);
+    if (!const_aligned && (l0_mode == MEM_L0_RANGE_PRODUCE))
+        codegen_mem_range_produce(block, uop, idx_reg, 1);
+    codegen_mem_slow_add(block, uop, misaligned_p, miss_p, kind, -1, slow_addr_reg, 0, slow_src_reg, 1, fused_align, l0_mode, rout);
 }
 
 static inline void
@@ -3169,6 +3290,12 @@ codegen_MEM_LOAD_REG(codeblock_t *block, uop_t *uop)
         return 0;
     }
 
+    if ((uop->mem_l0_tlb == MEM_L0_RANGE_CONSUME)
+        && ((kind == MEM_W) || (kind == MEM_L) || ((kind == MEM_B) && !((dest_reg >= 4) && (dest_reg < 8))))) {
+        codegen_mem_load_range_consume(block, uop, kind, dest_reg, addr_reg, (int32_t) uop->imm_data, rout);
+        return 0;
+    }
+
     idx_reg = codegen_mem_load_addr_setup(block, uop, kind, dest_reg, addr_reg);
     codegen_mem_load_tail(block, uop, kind, dest_reg, idx_reg, rout, 0);
 
@@ -3218,7 +3345,12 @@ codegen_MEM_LOAD_SINGLE(codeblock_t *block, uop_t *uop)
         codegen_mem_load_tail(block, uop, kind, dest_reg, REG_ECX, rout, 1);
     } else {
         int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
-        int idx_reg  = codegen_mem_load_addr_setup(block, uop, kind, dest_reg, addr_reg);
+
+        if (uop->mem_l0_tlb == MEM_L0_RANGE_CONSUME) {
+            codegen_mem_load_range_consume(block, uop, kind, dest_reg, addr_reg, (int32_t) uop->imm_data, rout);
+            return 0;
+        }
+        int idx_reg = codegen_mem_load_addr_setup(block, uop, kind, dest_reg, addr_reg);
 
         codegen_mem_load_tail(block, uop, kind, dest_reg, idx_reg, rout, 0);
     }
@@ -3295,7 +3427,13 @@ static int
 codegen_MEM_STORE_IMM_8(codeblock_t *block, uop_t *uop)
 {
     int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
-    int idx_reg  = codegen_mem_store_addr_setup(block, uop, addr_reg, 0);
+
+    if (uop->mem_l0_tlb == MEM_L0_RANGE_CONSUME) {
+        host_x86_MOV8_REG_IMM(block, REG_ECX, uop->imm_data);
+        codegen_mem_store_range_consume(block, uop, MEM_B, addr_reg, uop->mem_off, REG_ECX, codegen_mem_store_byte);
+        return 0;
+    }
+    int idx_reg = codegen_mem_store_addr_setup(block, uop, addr_reg, 0);
 
     host_x86_MOV8_REG_IMM(block, REG_ECX, uop->imm_data);
     codegen_mem_store_tail(block, uop, MEM_B, idx_reg, REG_ECX, codegen_mem_store_byte, 0);
@@ -3306,7 +3444,13 @@ static int
 codegen_MEM_STORE_IMM_16(codeblock_t *block, uop_t *uop)
 {
     int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
-    int idx_reg  = codegen_mem_store_addr_setup(block, uop, addr_reg, 0);
+
+    if (uop->mem_l0_tlb == MEM_L0_RANGE_CONSUME) {
+        host_x86_MOV32_REG_IMM(block, REG_ECX, uop->imm_data & 0xffff);
+        codegen_mem_store_range_consume(block, uop, MEM_W, addr_reg, uop->mem_off, REG_ECX, codegen_mem_store_word);
+        return 0;
+    }
+    int idx_reg = codegen_mem_store_addr_setup(block, uop, addr_reg, 0);
 
     host_x86_MOV32_REG_IMM(block, REG_ECX, uop->imm_data & 0xffff); /*only CX is stored*/
     codegen_mem_store_tail(block, uop, MEM_W, idx_reg, REG_ECX, codegen_mem_store_word, 0);
@@ -3317,7 +3461,13 @@ static int
 codegen_MEM_STORE_IMM_32(codeblock_t *block, uop_t *uop)
 {
     int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
-    int idx_reg  = codegen_mem_store_addr_setup(block, uop, addr_reg, 0);
+
+    if (uop->mem_l0_tlb == MEM_L0_RANGE_CONSUME) {
+        host_x86_MOV32_REG_IMM(block, REG_ECX, uop->imm_data);
+        codegen_mem_store_range_consume(block, uop, MEM_L, addr_reg, uop->mem_off, REG_ECX, codegen_mem_store_long);
+        return 0;
+    }
+    int idx_reg = codegen_mem_store_addr_setup(block, uop, addr_reg, 0);
 
     host_x86_MOV32_REG_IMM(block, REG_ECX, uop->imm_data);
     codegen_mem_store_tail(block, uop, MEM_L, idx_reg, REG_ECX, codegen_mem_store_long, 0);
@@ -3331,7 +3481,7 @@ codegen_MEM_STORE_REG(codeblock_t *block, uop_t *uop)
     int   addr_reg = HOST_REG_GET(uop->src_reg_b_real);
     int   src_reg  = HOST_REG_GET(uop->src_reg_c_real);
     int   src_size = IREG_GET_SIZE(uop->src_reg_c_real);
-    int   idx_reg  = codegen_mem_store_addr_setup(block, uop, addr_reg, 1);
+    int   idx_reg;
     int   val_reg  = src_reg;
     int   kind;
     void *rout;
@@ -3339,10 +3489,6 @@ codegen_MEM_STORE_REG(codeblock_t *block, uop_t *uop)
     if (REG_IS_B(src_size)) {
         kind = MEM_B;
         rout = codegen_mem_store_byte;
-        if ((src_reg >= 4) && (src_reg < 8) && (idx_reg >= 8)) {
-            host_x86_MOV8_REG_REG(block, REG_ECX, src_reg);
-            val_reg = REG_ECX;
-        }
     } else if (REG_IS_W(src_size)) {
         kind = MEM_W;
         rout = codegen_mem_store_word;
@@ -3360,6 +3506,16 @@ codegen_MEM_STORE_REG(codeblock_t *block, uop_t *uop)
         fatal("MEM_STORE_REG - %02x\n", uop->src_reg_b_real);
 #    endif
         return 0;
+    }
+    if ((uop->mem_l0_tlb == MEM_L0_RANGE_CONSUME)
+        && ((kind == MEM_W) || (kind == MEM_L) || ((kind == MEM_B) && !((src_reg >= 4) && (src_reg < 8))))) {
+        codegen_mem_store_range_consume(block, uop, kind, addr_reg, (int32_t) uop->imm_data, src_reg, rout);
+        return 0;
+    }
+    idx_reg = codegen_mem_store_addr_setup(block, uop, addr_reg, 1);
+    if ((kind == MEM_B) && (src_reg >= 4) && (src_reg < 8) && (idx_reg >= 8)) {
+        host_x86_MOV8_REG_REG(block, REG_ECX, src_reg);
+        val_reg = REG_ECX;
     }
     codegen_mem_store_tail(block, uop, kind, idx_reg, val_reg, rout, 0);
 
@@ -3397,7 +3553,12 @@ codegen_MEM_STORE_SINGLE(codeblock_t *block, uop_t *uop)
         codegen_mem_store_tail(block, uop, kind, REG_EDI, val_reg, rout, 1);
     } else {
         int addr_reg = HOST_REG_GET(uop->src_reg_b_real);
-        int idx_reg  = codegen_mem_store_addr_setup(block, uop, addr_reg, 1);
+
+        if (uop->mem_l0_tlb == MEM_L0_RANGE_CONSUME) {
+            codegen_mem_store_range_consume(block, uop, kind, addr_reg, (int32_t) uop->imm_data, val_reg, rout);
+            return 0;
+        }
+        int idx_reg = codegen_mem_store_addr_setup(block, uop, addr_reg, 1);
 
         codegen_mem_store_tail(block, uop, kind, idx_reg, val_reg, rout, 0);
     }

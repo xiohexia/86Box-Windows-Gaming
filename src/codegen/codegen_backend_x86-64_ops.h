@@ -64,6 +64,7 @@ void host_x86_LAHF(codeblock_t *block);
 
 void host_x86_LEA_REG_IMM(codeblock_t *block, int dst_reg, int src_reg, uint32_t offset);
 void host_x86_LEA_REG_REG(codeblock_t *block, int dst_reg, int src_reg_a, int src_reg_b);
+void host_x86_LEA64_REG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int index_reg);
 void host_x86_LEA_REG_REG_SHIFT(codeblock_t *block, int dst_reg, int src_reg_a, int src_reg_b, int shift);
 
 void host_x86_MOV8_ABS_IMM(codeblock_t *block, void *p, uint32_t imm_data);
@@ -80,6 +81,9 @@ void host_x86_MOV8_ABS_REG_REG_SHIFT_REG(codeblock_t *block, uint32_t addr, int 
 void host_x86_MOV8_BASE_INDEX_REG(codeblock_t *block, int dst_reg, int base_reg, int index_reg);
 void host_x86_MOV16_BASE_INDEX_REG(codeblock_t *block, int dst_reg, int base_reg, int index_reg);
 void host_x86_MOV32_BASE_INDEX_REG(codeblock_t *block, int dst_reg, int base_reg, int index_reg);
+void host_x86_MOV8_BASE_DISP_REG(codeblock_t *block, int base_reg, int32_t disp, int src_reg);
+void host_x86_MOV16_BASE_DISP_REG(codeblock_t *block, int base_reg, int32_t disp, int src_reg);
+void host_x86_MOV32_BASE_DISP_REG(codeblock_t *block, int base_reg, int32_t disp, int src_reg);
 
 void host_x86_MOV32_BASE_OFFSET_REG(codeblock_t *block, int base_reg, int offset, int src_reg);
 void host_x86_MOV64_BASE_OFFSET_REG(codeblock_t *block, int base_reg, int offset, int src_reg);
@@ -96,6 +100,9 @@ void host_x86_MOV8_REG_ABS_REG_REG_SHIFT(codeblock_t *block, int dst_reg, uint32
 void host_x86_MOV8_REG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int index_reg);
 void host_x86_MOV16_REG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int index_reg);
 void host_x86_MOV32_REG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int index_reg);
+void host_x86_MOV8_REG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp);
+void host_x86_MOV16_REG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp);
+void host_x86_MOV32_REG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp);
 
 void host_x86_MOV64_REG_BASE_INDEX_SHIFT(codeblock_t *block, int dst_reg, int base_reg, int index_reg, int scale);
 void host_x86_MOV64_REG_TABLE_INDEX(codeblock_t *block, int dst_reg, int tmp_reg, void *table, int index_reg);
@@ -142,6 +149,7 @@ void host_x86_BT64_REG_REG(codeblock_t *block, int base_reg, int bit_reg);
 void host_x86_BSF32_REG_REG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_BSR32_REG_REG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_CMOVNZ32_REG_REG(codeblock_t *block, int dst_reg, int src_reg);
+void host_x86_CMOVA64_REG_REG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_MOVZX_REG_32_16(codeblock_t *block, int dst_reg, int src_reg);
 
 void host_x86_MOVZX_REG_ABS_16_8(codeblock_t *block, int dst_reg, void *p);

@@ -104,6 +104,11 @@ host_x86_CVTSS2SD_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg,
 {
     emit_mem(block, 0xf3, 0, 0, 2, 0x0f5a, dst_reg, base_reg, idx_reg, 0, 0, DISP_AUTO, 0, 0); /*CVTSS2SD XMMx, [base_reg + idx_reg]*/
 }
+void
+host_x86_CVTSS2SD_XREG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp)
+{
+    emit_mem(block, 0xf3, 0, 0, 2, 0x0f5a, dst_reg, base_reg, NO_INDEX, 0, disp, DISP_AUTO, 0, 0); /*CVTSS2SD XMMx, [base_reg + disp]*/
+}
 
 void
 host_x86_DIVSD_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg)
@@ -141,6 +146,11 @@ host_x86_MOVD_BASE_INDEX_XREG(codeblock_t *block, int base_reg, int idx_reg, int
     emit_mem(block, 0x66, 0, 0, 2, 0x0f7e, src_reg, base_reg, idx_reg, 0, 0, DISP_AUTO, 0, 0); /*MOVD [base_reg + idx_reg], XMMx*/
 }
 void
+host_x86_MOVD_BASE_DISP_XREG(codeblock_t *block, int base_reg, int32_t disp, int src_reg)
+{
+    emit_mem(block, 0x66, 0, 0, 2, 0x0f7e, src_reg, base_reg, NO_INDEX, 0, disp, DISP_AUTO, 0, 0); /*MOVD [base_reg + disp], XMMx*/
+}
+void
 host_x86_MOVD_REG_XREG(codeblock_t *block, int dst_reg, int src_reg)
 {
     emit_rr(block, 0x66, 0, 0, 2, 0x0f7e, src_reg, dst_reg); /*MOVD dst_reg, XMMx*/
@@ -161,9 +171,19 @@ host_x86_MOVSS_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, in
     emit_mem(block, 0xf3, 0, 0, 2, 0x0f10, dst_reg, base_reg, idx_reg, 0, 0, DISP_AUTO, 0, 0); /*MOVSS XMMx, [base_reg + idx_reg]*/
 }
 void
+host_x86_MOVSS_XREG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp)
+{
+    emit_mem(block, 0xf3, 0, 0, 2, 0x0f10, dst_reg, base_reg, NO_INDEX, 0, disp, DISP_AUTO, 0, 0); /*MOVSS XMMx, [base_reg + disp]*/
+}
+void
 host_x86_MOVSS_BASE_INDEX_XREG(codeblock_t *block, int base_reg, int idx_reg, int src_reg)
 {
     emit_mem(block, 0xf3, 0, 0, 2, 0x0f11, src_reg, base_reg, idx_reg, 0, 0, DISP_AUTO, 0, 0); /*MOVSS [base_reg + idx_reg], XMMx*/
+}
+void
+host_x86_MOVSS_BASE_DISP_XREG(codeblock_t *block, int base_reg, int32_t disp, int src_reg)
+{
+    emit_mem(block, 0xf3, 0, 0, 2, 0x0f11, src_reg, base_reg, NO_INDEX, 0, disp, DISP_AUTO, 0, 0); /*MOVSS [base_reg + disp], XMMx*/
 }
 
 void

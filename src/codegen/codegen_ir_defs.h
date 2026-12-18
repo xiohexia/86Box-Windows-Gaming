@@ -579,10 +579,12 @@ enum {
 };
 
 enum {
-    MEM_L0_NONE         = 0,
-    MEM_L0_PRODUCE      = 1,
-    MEM_L0_CONSUME      = 2,
-    MEM_L0_CLOBBER_SLOW = 3
+    MEM_L0_NONE          = 0,
+    MEM_L0_PRODUCE       = 1,
+    MEM_L0_CONSUME       = 2,
+    MEM_L0_CLOBBER_SLOW  = 3,
+    MEM_L0_RANGE_PRODUCE = 4,
+    MEM_L0_RANGE_CONSUME = 5
 };
 
 typedef struct uop_t {
@@ -611,6 +613,8 @@ typedef struct uop_t {
     uint8_t       mem_guard;
     uint8_t       mem_align16;
     uint8_t       mem_l0_tlb;
+    int16_t       mem_l0_off;
+    uint16_t      mem_l0_span;
 } uop_t;
 
 #define UOP_NR_MAX 4096

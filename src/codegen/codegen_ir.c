@@ -1745,11 +1745,13 @@ mem_l0_uop_safe_no_r8r9(uint32_t t)
 typedef struct mem_l0_op_t {
     uint16_t uop_idx;
     uint16_t group;
+    int32_t  eff_off;       /* disp + reg_delta (exact when range_ok) */
     uint8_t  dir;           /* 1 = load, 2 = store */
     uint8_t  sz;            /* 1, 2, 4, 8, 16 */
-    uint8_t  eff_mod;       /* (disp + reg_delta) & 3 */
+    uint8_t  eff_mod;       /* eff_off & 3 */
     uint8_t  eligible;      /* can PRODUCE / CONSUME */
     uint8_t  r8_safe_nonl0; /* preserves R8/R9 on hot path when non-L0 */
+    uint8_t  range_ok;      /* exact small signed eff_off valid for RANGE mode */
 } mem_l0_op_t;
 
 #define MEM_L0_SPAN_MAX 64
@@ -1762,11 +1764,47 @@ mem_l0_compatible(const mem_l0_op_t *p, const mem_l0_op_t *q)
         && (((uint32_t) (q->eff_mod - p->eff_mod) & (uint32_t) (q->sz - 1)) == 0u);
 }
 
+static int
+mem_l0_start_chain(ir_data_t *ir, const mem_l0_op_t *ops, int k, int cand_hits, int cand_last)
+{
+    uop_t *u_prod = &ir->uops[ops[k].uop_idx];
+
+    if ((cand_hits >= 2) && ops[k].range_ok) {
+        int32_t min_delta = 0;
+        int32_t max_end   = (int32_t) ops[k].sz;
+        int     ok        = 1;
+
+        for (int j = k + 1; j <= cand_last; j++) {
+            if (!mem_l0_compatible(&ops[k], &ops[j]))
+                continue;
+            if (!ops[j].range_ok) {
+                ok = 0;
+                break;
+            }
+            const int32_t delta = ops[j].eff_off - ops[k].eff_off;
+
+            if (delta < min_delta)
+                min_delta = delta;
+            if ((delta + (int32_t) ops[j].sz) > max_end)
+                max_end = delta + (int32_t) ops[j].sz;
+        }
+        if (ok && (min_delta >= -2048) && (max_end <= 2048) && ((max_end - min_delta) <= 2048)) {
+            u_prod->mem_l0_tlb  = MEM_L0_RANGE_PRODUCE;
+            u_prod->mem_l0_off  = (int16_t) (-min_delta);
+            u_prod->mem_l0_span = (uint16_t) (max_end - min_delta);
+            return 1;
+        }
+    }
+    u_prod->mem_l0_tlb = MEM_L0_PRODUCE;
+    return 0;
+}
+
 static void
 mem_l0_assign_span(ir_data_t *ir, const mem_l0_op_t *ops, int nr)
 {
-    int active_prod = -1;
-    int active_last = -1;
+    int active_prod  = -1;
+    int active_last  = -1;
+    int active_range = 0;
 
     if (nr < 2)
         return;
@@ -1774,10 +1812,18 @@ mem_l0_assign_span(ir_data_t *ir, const mem_l0_op_t *ops, int nr)
     for (int k = 0; k < nr; k++) {
         if (active_prod >= 0) {
             if (mem_l0_compatible(&ops[active_prod], &ops[k])) {
-                ir->uops[ops[k].uop_idx].mem_l0_tlb = MEM_L0_CONSUME;
+                uop_t *uk = &ir->uops[ops[k].uop_idx];
+
+                if (active_range) {
+                    uk->mem_l0_tlb = MEM_L0_RANGE_CONSUME;
+                    uk->mem_l0_off = (int16_t) (ops[k].eff_off - ops[active_prod].eff_off);
+                } else {
+                    uk->mem_l0_tlb = MEM_L0_CONSUME;
+                }
                 if (k == active_last) {
-                    active_prod = -1;
-                    active_last = -1;
+                    active_prod  = -1;
+                    active_last  = -1;
+                    active_range = 0;
                 }
                 continue;
             }
@@ -1806,12 +1852,13 @@ mem_l0_assign_span(ir_data_t *ir, const mem_l0_op_t *ops, int nr)
                 continue;
             }
 
-            active_prod = -1;
-            active_last = -1;
+            active_prod  = -1;
+            active_last  = -1;
+            active_range = 0;
             if (cand_hits >= 1) {
-                ir->uops[ops[k].uop_idx].mem_l0_tlb = MEM_L0_PRODUCE;
-                active_prod                         = k;
-                active_last                         = cand_last;
+                active_range = mem_l0_start_chain(ir, ops, k, cand_hits, cand_last);
+                active_prod  = k;
+                active_last  = cand_last;
             }
             continue;
         }
@@ -1829,9 +1876,9 @@ mem_l0_assign_span(ir_data_t *ir, const mem_l0_op_t *ops, int nr)
                 }
             }
             if (cand_hits >= 1) {
-                ir->uops[ops[k].uop_idx].mem_l0_tlb = MEM_L0_PRODUCE;
-                active_prod                         = k;
-                active_last                         = cand_last;
+                active_range = mem_l0_start_chain(ir, ops, k, cand_hits, cand_last);
+                active_prod  = k;
+                active_last  = cand_last;
             }
         }
     }
@@ -1843,14 +1890,17 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
     mem_l0_op_t ops[MEM_L0_SPAN_MAX];
     int         nr_ops = 0;
     uint16_t    reg_group[IREG_COUNT];
-    uint8_t     reg_delta[IREG_COUNT];
+    int32_t     reg_delta[IREG_COUNT];
+    uint8_t     reg_delta_ok[IREG_COUNT];
     uint16_t    next_group = IREG_COUNT;
 
     memset(mem_peep_jump_dest, 0, (size_t) ir->wr_pos);
     for (int c = 0; c < ir->wr_pos; c++) {
         const uop_t *u = &ir->uops[c];
 
-        ir->uops[c].mem_l0_tlb = MEM_L0_NONE;
+        ir->uops[c].mem_l0_tlb  = MEM_L0_NONE;
+        ir->uops[c].mem_l0_off  = 0;
+        ir->uops[c].mem_l0_span = 0;
         if (((u->type & UOP_MASK) != UOP_INVALID) && (u->type & UOP_TYPE_JUMP)
             && (u->jump_dest_uop >= 0) && (u->jump_dest_uop < ir->wr_pos)) {
 #ifdef CODEGEN_BACKEND_HAS_OOL_COLD
@@ -1864,8 +1914,9 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
     }
 
     for (int r = 0; r < IREG_COUNT; r++) {
-        reg_group[r] = (uint16_t) r;
-        reg_delta[r] = 0;
+        reg_group[r]    = (uint16_t) r;
+        reg_delta[r]    = 0;
+        reg_delta_ok[r] = 1;
     }
 
     for (int c = 0; c < ir->wr_pos; c++) {
@@ -1911,17 +1962,19 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
                 mem_l0_assign_span(ir, ops, nr_ops);
                 nr_ops = 0;
             }
-            mem_l0_op_t   *op  = &ops[nr_ops++];
-            const int      dir = (is_store_reg || is_store_abs) ? 2 : 1;
-            const int      sz  = mem_peep_uop_size(u, t);
+            mem_l0_op_t   *op   = &ops[nr_ops++];
+            const int      dir  = (is_store_reg || is_store_abs) ? 2 : 1;
+            const int      sz   = mem_peep_uop_size(u, t);
             const uint32_t disp = is_store_imm ? (uint32_t) u->mem_off : u->imm_data;
 
             op->uop_idx  = (uint16_t) c;
             op->dir      = (uint8_t) dir;
             op->sz       = (uint8_t) sz;
             op->group    = 0;
+            op->eff_off  = 0;
             op->eff_mod  = 0;
             op->eligible = 0;
+            op->range_ok = 0;
 
             if (dir == 1) {
                 op->r8_safe_nonl0 = 1;
@@ -1947,19 +2000,25 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
                         bh_conflict = 1;
                 }
                 if (!bh_conflict) {
-                    const int breg = IREG_GET_REG(u->src_reg_b.reg);
+                    const int     breg  = IREG_GET_REG(u->src_reg_b.reg);
+                    const int32_t sdisp = (int32_t) disp;
 
                     op->eligible = 1;
                     op->group    = reg_group[breg];
-                    op->eff_mod  = (uint8_t) ((disp + reg_delta[breg]) & 3u);
+                    op->eff_mod  = (uint8_t) ((disp + (uint32_t) reg_delta[breg]) & 3u);
+                    if (reg_delta_ok[breg] && (sdisp >= -2048) && (sdisp <= 2048)) {
+                        op->eff_off  = sdisp + reg_delta[breg];
+                        op->range_ok = 1;
+                    }
                 }
             }
 
             if (!ir_reg_is_invalid(u->dest_reg_a)) {
                 const int dreg = IREG_GET_REG(u->dest_reg_a.reg);
 
-                reg_group[dreg] = ++next_group;
-                reg_delta[dreg] = 0;
+                reg_group[dreg]    = ++next_group;
+                reg_delta[dreg]    = 0;
+                reg_delta_ok[dreg] = 1;
             }
             continue;
         }
@@ -1980,21 +2039,30 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
                 && (IREG_GET_SIZE(u->src_reg_a.reg) == IREG_SIZE_L)) {
                 const int sreg = IREG_GET_REG(u->src_reg_a.reg);
 
-                reg_group[dreg] = reg_group[sreg];
-                reg_delta[dreg] = reg_delta[sreg];
+                reg_group[dreg]    = reg_group[sreg];
+                reg_delta[dreg]    = reg_delta[sreg];
+                reg_delta_ok[dreg] = reg_delta_ok[sreg];
             } else if (((t == (UOP_ADD_IMM & UOP_MASK)) || (t == (UOP_SUB_IMM & UOP_MASK)))
                        && (IREG_GET_SIZE(u->dest_reg_a.reg) == IREG_SIZE_L)
                        && !ir_reg_is_invalid(u->src_reg_a)
                        && (IREG_GET_SIZE(u->src_reg_a.reg) == IREG_SIZE_L)
                        && ((int32_t) u->imm_data >= -2048) && ((int32_t) u->imm_data <= 2048)) {
-                const int      sreg = IREG_GET_REG(u->src_reg_a.reg);
-                const uint32_t step = (t == (UOP_SUB_IMM & UOP_MASK)) ? (uint32_t) (-(int32_t) u->imm_data) : u->imm_data;
+                const int     sreg = IREG_GET_REG(u->src_reg_a.reg);
+                const int32_t step = (t == (UOP_SUB_IMM & UOP_MASK)) ? (-(int32_t) u->imm_data) : (int32_t) u->imm_data;
+                const int32_t nd   = reg_delta[sreg] + step;
 
                 reg_group[dreg] = reg_group[sreg];
-                reg_delta[dreg] = (uint8_t) ((reg_delta[sreg] + step) & 3u);
+                if (reg_delta_ok[sreg] && (nd >= -2048) && (nd <= 2048)) {
+                    reg_delta[dreg]    = nd;
+                    reg_delta_ok[dreg] = 1;
+                } else {
+                    reg_delta[dreg]    = (int32_t) ((uint32_t) nd & 3u);
+                    reg_delta_ok[dreg] = 0;
+                }
             } else {
-                reg_group[dreg] = ++next_group;
-                reg_delta[dreg] = 0;
+                reg_group[dreg]    = ++next_group;
+                reg_delta[dreg]    = 0;
+                reg_delta_ok[dreg] = 1;
             }
         }
     }
