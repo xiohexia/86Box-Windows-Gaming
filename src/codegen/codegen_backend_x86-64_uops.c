@@ -2844,7 +2844,9 @@ codegen_mem_load_tail(codeblock_t *block, uop_t *uop, int kind, int dest_reg, in
     uint32_t *misaligned_p  = NULL;
     uint32_t *miss_p;
     int       fused_align   = 0;
-    int       l0_mode       = (!const_aligned) ? (int) uop->mem_l0_tlb : MEM_L0_NONE;
+    int       l0_mode       = (const_aligned && (uop->mem_l0_tlb != MEM_L0_CLOBBER_SLOW))
+        ? MEM_L0_NONE
+        : (int) uop->mem_l0_tlb;
     int       base_reg      = REG_RSI;
     int       slow_addr_reg = (idx_reg == REG_ECX) ? -1 : idx_reg;
 
@@ -2852,16 +2854,18 @@ codegen_mem_load_tail(codeblock_t *block, uop_t *uop, int kind, int dest_reg, in
         const int sz = mem_access_size(kind);
 
         host_x86_SHR32_IMM(block, REG_ESI, 12);
-        if ((l0_mode == MEM_L0_CONSUME) && ((sz == 2) || (sz == 4))) {
+        if ((l0_mode == MEM_L0_CONSUME)
+            && ((sz == 2) || (sz == 4) || ((sz == 1) && !((dest_reg >= 4) && (dest_reg < 8))))) {
             /* Intra-block L0 TLB hit: R8D holds verified page_nr (or -1 if
-               producer took slow path), R9 holds valid readlookup2[page_nr],
-               and alignment is guaranteed by same-base aligned offset delta. */
+               producer/intervening slow path ran), R9 holds valid
+               readlookup2[page_nr], and alignment is guaranteed by same-base
+               aligned offset delta. */
             host_x86_CMP32_REG_REG(block, REG_ESI, REG_R8);
             miss_p   = host_x86_JNZ_long(block);
             base_reg = REG_R9;
         } else {
             if (l0_mode == MEM_L0_CONSUME)
-                l0_mode = MEM_L0_NONE;
+                l0_mode = MEM_L0_CLOBBER_SLOW;
             if (l0_mode == MEM_L0_PRODUCE)
                 host_x86_MOV32_REG_REG(block, REG_R8, REG_ESI);
             host_x86_MOV64_REG_TABLE_INDEX(block, REG_RSI, REG_RDI, readlookup2, REG_RSI);
@@ -2933,12 +2937,15 @@ codegen_mem_store_tail(codeblock_t *block, uop_t *uop, int kind, int idx_reg, in
     uint32_t *misaligned_p  = NULL;
     uint32_t *miss_p;
     int       fused_align   = 0;
-    int       l0_mode       = (!const_aligned) ? (int) uop->mem_l0_tlb : MEM_L0_NONE;
+    int       l0_mode       = (const_aligned && (uop->mem_l0_tlb != MEM_L0_CLOBBER_SLOW))
+        ? MEM_L0_NONE
+        : (int) uop->mem_l0_tlb;
     int       base_reg      = REG_RSI;
     int       slow_addr_reg = (idx_reg == REG_EDI) ? -1 : idx_reg;
+    int       val_is_gpr    = (kind == MEM_B) || (kind == MEM_W) || (kind == MEM_L);
     int       slow_src_reg;
 
-    if ((kind == MEM_B) || (kind == MEM_W) || (kind == MEM_L))
+    if (val_is_gpr)
         slow_src_reg = (val_reg == REG_ECX) ? -1 : val_reg;
     else if (kind == MEM_SINGLE)
         slow_src_reg = -1;
@@ -2948,10 +2955,14 @@ codegen_mem_store_tail(codeblock_t *block, uop_t *uop, int kind, int idx_reg, in
         slow_src_reg = (val_reg == REG_XMM_TEMP) ? -1 : val_reg;
 
     if (!const_aligned) {
-        const int sz = mem_access_size(kind);
+        const int sz      = mem_access_size(kind);
+        const int tmp_reg = (!val_is_gpr || (val_reg != REG_ECX))
+            ? REG_ECX
+            : ((idx_reg != REG_EDI) ? REG_EDI : REG_R8);
 
         host_x86_SHR32_IMM(block, REG_ESI, 12);
-        if ((l0_mode == MEM_L0_CONSUME) && ((sz == 2) || (sz == 4))) {
+        if ((l0_mode == MEM_L0_CONSUME)
+            && ((sz == 2) || (sz == 4) || ((sz == 1) && !((val_reg >= 4) && (val_reg < 8))))) {
             /* Intra-block L0 TLB hit for writes: R8D holds verified page_nr
                (or -1), R9 holds valid writelookup2[page_nr]. */
             host_x86_CMP32_REG_REG(block, REG_ESI, REG_R8);
@@ -2959,35 +2970,39 @@ codegen_mem_store_tail(codeblock_t *block, uop_t *uop, int kind, int idx_reg, in
             base_reg = REG_R9;
         } else {
             if (l0_mode == MEM_L0_CONSUME)
-                l0_mode = MEM_L0_NONE;
-            host_x86_MOV64_REG_TABLE_INDEX(block, REG_RSI, REG_R8, writelookup2, REG_RSI);
+                l0_mode = MEM_L0_CLOBBER_SLOW;
+            if ((l0_mode == MEM_L0_PRODUCE) && (tmp_reg != REG_R8))
+                host_x86_MOV32_REG_REG(block, REG_R8, REG_ESI);
+            host_x86_MOV64_REG_TABLE_INDEX(block, REG_RSI, tmp_reg, writelookup2, REG_RSI);
             if ((sz == 2) || (sz == 4) || ((sz == 16) && uop->mem_align16)) {
                 /* Valid writelookup2[] entries are 4 KB-aligned while LOOKUP_INV is -1,
                    so ((entry | addr) & (sz - 1)) catches both misses and misalignment
                    in one branch. */
-                host_x86_MOV32_REG_REG(block, REG_R8, REG_ESI);
-                host_x86_OR32_REG_REG(block, REG_R8, idx_reg);
-                host_x86_TEST8_REG_IMM(block, REG_R8, sz - 1);
+                host_x86_MOV32_REG_REG(block, tmp_reg, REG_ESI);
+                host_x86_OR32_REG_REG(block, tmp_reg, idx_reg);
+                host_x86_TEST8_REG_IMM(block, tmp_reg, sz - 1);
                 miss_p      = host_x86_JNZ_long(block);
                 fused_align = (sz == 16) ? 1 : 0;
             } else {
                 if (sz == 16) {
-                    host_x86_LEA_REG_IMM(block, REG_R8, idx_reg, 15);
-                    host_x86_XOR32_REG_REG(block, REG_R8, idx_reg);
-                    host_x86_TEST32_REG_IMM(block, REG_R8, 0x1000);
+                    host_x86_LEA_REG_IMM(block, tmp_reg, idx_reg, 15);
+                    host_x86_XOR32_REG_REG(block, tmp_reg, idx_reg);
+                    host_x86_TEST32_REG_IMM(block, tmp_reg, 0x1000);
                     misaligned_p = host_x86_JNZ_long(block);
                 } else if (sz == 8) {
-                    host_x86_LEA_REG_IMM(block, REG_R8, idx_reg, 7);
-                    host_x86_XOR32_REG_REG(block, REG_R8, idx_reg);
-                    host_x86_TEST32_REG_IMM(block, REG_R8, 0x1000);
+                    host_x86_LEA_REG_IMM(block, tmp_reg, idx_reg, 7);
+                    host_x86_XOR32_REG_REG(block, tmp_reg, idx_reg);
+                    host_x86_TEST32_REG_IMM(block, tmp_reg, 0x1000);
                     misaligned_p = host_x86_JNZ_long(block);
                 }
                 host_x86_CMP64_REG_IMM(block, REG_RSI, (uint32_t) -1);
                 miss_p = host_x86_JZ_long(block);
             }
             if (l0_mode == MEM_L0_PRODUCE) {
-                host_x86_MOV32_REG_REG(block, REG_R8, idx_reg);
-                host_x86_SHR32_IMM(block, REG_R8, 12);
+                if (tmp_reg == REG_R8) {
+                    host_x86_MOV32_REG_REG(block, REG_R8, idx_reg);
+                    host_x86_SHR32_IMM(block, REG_R8, 12);
+                }
                 host_x86_MOV64_REG_REG(block, REG_R9, REG_RSI);
             }
         }

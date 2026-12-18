@@ -579,9 +579,10 @@ enum {
 };
 
 enum {
-    MEM_L0_NONE    = 0,
-    MEM_L0_PRODUCE = 1,
-    MEM_L0_CONSUME = 2
+    MEM_L0_NONE         = 0,
+    MEM_L0_PRODUCE      = 1,
+    MEM_L0_CONSUME      = 2,
+    MEM_L0_CLOBBER_SLOW = 3
 };
 
 typedef struct uop_t {

@@ -1678,14 +1678,14 @@ codegen_mem_peephole_pass(ir_data_t *ir)
     }
 }
 
-/* Intra-block L0 TLB cache pass (x86-64): within a straight-line span of
-   non-clobbering uops (no calls, jumps, barriers, or R8/R9-using uops), detect
-   consecutive same-direction 16/32-bit loads or stores sharing a flat 32-bit
-   base register (including ADD_IMM/SUB_IMM steps such as PUSH/POP sequences)
-   with aligned offset deltas. The first access caches (page_nr, lookup2[page])
-   in (R8D, R9); subsequent accesses compare (addr >> 12) == R8D and read/write
-   [R9 + addr] directly without touching the 8 MB readlookup2/writelookup2
-   tables. */
+/* Intra-block L0 TLB cache pass (x86-64): within each straight-line hot span
+   (skipping non-rejoining OOL cold bodies), select chains of same-direction
+   8/16/32-bit flat loads or stores sharing a base register (propagated across
+   32-bit MOV and small ADD_IMM/SUB_IMM steps) with aligned offset deltas.
+   The producer caches (page_nr, lookup2[page]) in (R8D, R9); consumers test
+   (addr >> 12) == R8D and access [R9 + addr] directly. Interleaved non-L0
+   loads and R8-safe stores preserve (R8D, R9) on their hot path and only
+   invalidate R8D = -1 in their cold OOL slow stub (MEM_L0_CLOBBER_SLOW). */
 static int
 mem_l0_uop_safe_no_r8r9(uint32_t t)
 {
@@ -1697,6 +1697,7 @@ mem_l0_uop_safe_no_r8r9(uint32_t t)
         case UOP_MOVSX & UOP_MASK:
         case UOP_ADD & UOP_MASK:
         case UOP_ADD_IMM & UOP_MASK:
+        case UOP_ADD_LSHIFT & UOP_MASK:
         case UOP_SUB & UOP_MASK:
         case UOP_SUB_IMM & UOP_MASK:
         case UOP_AND & UOP_MASK:
@@ -1705,22 +1706,35 @@ mem_l0_uop_safe_no_r8r9(uint32_t t)
         case UOP_OR_IMM & UOP_MASK:
         case UOP_XOR & UOP_MASK:
         case UOP_XOR_IMM & UOP_MASK:
+        case UOP_SHL & UOP_MASK:
         case UOP_SHL_IMM & UOP_MASK:
+        case UOP_SHR & UOP_MASK:
         case UOP_SHR_IMM & UOP_MASK:
+        case UOP_SAR & UOP_MASK:
         case UOP_SAR_IMM & UOP_MASK:
         case UOP_ROL_IMM & UOP_MASK:
         case UOP_ROR_IMM & UOP_MASK:
+        case UOP_IMUL & UOP_MASK:
+        case UOP_IMUL_OV & UOP_MASK:
+        case UOP_MUL_HI & UOP_MASK:
+        case UOP_IMUL_HI & UOP_MASK:
         case UOP_FADD & UOP_MASK:
         case UOP_FSUB & UOP_MASK:
         case UOP_FMUL & UOP_MASK:
         case UOP_FDIV & UOP_MASK:
+        case UOP_FSQRT & UOP_MASK:
         case UOP_FABS & UOP_MASK:
         case UOP_FCHS & UOP_MASK:
+        case UOP_FP_ENTER & UOP_MASK:
+        case UOP_MMX_ENTER & UOP_MASK:
         case UOP_MOV_DOUBLE_INT & UOP_MASK:
         case UOP_MOV_INT_DOUBLE & UOP_MASK:
 #ifdef CODEGEN_BACKEND_HAS_SSE
+        case UOP_SSE_ENTER & UOP_MASK:
         case UOP_SSE_BINOP & UOP_MASK:
         case UOP_SSE_UNOP & UOP_MASK:
+        case UOP_SSE_PACK64 & UOP_MASK:
+        case UOP_SSE_LANE & UOP_MASK:
 #endif
             return 1;
         default:
@@ -1728,16 +1742,109 @@ mem_l0_uop_safe_no_r8r9(uint32_t t)
     }
 }
 
+typedef struct mem_l0_op_t {
+    uint16_t uop_idx;
+    uint16_t group;
+    uint8_t  dir;           /* 1 = load, 2 = store */
+    uint8_t  sz;            /* 1, 2, 4, 8, 16 */
+    uint8_t  eff_mod;       /* (disp + reg_delta) & 3 */
+    uint8_t  eligible;      /* can PRODUCE / CONSUME */
+    uint8_t  r8_safe_nonl0; /* preserves R8/R9 on hot path when non-L0 */
+} mem_l0_op_t;
+
+#define MEM_L0_SPAN_MAX 64
+
+static inline int
+mem_l0_compatible(const mem_l0_op_t *p, const mem_l0_op_t *q)
+{
+    return p->eligible && q->eligible
+        && (p->dir == q->dir) && (p->group == q->group) && (q->sz <= p->sz)
+        && (((uint32_t) (q->eff_mod - p->eff_mod) & (uint32_t) (q->sz - 1)) == 0u);
+}
+
+static void
+mem_l0_assign_span(ir_data_t *ir, const mem_l0_op_t *ops, int nr)
+{
+    int active_prod = -1;
+    int active_last = -1;
+
+    if (nr < 2)
+        return;
+
+    for (int k = 0; k < nr; k++) {
+        if (active_prod >= 0) {
+            if (mem_l0_compatible(&ops[active_prod], &ops[k])) {
+                ir->uops[ops[k].uop_idx].mem_l0_tlb = MEM_L0_CONSUME;
+                if (k == active_last) {
+                    active_prod = -1;
+                    active_last = -1;
+                }
+                continue;
+            }
+
+            int rem_active = 0;
+            for (int j = k + 1; j <= active_last; j++) {
+                if (mem_l0_compatible(&ops[active_prod], &ops[j]))
+                    rem_active++;
+            }
+
+            int cand_hits = 0;
+            int cand_last = -1;
+            if (ops[k].eligible) {
+                for (int j = k + 1; j < nr; j++) {
+                    if (mem_l0_compatible(&ops[k], &ops[j])) {
+                        cand_hits++;
+                        cand_last = j;
+                    } else if (!ops[j].r8_safe_nonl0) {
+                        break;
+                    }
+                }
+            }
+
+            if (ops[k].r8_safe_nonl0 && (cand_hits <= (rem_active + 1))) {
+                ir->uops[ops[k].uop_idx].mem_l0_tlb = MEM_L0_CLOBBER_SLOW;
+                continue;
+            }
+
+            active_prod = -1;
+            active_last = -1;
+            if (cand_hits >= 1) {
+                ir->uops[ops[k].uop_idx].mem_l0_tlb = MEM_L0_PRODUCE;
+                active_prod                         = k;
+                active_last                         = cand_last;
+            }
+            continue;
+        }
+
+        if (ops[k].eligible) {
+            int cand_hits = 0;
+            int cand_last = -1;
+
+            for (int j = k + 1; j < nr; j++) {
+                if (mem_l0_compatible(&ops[k], &ops[j])) {
+                    cand_hits++;
+                    cand_last = j;
+                } else if (!ops[j].r8_safe_nonl0) {
+                    break;
+                }
+            }
+            if (cand_hits >= 1) {
+                ir->uops[ops[k].uop_idx].mem_l0_tlb = MEM_L0_PRODUCE;
+                active_prod                         = k;
+                active_last                         = cand_last;
+            }
+        }
+    }
+}
+
 static void
 codegen_mem_l0_tlb_pass(ir_data_t *ir)
 {
-    int      active_dir     = 0; /* 1 = load, 2 = store */
-    int      prod_idx       = -1;
-    int      base_ireg      = -1;
-    int      base_ver       = -1;
-    uint32_t base_delta_mod = 0;
-    uint32_t prod_disp_mod  = 0;
-    int      prod_sz        = 0;
+    mem_l0_op_t ops[MEM_L0_SPAN_MAX];
+    int         nr_ops = 0;
+    uint16_t    reg_group[IREG_COUNT];
+    uint8_t     reg_delta[IREG_COUNT];
+    uint16_t    next_group = IREG_COUNT;
 
     memset(mem_peep_jump_dest, 0, (size_t) ir->wr_pos);
     for (int c = 0; c < ir->wr_pos; c++) {
@@ -1756,12 +1863,20 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
         }
     }
 
+    for (int r = 0; r < IREG_COUNT; r++) {
+        reg_group[r] = (uint16_t) r;
+        reg_delta[r] = 0;
+    }
+
     for (int c = 0; c < ir->wr_pos; c++) {
         uop_t         *u = &ir->uops[c];
         const uint32_t t = u->type & UOP_MASK;
 
-        if (mem_peep_jump_dest[c])
-            active_dir = 0;
+        if (mem_peep_jump_dest[c]) {
+            if (nr_ops >= 2)
+                mem_l0_assign_span(ir, ops, nr_ops);
+            nr_ops = 0;
+        }
         if (t == UOP_INVALID)
             continue;
 #ifdef CODEGEN_BACKEND_HAS_OOL_COLD
@@ -1775,68 +1890,117 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
         }
 #endif
         if (u->type & (UOP_TYPE_JUMP | UOP_TYPE_BARRIER | UOP_TYPE_COLD)) {
-            active_dir = 0;
+            if (nr_ops >= 2)
+                mem_l0_assign_span(ir, ops, nr_ops);
+            nr_ops = 0;
             continue;
         }
 
-        const int is_load = (t == (UOP_MEM_LOAD_REG & UOP_MASK)) || (t == (UOP_MEM_LOAD_SINGLE & UOP_MASK));
-        const int is_store_imm = (t == (UOP_MEM_STORE_IMM_16 & UOP_MASK)) || (t == (UOP_MEM_STORE_IMM_32 & UOP_MASK));
-        const int is_store = (t == (UOP_MEM_STORE_REG & UOP_MASK)) || (t == (UOP_MEM_STORE_SINGLE & UOP_MASK)) || is_store_imm;
+        const int is_load_reg = (t == (UOP_MEM_LOAD_REG & UOP_MASK)) || (t == (UOP_MEM_LOAD_SINGLE & UOP_MASK))
+                             || (t == (UOP_MEM_LOAD_DOUBLE & UOP_MASK));
+        const int is_load_abs = (t == (UOP_MEM_LOAD_ABS & UOP_MASK));
+        const int is_store_imm = (t == (UOP_MEM_STORE_IMM_8 & UOP_MASK))
+                              || (t == (UOP_MEM_STORE_IMM_16 & UOP_MASK))
+                              || (t == (UOP_MEM_STORE_IMM_32 & UOP_MASK));
+        const int is_store_reg = (t == (UOP_MEM_STORE_REG & UOP_MASK)) || (t == (UOP_MEM_STORE_SINGLE & UOP_MASK))
+                              || (t == (UOP_MEM_STORE_DOUBLE & UOP_MASK)) || is_store_imm;
+        const int is_store_abs = (t == (UOP_MEM_STORE_ABS & UOP_MASK));
 
-        if (is_load || is_store) {
-            const int sz = mem_peep_uop_size(u, t);
-
-            if (!ir_reg_is_invalid(u->src_reg_a) || u->is_a16
-                || ir_reg_is_invalid(u->src_reg_b) || (IREG_GET_SIZE(u->src_reg_b.reg) != IREG_SIZE_L)
-                || ((sz != 2) && (sz != 4))) {
-                active_dir = 0;
-                continue;
+        if (is_load_reg || is_load_abs || is_store_reg || is_store_abs) {
+            if (nr_ops == MEM_L0_SPAN_MAX) {
+                mem_l0_assign_span(ir, ops, nr_ops);
+                nr_ops = 0;
             }
-            const int      dir  = is_store ? 2 : 1;
-            const int      breg = IREG_GET_REG(u->src_reg_b.reg);
-            const int      bver = u->src_reg_b.version;
+            mem_l0_op_t   *op  = &ops[nr_ops++];
+            const int      dir = (is_store_reg || is_store_abs) ? 2 : 1;
+            const int      sz  = mem_peep_uop_size(u, t);
             const uint32_t disp = is_store_imm ? (uint32_t) u->mem_off : u->imm_data;
 
-            if ((active_dir == dir) && (breg == base_ireg) && (bver == base_ver) && (sz <= prod_sz)
-                && (((disp + base_delta_mod - prod_disp_mod) & (uint32_t) (sz - 1)) == 0u)) {
-                ir->uops[prod_idx].mem_l0_tlb = MEM_L0_PRODUCE;
-                u->mem_l0_tlb                 = MEM_L0_CONSUME;
+            op->uop_idx  = (uint16_t) c;
+            op->dir      = (uint8_t) dir;
+            op->sz       = (uint8_t) sz;
+            op->group    = 0;
+            op->eff_mod  = 0;
+            op->eligible = 0;
+
+            if (dir == 1) {
+                op->r8_safe_nonl0 = 1;
+            } else if (t == (UOP_MEM_STORE_REG & UOP_MASK)) {
+                op->r8_safe_nonl0 = (IREG_GET_SIZE(u->src_reg_c.reg) != IREG_SIZE_BH) ? 1 : 0;
+            } else if (is_store_imm) {
+                op->r8_safe_nonl0 = (ir_reg_is_invalid(u->src_reg_a) && (u->mem_off == 0)) ? 1 : 0;
             } else {
-                active_dir     = dir;
-                prod_idx       = c;
-                base_ireg      = breg;
-                base_ver       = bver;
-                base_delta_mod = 0;
-                prod_disp_mod  = disp & 3u;
-                prod_sz        = sz;
+                /* MEM_STORE_SINGLE / MEM_STORE_DOUBLE / MEM_STORE_ABS */
+                op->r8_safe_nonl0 = 1;
             }
-            /* If a load overwrites its own base register (e.g. MOV EAX, [EAX]),
-               the old SSA version is no longer current for later uops. */
-            if (!ir_reg_is_invalid(u->dest_reg_a) && (IREG_GET_REG(u->dest_reg_a.reg) == base_ireg))
-                active_dir = 0;
+
+            if ((is_load_reg || is_store_reg)
+                && ir_reg_is_invalid(u->src_reg_a) && !u->is_a16
+                && !ir_reg_is_invalid(u->src_reg_b) && (IREG_GET_SIZE(u->src_reg_b.reg) == IREG_SIZE_L)
+                && ((sz == 1) || (sz == 2) || (sz == 4))) {
+                int bh_conflict = 0;
+
+                if (sz == 1) {
+                    if ((t == (UOP_MEM_LOAD_REG & UOP_MASK)) && (IREG_GET_SIZE(u->dest_reg_a.reg) == IREG_SIZE_BH))
+                        bh_conflict = 1;
+                    else if ((t == (UOP_MEM_STORE_REG & UOP_MASK)) && (IREG_GET_SIZE(u->src_reg_c.reg) == IREG_SIZE_BH))
+                        bh_conflict = 1;
+                }
+                if (!bh_conflict) {
+                    const int breg = IREG_GET_REG(u->src_reg_b.reg);
+
+                    op->eligible = 1;
+                    op->group    = reg_group[breg];
+                    op->eff_mod  = (uint8_t) ((disp + reg_delta[breg]) & 3u);
+                }
+            }
+
+            if (!ir_reg_is_invalid(u->dest_reg_a)) {
+                const int dreg = IREG_GET_REG(u->dest_reg_a.reg);
+
+                reg_group[dreg] = ++next_group;
+                reg_delta[dreg] = 0;
+            }
             continue;
         }
 
         if (!mem_l0_uop_safe_no_r8r9(t)) {
-            active_dir = 0;
+            if (nr_ops >= 2)
+                mem_l0_assign_span(ir, ops, nr_ops);
+            nr_ops = 0;
             continue;
         }
 
-        if (active_dir && !ir_reg_is_invalid(u->dest_reg_a) && (IREG_GET_REG(u->dest_reg_a.reg) == base_ireg)) {
-            if (((t == (UOP_ADD_IMM & UOP_MASK)) || (t == (UOP_SUB_IMM & UOP_MASK)))
+        if (!ir_reg_is_invalid(u->dest_reg_a)) {
+            const int dreg = IREG_GET_REG(u->dest_reg_a.reg);
+
+            if ((t == (UOP_MOV & UOP_MASK))
                 && (IREG_GET_SIZE(u->dest_reg_a.reg) == IREG_SIZE_L)
                 && !ir_reg_is_invalid(u->src_reg_a)
-                && (IREG_GET_REG(u->src_reg_a.reg) == base_ireg)
-                && (u->src_reg_a.version == base_ver)) {
+                && (IREG_GET_SIZE(u->src_reg_a.reg) == IREG_SIZE_L)) {
+                const int sreg = IREG_GET_REG(u->src_reg_a.reg);
+
+                reg_group[dreg] = reg_group[sreg];
+                reg_delta[dreg] = reg_delta[sreg];
+            } else if (((t == (UOP_ADD_IMM & UOP_MASK)) || (t == (UOP_SUB_IMM & UOP_MASK)))
+                       && (IREG_GET_SIZE(u->dest_reg_a.reg) == IREG_SIZE_L)
+                       && !ir_reg_is_invalid(u->src_reg_a)
+                       && (IREG_GET_SIZE(u->src_reg_a.reg) == IREG_SIZE_L)
+                       && ((int32_t) u->imm_data >= -2048) && ((int32_t) u->imm_data <= 2048)) {
+                const int      sreg = IREG_GET_REG(u->src_reg_a.reg);
                 const uint32_t step = (t == (UOP_SUB_IMM & UOP_MASK)) ? (uint32_t) (-(int32_t) u->imm_data) : u->imm_data;
 
-                base_ver       = u->dest_reg_a.version;
-                base_delta_mod = (base_delta_mod + step) & 3u;
+                reg_group[dreg] = reg_group[sreg];
+                reg_delta[dreg] = (uint8_t) ((reg_delta[sreg] + step) & 3u);
             } else {
-                active_dir = 0;
+                reg_group[dreg] = ++next_group;
+                reg_delta[dreg] = 0;
             }
         }
     }
+
+    if (nr_ops >= 2)
+        mem_l0_assign_span(ir, ops, nr_ops);
 }
 #endif
 
