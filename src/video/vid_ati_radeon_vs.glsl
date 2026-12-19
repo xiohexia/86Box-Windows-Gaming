@@ -362,15 +362,20 @@ void main()
     uint  fog_mode = (ucp_blend >> 8u) & 3u;
     float fog_out  = in_spec.a;
     if (fog_mode != 0u) {
-        vec4  fp = ubo.tcl_vec[123];
-        float fz = ((ucp_blend & (1u << 10u)) != 0u) ? length(eye_pos.xyz) : abs(eye_pos.z);
+        vec4 fp     = ubo.tcl_vec[123];
+        bool radial = ((ucp_blend & (1u << 10u)) != 0u);
         if (fog_mode == 3u) {
-            fog_out = clamp(fz * fp.x + fp.y, 0.0, 1.0);
-        } else if (fog_mode == 1u) {
-            fog_out = clamp(exp(-abs(fz * fp.x)), 0.0, 1.0);
-        } else if (fog_mode == 2u) {
-            float t = fz * fp.x;
-            fog_out = clamp(exp(-(t * t)), 0.0, 1.0);
+            /* Linear fog: R100 VS_FOG_PARAM stores fp.z = +/-1/(end-start), fp.y = end/(end-start).
+             * OpenGL passes eye_pos.z < 0 with fp.z > 0; D3D passes eye_pos.z > 0 with fp.z < 0. */
+            float fz = radial ? ((fp.z >= 0.0) ? -length(eye_pos.xyz) : length(eye_pos.xyz)) : eye_pos.z;
+            fog_out  = clamp(fz * fp.z + fp.y, 0.0, 1.0);
+        } else {
+            float fz = radial ? length(eye_pos.xyz) : abs(eye_pos.z);
+            float t  = abs(fz * fp.z);
+            if (fog_mode == 1u)
+                fog_out = clamp(exp(-t), 0.0, 1.0);
+            else if (fog_mode == 2u)
+                fog_out = clamp(exp(-(t * t)), 0.0, 1.0);
         }
     }
 

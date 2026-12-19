@@ -208,10 +208,11 @@ void main()
     if ((pp_cntl & (1u << 22u)) != 0u) {
         vec3  fog_clr = unpack_bgra8(ubo.pp_regs.y).rgb;
         uint  fog_src = (ubo.pp_regs.y >> 25u) & 3u;
+        bool  fog_tbl = ((ubo.pp_regs.y & (1u << 24u)) != 0u);
         float f;
-        if (fog_src == 2u)      f = v_diffuse.a;
-        else if (fog_src == 3u) f = v_fog;
-        else                    f = clamp(1.0 - gl_FragCoord.z, 0.0, 1.0);
+        if (fog_src == 2u)                  f = v_diffuse.a;
+        else if (fog_src == 3u || !fog_tbl) f = v_fog;
+        else                                f = clamp(1.0 - gl_FragCoord.z, 0.0, 1.0);
         cur.rgb = mix(fog_clr, cur.rgb, clamp(f, 0.0, 1.0));
     }
 
