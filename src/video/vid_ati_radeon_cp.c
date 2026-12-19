@@ -18,6 +18,7 @@
 #include <86box/device.h>
 #include <86box/dma.h>
 #include <86box/mem.h>
+#include <86box/agpgart.h>
 #include <86box/pci.h>
 #include <86box/plat.h>
 #include <86box/timer.h>
@@ -49,6 +50,28 @@ radeon_mc_resolve_host_phys(const radeon_t *dev, uint32_t mc_addr, uint32_t *out
             }
         }
         return 1;
+    }
+
+    /* AGP aperture (MC_AGP_LOCATION -> host AGP_BASE, translated by chipset AGP GART). */
+    if (dev->is_agp && dev->agp_base) {
+        uint32_t agp_lo = dev->mc_agp_location & 0xffffu;
+        uint32_t agp_hi = (dev->mc_agp_location >> 16) & 0xffffu;
+        if (agp_hi >= agp_lo) {
+            uint32_t agp_start = agp_lo << 16;
+            uint32_t agp_end   = (agp_hi << 16) | 0xffffu;
+            if (mc_addr >= agp_start && mc_addr <= agp_end) {
+                *out_phys = (dev->agp_base & 0xffff0000u) + (mc_addr - agp_start);
+                if (radeon_do_log) {
+                    static uint32_t agp_logs = 0;
+                    if (agp_logs < 8u) {
+                        agp_logs++;
+                        radeon_log("RADEON AGP: mc=0x%08x [0x%08x..0x%08x] base=0x%08x -> phys=0x%08x\n",
+                                   mc_addr, agp_start, agp_end, dev->agp_base, *out_phys);
+                    }
+                }
+                return 1;
+            }
+        }
     }
 
     /* Direct host physical address (bus-master ring / writeback / PCI DMA). */
@@ -113,14 +136,19 @@ radeon_mc_read_bytes(radeon_t *dev, uint32_t mc_addr, uint8_t *dst, uint32_t len
             mc_addr += chunk;
             len -= chunk;
         } else {
-            /* Respect 4 KB page boundaries for PCI GART translation. */
+            /* Respect 4 KB page boundaries for PCI/AGP GART translation. */
             uint32_t page_rem = 0x1000u - (mc_addr & 0x0fffu);
             uint32_t chunk    = (len < page_rem) ? len : page_rem;
             uint32_t phys     = 0;
-            if (radeon_mc_resolve_host_phys(dev, mc_addr, &phys))
-                dma_bm_read(phys, dst, (int) chunk, 4);
-            else
+            if (radeon_mc_resolve_host_phys(dev, mc_addr, &phys)) {
+                const uint8_t *host_ptr = agpgart_bus_ptr(phys, chunk);
+                if (host_ptr)
+                    memcpy(dst, host_ptr, chunk);
+                else
+                    dma_bm_read(phys, dst, (int) chunk, 4);
+            } else {
                 memset(dst, 0, chunk);
+            }
             dst += chunk;
             mc_addr += chunk;
             len -= chunk;

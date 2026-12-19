@@ -726,6 +726,7 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
         static uint32_t trace_wr = 0;
         if (trace_wr < 120u && addr != RADEON_CP_ME_RAM_DATAH && addr != RADEON_CP_ME_RAM_DATAL
             && (addr == RADEON_MC_FB_LOCATION || addr == RADEON_MC_AGP_LOCATION
+                || addr == RADEON_AGP_BASE || addr == RADEON_AGP_CNTL
                 || addr == RADEON_AIC_CNTL || addr == RADEON_AIC_PT_BASE
                 || addr == RADEON_AIC_LO_ADDR || addr == RADEON_AIC_HI_ADDR
                 || addr == RADEON_GEN_INT_CNTL || addr == RADEON_GEN_INT_STATUS
