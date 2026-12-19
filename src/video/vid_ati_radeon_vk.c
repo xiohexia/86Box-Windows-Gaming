@@ -166,8 +166,8 @@ rvk_copy_wc(void *dst, const void *src, size_t bytes)
 #    define RVK_TEX_STAGING_SIZE  (16u * 1024u * 1024u)
 #    define RVK_MAX_DRAWS         4096u
 #    define RVK_MAX_TEX_UPLOADS   256u
-#    define RVK_MAX_TEX_CACHE     512u
-#    define RVK_TEX_HASH_SIZE     1024u
+#    define RVK_MAX_TEX_CACHE     1024u
+#    define RVK_TEX_HASH_SIZE     2048u
 #    define RVK_MAX_SAMPLERS      64u
 #    define RVK_MAX_PIPELINES     256u
 #    define RVK_MAX_DESC_SETS     8192u
@@ -333,7 +333,8 @@ typedef struct rvk_pass_buf_t {
 typedef enum rvk_job_kind_t {
     RVK_JOB_PASS = 0,
     RVK_JOB_SUBMIT_ONLY,
-    RVK_JOB_SYNC_SLOT
+    RVK_JOB_SYNC_SLOT,
+    RVK_JOB_TEX_UPLOAD
 } rvk_job_kind_t;
 
 typedef struct rvk_job_t {
@@ -1936,11 +1937,11 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
     rvk_tex_entry_t *e = NULL;
     int              new_slot = -1;
     if (reuse_slot >= 0) {
-        /* Only submit if a draw in the current uncommitted/recording or inflight batch referenced this image. */
+        /* Only submit if a draw or upload in the current uncommitted/recording or inflight batch referenced this image. */
         e = &vk->tex_cache[reuse_slot];
         if (vk->inflight)
             rvk_finish_inflight(dev);
-        if ((vk->num_draws > 0u || vk->cmd_recording) && e->last_batch_id == vk->batch_id)
+        if ((vk->num_draws > 0u || vk->num_tex_uploads > 0u || vk->cmd_recording) && e->last_batch_id == vk->batch_id)
             radeon_vk_flush_ex(dev, 0, 1, 0);
     } else {
         int      slot     = -1;
@@ -1958,7 +1959,7 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
         if (vk->tex_cache[slot].used) {
             if (vk->inflight)
                 rvk_finish_inflight(dev);
-            if (vk->num_draws > 0u || vk->cmd_recording)
+            if (vk->num_draws > 0u || vk->num_tex_uploads > 0u || vk->cmd_recording)
                 radeon_vk_flush_ex(dev, 0, 1, 0);
             rvk_worker_wait_idle(vk);
             rvk_free_tex_entry(vk, &vk->tex_cache[slot]);
@@ -2367,7 +2368,7 @@ radeon_vk_try_reserve_vb(radeon_t *dev, uint32_t max_verts, uint32_t vtx_stride,
     if (vb_off + vb_bytes > vk->vb_limit
         || vk->ib_used + ib_alloc > vk->ib_limit
         || vk->ubo_used + vk->ubo_stride > vk->ubo_limit
-        || vk->num_tex_uploads + 3u >= RVK_MAX_TEX_UPLOADS
+        || vk->num_tex_uploads + 36u >= RVK_MAX_TEX_UPLOADS
         || vk->tex_staging_used + (4u * 1024u * 1024u) > vk->tex_staging_limit)
         return NULL;
 
@@ -2976,34 +2977,25 @@ rvk_worker_submit(radeon_vk_t *vk, uint32_t slot)
 }
 
 static void
-rvk_worker_record_pass(radeon_vk_t *vk, const rvk_job_t *job)
+rvk_worker_record_tex_uploads(radeon_vk_t *vk, VkCommandBuffer cmd,
+                              const rvk_pass_buf_t *pb, uint32_t num_tex_uploads)
 {
-    uint32_t        slot = job->slot;
-    uint32_t        w    = job->w;
-    uint32_t        h    = job->h;
-    rvk_pass_buf_t *pb   = &vk->pass_bufs[job->pass_buf_idx];
-
-    uint64_t t_rec0 = radeon_do_log ? rvk_now_us() : 0u;
-    rvk_worker_ensure_cmdbuf_begin(vk, slot);
-    VkCommandBuffer cmd = vk->cmd_bufs[slot];
-
-    /* 2a. Pending texture uploads */
-    for (uint32_t i = 0; i < job->num_tex_uploads; i++) {
-        const rvk_tex_upload_t *up         = &pb->tex_uploads[i];
-        VkImageMemoryBarrier    bar        = { 0 };
-        bar.sType                          = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        bar.oldLayout                      = VK_IMAGE_LAYOUT_UNDEFINED;
-        bar.newLayout                      = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        bar.srcQueueFamilyIndex            = VK_QUEUE_FAMILY_IGNORED;
-        bar.dstQueueFamilyIndex            = VK_QUEUE_FAMILY_IGNORED;
-        bar.image                          = up->image;
-        bar.subresourceRange.aspectMask    = VK_IMAGE_ASPECT_COLOR_BIT;
-        bar.subresourceRange.baseMipLevel  = up->mip_level;
-        bar.subresourceRange.levelCount    = 1;
+    for (uint32_t i = 0; i < num_tex_uploads; i++) {
+        const rvk_tex_upload_t *up          = &pb->tex_uploads[i];
+        VkImageMemoryBarrier    bar         = { 0 };
+        bar.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.oldLayout                       = VK_IMAGE_LAYOUT_UNDEFINED;
+        bar.newLayout                       = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bar.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+        bar.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+        bar.image                           = up->image;
+        bar.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+        bar.subresourceRange.baseMipLevel   = up->mip_level;
+        bar.subresourceRange.levelCount     = 1;
         bar.subresourceRange.baseArrayLayer = 0;
-        bar.subresourceRange.layerCount    = 1;
-        bar.srcAccessMask                  = 0;
-        bar.dstAccessMask                  = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bar.subresourceRange.layerCount     = 1;
+        bar.srcAccessMask                   = 0;
+        bar.dstAccessMask                   = VK_ACCESS_TRANSFER_WRITE_BIT;
         vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
 
@@ -3025,6 +3017,22 @@ rvk_worker_record_pass(radeon_vk_t *vk, const rvk_job_t *job)
         vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
     }
+}
+
+static void
+rvk_worker_record_pass(radeon_vk_t *vk, const rvk_job_t *job)
+{
+    uint32_t        slot = job->slot;
+    uint32_t        w    = job->w;
+    uint32_t        h    = job->h;
+    rvk_pass_buf_t *pb   = &vk->pass_bufs[job->pass_buf_idx];
+
+    uint64_t t_rec0 = radeon_do_log ? rvk_now_us() : 0u;
+    rvk_worker_ensure_cmdbuf_begin(vk, slot);
+    VkCommandBuffer cmd = vk->cmd_bufs[slot];
+
+    /* 2a. Pending texture uploads */
+    rvk_worker_record_tex_uploads(vk, cmd, pb, job->num_tex_uploads);
 
     /* 2b. Prepare RT color & depth images */
     VkBufferImageCopy creg           = { 0 };
@@ -3363,6 +3371,15 @@ rvk_worker_exec_job(radeon_vk_t *vk, const rvk_job_t *job)
             rvk_worker_submit(vk, slot);
             break;
         }
+        case RVK_JOB_TEX_UPLOAD: {
+            uint32_t              slot = job->slot;
+            const rvk_pass_buf_t *pb   = &vk->pass_bufs[job->pass_buf_idx];
+            rvk_worker_ensure_cmdbuf_begin(vk, slot);
+            rvk_worker_record_tex_uploads(vk, vk->cmd_bufs[slot], pb, job->num_tex_uploads);
+            if (job->do_submit)
+                rvk_worker_submit(vk, slot);
+            break;
+        }
     }
 }
 
@@ -3542,15 +3559,74 @@ rvk_finish_inflight(radeon_t *dev)
 }
 
 static void
+rvk_flush_tex_uploads_only(radeon_t *dev, int do_submit, int async)
+{
+    radeon_vk_t *vk = dev->r3d.vk;
+    if (!vk || !vk->ready || vk->num_tex_uploads == 0u)
+        return;
+
+    if (vk->inflight && do_submit)
+        rvk_finish_inflight(dev);
+
+    uint32_t  slot      = vk->cur_slot;
+    uint32_t  cur_buf   = vk->cur_pass_buf;
+    rvk_job_t job       = { 0 };
+    job.kind            = RVK_JOB_TEX_UPLOAD;
+    job.slot            = slot;
+    job.pass_buf_idx    = (int) cur_buf;
+    job.num_tex_uploads = vk->num_tex_uploads;
+    job.do_submit       = do_submit;
+
+    uint64_t seq                    = rvk_worker_enqueue(vk, &job);
+    vk->pass_bufs[cur_buf].busy_seq = seq;
+    uint32_t next_buf               = (cur_buf + 1u) & (RVK_DRAW_BUFS - 1u);
+    if (vk->pass_bufs[next_buf].busy_seq != 0u)
+        rvk_worker_wait_seq(vk, vk->pass_bufs[next_buf].busy_seq);
+    vk->cur_pass_buf    = next_buf;
+    vk->draws           = vk->pass_bufs[next_buf].draws;
+    vk->tex_uploads     = vk->pass_bufs[next_buf].tex_uploads;
+    vk->num_tex_uploads = 0u;
+
+    if (!do_submit) {
+        vk->cmd_recording = 1;
+    } else if (async) {
+        vk->perf_submits++;
+        vk->cmd_recording     = 0;
+        vk->inflight          = 1;
+        vk->inflight_slot     = slot;
+        vk->inflight_batch_id = vk->batch_id;
+        vk->inflight_job_seq  = seq;
+        vk->inflight_has_rb   = 0;
+        rvk_reset_ring_for_slot(vk, slot ^ 1u);
+        vk->batch_id++;
+    } else {
+        vk->perf_submits++;
+        vk->cmd_recording = 0;
+        uint64_t t_vk0    = radeon_do_log ? rvk_now_us() : 0u;
+        rvk_worker_wait_seq(vk, seq);
+        if (vk->last_submit_result[slot] == VK_SUCCESS)
+            vk->vkWaitForFences(vk->device, 1, &vk->fences[slot], VK_TRUE, UINT64_MAX);
+        if (radeon_do_log)
+            vk->perf_vk_us += rvk_now_us() - t_vk0;
+        vk->inflight_batch_id = 0u;
+        rvk_reset_ring_for_slot(vk, slot);
+        vk->batch_id++;
+    }
+}
+
+static void
 rvk_submit_cmdbuf_ex(radeon_t *dev, int async, int has_rb,
                      uint32_t rb_w, uint32_t rb_h, uint32_t rb_mc,
                      uint32_t rb_pitch, uint32_t rb_fmt)
 {
     radeon_vk_t *vk = dev->r3d.vk;
-    if (!vk || !vk->ready || !vk->cmd_recording)
+    if (!vk || !vk->ready || (!vk->cmd_recording && !(vk->num_draws == 0u && vk->num_tex_uploads > 0u)))
         return;
 
-    int do_async = async && (vk->num_draws == 0u);
+    if (vk->num_draws == 0u && vk->num_tex_uploads > 0u)
+        rvk_flush_tex_uploads_only(dev, 0, 0);
+
+    int do_async = async && (vk->num_draws == 0u && vk->num_tex_uploads == 0u);
     /* At most 1 GPU submission in flight at a time so the alternate streaming half is always idle. */
     if (vk->inflight)
         rvk_finish_inflight(dev);
@@ -3600,7 +3676,7 @@ rvk_submit_cmdbuf_ex(radeon_t *dev, int async, int has_rb,
             if (radeon_do_log)
                 vk->perf_rb_us += rvk_now_us() - t_rb0;
         }
-        if (vk->num_draws == 0u)
+        if (vk->num_draws == 0u && vk->num_tex_uploads == 0u)
             rvk_reset_ring_for_slot(vk, slot);
         vk->batch_id++;
     }
@@ -3627,6 +3703,8 @@ rvk_sync_slot_vram_ex(radeon_t *dev, int slot_idx, int async)
     }
 
     uint64_t t_start = radeon_do_log ? rvk_now_us() : 0u;
+    if (vk->num_draws == 0u && vk->num_tex_uploads > 0u)
+        rvk_flush_tex_uploads_only(dev, 0, 0);
     if (vk->inflight)
         rvk_finish_inflight(dev);
 
@@ -3636,7 +3714,7 @@ rvk_sync_slot_vram_ex(radeon_t *dev, int slot_idx, int async)
     uint32_t rb_mc     = s->gpu_color_off;
     uint32_t rb_pitch  = s->gpu_color_pitch;
     uint32_t rb_fmt    = s->gpu_color_fmt;
-    int      do_async  = async && (vk->num_draws == 0u);
+    int      do_async  = async && (vk->num_draws == 0u && vk->num_tex_uploads == 0u);
 
     rvk_release_staging_slot(dev, slot);
     s->vram_dirty = 0;
@@ -3687,7 +3765,7 @@ rvk_sync_slot_vram_ex(radeon_t *dev, int slot_idx, int async)
         rvk_readback_color_to_vram(dev, slot, rb_w, rb_h, rb_mc, rb_pitch, rb_fmt);
         if (radeon_do_log)
             vk->perf_rb_us += rvk_now_us() - t_rb0;
-        if (vk->num_draws == 0u)
+        if (vk->num_draws == 0u && vk->num_tex_uploads == 0u)
             rvk_reset_ring_for_slot(vk, slot);
         vk->batch_id++;
     }
@@ -3709,7 +3787,13 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
     if (!vk || !vk->ready)
         return;
     if (vk->num_draws == 0u) {
-        if ((force_submit || need_vram_readback) && vk->cmd_recording) {
+        if (vk->num_tex_uploads > 0u) {
+            uint64_t t_s0 = radeon_do_log ? rvk_now_us() : 0u;
+            rvk_flush_tex_uploads_only(dev, force_submit || need_vram_readback,
+                                       async && !need_vram_readback);
+            if (radeon_do_log)
+                vk->perf_flush_nested_us += rvk_now_us() - t_s0;
+        } else if ((force_submit || need_vram_readback) && vk->cmd_recording) {
             uint64_t t_s0 = radeon_do_log ? rvk_now_us() : 0u;
             rvk_submit_cmdbuf_ex(dev, async && !need_vram_readback, 0, 0, 0, 0, 0, 0);
             if (radeon_do_log)
