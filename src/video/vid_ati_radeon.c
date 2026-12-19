@@ -1669,6 +1669,25 @@ radeon_init(const device_t *info)
 
     rom_init(&dev->bios_rom, RADEON_ROM_PATH_7200,
              0xc0000, RADEON_ROM_SIZE, RADEON_ROM_SIZE - 1u, 0, MEM_MAPPING_EXTERNAL);
+    /* Some Radeon 7200 .VBI dumps were captured from post-POST shadow RAM with
+     * non-zero cached BDF/CS/BAR1 at 0x130..0x135 (e.g. 0x0100/0xC000/0xD000).
+     * When 0x130 != 0, the VBIOS skips querying BAR1 via INT 1Ah and writes
+     * BIOS_1_SCRATCH to the stale I/O port (0xD000), hanging any board that
+     * assigns BAR1 elsewhere (such as 0xD800 on ASUS P3B-F). Clear the stale
+     * runtime cache and rebalance the 8-bit option-ROM checksum. */
+    if (dev->bios_rom.rom && dev->bios_rom.sz >= 0x140) {
+        uint32_t rom_sz = (uint32_t) dev->bios_rom.rom[2] * 512u;
+        if (rom_sz >= 0x140u && rom_sz <= (uint32_t) dev->bios_rom.sz
+            && dev->bios_rom.rom[0] == 0x55 && dev->bios_rom.rom[1] == 0xaa
+            && (dev->bios_rom.rom[0x130] != 0 || dev->bios_rom.rom[0x131] != 0)
+            && dev->bios_rom.rom[0x132] == 0x00 && dev->bios_rom.rom[0x133] == 0xc0) {
+            memset(&dev->bios_rom.rom[0x130], 0, 6);
+            uint8_t sum = 0;
+            for (uint32_t i = 0; i < rom_sz - 1u; i++)
+                sum = (uint8_t) (sum + dev->bios_rom.rom[i]);
+            dev->bios_rom.rom[rom_sz - 1u] = (uint8_t) (0u - sum);
+        }
+    }
     mem_mapping_set_handler(&dev->bios_rom.mapping,
                             radeon_rom_readb, radeon_rom_readw, radeon_rom_readl,
                             NULL, NULL, NULL);
