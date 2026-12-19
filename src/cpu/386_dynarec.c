@@ -846,6 +846,7 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
                     const int64_t rem = (int64_t) (timer_target - (uint64_t) tsc_old);
 
                     if (cpu_state.abrt || smi_line || cpu_dr_armed || cpu_flush_pending ||
+                        codegen_untrack_pending ||
                         cpu_init || new_ne || cpu_force_interpreter || cpu_override_dynarec ||
                         cpu_stpclk || cpu_throttle_run || nmi || (cpu_state.flags & T_FLAG) ||
                         ((cpu_state.flags & I_FLAG) && cpu_events.irq) || (tsc != tsc_old) || (rem <= 0)) {
@@ -869,6 +870,9 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
                     x86_reset_deferred();
                     link_from = NULL;
                     codegen_reset();
+                } else if (UNLIKELY(codegen_untrack_pending)) {
+                    codegen_drain_untrack_queue();
+                    link_from = NULL;
                 }
                 return 1;
             }
@@ -1274,6 +1278,7 @@ exec386_dynarec_dyn(const int dbg)
             const int64_t rem = (int64_t) (timer_target - (uint64_t) tsc_old);
 
             if (cpu_state.abrt || smi_line || cpu_dr_armed || cpu_flush_pending ||
+                codegen_untrack_pending ||
                 cpu_init || new_ne || cpu_force_interpreter || cpu_override_dynarec ||
                 cpu_stpclk || cpu_throttle_run || nmi || (cpu_state.flags & T_FLAG) ||
                 ((cpu_state.flags & I_FLAG) && cpu_events.irq) || (tsc != tsc_old) || (rem <= 0)) {
@@ -1326,6 +1331,12 @@ exec386_dynarec_dyn(const int dbg)
 #    endif
         if (x86_was_reset)
             codegen_reset();
+        else if (UNLIKELY(codegen_untrack_pending)) {
+            codegen_drain_untrack_queue();
+#    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
+            link_from = NULL;
+#    endif
+        }
     } else if (valid_block && !cpu_state.abrt) {
         start_pc                 = cs + cpu_state.pc;
         const int max_block_size = (block->flags & CODEBLOCK_BYTE_MASK) ? ((128 - 25) - (start_pc & 0x3f)) : 1000;

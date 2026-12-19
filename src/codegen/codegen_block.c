@@ -1044,6 +1044,7 @@ codegen_reset(void)
       before unlinking the old blocks, then reset the chunk table at once.*/
     if (block_chunk_page)
         memset(block_chunk_page, 0, block_chunk_page_nr * sizeof(uint32_t));
+    codegen_untrack_pending = 0;
     for (c = 1; c < BLOCK_SIZE; c++) {
         codeblock_t *block = &codeblock[c];
 
@@ -1703,6 +1704,66 @@ codegen_check_flush(page_t *page, UNUSED(uint64_t mask), UNUSED(uint32_t phys_ad
     }
     if (remove_from_evict_list)
         page_remove_from_evict_list(page);
+    if ((page->block == 0) && (page->block_2 == 0) && (page->untrack_probe_state == 2u))
+        page->untrack_probe_state = 0u;
+}
+
+#define CODEGEN_UNTRACK_QUEUE_MAX 16u
+static uint32_t codegen_untrack_queue[CODEGEN_UNTRACK_QUEUE_MAX];
+int             codegen_untrack_pending = 0;
+
+void
+codegen_untrack_queue_add(uint32_t pfn)
+{
+    if ((pfn < 256u) || (pfn >= pages_sz))
+        return;
+    for (int i = 0; i < codegen_untrack_pending; i++) {
+        if (codegen_untrack_queue[i] == pfn)
+            return;
+    }
+    if ((uint32_t) codegen_untrack_pending < CODEGEN_UNTRACK_QUEUE_MAX) {
+        codegen_untrack_queue[codegen_untrack_pending++] = pfn;
+        pages[pfn].untrack_probe_state                   = 1u;
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        cpu_state.chain_stop = INT32_MAX;
+#endif
+    }
+}
+
+void
+codegen_drain_untrack_queue(void)
+{
+    const int cnt = codegen_untrack_pending;
+
+    codegen_untrack_pending = 0;
+    for (int i = 0; i < cnt; i++) {
+        const uint32_t pfn = codegen_untrack_queue[i];
+
+        if ((pfn < 256u) || (pfn >= pages_sz))
+            continue;
+        page_t *page = &pages[pfn];
+        if ((page->untrack_probe_state != 1u) || !page->byte_masks_own || (page->write_l != mem_write_raml_page))
+            continue;
+        while (page->head)
+            delete_block(&codeblock[page->head]);
+        while (page->block_2)
+            delete_block(&codeblock[page->block_2]);
+        page_store_fast_clear(page);
+        page->code_present_mask = 0;
+        page->dirty_mask        = 0;
+        if (page->dirty_bit != 0u) {
+            const uint32_t partner = pfn ^ 1u;
+
+            if ((partner >= pages_sz) || (pages[partner].dirty_mask == 0))
+                mem_page_dirty_clear(page->dirty_bit);
+        }
+        if (page->mem != page_ff) {
+            memset(page->byte_code_present_mask, 0, 64 * sizeof(uint64_t));
+            memset(page->byte_dirty_mask, 0, 64 * sizeof(uint64_t));
+        }
+        if (page_in_evict_list(page))
+            page_remove_from_evict_list(page);
+    }
 }
 
 void
@@ -1711,6 +1772,8 @@ codegen_block_init(uint32_t phys_addr)
     codeblock_t *block;
     page_t      *page = &pages[phys_addr >> 12];
 
+    if (UNLIKELY(page->untrack_probe_state == 1u))
+        page->untrack_probe_state = 2u;
     if (!page->block)
         mem_flush_write_page(phys_addr, cs + cpu_state.pc);
     block = block_free_list_get();

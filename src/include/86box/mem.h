@@ -269,6 +269,9 @@ typedef struct page_t {
     /*byte_dirty_mask and byte_code_present_mask are this page's own, not
       those of another page it aliases*/
     uint8_t  byte_masks_own;
+    /*Opportunistic untrack probe for repurposed data pages:
+      0 = eligible, 1 = probe queued/evicted once, 2 = confirmed mixed code+data.*/
+    uint8_t  untrack_probe_state;
     /*1-based bit index into mem_page_dirty_bitmap[] (0 = sentinel -> slow check)*/
     uint32_t dirty_bit;
 

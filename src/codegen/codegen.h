@@ -431,7 +431,10 @@ extern void codegen_check_seg_read(codeblock_t *block, struct ir_data_t *ir, x86
 extern void codegen_check_seg_write(codeblock_t *block, struct ir_data_t *ir, x86seg *seg);
 extern void codegen_check_regs(void);
 
-extern int codegen_purge_purgable_list(void);
+extern int  codegen_purge_purgable_list(void);
+extern int  codegen_untrack_pending;
+extern void codegen_untrack_queue_add(uint32_t pfn);
+extern void codegen_drain_untrack_queue(void);
 
 /*The entry check the backend puts in front of the block being compiled: the
   two dirty words of the block's chunks, dirty[0] and dirty[1], tested with

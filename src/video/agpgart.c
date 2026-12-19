@@ -361,6 +361,60 @@ agpgart_aperture_writel(uint32_t addr, uint32_t val, void *priv)
         mem_writel_phys(ra, val);
 }
 
+static uint32_t
+agpgart_aperture_write_l_run(uint32_t addr, const uint32_t *src, uint32_t n, void *priv)
+{
+    agpgart_t *dev = (agpgart_t *) priv;
+    uint32_t   avail;
+    uint32_t   ra;
+    uint32_t   len;
+
+    if ((addr & 3u) || (n == 0u))
+        return 0u;
+    avail = (0x1000u - (addr & 0xfffu)) >> 2;
+    if (n > avail)
+        n = avail;
+    if (n == 0u)
+        return 0u;
+    ra = agpgart_translate(addr, dev);
+    if (ra == AGPGART_NOWHERE)
+        return n;
+    len = n << 2;
+    if (mem_write_phys_block(src, ra, len) == len)
+        return n;
+    for (uint32_t i = 0; i < n; i++)
+        mem_writel_phys(ra + (i << 2), src[i]);
+    return n;
+}
+
+static uint32_t
+agpgart_aperture_read_l_run(uint32_t addr, uint32_t *dst, uint32_t n, void *priv)
+{
+    agpgart_t *dev = (agpgart_t *) priv;
+    uint32_t   avail;
+    uint32_t   ra;
+    uint32_t   len;
+
+    if ((addr & 3u) || (n == 0u))
+        return 0u;
+    avail = (0x1000u - (addr & 0xfffu)) >> 2;
+    if (n > avail)
+        n = avail;
+    if (n == 0u)
+        return 0u;
+    ra = agpgart_translate(addr, dev);
+    if (ra == AGPGART_NOWHERE) {
+        memset(dst, 0xff, (size_t) n << 2);
+        return n;
+    }
+    len = n << 2;
+    if (mem_read_phys_block(dst, ra, len) == len)
+        return n;
+    for (uint32_t i = 0; i < n; i++)
+        dst[i] = mem_readl_phys(ra + (i << 2));
+    return n;
+}
+
 static void *
 agpgart_init(UNUSED(const device_t *info))
 {
@@ -373,6 +427,8 @@ agpgart_init(UNUSED(const device_t *info))
                     agpgart_aperture_readb, agpgart_aperture_readw, agpgart_aperture_readl,
                     agpgart_aperture_writeb, agpgart_aperture_writew, agpgart_aperture_writel,
                     NULL, MEM_MAPPING_EXTERNAL, dev);
+    mem_mapping_set_write_l_run(&dev->aperture_mapping, agpgart_aperture_write_l_run);
+    mem_mapping_set_read_l_run(&dev->aperture_mapping, agpgart_aperture_read_l_run);
 
     agpgart_gart_invalidate(dev);
 
