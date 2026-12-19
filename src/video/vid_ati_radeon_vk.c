@@ -1490,7 +1490,7 @@ rvk_get_sampler(radeon_vk_t *vk, uint32_t txfilter, uint32_t num_mips)
     sci.anisotropyEnable    = (key.max_aniso > 1u) ? VK_TRUE : VK_FALSE;
     sci.maxAnisotropy       = (float) key.max_aniso;
     sci.minLod              = 0.0f;
-    sci.maxLod              = key.has_mips ? (float) (num_mips - 1u) : 0.0f;
+    sci.maxLod              = key.has_mips ? VK_LOD_CLAMP_NONE : 0.0f;
     sci.borderColor         = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
 
     VkSampler s = VK_NULL_HANDLE;
@@ -1752,17 +1752,22 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
         w        = 1u << lw;
         h        = 1u << lh;
         pitch    = 0u;
+        uint32_t minf    = (txfilt >> 1) & 15u;
         uint32_t max_mip = (txfilt >> 16) & 15u;
-        num_mips = max_mip + 1u;
-        uint32_t lim = 1u;
-        uint32_t tw = w, th = h;
-        while (tw > 1u || th > 1u) {
-            tw = (tw > 1u) ? (tw >> 1) : 1u;
-            th = (th > 1u) ? (th >> 1) : 1u;
-            lim++;
+        if (minf >= 2u && minf != 8u && minf != 9u) {
+            num_mips     = max_mip + 1u;
+            uint32_t lim = 1u;
+            uint32_t tw = w, th = h;
+            while (tw > 1u || th > 1u) {
+                tw = (tw > 1u) ? (tw >> 1) : 1u;
+                th = (th > 1u) ? (th >> 1) : 1u;
+                lim++;
+            }
+            if (num_mips > lim)
+                num_mips = lim;
+        } else {
+            num_mips = 1u;
         }
-        if (num_mips > lim)
-            num_mips = lim;
     }
 
     if (w > 2048u)
@@ -1823,13 +1828,32 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
 
     int      is_dxt     = (fmt == RADEON_TXFORMAT_DXT1 || fmt == RADEON_TXFORMAT_DXT23 || fmt == RADEON_TXFORMAT_DXT45);
     uint32_t block_sz   = (fmt == RADEON_TXFORMAT_DXT1) ? 8u : 16u;
-    uint32_t min_wb     = (fmt == RADEON_TXFORMAT_DXT1) ? 4u : 2u;
     uint32_t cpp        = rvk_tex_src_cpp(fmt);
+    /* R100 mip levels are padded to 16-byte minimum row stride and at least
+       2 rows (or 2 block-rows for DXT) so every mip starts on a 32-byte micro-tile boundary. */
     uint32_t level0_sz  = is_dxt
-        ? (((w + 3u) / 4u < min_wb ? min_wb : (w + 3u) / 4u) * ((h + 3u) / 4u) * block_sz)
-        : ((pitch ? pitch : (w * cpp)) * h);
+        ? (rvk_align_up(((w + 3u) / 4u) * block_sz, 16u) * ((h + 3u) / 4u))
+        : ((pitch ? pitch : rvk_align_up(w * cpp, 16u)) * h);
     int      is_vram         = radeon_mc_is_vram(dev, mc_addr);
-    uint32_t span_sz         = (num_mips > 1u) ? (level0_sz + (level0_sz >> 1)) : level0_sz;
+    uint32_t span_sz         = level0_sz;
+    if (num_mips > 1u) {
+        span_sz = 0u;
+        for (uint32_t m = 0; m < num_mips; m++) {
+            uint32_t mw = (w >> m) ? (w >> m) : 1u;
+            uint32_t mh = (h >> m) ? (h >> m) : 1u;
+            if (is_dxt) {
+                uint32_t wb      = (mw + 3u) / 4u;
+                uint32_t hb      = (mh + 3u) / 4u;
+                uint32_t src_row = rvk_align_up(wb * block_sz, 16u);
+                uint32_t hb_pad  = (hb < 2u) ? 2u : hb;
+                span_sz += src_row * hb_pad;
+            } else {
+                uint32_t row_bytes = (m == 0 && pitch) ? pitch : rvk_align_up(mw * cpp, 16u);
+                uint32_t mh_pad    = (mh < 2u) ? 2u : mh;
+                span_sz += row_bytes * mh_pad;
+            }
+        }
+    }
     uint64_t cur_block_gen   = is_vram ? rvk_vram_blocks_gen(dev, mc_addr, span_sz) : 0u;
     uint64_t hash            = 0u;
     int      have_hash       = 0;
@@ -2013,9 +2037,9 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
         if (is_dxt && vk->bc_supported) {
             uint32_t wb      = (mw + 3u) / 4u;
             uint32_t hb      = (mh + 3u) / 4u;
-            uint32_t src_wb  = (wb < min_wb) ? min_wb : wb;
             uint32_t dst_row = wb * block_sz;
-            uint32_t src_row = src_wb * block_sz;
+            uint32_t src_row = rvk_align_up(dst_row, 16u);
+            uint32_t hb_pad  = (hb < 2u) ? 2u : hb;
             if (src_is_vram && vram_off + src_row * hb <= dev->vram_size) {
                 if (src_row == dst_row) {
                     memcpy(dst, &dev->svga.vram[vram_off], dst_row * hb);
@@ -2027,10 +2051,11 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
                 for (uint32_t by = 0; by < hb; by++)
                     radeon_mc_read_bytes(dev, src_addr + by * src_row, dst + by * dst_row, dst_row);
             }
-            src_addr += src_row * hb;
+            src_addr += src_row * hb_pad;
             vk->tex_staging_used = stg_off + dst_row * hb;
         } else {
-            uint32_t row_bytes = (m == 0 && pitch) ? pitch : (mw * cpp);
+            uint32_t row_bytes = (m == 0 && pitch) ? pitch : rvk_align_up(mw * cpp, 16u);
+            uint32_t mh_pad    = (mh < 2u) ? 2u : mh;
             if (src_is_vram && vram_off + row_bytes * mh <= dev->vram_size) {
                 const uint8_t *vsrc = &dev->svga.vram[vram_off];
                 for (uint32_t y = 0; y < mh; y++)
@@ -2044,7 +2069,7 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
                     rvk_decode_tex_row(fmt, row_tmp, (uint32_t *) (dst + y * mw * 4u), mw);
                 }
             }
-            src_addr += row_bytes * mh;
+            src_addr += row_bytes * mh_pad;
             vk->tex_staging_used = stg_off + mw * mh * 4u;
         }
 
