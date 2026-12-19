@@ -2559,8 +2559,9 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
             return 1;
 
         case RADEON_PKT3_3D_CLEAR_ZMASK:
-            if (count >= 3u && pl[1] > 0u && pl[2] != 0u) {
-                /* Hyper-Z Fast Z-Clear: marks Zmask tiles as cleared to 1.0 (max Z).
+            if (count >= 3u && pl[1] > 0u && pl[2] != 0xffffffffu) {
+                /* Hyper-Z Fast Z-Clear: OpenGL fills Zmask with 0x00000000 (24-bit Z+S),
+                   D3D fills with 0x3fc03fc0; 0xffffffff marks tiles uncompressed/dirty.
                    Flush prior draws using the old depth buffer, then arm GPU depth fast-clear. */
                 radeon_3d_flush(dev);
                 uint32_t zb_off = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
