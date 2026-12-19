@@ -1537,33 +1537,48 @@ rvk_vram_blocks_gen(const radeon_t *dev, uint32_t mc_addr, uint32_t total_bytes)
 static uint64_t
 rvk_hash_tex_sample(radeon_t *dev, uint32_t mc_addr, uint32_t total_bytes)
 {
-    /* Fast sample hash across start, middle, and end of the texture data
-       so CPU/2D updates to existing textures invalidate the cache cleanly. */
-    uint64_t h = 14695981039346656037ull;
-    if (total_bytes == 0u)
+    /* Fast sample hash across 2D-distributed offsets (never a power-of-two
+       row-stride multiple, which would alias onto column x=0 transparent
+       borders of sprites/HUD icons) so VRAM texture reuses always invalidate. */
+    uint64_t h   = 14695981039346656037ull;
+    uint32_t ndw = total_bytes >> 2;
+    if (ndw == 0u)
         return h;
 
-    uint32_t samples = 32u;
-    uint32_t step    = (total_bytes > samples * 4u) ? (total_bytes / samples) : 4u;
+    uint32_t samples = (ndw < 72u) ? ndw : 72u;
+    uint32_t step_dw = 1u;
+    uint32_t idx     = 0u;
+    if (ndw > 72u) {
+        uint32_t q = ndw >> 6;
+        /* Pick an odd stride ~0.84*(ndw/64) so 72 samples cover ~95% of the texture
+           while sweeping across all columns and rows of any power-of-two texture. */
+        step_dw = (q > 8u) ? ((q - (q >> 3) - (q >> 5) - 3u) | 1u) : ((q > 1u) ? (q | 1u) : 1u);
+        if (step_dw == 0u)
+            step_dw = 1u;
+        idx = (ndw >> 7) & 31u;
+    }
 
     if (radeon_mc_is_vram(dev, mc_addr)) {
         uint32_t base = radeon_mc_to_vram(dev, mc_addr);
         if (base + total_bytes <= dev->vram_size) {
-            const uint8_t *vram = &dev->svga.vram[base];
-            for (uint32_t off = 0; off + 3u < total_bytes && samples > 0; off += step, samples--) {
-                uint32_t dw = *(const uint32_t *) (vram + (off & ~3u));
-                h ^= (uint64_t) dw;
+            const uint32_t *vram32 = (const uint32_t *) &dev->svga.vram[base];
+            for (uint32_t i = 0; i < samples && idx < ndw; i++, idx += step_dw) {
+                h ^= (uint64_t) vram32[idx];
                 h *= 1099511628211ull;
             }
+            h ^= (uint64_t) vram32[ndw - 1u];
+            h *= 1099511628211ull;
             return h;
         }
     }
 
-    for (uint32_t off = 0; off + 3u < total_bytes && samples > 0; off += step, samples--) {
-        uint32_t dw = radeon_mc_readl(dev, mc_addr + (off & ~3u));
+    for (uint32_t i = 0; i < samples && idx < ndw; i++, idx += step_dw) {
+        uint32_t dw = radeon_mc_readl(dev, mc_addr + (idx << 2));
         h ^= (uint64_t) dw;
         h *= 1099511628211ull;
     }
+    h ^= (uint64_t) radeon_mc_readl(dev, mc_addr + ((ndw - 1u) << 2));
+    h *= 1099511628211ull;
     return h;
 }
 
