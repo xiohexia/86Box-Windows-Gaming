@@ -280,6 +280,7 @@ typedef struct rvk_tex_entry_t {
     uint32_t       h;
     uint32_t       pitch;
     uint32_t       num_mips;
+    uint32_t       tile_mode;
     uint64_t       hash;
     uint64_t       verified_block_gen;
     uint64_t       last_used;
@@ -1724,6 +1725,58 @@ rvk_free_tex_entry(radeon_vk_t *vk, rvk_tex_entry_t *e)
     vk->last_tex_valid[2] = 0;
 }
 
+static void
+rvk_detile_r100_mip(const uint8_t *src, uint8_t *dst,
+                    uint32_t row_bytes, uint32_t rows,
+                    int macro_tile, int micro_tile)
+{
+    if (macro_tile && (row_bytes >= 128u) && ((row_bytes & 127u) == 0u)
+        && (rows >= 16u) && ((rows & 15u) == 0u)) {
+        uint32_t tiles_x = row_bytes >> 7;
+        uint32_t tiles_y = rows >> 4;
+        int      swizzle = (tiles_x >= 2u) && ((tiles_x & 1u) == 0u);
+        for (uint32_t ty = 0; ty < tiles_y; ty++) {
+            for (uint32_t tx = 0; tx < tiles_x; tx++) {
+                uint32_t       tx_swiz = swizzle ? (tx ^ (ty & 1u)) : tx;
+                const uint8_t *m_src   = src + (((ty * tiles_x) + tx_swiz) << 11);
+                if (micro_tile) {
+                    for (uint32_t uy = 0; uy < 8u; uy++) {
+                        uint32_t y0 = (ty << 4) + (uy << 1);
+                        for (uint32_t ux = 0; ux < 8u; ux++) {
+                            const uint8_t *u_src = m_src + ((uy * 8u + ux) << 5);
+                            uint32_t       x0    = (tx << 7) + (ux << 4);
+                            memcpy(dst + y0 * row_bytes + x0, u_src, 16u);
+                            memcpy(dst + (y0 + 1u) * row_bytes + x0, u_src + 16u, 16u);
+                        }
+                    }
+                } else {
+                    for (uint32_t ly = 0; ly < 16u; ly++)
+                        memcpy(dst + ((ty << 4) + ly) * row_bytes + (tx << 7), m_src + (ly << 7), 128u);
+                }
+            }
+        }
+        return;
+    }
+
+    if (micro_tile && (row_bytes >= 16u) && ((row_bytes & 15u) == 0u)) {
+        uint32_t u_cols = row_bytes >> 4;
+        uint32_t u_rows = (rows + 1u) >> 1;
+        for (uint32_t uy = 0; uy < u_rows; uy++) {
+            uint32_t y0 = uy << 1;
+            for (uint32_t ux = 0; ux < u_cols; ux++) {
+                const uint8_t *u_src = src + ((uy * u_cols + ux) << 5);
+                uint32_t       x0    = ux << 4;
+                memcpy(dst + y0 * row_bytes + x0, u_src, 16u);
+                if (y0 + 1u < rows)
+                    memcpy(dst + (y0 + 1u) * row_bytes + x0, u_src + 16u, 16u);
+            }
+        }
+        return;
+    }
+
+    memcpy(dst, src, row_bytes * rows);
+}
+
 static VkImageView
 rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint32_t *out_mips)
 {
@@ -1851,6 +1904,12 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
         ? (rvk_align_up(((w + 3u) / 4u) * block_sz, 16u) * ((h + 3u) / 4u))
         : ((pitch ? pitch : rvk_align_up(w * cpp, 16u)) * h);
     int      is_vram         = radeon_mc_is_vram(dev, mc_addr);
+    /* VRAM textures are stored linearly in our emulated VRAM (2D BLT and LFB surface
+       apertures both keep VRAM linear), whereas AGP textures are CPU-tiled directly in
+       system RAM by the driver according to PP_TXOFFSET's MACRO/MICRO_TILE bits. */
+    uint32_t tile_mode       = (!is_vram && !npot)
+        ? (raw_off & (RADEON_TXO_MACRO_TILE | RADEON_TXO_MICRO_TILE))
+        : 0u;
     uint32_t span_sz         = level0_sz;
     if (num_mips > 1u) {
         span_sz = 0u;
@@ -1884,7 +1943,7 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
         rvk_tex_entry_t *e = &vk->tex_cache[slot];
         if (e->used && e->mc_addr == mc_addr && e->fmt == fmt
             && e->w == w && e->h == h && e->pitch == pitch
-            && e->num_mips == num_mips) {
+            && e->num_mips == num_mips && e->tile_mode == tile_mode) {
             if (is_vram && e->verified_block_gen == cur_block_gen) {
                 e->last_used             = ++vk->tex_lru_tick;
                 e->last_batch_id         = vk->batch_id;
@@ -2063,6 +2122,26 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
                     for (uint32_t by = 0; by < hb; by++)
                         memcpy(dst + by * dst_row, &dev->svga.vram[vram_off + by * src_row], dst_row);
                 }
+            } else if (!src_is_vram && tile_mode != 0u) {
+                uint32_t mip_bytes = src_row * hb_pad;
+                uint8_t *tbuf      = (uint8_t *) malloc(mip_bytes);
+                if (tbuf) {
+                    radeon_mc_read_bytes(dev, src_addr, tbuf, mip_bytes);
+                    int macro_on = !!(tile_mode & RADEON_TXO_MACRO_TILE);
+                    int micro_on = !!(tile_mode & RADEON_TXO_MICRO_TILE);
+                    if (src_row == dst_row) {
+                        rvk_detile_r100_mip(tbuf, dst, src_row, hb, macro_on, micro_on);
+                    } else {
+                        uint8_t *lbuf = (uint8_t *) malloc(mip_bytes);
+                        if (lbuf) {
+                            rvk_detile_r100_mip(tbuf, lbuf, src_row, hb, macro_on, micro_on);
+                            for (uint32_t by = 0; by < hb; by++)
+                                memcpy(dst + by * dst_row, lbuf + by * src_row, dst_row);
+                            free(lbuf);
+                        }
+                    }
+                    free(tbuf);
+                }
             } else {
                 for (uint32_t by = 0; by < hb; by++)
                     radeon_mc_read_bytes(dev, src_addr + by * src_row, dst + by * dst_row, dst_row);
@@ -2076,6 +2155,20 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
                 const uint8_t *vsrc = &dev->svga.vram[vram_off];
                 for (uint32_t y = 0; y < mh; y++)
                     rvk_decode_tex_row(fmt, vsrc + y * row_bytes, (uint32_t *) (dst + y * mw * 4u), mw);
+            } else if (!src_is_vram && tile_mode != 0u) {
+                uint32_t mip_bytes = row_bytes * mh_pad;
+                uint8_t *tbuf      = (uint8_t *) malloc(mip_bytes);
+                uint8_t *lbuf      = (uint8_t *) malloc(mip_bytes);
+                if (tbuf && lbuf) {
+                    radeon_mc_read_bytes(dev, src_addr, tbuf, mip_bytes);
+                    rvk_detile_r100_mip(tbuf, lbuf, row_bytes, mh,
+                                        !!(tile_mode & RADEON_TXO_MACRO_TILE),
+                                        !!(tile_mode & RADEON_TXO_MICRO_TILE));
+                    for (uint32_t y = 0; y < mh; y++)
+                        rvk_decode_tex_row(fmt, lbuf + y * row_bytes, (uint32_t *) (dst + y * mw * 4u), mw);
+                }
+                free(lbuf);
+                free(tbuf);
             } else {
                 uint32_t copy_bytes = mw * cpp;
                 if (copy_bytes > sizeof(row_tmp))
@@ -2108,6 +2201,7 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
     e->h             = h;
     e->pitch         = pitch;
     e->num_mips      = num_mips;
+    e->tile_mode     = tile_mode;
     e->hash               = hash;
     e->verified_block_gen = cur_block_gen;
     e->vk_fmt             = vk_fmt;

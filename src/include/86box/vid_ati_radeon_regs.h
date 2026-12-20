@@ -628,6 +628,9 @@
 #define RADEON_TXFORMAT_ST_ROUTE_SHIFT      24
 #define RADEON_TXFORMAT_CUBIC_MAP_ENABLE    (1u << 30)
 #define RADEON_TXFORMAT_PERSPECTIVE_ENABLE  (1u << 31)
+#define RADEON_TXO_MACRO_TILE               (1u << 2)
+#define RADEON_TXO_MICRO_TILE               (1u << 3)
+#define RADEON_TXO_MICRO_TILE_SQUARE        (2u << 3)
 #define RADEON_TXO_OFFSET_MASK              0xffffffe0u
 
 /* Scissor / Line / Aux 3D registers */
