@@ -727,8 +727,11 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
         return;
     }
 #    else
-    uintptr_t *xlat     = NULL;
-    uintptr_t  xlat_val = 0;
+    const uint32_t cr0_bits = cr0 & 0xc0000000;
+    const uint32_t page     = phys & ~0xfff;
+    const uint16_t npxc     = cpu_state.npxc & 0x0f00;
+    uintptr_t     *xlat     = NULL;
+    uintptr_t      xlat_val = 0;
     uint32_t  *hslot    = codegen_hash_find_slot(phys, block->status, nr);
     if (hslot == NULL)
         return;
@@ -748,10 +751,10 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
         return;
     if (slot->entry && (slot->block == block) && (slot->gen == block->link_gen)
         && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
-        && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
-        && (slot->cr0_bits == (cr0 & 0xc0000000)) && (slot->rammask == rammask)
+        && (slot->status == cpu_cur_status) && (slot->npxc == npxc)
+        && (slot->cr0_bits == cr0_bits) && (slot->rammask == rammask)
         && (slot->xlat == xlat) && (slot->xlat_val == xlat_val)
-        && (slot->hash == hslot) && (slot->phys_page == (phys & ~0xfff))) {
+        && (slot->hash == hslot) && (slot->phys_page == page)) {
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
         codegen_direct_patch(from, block, nr);
 #        endif
@@ -768,10 +771,10 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
     slot->block      = block;
     slot->gen        = block->link_gen;
     slot->status     = cpu_cur_status;
-    slot->npxc       = cpu_state.npxc & 0x0f00;
-    slot->cr0_bits   = cr0 & 0xc0000000;
+    slot->npxc       = npxc;
+    slot->cr0_bits   = cr0_bits;
     slot->virt       = virt;
-    slot->phys_page  = phys & ~0xfff;
+    slot->phys_page  = page;
     slot->rammask    = rammask;
     slot->xlat       = xlat;
     slot->xlat_val   = xlat_val;

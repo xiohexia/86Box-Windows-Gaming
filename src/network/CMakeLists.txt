@@ -23,10 +23,12 @@ list(APPEND net_sources
     net_switch.c
     net_dp8390.c
     net_lance.c
+    net_de202.c
     net_3c501.c
     net_3c503.c
     net_3c509b.c
     net_3c59x_eisa.c
+    net_3c90x.c
     net_ne2000.c
     net_ne2100.c
     net_pcnet.c
@@ -40,10 +42,11 @@ list(APPEND net_sources
     net_smc_epic100.c
     net_rtl8139.c
     net_dp83815.c
+    net_dp8393x.c
+    net_ibmlana.c
     net_via_rhine.c
     net_i8255x.c
     net_l80225.c
-    net_modem.c
     utils/getline.c
 )
 
@@ -113,7 +116,7 @@ if(ENABLE_MODEM_IPV6)
 endif()
 
 if(ENABLE_VSERVER_WINS OR ENABLE_VSERVER_SMB OR ENABLE_VSERVER_NETBEUI OR ENABLE_VSERVER_IPX OR ENABLE_VSERVER_PPTP
-   OR ENABLE_VSERVER_FTP OR ENABLE_VSERVER_TFTP)
+   OR ENABLE_VSERVER_FTP)
     target_compile_definitions(net PRIVATE ENABLE_VSERVER)
 endif()
 
@@ -139,10 +142,6 @@ endif()
 
 if(ENABLE_VSERVER_FTP)
     target_compile_definitions(net PRIVATE ENABLE_VSERVER_FTP)
-endif()
-
-if(ENABLE_VSERVER_TFTP)
-    target_compile_definitions(net PRIVATE ENABLE_VSERVER_TFTP)
 endif()
 
 if(ENABLE_VSERVER_RARP)

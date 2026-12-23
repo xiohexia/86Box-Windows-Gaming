@@ -136,7 +136,7 @@ typedef struct {
     };
 } char_port_t;
 
-extern const int       char_get_from_internal_name(const char *internal_name, int bus);
+extern int             char_get_from_internal_name(const char *internal_name, int bus);
 extern const device_t *char_get_device(const int id);
 
 extern void        *char_init(char_port_t *port, const device_t *device, int instance);
@@ -160,6 +160,7 @@ extern const device_t char_stdio_com_device;
 extern const device_t char_loopback_com_device;
 extern const device_t char_loopback_lpt_device;
 extern const device_t char_fujinet_com_device;
+extern const device_t char_midi_com_device;
 #ifdef USE_AUTOMATION
 extern const device_t char_automation_com_device;
 #endif

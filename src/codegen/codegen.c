@@ -124,6 +124,9 @@ int (*codegen_timing_jump_cycles)(void);
 void (*codegen_timing_save)(codegen_timing_state_t *state);
 void (*codegen_timing_load)(const codegen_timing_state_t *state);
 
+uint8_t  codegen_op_priced;
+uint32_t codegen_op_priced_pc;
+
 void
 codegen_timing_set(codegen_timing_t *timing)
 {
@@ -1344,6 +1347,34 @@ codegen_fpu_fdiv_ready(ir_data_t *ir)
     return codegen_fpu_rc_nearest(ir);
 }
 
+int
+codegen_fpu_rc_any(ir_data_t *ir)
+{
+    int jump_uop;
+
+    if (!((cpu_state.npxc >> 10) & 3))
+        return codegen_fpu_rc_nearest(ir);
+    if (!codegen_fpu_class_dirty)
+        return 1;
+    codegen_fpu_class_dirty = 0;
+    codegen_accumulate_flush(ir);
+    uop_MOV_IMM(ir, IREG_pc, codegen_instr_pc);
+    uop_MOVZX(ir, IREG_temp0, IREG_NPXC);
+    /* RC still other than nearest */
+    uop_AND_IMM(ir, IREG_temp1, IREG_temp0, 0xc00);
+    uop_CMP_IMM_JZ(ir, IREG_temp1, 0, codegen_exit_rout);
+    /* PC24 as it is now */
+    uop_AND_IMM(ir, IREG_temp1, IREG_temp0, 0x300);
+    if (!(cpu_state.npxc & 0x300)) {
+        jump_uop = uop_CMP_IMM_JZ_DEST(ir, IREG_temp1, 0);
+        uop_JMP(ir, codegen_exit_rout);
+        codegen_exit_stamp(ir, EXIT_FAULT_HELD);
+        uop_set_jump_dest(ir, jump_uop);
+    } else
+        uop_CMP_IMM_JZ(ir, IREG_temp1, 0, codegen_exit_rout);
+    return 1;
+}
+
 /* Whether the interpreter's fetch of len bytes at addr, an instruction's or
    a prefix's first byte, reads from the block's second page, and where it
    first does (*walk): addr, or the page's first byte, which a read split at
@@ -1907,9 +1938,12 @@ generate_call:
 
     /*An instruction behind a LOCK it can't take is a hand-over, which no
       unrolled copy repeats, so its event is not replayed*/
-    codegen_timing_peek = lock_illegal;
+    codegen_timing_peek   = lock_illegal;
+    codegen_timing_priced = 0;
     codegen_timing_opcode(opcode, fetchdat, op_32, op_pc);
-    codegen_timing_peek = 0;
+    codegen_timing_peek  = 0;
+    codegen_op_priced    = codegen_timing_priced;
+    codegen_op_priced_pc = cs + fetchdat_pc;
     codegen_accumulate_record(ACC_OPCODE, 0, opcode, fetchdat, op_32, op_pc);
 
     codegen_accumulate_timing(ir);
@@ -2292,6 +2326,13 @@ codegen_skip:
            lies past them itself: neither walks here */
         codegen_fetch_walk_off = 1;
         codegen_mark_code_present(block, cs + fetchdat_pc, fetch_len);
+        /* A byte past them that the timing model priced by its value is
+           code too, so a rewrite of it prices the instruction again. The op
+           reads it itself, if at all */
+        for (int c = fetch_len; c < 8; c++) {
+            if (codegen_op_priced & (1 << c))
+                codegen_mark_code_present(block, cs + fetchdat_pc + c, 1);
+        }
         codegen_fetch_walk_off = 0;
     }
 

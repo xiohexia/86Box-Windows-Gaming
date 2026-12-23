@@ -14,6 +14,10 @@
 uint64_t TIMER_USEC;
 uint64_t timer_target;
 
+/* The due time of the timer whose callback is running, in 32:32 format. */
+int       timer_cb_active = 0;
+uint128_t timer_cb_ts     = 0;
+
 /* Enabled timers live in a compact L1d-resident array sorted descending by
    ts_integer so the soonest-to-expire timer sits at timer_arr[timer_cnt - 1]:
    - timer_process() pops in O(1) and prefetches the next expiring pc_timer_t
@@ -139,12 +143,8 @@ timer_disable(pc_timer_t *timer)
         }
     }
 
-    {
-        uint32_t *p = NULL;
-        *p          = 5; /* Crash deliberately. */
-        fatal("timer_disable(): Attempting to disable an isolated "
-              "non-head timer incorrectly marked as enabled\n");
-    }
+    fatal("timer_disable(): Attempting to disable an isolated "
+          "non-head timer incorrectly marked as enabled\n");
 }
 
 void
@@ -176,9 +176,16 @@ timer_process(void)
                have a NULL callback when no operation
                is needed.
              */
+            const int       was_active = timer_cb_active;
+            const uint128_t was_ts     = timer_cb_ts;
+
+            timer_cb_active    = 1;
+            timer_cb_ts        = ((uint128_t) timer->ts_integer << 32) | timer->ts_frac;
             timer->in_callback = 1;
             timer->callback(timer->priv);
             timer->in_callback = 0;
+            timer_cb_active    = was_active;
+            timer_cb_ts        = was_ts;
         }
     }
 

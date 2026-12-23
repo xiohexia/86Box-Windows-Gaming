@@ -45,6 +45,7 @@
 #endif
 
 #define HAVE_STDARG_H
+#define PCLOG_IMPLEMENTATION
 #include <86box/86box.h>
 #include <86box/config.h>
 #include <86box/mem.h>
@@ -78,9 +79,14 @@
 #include <86box/lpt.h>
 #include <86box/serial.h>
 #include <86box/keyboard.h>
+#include <86box/vid_video_input.h>
+#include <86box/fm_radio.h>
+#include <86box/tv_station.h>
+#include <86box/vid_capture.h>
 #include <86box/mouse.h>
 #include <86box/gameport.h>
 #include <86box/fdd.h>
+#include <86box/media.h>
 #include <86box/fdd_audio.h>
 #include <86box/fdc_ext.h>
 #include <86box/hdd.h>
@@ -117,7 +123,7 @@
 #else
 #    define AUTOMATION_ACTIVE 0
 #endif
-#include <86box/machine_status.h>
+#include <86box/indicator.h>
 #include <86box/acpi.h>
 #include <86box/nv/vid_nv_rivatimer.h>
 #include <86box/vfio.h>
@@ -137,6 +143,8 @@ int tracing_on = 0;
 /* Commandline options. */
 int dump_on_exit        = 0; /* (O) dump regs on exit */
 int start_in_fullscreen = 0; /* (O) start in fullscreen */
+int start_fast_forward  = 0; /* (O) start in fast forward mode */
+int start_paused        = 0; /* (O) start paused */
 #ifdef _WIN32
 int force_debug = 0; /* (O) force debug output */
 #endif
@@ -167,6 +175,7 @@ int      auto_dialog_paused                     = 0;
 int      window_remember;
 int      vid_resize;                                              /* (C) allow resizing */
 int      invert_display                         = 0;              /* (C) invert the display */
+int      disable_doubling                       = 0;              /* (C) disable pixel and line doubling */
 int      suppress_overscan                      = 0;              /* (C) suppress overscans */
 int      lang_id                                = 0;              /* (G) language id */
 int      scale                                  = 0;              /* (C) screen scale factor */
@@ -194,9 +203,8 @@ int      mcamem_type[MCAMEM_MAX]                = { 0, 0, 0, 0 }; /* (C) enable 
 int      isamem_type[ISAMEM_MAX]                = { 0, 0, 0, 0 }; /* (C) enable ISA mem cards */
 int      isarom_type[ISAROM_MAX]                = { 0, 0, 0, 0 }; /* (C) enable ISA ROM cards */
 int      isartc_type                            = 0;              /* (C) enable ISA RTC card */
-int      gfxcard[GFXCARD_MAX]                   = { 0, 0 };       /* (C) graphics/video card */
+int      gfxcard[GFXCARD_MAX]                   = { 0 };          /* (C) graphics/video card */
 int      show_second_monitors                   = 1;              /* (C) show non-primary monitors */
-int      sound_is_float                         = 1;              /* (C) sound uses FP values */
 char     sound_input_dev_name[512]              = { 0 };          /* (C) name of sound input device  */
 int      sound_input_enabled                    = 0;              /* (C) enable sound input  */
 int      sound_sample_rate                      = FREQ_48000;     /* (C) sound output sample rate */
@@ -206,9 +214,13 @@ int      powervr_enabled                        = 0;              /* (C) video o
 int      ibm8514_standalone_enabled             = 0;              /* (C) video option */
 int      xga_standalone_enabled                 = 0;              /* (C) video option */
 int      da2_standalone_enabled                 = 0;              /* (C) video option */
+int      pc98_wab_enabled                       = 0;              /* (C) video option */
 uint32_t mem_size                               = 0;              /* (C) memory size (Installed on
                                                                          system board)*/
 uint32_t isa_mem_size                           = 0;              /* (C) memory size (ISA Memory Cards) */
+int      mem_ecc                                = 0;              /* (C) ECC memory modules installed */
+uint32_t mem_ecc_rate                           = 0;              /* (C) simulated correctable memory
+                                                                         errors per hour */
 int      cpu_use_dynarec                        = 0;              /* (C) cpu uses/needs Dyna */
 int      cpu                                    = 0;              /* (C) cpu type */
 int      fpu_type                               = 0;              /* (C) fpu type */
@@ -221,7 +233,6 @@ int      confirm_reset                          = 1;              /* (G) enable 
 int      confirm_exit                           = 1;              /* (G) enable exit confirmation */
 int      confirm_save                           = 1;              /* (G) enable save confirmation */
 int      chd_precache_level                     = 0;              /* (G) CHD precache level */
-int      fast_forward_new_machines              = 0;              /* (G) New machines start in fast forward */
 int      pit_mode                               = -1;             /* (C) force setting PIT mode */
 int      fm_driver                              = 0;              /* (C) select FM sound driver */
 int      open_dir_usr_path                      = 0;              /* (G) default file open dialog directory
@@ -232,13 +243,13 @@ int      do_auto_pause                          = 0;              /* (G) Auto-pa
                                                                          loss */
 int      do_auto_dialog_pause                   = 0;              /* (G) Auto-pause the emulator on dialog boxes */
 int      force_constant_mouse                   = 0;              /* (C) Force constant updating of the mouse */
-int      fast_forward_on_start                  = 0;              /* (C) Start the machine in fast forward */
 int      pause_on_sleep                         = 1;              /* (C) Pause the emulator while the guest
                                                                          is in an ACPI sleeping state */
 int      hook_enabled                           = 1;              /* (C) Keyboard hook is enabled */
 int      test_mode                              = 0;              /* (C) Test mode */
 char     uuid[MAX_UUID_LEN]                     = { '\0' };       /* (C) UUID or machine identifier */
 int      sound_muted                            = 0;              /* (C) Is sound muted? */
+int      serial_board_type                      = 0;              /* (C) Standalone serial board */
 int      jumpered_internal_ecp_dma              = 0;              /* (C) Jumpered internal EPC DMA */
 int      inhibit_multimedia_keys;                                 /* (G) Inhibit multimedia keys on Windows. */
 int      force_10ms;                                              /* (C) Force 10ms CPU frame intervals. */
@@ -817,6 +828,8 @@ pc_show_usage(void)
             "--automation-insecure\t\t- TCP: accept clients without a token (any local process,\n"
             "\t\t\t\t  or with --automation-allow-remote anyone, controls the machine)\n"
 #endif
+            "--fast-forward\t\t- start with fast forward enabled\n"
+            "--paused\t\t\t- start with the machine paused\n"
             "-A or --assetpath path\t\t- set 'path' to be asset path\n"
 #ifdef SHOW_EXTRA_PARAMS
             "-C or --config path\t\t- set 'path' to be config file\n"
@@ -835,7 +848,8 @@ pc_show_usage(void)
             "-H or --hwnd id,hwnd\t\t- sends back the main dialog's hwnd\n"
 #endif
 #endif
-            "-I or --image d:path\t\t- load 'path' as floppy image on drive d\n"
+            "-I or --image d:path\t\t- load 'path' as floppy image on drive d;\n"
+            "\t\t\t\t  an .m3u playlist loads its first image\n"
 #ifdef USE_INSTRUMENT
             "-J or --instrument name\t- set 'name' to be the profiling instrument\n"
 #endif
@@ -909,7 +923,6 @@ pc_init(int argc, char *argv[])
     int              win_rem_set_w = 0;
     int              win_rem_set_h = 0;
     char             drive = 0;
-    char            *temp2 = NULL;
     char            *what;
     const struct tm *info;
     time_t           now;
@@ -1044,6 +1057,10 @@ usage:
             if ((c + 1) == argc)
                 goto usage;
             snapshot_set_run_limit_ms(strtoull(argv[++c], NULL, 0));
+        } else if (!strcasecmp(argv[c], "--fast-forward")) {
+            start_fast_forward = 1;
+        } else if (!strcasecmp(argv[c], "--paused")) {
+            start_paused = 1;
         } else if (!strcasecmp(argv[c], "--fullscreen") || !strcasecmp(argv[c], "-F")) {
             start_in_fullscreen = 1;
         } else if (!strcasecmp(argv[c], "--logfile") || !strcasecmp(argv[c], "-L")) {
@@ -1085,12 +1102,13 @@ usage:
             if ((c + 1) == argc)
                 goto usage;
 
-            temp2 = (char *) calloc(2048, 1);
-            if (sscanf(argv[++c], "%c:%2047s", &drive, temp2) != 2) {
+            /* The path is everything after the colon, spaces included. */
+            const char *image = argv[++c];
+            if ((image[0] == '\0') || (image[1] != ':') || (image[2] == '\0')) {
                 fprintf(stderr, "Invalid input format for --image option.\n");
-                free(temp2);
                 goto usage;
             }
+            drive = image[0];
             const char old_drive = drive;
             drive = (char) (drive & 0x1f);
             if (old_drive > 0x40)
@@ -1099,11 +1117,9 @@ usage:
                 drive = 0;
             if (drive >= FDD_NUM)
                 drive = FDD_NUM - 1;
-            fn[(int) drive] = (char *) calloc(2048, 1);
-            strcpy(fn[(int) drive], temp2);
+            free(fn[(int) drive]);
+            fn[(int) drive] = strdup(&image[2]);
             pclog("Drive %c: %s\n", drive + 0x41, fn[(int) drive]);
-            free(temp2);
-            temp2 = NULL;
         } else if (!strcasecmp(argv[c], "--vmname") || !strcasecmp(argv[c], "-V")) {
             if ((c + 1) == argc)
                 goto usage;
@@ -1515,6 +1531,13 @@ usage:
             pclog("# Asset path: %s\n", cur_asset_path->path);
         }
 
+        /* Set before the CPU thread exists, so they apply from the first quantum;
+           the frontends pick the state up from runctl when the thread starts. */
+        if (start_fast_forward)
+            runctl_set_mode(RUN_MODE_FAST);
+        if (start_paused)
+            runctl_pause(RUN_PAUSE_USER);
+
         /*
          * We are about to read the configuration file, which MAY
          * put data into global variables (the hard- and floppy
@@ -1565,8 +1588,10 @@ usage:
         for (uint8_t i = 0; i < FDD_NUM; i++) {
             fdd_drive_t *drv = &drives[i];
             if (fn[i] != NULL) {
-                if (strlen(fn[i]) <= 511)
-                    strncpy(drv->image_path, fn[i], 511);
+                /* An image or a playlist. If it can't be used, the drive keeps the configured image. */
+                if ((strlen(fn[i]) > 511) ||
+                    !media_prepare(MEDIA_FLOPPY, i, fn[i], drv->image_path, sizeof(drv->image_path)))
+                    pclog("Drive %c: can't use %s\n", i + 0x41, fn[i]);
                 free(fn[i]);
                 fn[i] = NULL;
             }
@@ -1668,66 +1693,58 @@ pc_init_modules(void)
 
     /* Load the ROMs for the selected machine. */
     if (!machine_available(machine)) {
+        int fallback = -1;
+
         snprintf(temp, sizeof(temp), plat_get_string(STRING_HW_NOT_AVAILABLE_MACHINE), machine_getname(machine));
-        c       = 0;
-        machine = -1;
-        while (machine_get_internal_name_ex(c) != NULL) {
+        for (c = 0; machine_get_internal_name_ex(c) != NULL; c++) {
             if (machine_available(c)) {
-                ui_msgbox_header(MBX_WARNING, plat_get_string(STRING_HW_NOT_AVAILABLE_TITLE), temp);
-                machine = c;
-                config_save();
+                fallback = c;
                 break;
             }
-            c++;
         }
-        if (machine == -1) {
+        if (fallback == -1) {
             fatal("No available machines\n");
             exit(-1);
         }
+        if (ui_msgbox_header(MBX_WARNING | MBX_QUESTION_YN,
+                             plat_get_string(STRING_HW_NOT_AVAILABLE_TITLE), temp) != 1)
+            return 0;
+        machine = fallback;
+        config_save();
     }
 
     /* Make sure we have a usable video card. */
     if (!video_card_available(gfxcard[0])) {
+        int fallback = -1;
+
         memset(tempc, 0, sizeof(tempc));
         device_get_name(video_card_getdevice(gfxcard[0]), 0, tempc);
         snprintf(temp, sizeof(temp), plat_get_string(STRING_HW_NOT_AVAILABLE_VIDEO), tempc);
-        c = 0;
-        while (video_get_internal_name(c) != NULL) {
-            gfxcard[0] = -1;
+        for (c = 0; video_get_internal_name(c) != NULL; c++) {
             if (video_card_available(c)) {
-                ui_msgbox_header(MBX_WARNING, plat_get_string(STRING_HW_NOT_AVAILABLE_TITLE), temp);
-                gfxcard[0] = c;
-                config_save();
+                fallback = c;
                 break;
             }
-            c++;
         }
-        if (gfxcard[0] == -1) {
+        if (fallback == -1) {
             fatal("No available video cards\n");
             exit(-1);
         }
+        if (ui_msgbox_header(MBX_WARNING | MBX_QUESTION_YN,
+                             plat_get_string(STRING_HW_NOT_AVAILABLE_TITLE), temp) != 1)
+            return 0;
+        gfxcard[0] = fallback;
+        config_save();
     }
 
-    // TODO
-    for (uint8_t i = 1; i < GFXCARD_MAX; i ++) {
+    for (int i = 1; i < GFXCARD_MAX; i++) {
         if (!video_card_available(gfxcard[i])) {
             memset(tempc, 0, sizeof(tempc));
             device_get_name(video_card_getdevice(gfxcard[i]), 0, tempc);
             snprintf(temp, sizeof_w(temp), plat_get_string(STRING_HW_NOT_AVAILABLE_DEVICE), tempc);
-            ui_msgbox_header(MBX_WARNING, plat_get_string(STRING_HW_NOT_AVAILABLE_TITLE), temp);
-            gfxcard[i] = 0;
-        }
-    }
-
-    /* A card that cannot drive a second monitor must not be initialised in a secondary
-       slot, even when an older configuration file still names one. */
-    for (uint8_t i = 1; i < GFXCARD_MAX; i++) {
-        if ((gfxcard[i] == VID_NONE) || (gfxcard[i] == VID_INTERNAL) || (gfxcard[i] == VID_EXTERNAL))
-            continue;
-        if (!video_card_is_secondary(machine, gfxcard[0], gfxcard[i])) {
-            memset(tempc, 0, sizeof(tempc));
-            device_get_name(video_card_getdevice(gfxcard[i]), 0, tempc);
-            pclog("Video card #%i \"%s\" cannot drive a secondary display, disabling it.\n", i + 1, tempc);
+            if (ui_msgbox_header(MBX_WARNING | MBX_QUESTION_YN,
+                                 plat_get_string(STRING_HW_NOT_AVAILABLE_TITLE), temp) != 1)
+                return 0;
             gfxcard[i] = VID_NONE;
         }
     }
@@ -1758,6 +1775,7 @@ pc_init_modules(void)
 
     keyboard_init();
     joystick_init();
+    joystick_apply_default_axis_mapping();
 
     video_init();
 
@@ -1777,7 +1795,7 @@ pc_init_modules(void)
 
     video_reset_close();
 
-    machine_status_init();
+    indicator_init();
 
     serial_set_next_inst(0);
 
@@ -1871,6 +1889,41 @@ pc_send_cae(void)
     pc_send_ca(1);
 }
 
+/* Type an underscore on a PC-98: Shift with the RO key, as NP2kai's "Send
+   underscore" does, for host keyboards that have no JIS Ro key. Host scan
+   73h is the JIS Ro key, which the PC-98 keyboard translator maps to RO (33h)
+   under every host layout setting. A Shift the user already holds is left
+   alone. */
+void
+pc_send_underscore(void)
+{
+    const int shift_held = keyboard_recv(0x2a) || keyboard_recv(0x36);
+
+    if (!machine_has_bus(machine, MACHINE_PC98))
+        return;
+
+    keyboard_toggle_override();
+
+    if (!shift_held) {
+        keyboard_input(1, 0x2a); /* Left Shift pressed */
+        if (keyboard_get_in_reset())
+            goto cleanup;
+    }
+    keyboard_input(1, 0x73); /* Ro pressed */
+    if (keyboard_get_in_reset())
+        goto cleanup;
+    keyboard_input(0, 0x73); /* Ro released */
+    if (keyboard_get_in_reset())
+        goto cleanup;
+    if (!shift_held)
+        keyboard_input(0, 0x2a); /* Left Shift released */
+
+cleanup:
+    if (keyboard_get_in_reset())
+        keyboard_all_up();
+    keyboard_toggle_override();
+}
+
 /*
    Currently available API:
 
@@ -1945,7 +1998,7 @@ pc_reset_hard_close(void)
 
     scsi_disk_close();
 
-    closeal();
+    sound_output_close();
 
     video_reset_close();
 
@@ -2002,6 +2055,8 @@ pc_reset_hard_init(void)
 
     /* Initialize the actual machine and its basic modules. */
     machine_init();
+
+    capture_card_reset();
 
     /* Reset some basic devices. */
     shadowbios = 0;
@@ -2229,11 +2284,15 @@ pc_close(UNUSED(thread_t *ptr))
         dumpregs(0);
 #endif
 
-    video_close();
+    video_input_shutdown();
+    tv_station_close();
+    fm_radio_close();
 
     sound_close();
 
     device_close_all();
+
+    video_close();
 
     scsi_device_close_all();
 
@@ -2281,6 +2340,8 @@ pc_run(void)
        that finds no free port is named in a message box. */
     usb_hotplug_process();
 
+    cpu_turbo_button_process();
+
     /* Update the guest-CPU independent timer for devices with independent clock speed */
     rivatimer_update_all();
 
@@ -2295,6 +2356,9 @@ pc_run(void)
     else
         debugger_cpu_exec(pc_block_cycles(&pc_block, cpu_s->rspeed, force_10ms ? 100 : 1000));
     runctl_thread_quantum_done(force_10ms ? 10000 : 1000);
+    /* Start or stop the emulated keyboard's repeat for keys the UI thread
+       pressed or released during the block. */
+    keyboard_repeat_poll();
 #ifdef USE_GDBSTUB /* avoid a KBC FIFO overflow when CPU emulation is stalled */
     if (gdbstub_step == GDBSTUB_EXEC) {
 #endif
@@ -2321,20 +2385,20 @@ pc_run(void)
         do_stop();
 }
 
-/* Handler for the 1-second timer: sample the emulation speed. */
+/* Handler for the speed timer (every RUNCTL_SPEED_TICK_MS): sample the emulation speed. */
 void
-pc_onesec(void)
+pc_speed_tick(void)
 {
     runctl_speed_update();
 }
 
 void
-set_screen_size_monitor(int x, int y, int monitor_index)
+set_screen_size_monitor(int x, int y, monitor_t *monitor)
 {
-    int    temp_overscan_x = monitors[monitor_index].mon_overscan_x;
-    int    temp_overscan_y = monitors[monitor_index].mon_overscan_y;
-    int    is_svga         = (video_get_type_monitor(monitor_index) == VIDEO_FLAG_TYPE_SPECIAL) ||
-                             (video_get_type_monitor(monitor_index) == VIDEO_FLAG_TYPE_8514);
+    int    temp_overscan_x = monitor->mon_overscan_x;
+    int    temp_overscan_y = monitor->mon_overscan_y;
+    int    is_svga         = (video_get_type_monitor(monitor) == VIDEO_FLAG_TYPE_SPECIAL) ||
+                             (video_get_type_monitor(monitor) == VIDEO_FLAG_TYPE_8514);
     double dx;
     double dy;
     double dtx;
@@ -2354,8 +2418,8 @@ set_screen_size_monitor(int x, int y, int monitor_index)
         y = 2048;
 
     /* Save the new values as "real" (unscaled) resolution. */
-    monitors[monitor_index].mon_unscaled_size_x = x;
-    monitors[monitor_index].mon_efscrnsz_y      = y;
+    monitor->mon_unscaled_size_x = x;
+    monitor->mon_efscrnsz_y      = y;
 
     if (suppress_overscan)
         temp_overscan_x = temp_overscan_y = 0;
@@ -2381,99 +2445,95 @@ set_screen_size_monitor(int x, int y, int monitor_index)
                 /* EGA/(S)VGA without overscan */
                 dy = (dx / 4.0) * 3.0;
         }
-        monitors[monitor_index].mon_unscaled_size_y = (int) dy;
-    } else if (force_device_aspect && monitors[monitor_index].mon_device_aspect_x > 0 &&
-               monitors[monitor_index].mon_device_aspect_y > 0) {
-        monitors[monitor_index].mon_unscaled_size_y =
-            x * monitors[monitor_index].mon_device_aspect_y /
-            monitors[monitor_index].mon_device_aspect_x;
+        monitor->mon_unscaled_size_y = (int) dy;
+    } else if (force_device_aspect && monitor->mon_device_aspect_x > 0 &&
+               monitor->mon_device_aspect_y > 0) {
+        monitor->mon_unscaled_size_y =
+            x * monitor->mon_device_aspect_y /
+            monitor->mon_device_aspect_x;
     } else
-        monitors[monitor_index].mon_unscaled_size_y = monitors[monitor_index].mon_efscrnsz_y;
+        monitor->mon_unscaled_size_y = monitor->mon_efscrnsz_y;
 
     switch (scale) {
         case 0: /* 50% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x >> 1);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y >> 1);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x >> 1);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y >> 1);
             break;
 
         case 1: /* 100% */
-            monitors[monitor_index].mon_scrnsz_x = monitors[monitor_index].mon_unscaled_size_x;
-            monitors[monitor_index].mon_scrnsz_y = monitors[monitor_index].mon_unscaled_size_y;
+            monitor->mon_scrnsz_x = monitor->mon_unscaled_size_x;
+            monitor->mon_scrnsz_y = monitor->mon_unscaled_size_y;
             break;
 
         case 2: /* 150% */
-            monitors[monitor_index].mon_scrnsz_x = ((monitors[monitor_index].mon_unscaled_size_x * 3) >> 1);
-            monitors[monitor_index].mon_scrnsz_y = ((monitors[monitor_index].mon_unscaled_size_y * 3) >> 1);
+            monitor->mon_scrnsz_x = ((monitor->mon_unscaled_size_x * 3) >> 1);
+            monitor->mon_scrnsz_y = ((monitor->mon_unscaled_size_y * 3) >> 1);
             break;
 
         case 3: /* 200% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x << 1);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y << 1);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x << 1);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y << 1);
             break;
 
         case 4: /* 300% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x * 3);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y * 3);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x * 3);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y * 3);
             break;
 
         case 5: /* 400% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x << 2);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y << 2);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x << 2);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y << 2);
             break;
 
         case 6: /* 500% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x * 5);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y * 5);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x * 5);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y * 5);
             break;
 
         case 7: /* 600% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x * 6);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y * 6);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x * 6);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y * 6);
             break;
 
         case 8: /* 700% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x * 7);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y * 7);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x * 7);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y * 7);
             break;
 
         case 9: /* 800% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x << 3);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y << 3);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x << 3);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y << 3);
             break;
 
         default:
             break;
     }
 
-    plat_resize_request(monitors[monitor_index].mon_scrnsz_x, monitors[monitor_index].mon_scrnsz_y, monitor_index);
+    plat_resize_request(monitor->mon_scrnsz_x, monitor->mon_scrnsz_y, monitor);
 }
 
-void
-set_screen_size(int x, int y)
+static void
+resize_monitor(monitor_t *monitor, void *priv)
 {
-    set_screen_size_monitor(x, y, monitor_index_global);
-}
-
-void
-reset_screen_size_monitor(int monitor_index)
-{
-    set_screen_size(monitors[monitor_index].mon_unscaled_size_x, monitors[monitor_index].mon_efscrnsz_y);
+    const int natural = *(const int *) priv;
+    set_screen_size_monitor(monitor->mon_unscaled_size_x,
+                            natural ? monitor->mon_unscaled_size_y : monitor->mon_efscrnsz_y,
+                            monitor);
 }
 
 void
 reset_screen_size(void)
 {
-    for (uint8_t i = 0; i < MONITORS_NUM; i++)
-        set_screen_size(monitors[i].mon_unscaled_size_x, monitors[i].mon_efscrnsz_y);
+    int natural = 0;
+    video_monitor_for_each(resize_monitor, &natural);
 }
 
 void
 set_screen_size_natural(void)
 {
-    for (uint8_t i = 0; i < MONITORS_NUM; i++)
-        set_screen_size(monitors[i].mon_unscaled_size_x, monitors[i].mon_unscaled_size_y);
+    int natural = 1;
+    video_monitor_for_each(resize_monitor, &natural);
 }
-
 
 // Helper to find an accelerator key and return it's index in acc_keys
 int FindAccelerator(const char *name) {

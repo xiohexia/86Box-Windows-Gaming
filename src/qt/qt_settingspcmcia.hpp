@@ -16,11 +16,14 @@
 
 #include <QWidget>
 
+#include <vector>
+
+#include "qt_slirpforwardingdialog.hpp"
+
 extern "C" {
 #include <86box/pcmcia.h>
 }
 
-class QCheckBox;
 class QComboBox;
 class QGroupBox;
 class QLabel;
@@ -48,17 +51,29 @@ private:
         QComboBox   *netType;
         QLabel      *hostLabel;
         QComboBox   *host;
+        QPushButton *slirpFwd;
         int          cfgChanged = 0;
     };
+
+    /* SLiRP port forwarding rules accepted from the dialog, written to
+       the configuration only when the settings are saved. */
+    bool                              fwdChanged[PCMCIA_SOCKETS] = { false, false };
+    std::vector<SlirpForwardingDialog::Rule> fwdNew[PCMCIA_SOCKETS];
 
     void updateSocket(int s);
     void updateState();
     int  hostIndex(int s) const;
     bool cardSettingsChanged(int s) const;
 
-    int        machineId { 0 };
-    QCheckBox *enable;
-    Socket     sock[PCMCIA_SOCKETS];
+    bool controllerOn() const;   /* a bridge chosen, and the machine has its bus */
+    const struct _device_ *controllerDevice() const; /* the internal one: the machine's */
+    void updateInternalItem(int m); /* list "Internal device" only where machine m has one */
+
+    int          machineId { -1 }; /* -1 until the first onCurrentMachineChanged() */
+    QComboBox   *controller;
+    QPushButton *controllerConfigure;
+    int          controllerCfgChanged = 0;
+    Socket       sock[PCMCIA_SOCKETS];
 };
 
 #endif // QT_SETTINGSPCMCIA_HPP

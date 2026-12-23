@@ -216,6 +216,18 @@ pitf_snapshot_prepare(pitf_t *dev)
         pitf_sync_lazy_refresh(&dev->counters[i], 1);
 }
 
+static int
+pitf_ctr_get_outlevel(void *data, int counter_id)
+{
+    pitf_t *pit = (pitf_t *) data;
+    ctrf_t *ctr = &pit->counters[counter_id];
+
+    if (ctr->lazy_refresh)
+        pitf_sync_lazy_refresh(ctr, 0);
+
+    return (int) ctr->out;
+}
+
 void
 pitf_ctr_set_out_func(void *data, int counter_id, void (*func)(int new_out, int old_out, void *priv))
 {
@@ -819,6 +831,15 @@ ctr_reset(ctrf_t *ctr)
     ctr->using_timer = 1;
 }
 
+void
+pitf_device_reset(pitf_t *dev)
+{
+    for (uint8_t i = 0; i < NUM_COUNTERS; i++) {
+        timer_disable(&dev->counters[i].timer);
+        ctr_reset(&dev->counters[i]);
+    }
+}
+
 static void
 pitf_reset(pitf_t *dev)
 {
@@ -1014,6 +1035,7 @@ const pit_intf_t pit_fast_intf = {
     .read            = &pitf_read,
     .write           = &pitf_write,
     .get_count       = &pitf_ctr_get_count,
+    .get_outlevel    = &pitf_ctr_get_outlevel,
     .set_gate        = &pitf_ctr_set_gate,
     .set_using_timer = &pitf_ctr_set_using_timer,
     .set_out_func    = &pitf_ctr_set_out_func,

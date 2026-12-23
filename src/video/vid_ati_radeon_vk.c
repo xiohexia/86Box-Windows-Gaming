@@ -2382,7 +2382,7 @@ rvk_readback_color_to_vram(radeon_t *dev, uint32_t stg_slot, uint32_t w, uint32_
         if (total_bytes > 0) {
             uint32_t p0   = vram_off >> 12;
             uint32_t p1   = (vram_off + total_bytes - 1u) >> 12;
-            uint8_t  mark = (dev->svga.vc >= dev->svga.dispend) ? 1u : (uint8_t) changeframecount;
+            uint8_t  mark = (dev->svga.vc >= dev->svga.dispend) ? 1u : (uint8_t) dev->svga.monitor->mon_changeframecount;
             for (uint32_t p = p0; p <= p1; p++)
                 dev->svga.changedvram[p] = mark;
             radeon_mark_vram_dirty_blocks(dev, vram_off, total_bytes);

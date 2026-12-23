@@ -56,6 +56,8 @@ typedef struct ac97_via_sgd_t {
     int      vol_r;
     int      pos;
     int32_t  buffer[SOUNDBUFLEN * 2];
+    void      *src;   /* PCM, FM and modem out each have a source at their rate */
+    const int *clock; /* its position */
     uint64_t timer_latch;
 
     pc_timer_t dma_timer;
@@ -87,16 +89,19 @@ typedef struct _ac97_via_ {
     ac97_codec_t  *audio_codec;
     ac97_codec_t  *modem_codec;
     ac97_via_sgd_t sgd[6];
+    void          *src_snd;
 
     int master_vol_l;
     int master_vol_r;
     int cd_vol_l;
     int cd_vol_r;
 
+    void *line_mon; /* the codec playing the line in */
+
     /* the audio record channel (SGD write channel, 10h-1Fh). The
        host's input frames (at in_rate) wait in in_ring until the codec's
        ADC, clocked at its own rate by sgd[1]'s poll timer, takes them. */
-    int16_t  in_ring[AC97_VIA_IN_RING * 2];
+    int16_t  in_ring[AC97_VIA_IN_RING * 3]; /* line L/R, then the microphone (the host's input, mono) */
     uint32_t in_wr;
     uint32_t in_rd;
     double   in_frac;
@@ -279,6 +284,14 @@ ac97_via_sgd_read(uint16_t addr, void *priv)
                 ret = dev->sgd[addr >> 4].sample_count >> 16;
                 break;
 
+            case 0x8c:
+                ret = dev->modem_codec ? (dev->modem_codec->gpi & 0xff) : dev->sgd_regs[addr];
+                break;
+
+            case 0x8d:
+                ret = dev->modem_codec ? (dev->modem_codec->gpi >> 8) : dev->sgd_regs[addr];
+                break;
+
             default:
                 ret = dev->sgd_regs[addr];
                 break;
@@ -320,6 +333,14 @@ ac97_via_sgd_read(uint16_t addr, void *priv)
 
                 ret |= (dev->sgd_regs[0x40] & 0x80) >> 3;
                 ret |= (dev->sgd_regs[0x50] & 0x80) >> 2;
+                break;
+
+            case 0x8c:
+                ret = dev->modem_codec ? (dev->modem_codec->gpi & 0xff) : dev->sgd_regs[addr];
+                break;
+
+            case 0x8d:
+                ret = dev->modem_codec ? (dev->modem_codec->gpi >> 8) : dev->sgd_regs[addr];
                 break;
 
             default:
@@ -388,6 +409,8 @@ ac97_via_sgd_write(uint16_t addr, uint8_t val, void *priv)
                             if (dev->in_idle || !timer_is_enabled(&dev->sgd[1].poll_timer))
                                 timer_set_delay_u64(&dev->sgd[1].poll_timer, dev->sgd[1].timer_latch);
                             dev->in_idle = 0;
+                        } else if (((addr & 0xf0) == 0x40) || ((addr & 0xf0) == 0x50)) {
+                            dev->sgd[addr >> 4].fifo_pos = dev->sgd[addr >> 4].fifo_end = 0;
                         }
 
                         /* Start the actual SGD process. */
@@ -441,14 +464,12 @@ ac97_via_sgd_write(uint16_t addr, uint8_t val, void *priv)
                     if (codec->regs[0x3c >> 1]) {
                         if (!dev->modem_codec) {
                             dev->modem_codec = codec;
-                            if (val & 0x80)
-                                ac97_via_update_codec(dev);
+                            ac97_via_update_codec(dev);
                         }
-                        /* Start modem pollers. */
+                        /* Start synchronous modem TX/RX poller. */
                         if (!dev->modem_enabled) {
                             dev->modem_enabled = 1;
                             timer_set_delay_u64(&dev->sgd[4].poll_timer, dev->sgd[4].timer_latch);
-                            timer_set_delay_u64(&dev->sgd[5].poll_timer, dev->sgd[5].timer_latch);
                         }
                     } else if (!dev->audio_codec) {
                         dev->audio_codec = codec;
@@ -651,10 +672,60 @@ ac97_via_update_stereo(ac97_via_t *dev, ac97_via_sgd_t *sgd)
     else if (r > 32767)
         r = 32767;
 
-    for (; sgd->pos < sound_pos_global; sgd->pos++) {
+    const int clk = SOUND_CLOCK(sgd->clock, sound_pos_global);
+
+    for (; sgd->pos < clk; sgd->pos++) {
         sgd->buffer[sgd->pos * 2]     = l;
         sgd->buffer[sgd->pos * 2 + 1] = r;
     }
+}
+
+static void
+ac97_via_update_modem(ac97_via_t *dev, ac97_via_sgd_t *sgd)
+{
+    /* The modem's speaker output goes through the Phone input of the audio
+       codec on the same AC-link. With none, as with the audio on a card,
+       play it at the levels the modem codec gives it. */
+    if (dev->audio_codec) {
+        ac97_via_update_stereo(dev, sgd);
+        return;
+    }
+
+    int clk = SOUND_CLOCK(sgd->clock, sound_pos_global);
+
+    for (; sgd->pos < clk; sgd->pos++) {
+        sgd->buffer[sgd->pos * 2]     = sgd->out_l;
+        sgd->buffer[sgd->pos * 2 + 1] = sgd->out_r;
+    }
+}
+
+static void
+ac97_via_sgd_load_entry(ac97_via_t *dev, ac97_via_sgd_t *sgd)
+{
+    /* (Re)load entry pointer if required. */
+    if (sgd->restart & 2)
+        sgd->entry_ptr = AS_U32(dev->sgd_regs[sgd->id | 0x4]) & 0xfffffffe; /* TODO: probe real hardware - does "even addr" actually mean dword aligned? */
+    sgd->restart = 0;
+
+    /* Read entry. */
+    // sgd->sample_ptr = mem_readl_phys(sgd->entry_ptr);
+    dma_bm_read(sgd->entry_ptr, (uint8_t *) &sgd->sample_ptr, 4, 4);
+    sgd->entry_ptr += 4;
+    // sgd->sample_count = mem_readl_phys(sgd->entry_ptr);
+    dma_bm_read(sgd->entry_ptr, (uint8_t *) &sgd->sample_count, 4, 4);
+    sgd->entry_ptr += 4;
+#ifdef ENABLE_AC97_VIA_LOG
+    if (((sgd->sample_ptr == 0xffffffff) && (sgd->sample_count == 0xffffffff)) || ((sgd->sample_ptr == 0x00000000) && (sgd->sample_count == 0x00000000)))
+        fatal("AC97 VIA: Invalid SGD %d entry %08X%08X at %08X\n", sgd->id >> 4,
+              sgd->sample_ptr, sgd->sample_count, sgd->entry_ptr - 8);
+#endif
+
+    /* Extract flags from the most significant byte. */
+    sgd->entry_flags = sgd->sample_count >> 24;
+    sgd->sample_count &= 0xffffff;
+
+    ac97_via_log("AC97 VIA: Starting SGD %d block at %08X start %08X len %06X flags %02X\n", sgd->id >> 4,
+                 sgd->entry_ptr - 8, sgd->sample_ptr, sgd->sample_count, sgd->entry_flags);
 }
 
 static void
@@ -676,45 +747,31 @@ ac97_via_sgd_process(void *priv)
        emptied to memory a dword at a time (fifo_end): it moves only once
        the ADC has a dword ready -- or, at the end of a block whose byte
        count is not a multiple of 4, the bytes left of it. */
-    const uint32_t need = (!sgd->restart && (sgd->sample_count > 0) && (sgd->sample_count < 4)) ? sgd->sample_count : 4;
-    if (((sgd_status & 0xc7) == 0x80) &&
-        ((sgd->id == 0x10) ? ((sgd->fifo_pos - sgd->fifo_end) >= need) :
-                             (sgd->always_run || ((sgd->fifo_end - sgd->fifo_pos) <= (sizeof(sgd->fifo) - 4))))) {
+    uint32_t need = (!sgd->restart && (sgd->sample_count > 0) && (sgd->sample_count < 4)) ? (uint32_t) sgd->sample_count : 4;
+    int      can_run;
+    if ((sgd->id == 0x10) || (sgd->id == 0x50))
+        can_run = (sgd->fifo_pos - sgd->fifo_end) >= need;
+    else if (sgd->id == 0x40)
+        /* Keep modem TX DMA locked to the codec sample clock rather than
+           prefetching a full 32-byte FIFO ahead of modem RX (SGD 5); drivers
+           such as SmartLink start SGD 4 just behind SGD 5 and refill the next
+           TX block in the SGD 5 interrupt/DPC. */
+        can_run = (sgd->fifo_end - sgd->fifo_pos) == 0;
+    else
+        can_run = sgd->always_run || ((sgd->fifo_end - sgd->fifo_pos) <= (sizeof(sgd->fifo) - 4));
+    if (((sgd_status & 0xc7) == 0x80) && can_run) {
         /* Move on to the next block if no entry is present. */
-        if (sgd->restart) {
-            /* (Re)load entry pointer if required. */
-            if (sgd->restart & 2)
-                sgd->entry_ptr = AS_U32(dev->sgd_regs[sgd->id | 0x4]) & 0xfffffffe; /* TODO: probe real hardware - does "even addr" actually mean dword aligned? */
-            sgd->restart = 0;
-
-            /* Read entry. */
-            // sgd->sample_ptr = mem_readl_phys(sgd->entry_ptr);
-            dma_bm_read(sgd->entry_ptr, (uint8_t *) &sgd->sample_ptr, 4, 4);
-            sgd->entry_ptr += 4;
-            // sgd->sample_count = mem_readl_phys(sgd->entry_ptr);
-            dma_bm_read(sgd->entry_ptr, (uint8_t *) &sgd->sample_count, 4, 4);
-            sgd->entry_ptr += 4;
-#ifdef ENABLE_AC97_VIA_LOG
-            if (((sgd->sample_ptr == 0xffffffff) && (sgd->sample_count == 0xffffffff)) || ((sgd->sample_ptr == 0x00000000) && (sgd->sample_count == 0x00000000)))
-                fatal("AC97 VIA: Invalid SGD %d entry %08X%08X at %08X\n", sgd->id >> 4,
-                      sgd->sample_ptr, sgd->sample_count, sgd->entry_ptr - 8);
-#endif
-
-            /* Extract flags from the most significant byte. */
-            sgd->entry_flags = sgd->sample_count >> 24;
-            sgd->sample_count &= 0xffffff;
-
-            ac97_via_log("AC97 VIA: Starting SGD %d block at %08X start %08X len %06X flags %02X\n", sgd->id >> 4,
-                         sgd->entry_ptr - 8, sgd->sample_ptr, sgd->sample_count, sgd->entry_flags);
-        }
+        if (sgd->restart)
+            ac97_via_sgd_load_entry(dev, sgd);
 
         /* a dword at a time, but never past the end of the block: the
            count is in bytes, and a block need not be a multiple of 4 (VIA's
            Win2000 driver records 44.1 kHz mono or 8-bit in such blocks).
            Moving whole dwords wrote (or played) the bytes past the block and
            lost them from the stream at every block end. */
-        const uint32_t len  = ((sgd->sample_count > 0) && (sgd->sample_count < 4)) ? sgd->sample_count : 4;
-        const int      xfer = (len == 4) ? 4 : ((len == 2) ? 2 : 1);
+        uint32_t max_len = (sgd->id == 0x40) ? 2 : 4;
+        uint32_t len     = ((sgd->sample_count > 0) && (sgd->sample_count < (int32_t) max_len)) ? (uint32_t) sgd->sample_count : max_len;
+        int      xfer    = (len == 4) ? 4 : ((len == 2) ? 2 : 1);
         uint8_t        data[4];
 
         if (sgd->id & 0x10) {
@@ -786,6 +843,14 @@ ac97_via_sgd_process(void *priv)
                 }
             }
             ac97_via_log("\n");
+
+            /* On modem SGD channels, immediately advance to the next descriptor
+               before raising the interrupt so drivers reading CURR_PTR / CURR_COUNT
+               in the ISR see the wrapped table pointer and fresh block count rather
+               than count=0 and an out-of-bounds EOL pointer. */
+            if (((sgd->id == 0x40) || (sgd->id == 0x50)) &&
+                (dev->sgd_regs[sgd->id] & 0x80) && !(sgd->entry_flags & 0x20))
+                ac97_via_sgd_load_entry(dev, sgd);
 
             /* Fire any requested status interrupts. */
             ac97_via_update_irqs(dev);
@@ -883,44 +948,50 @@ ac97_via_poll_fm(void *priv)
 static void
 ac97_via_poll_modem(void *priv)
 {
-    ac97_via_sgd_t *sgd = (ac97_via_sgd_t *) priv;
-    ac97_via_t     *dev = sgd->dev;
+    ac97_via_sgd_t *sgd    = (ac97_via_sgd_t *) priv;
+    ac97_via_t     *dev    = sgd->dev;
+    ac97_via_sgd_t *cap    = &dev->sgd[5];
+    int16_t         tx_smp  = 0;
+    int16_t         rx_smp  = 0;
+    int16_t         aout_tx = 0;
+    int16_t         aout_rx = 0;
 
     /* Schedule next run if modem playback/capture is enabled. */
     if (dev->modem_enabled)
         timer_advance_u64(&sgd->poll_timer, sgd->timer_latch);
 
-    /* Update modem audio buffer. */
-    ac97_via_update_stereo(dev, sgd);
+    /* Update the speaker output buffer (L = transmit path, R = receive path). */
+    ac97_via_update_modem(dev, sgd);
 
-    /* Feed next sample from the FIFO.
-       The data format is not documented, but it probes as 16-bit mono at the codec sample rate. */
-    if ((sgd->fifo_end - sgd->fifo_pos) >= 2) {
-        sgd->out_l = sgd->out_r = AS_I16(sgd->fifo[sgd->fifo_pos & (sizeof(sgd->fifo) - 1)]);
+    /* Pull next 16-bit mono TX sample from SGD 4 FIFO. */
+    if ((dev->sgd_regs[0x40] & 0x80) && ((sgd->fifo_end - sgd->fifo_pos) >= 2)) {
+        tx_smp = AS_I16(sgd->fifo[sgd->fifo_pos & (sizeof(sgd->fifo) - 1)]);
         sgd->fifo_pos += 2;
-        return;
     }
 
-    /* Feed silence if the FIFO is empty. */
-    sgd->out_l = sgd->out_r = 0;
+#ifdef USE_SOFTMODEM
+    if (dev->modem_codec)
+        ac97_codec_modem_sample(dev->modem_codec, tx_smp, &rx_smp, &aout_tx, &aout_rx);
+#else
+    (void) tx_smp;
+#endif
+
+    /* Push 16-bit mono RX sample into SGD 5 capture FIFO. */
+    if ((dev->sgd_regs[0x50] & 0x80) && ((cap->fifo_pos - cap->fifo_end) <= (sizeof(cap->fifo) - 2))) {
+        AS_I16(cap->fifo[cap->fifo_pos & (sizeof(cap->fifo) - 1)]) = rx_smp;
+        cap->fifo_pos += 2;
+    }
+
+    /* Play the modem codec's speaker output, one channel per path. */
+    sgd->out_l = aout_tx;
+    sgd->out_r = aout_rx;
 }
 
 static void
 ac97_via_poll_modem_capture(void *priv)
 {
-    ac97_via_sgd_t *sgd = (ac97_via_sgd_t *) priv;
-    ac97_via_t     *dev = sgd->dev;
-
-    /* Schedule next run if modem playback/capture is enabled. */
-    if (dev->modem_enabled)
-        timer_advance_u64(&sgd->poll_timer, sgd->timer_latch);
-
-    /* Feed next sample into the FIFO.
-       The data format is not documented, but it probes as 16-bit mono at the codec sample rate. */
-    if ((sgd->fifo_end - sgd->fifo_pos) >= 2) {
-        AS_I16(sgd->fifo[sgd->fifo_pos & (sizeof(sgd->fifo) - 1)]) = 0;
-        sgd->fifo_pos += 2;
-    }
+    /* Modem capture is driven synchronously by ac97_via_poll_modem(). */
+    (void) priv;
 }
 
 /* the host's input is opened only while the record channel runs. */
@@ -939,10 +1010,10 @@ ac97_via_record_input(ac97_via_t *dev, int on)
     }
 }
 
-/* one frame of the host's input at the ADC's rate (linear
-   interpolation; silence while none has come). */
+/* one frame of the inputs at the ADC's rate, Line In and the microphone
+   (linear interpolation; silence while none has come). */
 static void
-ac97_via_record_host_frame(ac97_via_t *dev, double rate, int *l, int *r)
+ac97_via_record_host_frame(ac97_via_t *dev, double rate, int *l, int *r, int *mic)
 {
     const uint32_t i0    = dev->in_rd % AC97_VIA_IN_RING;
     const uint32_t i1    = (dev->in_rd + 1) % AC97_VIA_IN_RING;
@@ -955,13 +1026,14 @@ ac97_via_record_host_frame(ac97_via_t *dev, double rate, int *l, int *r)
         dev->in_primed = 1;
     if (!dev->in_primed || (avail < 2)) {
         dev->in_primed = 0;
-        *l = *r = 0;
+        *l = *r = *mic = 0;
         return;
     }
 
     frac = dev->in_frac;
-    *l   = (int) (dev->in_ring[i0 * 2] + ((dev->in_ring[i1 * 2] - dev->in_ring[i0 * 2]) * frac));
-    *r   = (int) (dev->in_ring[i0 * 2 + 1] + ((dev->in_ring[i1 * 2 + 1] - dev->in_ring[i0 * 2 + 1]) * frac));
+    *l   = (int) (dev->in_ring[i0 * 3] + ((dev->in_ring[i1 * 3] - dev->in_ring[i0 * 3]) * frac));
+    *r   = (int) (dev->in_ring[i0 * 3 + 1] + ((dev->in_ring[i1 * 3 + 1] - dev->in_ring[i0 * 3 + 1]) * frac));
+    *mic = (int) (dev->in_ring[i0 * 3 + 2] + ((dev->in_ring[i1 * 3 + 2] - dev->in_ring[i0 * 3 + 2]) * frac));
 
     dev->in_frac += (double) dev->in_rate / rate;
     while ((dev->in_frac >= 1.0) && ((dev->in_wr - dev->in_rd) > 1)) {
@@ -973,16 +1045,15 @@ ac97_via_record_host_frame(ac97_via_t *dev, double rate, int *l, int *r)
 }
 
 /* what the codec's record select (1Ah) puts on one ADC channel.
-   The host's input is both the microphone (mono, with the mic's 20 dB
-   boost, 0Eh bit 6) and Line In; the stereo/mono mix is what the codec
+   The microphone is the host's input, mixed to mono (20 dB boost in 0Eh
+   bit 6); Line In the devices cabled to it. The stereo/mono mix is what the codec
    mixes for its outputs: Line In and Mic at their volumes, and the PCM
    and FM channels' output. CD, video, aux and phone have nothing. */
 static int
-ac97_via_record_source(ac97_via_t *dev, int sel, int right, int host_l, int host_r)
+ac97_via_record_source(ac97_via_t *dev, int sel, int right, int line_l, int line_r, int mic)
 {
     ac97_codec_t *codec = dev->audio_codec;
-    const int     mic   = (host_l + host_r) / 2;
-    const int     host  = right ? host_r : host_l;
+    const int     line  = right ? line_r : line_l;
     double        val;
     int           vol_l;
     int           vol_r;
@@ -992,12 +1063,12 @@ ac97_via_record_source(ac97_via_t *dev, int sel, int right, int host_l, int host
             return (codec->regs[0x0e >> 1] & 0x0040) ? (mic * 10) : mic;
 
         case 4: /* Line In */
-            return host;
+            return line;
 
         case 5: /* Stereo Mix */
         case 6: /* Mono Mix */
             ac97_codec_getattn(codec, 0x10, &vol_l, &vol_r);
-            val = ((double) (sel == 6 ? ((host_l + host_r) / 2) : host) * (right ? vol_r : vol_l)) / 32767.0;
+            val = ((double) (sel == 6 ? ((line_l + line_r) / 2) : line) * (right ? vol_r : vol_l)) / 32767.0;
             ac97_codec_getattn(codec, 0x0e, &vol_l, &vol_r);
             val += ((double) ((codec->regs[0x0e >> 1] & 0x0040) ? (mic * 10) : mic) * vol_r) / 32767.0;
             if (sel == 6) {
@@ -1023,12 +1094,13 @@ static void
 ac97_via_record_frame(ac97_via_t *dev, double rate, int *l, int *r)
 {
     ac97_codec_t *codec = dev->audio_codec;
-    int           host_l;
-    int           host_r;
+    int           line_l;
+    int           line_r;
+    int           mic;
     uint16_t      sel;
     uint16_t      gain;
 
-    ac97_via_record_host_frame(dev, rate, &host_l, &host_r);
+    ac97_via_record_host_frame(dev, rate, &line_l, &line_r, &mic);
 
     if (!codec || (codec->regs[0x26 >> 1] & 0x0100) || (codec->regs[0x1c >> 1] & 0x8000)) {
         *l = *r = 0;
@@ -1038,8 +1110,8 @@ ac97_via_record_frame(ac97_via_t *dev, double rate, int *l, int *r)
     sel  = codec->regs[0x1a >> 1];
     gain = codec->regs[0x1c >> 1];
 
-    *l = ac97_via_record_source(dev, (sel >> 8) & 7, 0, host_l, host_r);
-    *r = ac97_via_record_source(dev, sel & 7, 1, host_l, host_r);
+    *l = ac97_via_record_source(dev, (sel >> 8) & 7, 0, line_l, line_r, mic);
+    *r = ac97_via_record_source(dev, sel & 7, 1, line_l, line_r, mic);
 
     *l = (int) (*l * pow(10.0, (((gain >> 8) & 0x0f) * 1.5) / 20.0));
     *r = (int) (*r * pow(10.0, ((gain & 0x0f) * 1.5) / 20.0));
@@ -1114,13 +1186,14 @@ ac97_via_poll_record(void *priv)
         sgd->fifo[sgd->fifo_pos++ & (sizeof(sgd->fifo) - 1)] = frame[i];
 }
 
-/* the host's input, as sound.c hands it over (interleaved stereo at
-   the capture rate). Kept within a quarter second of the ADC. */
+/* the inputs, as sound.c hands them over: the host's input (the
+   microphone) and the line in, each interleaved stereo at the capture
+   rate. Kept within a quarter second of the ADC. */
 static void
-ac97_via_put_buffer(int16_t *buffer, int len, void *priv)
+ac97_via_put_buffer(int16_t *host, int16_t *line, int len, void *priv)
 {
     ac97_via_t *dev      = (ac97_via_t *) priv;
-    const int   cap_rate = al_capture_get_rate();
+    const int   cap_rate = sound_backend_input_get_rate();
     uint32_t    keep;
 
     if (!dev->in_started)
@@ -1131,8 +1204,9 @@ ac97_via_put_buffer(int16_t *buffer, int len, void *priv)
     for (int c = 0; c < len; c++) {
         const uint32_t i = dev->in_wr % AC97_VIA_IN_RING;
 
-        dev->in_ring[i * 2]     = buffer[c * 2];
-        dev->in_ring[i * 2 + 1] = buffer[c * 2 + 1];
+        dev->in_ring[i * 3]     = line[c * 2];
+        dev->in_ring[i * 3 + 1] = line[c * 2 + 1];
+        dev->in_ring[i * 3 + 2] = (int16_t) (((int32_t) host[c * 2] + host[c * 2 + 1]) / 2);
         dev->in_wr++;
     }
 
@@ -1148,19 +1222,17 @@ ac97_via_put_buffer(int16_t *buffer, int len, void *priv)
 static void
 ac97_via_get_buffer(int32_t *buffer, uint16_t len, void *priv)
 {
-    ac97_via_t *dev = (ac97_via_t *) priv;
+    ac97_via_sgd_t *sgd = (ac97_via_sgd_t *) priv;
 
-    ac97_via_update_stereo(dev, &dev->sgd[0]);
-    ac97_via_update_stereo(dev, &dev->sgd[2]);
-    ac97_via_update_stereo(dev, &dev->sgd[4]);
+    if (sgd->id == 0x40)
+        ac97_via_update_modem(sgd->dev, sgd);
+    else
+        ac97_via_update_stereo(sgd->dev, sgd);
 
-    for (uint16_t c = 0; c < len * 2; c++) {
-        buffer[c] += dev->sgd[0].buffer[c] / 2;
-        buffer[c] += dev->sgd[2].buffer[c] / 2;
-        buffer[c] += dev->sgd[4].buffer[c] / 2;
-    }
+    for (int c = 0; c < len * 2; c++)
+        buffer[c] += sgd->buffer[c] / 2;
 
-    dev->sgd[0].pos = dev->sgd[2].pos = dev->sgd[4].pos = 0;
+    sgd->pos = 0;
 }
 
 static void
@@ -1172,6 +1244,26 @@ ac97_via_filter_cd_audio(int channel, double *buffer, void *priv)
 
     c       = ((*buffer) * volume) / 65536.0;
     *buffer = c;
+}
+
+/* Line In into the output: the codec's Line In volume (10h, muted at reset),
+   then the master, at CD audio's scale when the master is at 0 dB. */
+static void
+ac97_via_line_gain(void *priv, double *l, double *r)
+{
+    const ac97_via_t *dev = (const ac97_via_t *) priv;
+    int               vol_l;
+    int               vol_r;
+
+    if (dev->audio_codec == NULL) {
+        *l = *r = 0.0;
+        return;
+    }
+
+    ac97_codec_getattn(dev->audio_codec, 0x10, &vol_l, &vol_r);
+
+    *l = (((double) vol_l / 65536.0) * dev->master_vol_l) / 32767.0;
+    *r = (((double) vol_r / 65536.0) * dev->master_vol_r) / 32767.0;
 }
 
 static void
@@ -1187,7 +1279,9 @@ ac97_via_speed_changed(void *priv)
         freq = (double) SOUND_FREQ;
 
     dev->sgd[0].timer_latch = (uint64_t) ((double) TIMER_USEC * (1000000.0 / freq));
+    sound_source_set_rate(dev->sgd[0].src, freq);
     dev->sgd[2].timer_latch = (uint64_t) ((double) TIMER_USEC * (1000000.0 / 24000.0)); /* FM operates at a fixed 24 KHz */
+    sound_source_set_rate(dev->sgd[2].src, 24000.0);
 
     /* the record channel runs at the codec's PCM L/R ADC rate, which
        is variable only with the codec's VRA (2Ah bit 0) on as well. */
@@ -1205,6 +1299,7 @@ ac97_via_speed_changed(void *priv)
         freq = (double) SOUND_FREQ;
 
     dev->sgd[4].timer_latch = dev->sgd[5].timer_latch = (uint64_t) ((double) TIMER_USEC * (1000000.0 / freq));
+    sound_source_set_rate(dev->sgd[4].src, freq);
 }
 
 static void *
@@ -1215,9 +1310,7 @@ ac97_via_init(UNUSED(const device_t *info))
     ac97_via_log("AC97 VIA: init()\n");
 
     /* Set up codecs. */
-    ac97_codec       = &dev->codec[0];
-    ac97_codec_count = sizeof(dev->codec) / sizeof(dev->codec[0]);
-    ac97_codec_id    = 0;
+    ac97_codec_attach(&dev->codec[0], sizeof(dev->codec) / sizeof(dev->codec[0]));
 
     /* Set up SGD channels. */
     for (uint8_t i = 0; i < (sizeof(dev->sgd) / sizeof(dev->sgd[0])); i++) {
@@ -1246,10 +1339,22 @@ ac97_via_init(UNUSED(const device_t *info))
     timer_set_delay_u64(&dev->sgd[2].poll_timer, dev->sgd[2].timer_latch / 2);
 
     /* Set up playback handler. */
-    sound_add_handler(ac97_via_get_buffer, dev);
+    dev->src_snd = sound_source_add_stream(I_NORMAL, ac97_via_get_buffer, &dev->sgd[0]);
+    sound_source_set_label(dev->src_snd, "PCM");
+    dev->sgd[0].src   = dev->src_snd;
+    dev->sgd[0].clock = sound_source_get_pos_ptr(dev->src_snd);
+    dev->line_mon     = sound_line_monitor_add(ac97_via_line_gain, dev);
+    /* After the other sources, so that their saved gains keep their meaning. */
+    dev->sgd[2].src = sound_source_add_stream(I_NORMAL, ac97_via_get_buffer, &dev->sgd[2]);
+    sound_source_set_label(dev->sgd[2].src, "FM");
+    dev->sgd[2].clock = sound_source_get_pos_ptr(dev->sgd[2].src);
+    dev->sgd[4].src   = sound_source_add_stream(I_NORMAL, ac97_via_get_buffer, &dev->sgd[4]);
+    sound_source_set_label(dev->sgd[4].src, "Modem");
+    dev->sgd[4].clock = sound_source_get_pos_ptr(dev->sgd[4].src);
+    ac97_via_speed_changed(dev);
 
     /* and the record channel's input. */
-    sound_in_add_handler(ac97_via_put_buffer, dev);
+    sound_in_add_split_handler(ac97_via_put_buffer, dev);
 
     return dev;
 }
@@ -1262,6 +1367,10 @@ ac97_via_close(void *priv)
     ac97_via_log("AC97 VIA: close()\n");
 
     ac97_via_record_input(dev, 0); /* */
+    sound_source_remove(dev->src_snd);
+    sound_source_remove(dev->sgd[2].src);
+    sound_source_remove(dev->sgd[4].src);
+    sound_line_monitor_remove(dev->line_mon);
 
     free(dev);
 }

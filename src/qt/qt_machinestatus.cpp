@@ -27,6 +27,7 @@ extern "C" {
 #include <86box/cassette.h>
 #include <86box/cdrom.h>
 #include <86box/cdrom_interface.h>
+#include <86box/cdrom_mke.h>
 #include <86box/fdd.h>
 #include <86box/lpt.h>
 #include <86box/hdc.h>
@@ -44,7 +45,7 @@ extern "C" {
 #include <86box/usb.h>
 #include <86box/pcmcia.h>
 #include <86box/ui.h>
-#include <86box/machine_status.h>
+#include <86box/indicator.h>
 #include <86box/config.h>
 #include <86box/board_led.h>
 #include <86box/runctl.h>
@@ -122,6 +123,8 @@ struct Pixmaps {
     PixmapSetEmptyActive cdr;
     PixmapSetEmptyActive cdrw;
     PixmapSetEmptyActive dvdrom;
+    PixmapSetEmptyActive dvdram;
+    PixmapSetEmptyActive pd;
     PixmapSetEmptyActive hd_dvdrom;
     PixmapSetEmptyActive bdrom;
     PixmapSetEmptyActive rdisk_disabled;
@@ -383,6 +386,8 @@ struct MachineStatus::States {
         pixmaps.cdr.load(QIcon(":/settings/qt/icons/cdr.ico"));
         pixmaps.cdrw.load(QIcon(":/settings/qt/icons/cdrw.ico"));
         pixmaps.dvdrom.load(QIcon(":/settings/qt/icons/dvdrom.ico"));
+        pixmaps.dvdram.load(QIcon(":/settings/qt/icons/dvdram.ico"));
+        pixmaps.pd.load(QIcon(":/settings/qt/icons/pd.ico"));
         pixmaps.hd_dvdrom.load(QIcon(":/settings/qt/icons/hd_dvdrom.ico"));
         pixmaps.bdrom.load(QIcon(":/settings/qt/icons/bdrom.ico"));
         pixmaps.rdisk_disabled.normal                  = QIcon(":/settings/qt/icons/rdisk_disabled.ico").pixmap(pixmap_size);
@@ -398,7 +403,7 @@ struct MachineStatus::States {
         pixmaps.syquest.load(QIcon(":/settings/qt/icons/syquest.ico"));
         pixmaps.mo.load(QIcon(":/settings/qt/icons/mo.ico"));
         pixmaps.tape.load(QIcon(":/settings/qt/icons/tape.ico"));
-        pixmaps.md.load(QIcon(":/settings/qt/icons/mo.ico"));
+        pixmaps.md.load(QIcon(":/settings/qt/icons/md.ico"));
         pixmaps.hd.load(QIcon(":/settings/qt/icons/hard_disk.ico"));
         pixmaps.net.load(QIcon(":/settings/qt/icons/network.ico"));
         /* One icon per USB device kind, named after the device; a flash
@@ -480,7 +485,7 @@ struct MachineStatus::States {
 
     /* The USB icon's menu lists every working port by its own submenu from
        the Media menu, in port order, with a separator where the ports go
-       from the board to a PCI card or a hub. It is made each time it opens,
+       from the board to a PCI card. It is made each time it opens,
        as ports switch on and off and devices come and go. */
     void popupUsbMenu(QPoint pos)
     {
@@ -496,9 +501,12 @@ struct MachineStatus::States {
             QMenu *menu = MediaMenu::ptr->usbPortMenus[k];
             MediaMenu::ptr->usbPortUpdateMenu(k);
             setUsbPortIcon(menu, ports[k]);
-            if ((where >= 0) && (ports[k].where != where))
-                usbMenu->addSeparator();
-            where = ports[k].where;
+            /* A hub's ports stay with the port it is in. */
+            if (ports[k].where != USB_PORT_ON_HUB) {
+                if ((where >= 0) && (ports[k].where != where))
+                    usbMenu->addSeparator();
+                where = ports[k].where;
+            }
             usbMenu->addMenu(menu);
         }
         if (!usbMenu->isEmpty())
@@ -538,7 +546,7 @@ struct MachineStatus::States {
             usb->setPixmapIfChanged(set.normal);
     }
 
-    std::array<StateEmpty, 2>                  cartridge;
+    std::array<StateEmpty, CART_NUM>           cartridge;
     StateEmptyActive                           cassette;
     std::array<StateEmptyActive, FDD_NUM>      fdd;
     std::array<StateEmptyActive, CDROM_NUM>    cdrom;
@@ -546,7 +554,7 @@ struct MachineStatus::States {
     std::array<StateEmptyActive, MO_NUM>       mo;
     std::array<StateEmptyActive, TAPE_NUM>     tape;
     std::array<StateEmptyActive, MD_NUM>       md;
-    std::array<StateActive, HDD_BUS_USB>       hdds;
+    std::array<StateActive, HDD_BUS_MAX>       hdds;
     std::array<StateEmptyActive, NET_CONF_MAX> net; /* then a PC Card NIC per socket */
     std::unique_ptr<ClickableLabel>            usb;
     std::unique_ptr<QMenu>                     usbMenu;
@@ -684,6 +692,7 @@ MachineStatus::iterateCDROM(const std::function<void(int)> &cb)
         if ((cdrom[i].bus_type == CDROM_BUS_SCSI) && !hasAnySCSI())
             continue;
         if ((cdrom[i].bus_type == CDROM_BUS_SONY || cdrom[i].bus_type == CDROM_BUS_CM100 || cdrom[i].bus_type == CDROM_BUS_PHILIPS || cdrom[i].bus_type == CDROM_BUS_HITACHI || cdrom[i].bus_type == CDROM_BUS_MITSUMI || cdrom[i].bus_type == CDROM_BUS_MKE) && (cdrom_interface_current == 0) &&
+            !cdrom_interface_has_owner(i) &&
             !((cdrom[i].bus_type == CDROM_BUS_MITSUMI) && (machines[machine].init == machine_at_tandy_vis_init)) &&
             /* A Mitsumi drive behind a parallel port pod has no card either. */
             !((cdrom[i].bus_type == CDROM_BUS_MITSUMI) && (cdrom[i].priv != NULL)))
@@ -803,37 +812,35 @@ MachineStatus::refreshEmptyIcons()
     if (!sbar_initialized)
         return;
 
-    for (size_t i = 0; i < FDD_NUM; ++i) {
-        d->fdd[i].setEmpty(machine_status.fdd[i].empty);
-        d->fdd[i].setWriteProtected(machine_status.fdd[i].write_prot);
-    }
-    for (size_t i = 0; i < CDROM_NUM; ++i)
-        d->cdrom[i].setEmpty(machine_status.cdrom[i].empty);
-    for (size_t i = 0; i < RDISK_NUM; i++) {
-        d->rdisk[i].setEmpty(machine_status.rdisk[i].empty);
-        d->rdisk[i].setWriteProtected(machine_status.rdisk[i].write_prot);
-    }
-    for (size_t i = 0; i < MO_NUM; i++) {
-        d->mo[i].setEmpty(machine_status.mo[i].empty);
-        d->mo[i].setWriteProtected(machine_status.mo[i].write_prot);
-    }
-    for (size_t i = 0; i < TAPE_NUM; i++) {
-        d->tape[i].setEmpty(machine_status.tape[i].empty);
-        d->tape[i].setWriteProtected(machine_status.tape[i].write_prot);
-    }
-    for (size_t i = 0; i < MD_NUM; i++) {
-        d->md[i].setEmpty(machine_status.md[i].empty);
-        d->md[i].setWriteProtected(machine_status.md[i].write_prot);
-    }
+    const auto showEmpty = [](auto &icon, indicator_kind_t kind, int i) {
+        icon.setEmpty(indicator_get(kind, i) & IND_EMPTY);
+    };
+    const auto showEmptyWp = [](auto &icon, indicator_kind_t kind, int i) {
+        const uint32_t f = indicator_get(kind, i);
+        icon.setEmpty(f & IND_EMPTY);
+        icon.setWriteProtected(f & IND_WRITE_PROTECT);
+    };
 
-    d->cassette.setEmpty(machine_status.cassette.empty);
-    d->cassette.setWriteProtected(machine_status.cassette.write_prot);
+    for (size_t i = 0; i < FDD_NUM; ++i)
+        showEmptyWp(d->fdd[i], IND_FLOPPY, i);
+    for (size_t i = 0; i < CDROM_NUM; ++i)
+        showEmpty(d->cdrom[i], IND_CDROM, i);
+    for (size_t i = 0; i < RDISK_NUM; i++)
+        showEmptyWp(d->rdisk[i], IND_RDISK, i);
+    for (size_t i = 0; i < MO_NUM; i++)
+        showEmptyWp(d->mo[i], IND_MO, i);
+    for (size_t i = 0; i < TAPE_NUM; i++)
+        showEmptyWp(d->tape[i], IND_TAPE, i);
+    for (size_t i = 0; i < MD_NUM; i++)
+        showEmptyWp(d->md[i], IND_MD, i);
+
+    showEmptyWp(d->cassette, IND_CASSETTE, 0);
 
     for (size_t i = 0; i < NET_CONF_MAX; i++)
-        d->net[i].setEmpty(machine_status.net[i].empty);
+        showEmpty(d->net[i], IND_NETWORK, i);
 
-    for (int i = 0; i < 2; ++i)
-        d->cartridge[i].setEmpty(machine_status.cartridge[i].empty);
+    for (int i = 0; i < CART_NUM; ++i)
+        showEmpty(d->cartridge[i], IND_CARTRIDGE, i);
 }
 
 void
@@ -874,6 +881,7 @@ MachineStatus::refreshIcons()
             d->setUsbPortIcon(menu, ports[k]);
             on = on || shown;
         }
+        MediaMenu::ptr->updateSeparators();
         if (d->usb->isHidden() == on)
             d->usb->setHidden(!on);
     }
@@ -904,73 +912,36 @@ MachineStatus::refreshIcons()
     if (!update_icons)
         return;
 
-    if (cassette_enable) {
-        d->cassette.setWriteActive(machine_status.cassette.write_active);
-        d->cassette.setActive(machine_status.cassette.active);
-    }
+    /* Shows an icon's read and write access. Latched kinds are cleared once
+       shown, so a short burst stays visible for a whole tick. */
+    const auto showActivity = [](auto &icon, indicator_kind_t kind, int i, bool latched) {
+        const uint32_t f = latched ? indicator_take(kind, i, IND_ACCESS) : indicator_get(kind, i);
+        icon.setActive(f & IND_READ);
+        icon.setWriteActive(f & IND_WRITE);
+    };
 
-    for (size_t i = 0; i < FDD_NUM; ++i) {
-        d->fdd[i].setActive(machine_status.fdd[i].active);
-        d->fdd[i].setWriteActive(machine_status.fdd[i].write_active);
-    }
+    if (cassette_enable)
+        showActivity(d->cassette, IND_CASSETTE, 0, false);
+
+    for (size_t i = 0; i < FDD_NUM; ++i)
+        showActivity(d->fdd[i], IND_FLOPPY, i, false);
     for (size_t i = 0; i < CDROM_NUM; ++i) {
-        d->cdrom[i].setActive(machine_status.cdrom[i].active);
-        d->cdrom[i].setWriteActive(machine_status.cdrom[i].write_active);
+        showActivity(d->cdrom[i], IND_CDROM, i, true);
         d->cdrom[i].setPlay(cdrom_is_playing(i));
         d->cdrom[i].setPause(cdrom_is_paused(i));
-        if (machine_status.cdrom[i].active) {
-            ui_sb_update_icon(SB_CDROM | i, 0);
-        }
-        if (machine_status.cdrom[i].write_active) {
-            ui_sb_update_icon_write(SB_CDROM | i, 0);
-        }
     }
-    for (size_t i = 0; i < RDISK_NUM; i++) {
-        d->rdisk[i].setActive(machine_status.rdisk[i].active);
-        d->rdisk[i].setWriteActive(machine_status.rdisk[i].write_active);
-        if (machine_status.rdisk[i].active)
-            ui_sb_update_icon(SB_RDISK | i, 0);
-        if (machine_status.rdisk[i].write_active)
-            ui_sb_update_icon_write(SB_RDISK | i, 0);
-    }
-    for (size_t i = 0; i < MO_NUM; i++) {
-        d->mo[i].setActive(machine_status.mo[i].active);
-        d->mo[i].setWriteActive(machine_status.mo[i].write_active);
-        if (machine_status.mo[i].active)
-            ui_sb_update_icon(SB_MO | i, 0);
-        if (machine_status.mo[i].write_active)
-            ui_sb_update_icon_write(SB_MO | i, 0);
-    }
-    for (size_t i = 0; i < TAPE_NUM; i++) {
-        d->tape[i].setActive(machine_status.tape[i].active);
-        d->tape[i].setWriteActive(machine_status.tape[i].write_active);
-        if (machine_status.tape[i].active)
-            ui_sb_update_icon(SB_TAPE | i, 0);
-        if (machine_status.tape[i].write_active)
-            ui_sb_update_icon_write(SB_TAPE | i, 0);
-    }
-    for (size_t i = 0; i < MD_NUM; i++) {
-        d->md[i].setActive(machine_status.md[i].active);
-        d->md[i].setWriteActive(machine_status.md[i].write_active);
-        if (machine_status.md[i].active)
-            ui_sb_update_icon(SB_MD | i, 0);
-        if (machine_status.md[i].write_active)
-            ui_sb_update_icon_write(SB_MD | i, 0);
-    }
-
-    for (size_t i = 0; i < HDD_BUS_USB; i++) {
-        d->hdds[i].setActive(machine_status.hdd[i].active);
-        d->hdds[i].setWriteActive(machine_status.hdd[i].write_active);
-        if (machine_status.hdd[i].active)
-            ui_sb_update_icon(SB_HDD | i, 0);
-        if (machine_status.hdd[i].write_active)
-            ui_sb_update_icon_write(SB_HDD | i, 0);
-    }
-
-    for (size_t i = 0; i < NET_CONF_MAX; i++) {
-        d->net[i].setActive(machine_status.net[i].active);
-        d->net[i].setWriteActive(machine_status.net[i].write_active);
-    }
+    for (size_t i = 0; i < RDISK_NUM; i++)
+        showActivity(d->rdisk[i], IND_RDISK, i, true);
+    for (size_t i = 0; i < MO_NUM; i++)
+        showActivity(d->mo[i], IND_MO, i, true);
+    for (size_t i = 0; i < TAPE_NUM; i++)
+        showActivity(d->tape[i], IND_TAPE, i, true);
+    for (size_t i = 0; i < MD_NUM; i++)
+        showActivity(d->md[i], IND_MD, i, true);
+    for (size_t i = 0; i < HDD_BUS_MAX; i++)
+        showActivity(d->hdds[i], IND_HDD, i, true);
+    for (size_t i = 0; i < NET_CONF_MAX; i++)
+        showActivity(d->net[i], IND_NETWORK, i, false);
 }
 
 void
@@ -1019,6 +990,7 @@ MachineStatus::refresh(QStatusBar *sbar)
     bool has_esdi = machine_has_flags(machine, MACHINE_ESDI) > 0;
 
     int c_mfm   = hdd_count(HDD_BUS_MFM);
+    int c_sasi  = hdd_count(HDD_BUS_SASI);
     int c_esdi  = hdd_count(HDD_BUS_ESDI);
     int c_xta   = hdd_count(HDD_BUS_XTA);
     int c_ide   = hdd_count(HDD_BUS_IDE);
@@ -1026,7 +998,7 @@ MachineStatus::refresh(QStatusBar *sbar)
     int c_scsi  = hdd_count(HDD_BUS_SCSI);
 
     sbar->removeWidget(d->cassette.label.get());
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < CART_NUM; ++i) {
         sbar->removeWidget(d->cartridge[i].label.get());
     }
     for (size_t i = 0; i < FDD_NUM; ++i) {
@@ -1047,8 +1019,8 @@ MachineStatus::refresh(QStatusBar *sbar)
     for (size_t i = 0; i < MD_NUM; i++) {
         sbar->removeWidget(d->md[i].label.get());
     }
-    for (size_t i = 0; i < HDD_BUS_USB; i++) {
-        sbar->removeWidget(d->hdds[i].label.get());
+    for (const auto &hdd : d->hdds) {
+        sbar->removeWidget(hdd.label.get());
     }
     for (size_t i = 0; i < NET_CONF_MAX; i++) {
         sbar->removeWidget(d->net[i].label.get());
@@ -1086,7 +1058,7 @@ MachineStatus::refresh(QStatusBar *sbar)
     }
 
     if (machine_has_cartridge(machine)) {
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < CART_NUM; ++i) {
             d->cartridge[i].label = std::make_unique<ClickableLabel>();
             d->cartridge[i].setEmpty(QString(cart_fns[i]).isEmpty());
             d->cartridge[i].refresh();
@@ -1107,7 +1079,7 @@ MachineStatus::refresh(QStatusBar *sbar)
         int t = fdd_get_type(drv);
         if (t == 0)
             d->fdd[i].pixmaps = &d->pixmaps.floppy_disabled;
-        else if ((t >= 1) && (t <= 6))
+        else if (fdd_is_525(drv))
             d->fdd[i].pixmaps = &d->pixmaps.floppy_525;
         else
             d->fdd[i].pixmaps = &d->pixmaps.floppy_35;
@@ -1139,8 +1111,12 @@ MachineStatus::refresh(QStatusBar *sbar)
             d->cdrom[i].pixmaps = &d->pixmaps.bdrom;
         else if (cdrom_is_hd_dvd(t))
             d->cdrom[i].pixmaps = &d->pixmaps.hd_dvdrom;
+        else if (cdrom_is_dvdram(t))
+            d->cdrom[i].pixmaps = &d->pixmaps.dvdram;
         else if (cdrom_is_dvd(t))
             d->cdrom[i].pixmaps = &d->pixmaps.dvdrom;
+        else if (cdrom_is_pd(t))
+            d->cdrom[i].pixmaps = &d->pixmaps.pd;
         else if (cdrom_is_cdrw(t))
             d->cdrom[i].pixmaps = &d->pixmaps.cdrw;
         else if (cdrom_is_cdr(t))
@@ -1320,6 +1296,23 @@ MachineStatus::refresh(QStatusBar *sbar)
         d->hdds[HDD_BUS_MFM].label->setToolTip(tooltip);
         sbar->addWidget(d->hdds[HDD_BUS_MFM].label.get());
     }
+    bus_owner_t sasi_owner;
+    if (c_sasi > 0 && hdc_plan(&sasi_owner, HDD_BUS_SASI, machine, hdc_current)) {
+        auto &sasi = d->hdds[HDD_BUS_SASI];
+        sasi.label = std::make_unique<QLabel>();
+        sasi.setActive(false);
+        sasi.setWriteActive(false);
+        sasi.refresh();
+        QString tooltip = tr("Hard disk (%1)").arg("SASI");
+        for (int i = 0; i < HDD_NUM; i++) {
+            if (hdd[i].bus_type == HDD_BUS_SASI && hdd[i].fn[0] != 0) {
+                tooltip.append(QString("\n\nUnit %1: %2")
+                                   .arg(QString::number(hdd[i].sasi_channel), QString::fromUtf8(hdd[i].fn)));
+            }
+        }
+        sasi.label->setToolTip(tooltip);
+        sbar->addWidget(sasi.label.get());
+    }
     if ((has_esdi || (hdc_name.left(4) == QStringLiteral("esdi"))) && (c_esdi > 0)) {
         d->hdds[HDD_BUS_ESDI].label = std::make_unique<QLabel>();
         d->hdds[HDD_BUS_ESDI].setActive(false);
@@ -1482,8 +1475,8 @@ MachineStatus::getMessage()
 void
 MachineStatus::updateTip(int tag)
 {
-    int category = tag & 0xfffffff0;
-    int item     = tag & 0xf;
+    int category = tag & ~SB_INDEX_MASK;
+    int item     = tag & SB_INDEX_MASK;
     if (!MediaMenu::ptr)
         return;
     switch (category) {

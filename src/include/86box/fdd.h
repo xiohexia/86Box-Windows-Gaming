@@ -21,6 +21,8 @@
 #ifndef EMU_FDD_H
 #define EMU_FDD_H
 
+#include <86box/timer.h>
+
 #define FDD_NUM              8
 #define FLOPPY_IMAGE_HISTORY 10
 #define SEEK_RECALIBRATE     (-999)
@@ -44,14 +46,15 @@ extern void fdd_forced_seek(void *priv, int track_diff);
 extern void fdd_seek(void *priv, int track_diff);
 extern int  fdd_track0(void *priv);
 extern int  fdd_index(void *priv);
-extern int  fdd_get_type_max_track(int type);
 extern int  fdd_getrpm(void *priv);
+extern int  fdd_supports_360_rpm(void *priv);
+extern int  fdd_get_type_max_track(int type);
 extern void fdd_set_densel(int bus, int densel);
 extern int  fdd_can_read_medium(void *priv);
 extern int  fdd_doublestep_40(void *priv);
 extern int  fdd_is_pcjx_360(void *priv);
+extern int  fdd_type_is_525(int type);
 extern int  fdd_is_525(void *priv);
-extern int  fdd_supports_360_rpm(void *priv);
 extern int  fdd_is_dd(void *priv);
 extern int  fdd_is_hd(void *priv);
 extern int  fdd_is_ed(void *priv);
@@ -87,6 +90,13 @@ typedef uint8_t d86f_format_id_t[4];
    sector images (img, imd, fdi, mfm, pcjs, td0) implement it by encoding their
    sectors on the fly. Everything below the bitstream engine speaks this
    interface, so adding a medium format does not touch the controller. */
+/* A bit clock change on a variable bit rate track: from bit cell pos on,
+   the clock is (val / 65536) times the base rate; val 0 restores the base. */
+typedef struct d86f_clock_evt_t {
+    uint32_t pos;
+    uint32_t val;
+} d86f_clock_evt_t;
+
 typedef struct d86f_handler_t {
     /* Medium attributes: what this surface is, and its nominal timing. */
     uint16_t (*disk_flags)(void *priv);
@@ -101,14 +111,24 @@ typedef struct d86f_handler_t {
     int (*format_conditions)(void *priv);
     /* Flux: one bit cell at the given position on the surface. */
     uint8_t (*read_data)(void *priv, int side, uint16_t pos);
+    /* What the image says the data CRC of the current sector is, instead of
+       what the surface holds: 1 good, 0 bad, -1 no say (compare). */
+    int (*data_crc_ok)(void *priv, int side);
     void (*write_data)(void *priv, int side, uint16_t pos,
                        uint8_t data);
     /* Revolution geometry, in bit cells. */
     int32_t (*extra_bit_cells)(void *priv, int side);
     uint16_t *(*encoded_data)(void *priv, int side);
+    uint16_t *(*surface_data)(void *priv, int side);
     void (*read_revolution)(void *priv);
     uint32_t (*index_hole_pos)(void *priv, int side);
     uint32_t (*get_raw_size)(void *priv, int side);
+
+    int (*export_86f)(void *priv, const char *fn);
+    /* Variable bit rate: the base bit cell rate in Hz and the clock change
+       events of the given side's current track. Returns the event count. */
+    uint32_t (*clock_events)(void *priv, int side, uint32_t *base_hz,
+                             const d86f_clock_evt_t **evts);
 
     uint8_t check_crc;
 } d86f_handler_t;
@@ -142,16 +162,16 @@ typedef struct fdd_ctrl_t {
     /* ---- Mechanical side ------------------------------------------ */
     /* Drive index this controller sees for `drive` (swap and gating). */
     int         (*real_drive)(void *priv, int drive);
-    /* Physical cylinder the head is on, for the cylinder mismatch check. */
-    int         (*get_pcn)(void *priv, int head);
     /* Software write-protect switch. */
     uint8_t     (*get_swwp)(void *priv);
     /* Chip configuration the mechanical paths branch on. */
     int         (*is_pcjx)(void *priv);
+    int         (*is_pc98)(void *priv);
     int         (*is_ibm5140)(void *priv);
     int         (*is_interface_gated)(void *priv);
     void        (*seek_complete_interrupt)(void *priv, int drive);
     void        (*diskchange_interrupt)(void *priv, int drive);
+    void        (*media_removed)(void *priv, int drive);
 
     /* ---- Flux side ------------------------------------------------ */
     int         (*get_bit_rate)(void *priv);
@@ -162,13 +182,14 @@ typedef struct fdd_ctrl_t {
     int         (*get_gap2)(void *priv, int drive);
 
     /* Data path: one byte at a time, in both directions. */
+    void        (*write_sector_ready)(void *priv);
     int         (*data)(void *priv, uint8_t data, int last);
     int         (*getdata)(void *priv, int last);
     int         (*data_available)(const void *priv);
 
     /* Decode results and error conditions. */
     void        (*sector_finishread)(void *priv);
-    void        (*sector_finishcompare)(void *priv, int satisfying);
+    void        (*sector_finishcompare)(void *priv, int result);
     void        (*track_finishread)(void *priv, int condition);
     void        (*noidam)(void *priv);
     void        (*nosector)(void *priv);
@@ -177,19 +198,23 @@ typedef struct fdd_ctrl_t {
     void        (*datacrcerror)(void *priv);
     void        (*headercrcerror)(void *priv);
     void        (*writeprotect)(void *priv);
-    void        (*wrongcylinder)(void *priv);
-    void        (*badcylinder)(void *priv);
+    void        (*cylinder_error)(void *priv, int bad, int wrong);
     void        (*set_wrong_am)(void *priv);
     void        (*sectorid)(void *priv, uint8_t track, uint8_t side,
                             uint8_t sector, uint8_t size, uint8_t crc1,
                             uint8_t crc2);
 
-    /* Read Address: the ID last found on the track. */
-    fdd_sector_id_t (*get_read_track_sector)(void *priv);
+    int         (*terminal_count)(void *priv);
     void        (*request_next_sector_id)(void *priv);
     void        (*stop_id_request)(void *priv);
     void        (*index_pulse)(void *priv);
 } fdd_ctrl_t;
+
+enum {
+    FDD_SCAN_MISS,
+    FDD_SCAN_EQUAL,
+    FDD_SCAN_HIT
+};
 
 /* One command's parameters, as the controller holds them. The controller
    copies this onto the drive it is addressing; the medium then work from
@@ -202,11 +227,26 @@ typedef struct fdd_xfer_t {
     uint8_t          deleted;   /* write / accept a deleted DAM */
     uint8_t          command;   /* command byte, for seek timing */
     uint8_t          compare;   /* scan condition: 0 equal, 1 <=, 2 >= */
+    uint8_t          scan_result;
+    uint8_t          scan_mask; /* NEC: FF on the disk also masks a comparison */
     uint8_t          step_rate; /* SPECIFY SRT, 0..15 */
     uint8_t          format_n;         /* N of the sectors being laid down */
     uint8_t          format_sectors;   /* sectors per track to lay down */
     fdd_sector_id_t *format_id;        /* ID bytes the formatter collects */
 } fdd_xfer_t;
+
+static inline void
+fdd_scan_byte(fdd_xfer_t *xfer, uint8_t host, uint8_t disk)
+{
+    if (xfer->scan_result == FDD_SCAN_MISS || host == disk || host == 0xff ||
+        (xfer->scan_mask && disk == 0xff))
+        return;
+
+    if ((xfer->compare == 1 && disk < host) || (xfer->compare == 2 && disk > host))
+        xfer->scan_result = FDD_SCAN_HIT;
+    else
+        xfer->scan_result = FDD_SCAN_MISS;
+}
 
 typedef struct fdd_pending_op_t {
     int     pending;
@@ -281,6 +321,10 @@ typedef struct fdd_drive_t {
 
     pc_timer_t         poll_time;
     pc_timer_t         seek_timer;
+    pc_timer_t         ready_timer;
+    uint32_t           ready_delay_us;
+    int                ready_spinup;
+    int                notfound;
 
     int                type;
     int                track;
@@ -289,7 +333,7 @@ typedef struct fdd_drive_t {
     int                turbo;
     int                check_bpb;
     int                seek_in_progress;
-    int                driveloader;
+    void             (*image_close)(void *priv);
     int                folder_image;
     int                audio_profile;
     /*
@@ -351,6 +395,34 @@ extern int  fdd_mount_folder(void *priv, const char *path, int read_only, int *l
 extern void fdd_load(void *priv, char *fn);
 extern void fdd_new(void *priv, char *fn);
 extern void fdd_close(void *priv);
+
+/**
+ * @brief Mounts an image, a folder or an archive in a floppy drive.
+ *
+ * Changes the drive with the CPU paused, then reports the change through
+ * media_changed().
+ *
+ * @param id       Drive number.
+ * @param path     Image path, optionally prefixed with "wp://"; NULL or an
+ *                 empty string ejects.
+ * @param wp       Non-zero to mount write-protected; a "wp://" prefix has the
+ *                 same effect.
+ * @param left_out If not NULL, receives the FAT_IMAGE_LEFT_OUT_* flags of the
+ *                 files that did not fit into a folder image.
+ * @return FAT_IMAGE_OK, or the fat_image_result_t of a folder or archive that
+ *         could not be built. A failed folder mount keeps the previous disk
+ *         in the drive. A plain image that fails to load leaves the drive
+ *         empty and still returns FAT_IMAGE_OK.
+ */
+extern int  fdd_mount(const uint8_t id, const char *path, int wp, int *left_out);
+/**
+ * @brief Ejects the disk from a floppy drive, with the CPU paused.
+ *
+ * Reports the change through media_changed().
+ *
+ * @param id Drive number.
+ */
+extern void fdd_eject(const uint8_t id);
 extern void fdd_init(void);
 extern void fdd_reset(void);
 extern void fdd_readsector(void *priv, int sector, int track,
@@ -372,6 +444,8 @@ extern void fdd_boot_status_reset(void);
 extern int fdd_is_post_complete(void);
 
 extern int      motorspin;
+extern int      fdd_is_ready(void *priv);
+extern void     fdd_set_ready_delay_us(void *priv, uint32_t us);
 
 extern int swwp;
 extern int disable_write;

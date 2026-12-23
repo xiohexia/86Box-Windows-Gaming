@@ -38,6 +38,7 @@ add_executable(86Box
     acpi.c
     apm.c
     dma.c
+    dma_i8257.c
     ddma.c
     nmi.c
     pci_dummy.c
@@ -66,7 +67,8 @@ add_executable(86Box
     nvr.c
     nvr_at.c
     nvr_ps2.c
-    machine_status.cpp
+    indicator.c
+    media.c
 )
 
 if(CMAKE_SYSTEM_NAME MATCHES "Linux")
@@ -91,7 +93,9 @@ if(AUTOMATION)
 endif()
 
 if(RELEASE)
-    add_compile_definitions(RELEASE_BUILD)
+    # Explicit Debug configurations retain diagnostics even in a release
+    # packaging checkout.
+    add_compile_definitions("$<$<NOT:$<CONFIG:Debug>>:RELEASE_BUILD>")
 endif()
 
 if(DYNAREC)
@@ -171,6 +175,7 @@ target_link_libraries(86Box
     vid
     voodoo
     plat
+    plat_common
     ui
 )
 
@@ -194,14 +199,17 @@ if(APPLE)
     set(CMAKE_FIND_FRAMEWORK LAST)
 
     # setting our compilation target to macOS 10.15 Catalina if targeting Qt6,
-    # macOS 10.14 Mojave for vulkan support, 10.13 High Sierra otherwise
-    if (USE_QT6)
-        set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15")
-    else()
-        if(MOLTENVK)
-            set(CMAKE_OSX_DEPLOYMENT_TARGET "10.14")
+    # macOS 10.14 Mojave for vulkan support, 10.13 High Sierra otherwise,
+    # unless a target was specified
+    if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+        if (USE_QT6)
+            set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15")
         else()
-            set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13")
+            if(MOLTENVK)
+                set(CMAKE_OSX_DEPLOYMENT_TARGET "10.14")
+            else()
+                set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13")
+            endif()
         endif()
     endif()
 endif()
@@ -388,12 +396,13 @@ if (APPLE)
 endif()
 
 add_subdirectory(osd)
+add_subdirectory(plat)
 
 if (QT)
     add_subdirectory(qt)
 else()
     add_compile_definitions(USE_SDL_UI)
-    add_subdirectory(unix)
+    add_subdirectory(sdl)
 endif()
 
 if(CMAKE_SYSTEM_NAME MATCHES "NetBSD")

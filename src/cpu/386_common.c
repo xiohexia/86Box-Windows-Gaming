@@ -621,8 +621,9 @@ prefetch_run(int instr_cycles, int bytes, int modrm, int reads, int reads_l, int
     }
 
     prefetch_prefixes = 0;
-    if (prefetch_bytes > 16)
-        prefetch_bytes = 16;
+    int capacity      = cpu_pc98_vx_bus_active() ? 6 : 16;
+    if (prefetch_bytes > capacity)
+        prefetch_bytes = capacity;
 }
 
 void
@@ -1120,10 +1121,15 @@ smram_save_state_amd_k(uint32_t *saved_state, int in_hlt)
     for (uint8_t n = 0; n < 8; n++)
         saved_state[SMRAM_FIELD_AMD_K_EAX - n] = cpu_state.regs[n].l;
 
-    if (in_hlt)
-        saved_state[SMRAM_FIELD_AMD_K_AUTOHALT_RESTART] = 1;
+    /* K5 TRM 18524C/0 table 6-2 splits this dword: FF02 is the halt restart
+       slot, whose bit 0 means entered from Halt (6.3.5), and FF00 the I/O trap
+       restart slot, which 6.3.7 says the processor initialises to 0000h and
+       for which only 0000h and 00FFh are defined. No K6 manual is held here,
+       so the K6 keeps the whole-dword form it has always had. */
+    if (is_k6)
+        saved_state[SMRAM_FIELD_AMD_K_AUTOHALT_RESTART] = in_hlt ? 0x00000001 : 0x00000000;
     else
-        saved_state[SMRAM_FIELD_AMD_K_AUTOHALT_RESTART] = 0;
+        saved_state[SMRAM_FIELD_AMD_K_AUTOHALT_RESTART] = in_hlt ? 0x00010000 : 0x00000000;
 
     saved_state[SMRAM_FIELD_AMD_K_EIP] = cpu_state.pc;
 
@@ -1200,7 +1206,8 @@ smram_restore_state_amd_k(uint32_t *saved_state)
     for (uint8_t n = 0; n < 8; n++)
         cpu_state.regs[n].l = saved_state[SMRAM_FIELD_AMD_K_EAX - n];
 
-    if (saved_state[SMRAM_FIELD_AMD_K_AUTOHALT_RESTART] & 0xffff)
+    /* Read the slot back from the half it was written to; see the save side. */
+    if (saved_state[SMRAM_FIELD_AMD_K_AUTOHALT_RESTART] & (is_k6 ? 0x0000ffff : 0xffff0000))
         cpu_state.pc = saved_state[SMRAM_FIELD_AMD_K_EIP] - 1;
     else
         cpu_state.pc = saved_state[SMRAM_FIELD_AMD_K_EIP];
@@ -1495,10 +1502,60 @@ cyrix_smi_enabled(void)
     return ((ccr1 & (CCR1_USE_SMI | CCR1_SMAC)) == CCR1_USE_SMI) && (cyrix.arr[3].size > 0);
 }
 
+/* The Am486DXL/DXL2 dump their state at SMBASE, in the LOADALL386 image, and
+   leave SMM with 0F 07, which loads that image from ES:EDI. */
+#define AM486DXL_SMM_DWORDS 0x34
+
+static void
+smram_dump_desc_am486dxl(uint32_t *la, int ofs, const x86seg *s)
+{
+    la[ofs]     = (s->access << 8) | (s->ar_high << 16);
+    la[ofs + 1] = s->base;
+    la[ofs + 2] = s->limit;
+}
+
+static void
+smram_save_state_am486dxl(uint32_t *la, int in_hlt)
+{
+    la[0x00 / 4] = cr0;
+    la[0x04 / 4] = (cpu_state.eflags << 16) | cpu_state.flags;
+    la[0x08 / 4] = cpu_state.pc;
+    la[0x0c / 4] = EDI;
+    la[0x10 / 4] = ESI;
+    la[0x14 / 4] = EBP;
+    la[0x18 / 4] = ESP;
+    la[0x1c / 4] = EBX;
+    la[0x20 / 4] = EDX;
+    la[0x24 / 4] = ECX;
+    la[0x28 / 4] = EAX;
+    la[0x2c / 4] = dr[6];
+    la[0x30 / 4] = dr[7];
+    la[0x34 / 4] = tr.seg;
+    la[0x38 / 4] = ldt.seg;
+    la[0x3c / 4] = cpu_state.seg_gs.seg;
+    la[0x40 / 4] = cpu_state.seg_fs.seg;
+    la[0x44 / 4] = cpu_state.seg_ds.seg;
+    la[0x48 / 4] = cpu_state.seg_ss.seg;
+    la[0x4c / 4] = cpu_state.seg_cs.seg;
+    la[0x50 / 4] = cpu_state.seg_es.seg;
+    smram_dump_desc_am486dxl(la, 0x54 / 4, &tr);
+    smram_dump_desc_am486dxl(la, 0x60 / 4, &idt);
+    smram_dump_desc_am486dxl(la, 0x6c / 4, &gdt);
+    smram_dump_desc_am486dxl(la, 0x78 / 4, &ldt);
+    smram_dump_desc_am486dxl(la, 0x84 / 4, &cpu_state.seg_gs);
+    smram_dump_desc_am486dxl(la, 0x90 / 4, &cpu_state.seg_fs);
+    smram_dump_desc_am486dxl(la, 0x9c / 4, &cpu_state.seg_ds);
+    smram_dump_desc_am486dxl(la, 0xa8 / 4, &cpu_state.seg_ss);
+    smram_dump_desc_am486dxl(la, 0xb4 / 4, &cpu_state.seg_cs);
+    smram_dump_desc_am486dxl(la, 0xc0 / 4, &cpu_state.seg_es);
+    la[0xcc / 4] = !!in_hlt;
+}
+
 void
 enter_smm(int in_hlt)
 {
     uint32_t saved_state[SMM_SAVE_STATE_MAP_SIZE];
+    uint32_t am486dxl_state[AM486DXL_SMM_DWORDS];
     uint32_t smram_state = smbase + 0x10000;
     /* A MediaGX SMI taken in SMM, with SMI_NEST set: the state of SMM stays,
        only the header is new (3.11.9.1). */
@@ -1584,6 +1641,8 @@ enter_smm(int in_hlt)
 
     if (is_cxsmm) /* Cx6x86 */
         smram_save_state_cyrix(saved_state, in_hlt, cyrix_op, cyrix_rep);
+    else if (is_am486dxl) /* Am486DXL/DXL2 */
+        smram_save_state_am486dxl(am486dxl_state, in_hlt);
     else if (is_pentium || is_am486) /* Am486 / 5x86 / Intel P5 (Pentium) */
         smram_save_state_p5(saved_state, in_hlt);
     else if (is_k5 || is_k6) /* AMD K5 and K6 */
@@ -1678,6 +1737,9 @@ enter_smm(int in_hlt)
         if (is_gxm) {
             writememl(0, smram_state - CYRIX_SMM_HEADER_GXM, saved_state[10]);
         }
+    } else if (is_am486dxl) {
+        for (uint8_t n = 0; n < AM486DXL_SMM_DWORDS; n++)
+            writememl(0, smbase + (n << 2), am486dxl_state[n]);
     } else {
         for (uint8_t n = 0; n < SMM_SAVE_STATE_MAP_SIZE; n++) {
             smram_state -= 4;
@@ -1802,6 +1864,9 @@ leave_smm(void)
             gxm.nested = nested;
             ccr4 |= CCR4_SMI_NEST;
         }
+    } else if (is_am486dxl) {
+        /* The handler's 0F 07 has loaded the image already. */
+        restart = readmeml(0, smbase + 0xcc) & 0xffff;
     } else {
         for (uint8_t n = 0; n < SMM_SAVE_STATE_MAP_SIZE; n++) {
             smram_state -= 4;
@@ -1822,12 +1887,15 @@ leave_smm(void)
     x386_common_log("New SMBASE: %08X (%08X)\n", saved_state[SMRAM_FIELD_P5_SMBASE_OFFSET], saved_state[66]);
     if (is_cxsmm) /* Cx6x86 */
         smram_restore_state_cyrix(saved_state);
-    else if (is_pentium || is_am486) { /* Am486 / 5x86 / Intel P5 (Pentium) */
+    else if (is_am486dxl) {
+        /* Restored by 0F 07 (opRSM_am486dxl()). */
+    } else if (is_pentium || is_am486) { /* Am486 / 5x86 / Intel P5 (Pentium) */
         smram_restore_state_p5(saved_state);
         restart = saved_state[SMRAM_FIELD_P5_AUTOHALT_RESTART] & 0xffff;
     } else if (is_k5 || is_k6) { /* AMD K5 and K6 */
         smram_restore_state_amd_k(saved_state);
-        restart = saved_state[SMRAM_FIELD_AMD_K_AUTOHALT_RESTART] & 0xffff;
+        /* The halt restart slot's half; see smram_save_state_amd_k(). */
+        restart = saved_state[SMRAM_FIELD_AMD_K_AUTOHALT_RESTART] & (is_k6 ? 0x0000ffff : 0xffff0000);
     } else if (is_p6) { /* Intel P6 (Pentium Pro, Pentium II, Celeron) */
         smram_restore_state_p6(saved_state);
         restart = saved_state[SMRAM_FIELD_P6_AUTOHALT_RESTART] & 0xffff;

@@ -765,6 +765,8 @@ extern int cpu_rom_prefetch_cycles;
 extern int cpu_mca_bus;
 extern int io_waitstates;
 extern int reg_op_waitstates;
+extern int cpu_dram_line_fill;
+extern void cpu_set_dram_burst(int clocks);
 extern int cpu_old_paging;
 extern int cpu_cache_int_enabled;
 extern int cpu_cache_ext_enabled;
@@ -801,6 +803,7 @@ extern int timing_jmp_rm;
 extern int timing_jmp_pm;
 extern int timing_jmp_pm_gate;
 extern int timing_misaligned;
+extern int timing_misaligned_x87_state;
 
 extern int      in_sys;
 extern int      unmask_a20_in_smm;
@@ -843,8 +846,8 @@ extern void codegen_reset(void);
 extern void cpu_set_edx(void);
 extern int  divl(uint32_t val);
 extern void execx86(int32_t cycs);
-extern void execx86_new(int32_t cycs);
 extern void execvx0(int32_t cycs);
+extern void execxtce(int32_t cycs);
 extern void enter_smm(int in_hlt);
 extern void enter_smm_check(int in_hlt);
 extern void leave_smm(void);
@@ -860,6 +863,49 @@ extern uint64_t cpu_apic_base_msr_read_current(void);
 extern void     cpu_apic_base_msr_write_current(uint64_t val);
 
 extern void exec386_2386(int32_t cycs);
+extern void cpu_bus_stall(int clocks);
+/* Non-zero only on PC-98 machines; keeps the PC-98 bus hooks off the hot paths of everything else. */
+extern int  cpu_pc98_hooks;
+extern int  cpu_pc98_vx_bus_active_impl(void);
+extern void cpu_pc98_memory_wait_impl(uint32_t addr, unsigned size);
+extern void cpu_pc98_io_wait_impl(uint16_t port, unsigned size);
+extern void cpu_pc98_interrupt_wait(void);
+extern int  cpu_pc98_prefetch_cycles_impl(uint32_t addr);
+extern void cpu_pc98_hooks_update(void);
+
+static inline int
+cpu_pc98_vx_bus_active(void)
+{
+    return cpu_pc98_hooks && cpu_pc98_vx_bus_active_impl();
+}
+
+static inline void
+cpu_pc98_memory_wait(uint32_t addr, unsigned size)
+{
+    if (cpu_pc98_hooks)
+        cpu_pc98_memory_wait_impl(addr, size);
+}
+
+static inline void
+cpu_pc98_io_wait(uint16_t port, unsigned size)
+{
+    if (cpu_pc98_hooks)
+        cpu_pc98_io_wait_impl(port, size);
+}
+
+static inline int
+cpu_pc98_prefetch_cycles(uint32_t addr)
+{
+    return cpu_pc98_hooks ? cpu_pc98_prefetch_cycles_impl(addr) : 0;
+}
+
+static inline void
+cpu_bus_retire(int clocks, uint64_t instruction_tsc)
+{
+    uint64_t advanced = tsc - instruction_tsc;
+    if (clocks > 0 && (uint64_t) clocks > advanced)
+        tsc += (uint64_t) clocks - advanced;
+}
 /* Intel Inboard 386/PC POST fix-ups - shared by both interpreter loops, and gated
    on the card actually being present (inboard386.c). */
 extern int  inboard386_present;
@@ -891,6 +937,15 @@ extern void x87_reset(void);
 extern int  cpu_effective;
 extern int  cpu_alt_reset;
 extern void cpu_dynamic_switch(int new_cpu);
+
+extern void cpu_reset_clock(void);
+extern void cpu_set_turbo(int turbo);
+extern void cpu_set_clock_divider(int divider);
+
+extern int  cpu_turbo_button_available(void);
+extern int  cpu_turbo_button_get(void);
+extern void cpu_turbo_button_set(int turbo);
+extern void cpu_turbo_button_process(void);
 
 extern void cpu_ven_reset(void);
 
@@ -950,6 +1005,9 @@ extern int soft_reset_387;
 
 extern int reset_on_hlt;
 extern int hlt_reset_pending;
+/* Called when HLT stops the CPU, for boards that act on the halt cycle. */
+extern void (*hlt_hook)(void *priv);
+extern void  *hlt_hook_priv;
 
 extern cyrix_t cyrix;
 
@@ -1037,6 +1095,11 @@ extern void     set_ip_808x(uint16_t new_ip);
 extern void interrupt_808x(uint16_t addr);
 
 extern void reset_vx0(int hard);
+extern void xtce_reset(int hard);
+
+/* Lowest address of the 8-bit ISA memory window on the XTCE cores' bus model;
+   0 for the default (the end of the base RAM, or A0000h). */
+extern int xtce_isa_base;
 extern int  vx0_i8080_state(uint16_t *pc, uint16_t *sp, uint8_t *r, uint8_t *flags);
 
 /*
@@ -1246,6 +1309,8 @@ extern int fpu_ferr;
    it to a 8259 installs this, and NULL leaves it on the CPU's NMI input. */
 extern void (*fpu_int_line)(int level);
 extern void fpu_int_set(int level);
+
+extern int fpu_irq;
 
 extern int in_lock;
 

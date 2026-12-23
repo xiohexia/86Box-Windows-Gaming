@@ -7,7 +7,10 @@
 
 extern "C" {
 #include <86box/86box.h>
+#include <86box/media.h>
 }
+class QAction;
+class QIcon;
 class QMenu;
 
 class MediaMenu : public QObject {
@@ -17,8 +20,10 @@ public:
 
     void refresh(QMenu *parentMenu);
 
-    // because some 86box C-only code needs to call rdisk and
-    // mo eject directly
+    /* Refreshes the menus, tooltips and image history of the drives that changed (media.h); on
+       UI_NOTIFY_MEDIA, on the UI thread. */
+    void mediaChanged();
+
     static std::shared_ptr<MediaMenu> ptr;
 
     void cassetteNewImage();
@@ -46,6 +51,8 @@ public:
     void cdromMount(int i, int dir, const QString &arg);
     void cdromMount(int i, const QString &filename);
     void cdromInsertBlank(int i, int type);
+    void cdromNewDvdRam(int i);
+    void cdromNewPd(int i);
     void cdromEject(int i);
     void cdromReload(int index, int slot);
     void updateImageHistory(int index, int slot, ui::MediaType type);
@@ -56,7 +63,6 @@ public:
     void rdiskSelectImage(int i, bool wp);
     void rdiskMount(int i, const QString &filename, bool wp);
     void rdiskEject(int i);
-    void rdiskReloadPrev(int i);
     void rdiskReload(int index, int slot);
     void rdiskUpdateMenu(int i);
 
@@ -64,7 +70,6 @@ public:
     void moSelectImage(int i, bool wp);
     void moMount(int i, const QString &filename, bool wp);
     void moEject(int i);
-    void moReloadPrev(int i);
     void moReload(int index, int slot);
     void moUpdateMenu(int i);
 
@@ -72,7 +77,6 @@ public:
     void tapeSelectImage(int i, bool wp);
     void tapeMount(int i, const QString &filename, bool wp);
     void tapeEject(int i);
-    void tapeReloadPrev(int i);
     void tapeReload(int index, int slot);
     void tapeUpdateMenu(int i);
 
@@ -80,7 +84,6 @@ public:
     void mdSelectImage(int i, bool wp);
     void mdMount(int i, const QString &filename, bool wp);
     void mdEject(int i);
-    void mdReloadPrev(int i);
     void mdReload(int index, int slot);
     void mdUpdateMenu(int i);
 
@@ -91,6 +94,9 @@ public:
     void usbToggle(int slot);
     void usbUpdateMenu(int slot);
 
+    /* Shows the separators between the groups that have entries. */
+    void updateSeparators();
+
     /* USB ports: plug a flash drive into port, or swap or unplug it. */
     void    usbPortMenusFollow(int n);
     void    usbPortUpdateMenu(int port);
@@ -100,14 +106,25 @@ public:
     static QString usbPortTitle(const struct usb_port_info_t &p);
     static QString usbPortName(const struct usb_port_info_t &p);
 
-public slots:
-    void cdromUpdateUi(int i);
-
-signals:
-    void onCdromUpdateUi(int i);
-
 private:
     QWidget *parentWidget = nullptr;
+
+    void reportMount(media_result_t result, const media_status_t &status, const QString &capacity);
+    void snapshotPaths();
+    void recordHistory(media_kind_t kind, int id);
+    void updateMenu(media_kind_t kind, int id);
+    void addStepActions(QMenu *menu, media_kind_t kind, int id, const QIcon &icon);
+    void updateStepActions(media_kind_t kind, int id);
+    void stepImage(media_kind_t kind, int id, int dir);
+
+    /* What each drive had when the history last looked: the image, and what was mounted to get it, which is the
+       previous entry of the next change. */
+    QString lastPaths[MEDIA_KIND_MAX][MEDIA_MAX_DRIVES];
+    QString lastSources[MEDIA_KIND_MAX][MEDIA_MAX_DRIVES];
+
+    /* The entries for the next and previous image of a set, for the drives that have them. */
+    QMap<int, QAction *> nextActions[MEDIA_KIND_MAX];
+    QMap<int, QAction *> previousActions[MEDIA_KIND_MAX];
 
     QMenu             *cassetteMenu = nullptr;
     QMap<int, QMenu *> cartridgeMenus;
@@ -142,9 +159,9 @@ private:
     int floppyEjectPos;
     int floppyImageHistoryPos[MAX_PREV_IMAGES];
 
-    int cdromMutePos[32];
-    int cdromEjectPos[32];
-    int cdromImageHistoryPos[32][MAX_PREV_IMAGES];
+    int cdromMutePos[MEDIA_MAX_DRIVES];
+    int cdromEjectPos[MEDIA_MAX_DRIVES];
+    int cdromImageHistoryPos[MEDIA_MAX_DRIVES][MAX_PREV_IMAGES];
 
     int rdiskEjectPos;
     int rdiskImageHistoryPos[MAX_PREV_IMAGES];

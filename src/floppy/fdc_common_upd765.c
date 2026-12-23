@@ -14,7 +14,7 @@
  *          Toni Riikonen, <riikonen.toni@gmail.com>
  *
  *          Copyright 2008-2020 Sarah Walker.
- *          Copyright 2016-2020 Miran Grca.
+ *          Copyright 2016-2026 Miran Grca.
  *          Copyright 2025 Toni Riikonen.
  */
 #include <stdio.h>
@@ -25,18 +25,18 @@
 #define HAVE_STDARG_H
 #include <86box/86box.h>
 #include <86box/device.h>
-#include "cpu.h"
 #include <86box/machine.h>
+#include "cpu.h"
 #include <86box/io.h>
 #include <86box/dma.h>
 #include <86box/pic.h>
 #include <86box/timer.h>
 #include <86box/ui.h>
 #include <86box/fdd.h>
-#include <86box/fdd_tape.h>
 #include <86box/fdc.h>
 #include <86box/snapshot.h>
 #include <86box/fdc_ext.h>
+#include <86box/fdd_tape.h>
 #include <86box/plat_fallthrough.h>
 #include <86box/plat_unused.h>
 #include <86box/fifo.h>
@@ -74,6 +74,7 @@ const uint8_t command_has_drivesel[32] = {
 
 static void fdc_callback(void *priv);
 static void fdc_rate(fdc_t *fdc, int drive);
+void        fdc_error(fdc_t *fdc, int st5, int st6);
 
 /* Interrupt and DMA, through the host of a hosted FDC. */
 static void
@@ -170,9 +171,7 @@ static fdc_cards_t fdc_cards[] = {
     { &fdc_pii158b_device        },
     { &fdc_compaticard_i_device  },
     { &fdc_compaticard_ii_device },
-#if 0
     { &fdc_compaticard_iv_device },
-#endif
     { &fdc_monster_device        },
     { &fdc_at_device             },
     { &fdc_at_ali_device         }, /* No expansion cards use this chip but what if it's used for expansion cards as a standalone? */
@@ -236,6 +235,19 @@ fdc_card_get_from_internal_name(char *s)
 void
 fdc_card_init(void)
 {
+    /* PC-98 machines instantiate their native floppy controller in the
+     * motherboard init path.  The selectable cards below are PC/XT/AT
+     * controllers with IBM port decoders and no PC-98 firmware interface.
+     * Ignore a stale generic-card selection on PC-98; the native controller
+     * owns the first four drive objects. */
+    if (IS_ARCH(machine, MACHINE_PC98)) {
+        if ((fdc_current[0] > FDC_INTERNAL) && fdc_cards[fdc_current[0]].device) {
+            fdc_log("[PC98] ignoring generic FDC card %s; native PC-98 FDC owns the floppy drives\n",
+                    fdc_cards[fdc_current[0]].device->internal_name);
+        }
+        return;
+    }
+
     if ((fdc_current[0] > FDC_INTERNAL) && fdc_cards[fdc_current[0]].device)
         device_add_inst(fdc_cards[fdc_current[0]].device, 0);
 }
@@ -275,10 +287,54 @@ fdc_ctrl_reset(void *priv, int reset_power_down)
     }
 }
 
-sector_id_t
-fdc_get_read_track_sector(fdc_t *fdc)
+/* The PC-98 board owns the external motor, density and IRQ/DMA wiring.
+ * Reset the 765's execution state without changing those board outputs.
+ * A command may address unit 1 while the internal IBM-style DOR selects 0,
+ * so stopping only the DOR-selected decoder is insufficient here. */
+static void
+fdc_pc98_abort(fdc_t *fdc)
 {
-    return fdc->read_track_sector;
+    timer_disable(&fdc->timer);
+    if (fdc->irq != 0xff)
+        picintc(1 << fdc->irq);
+    dma_set_drq(fdc->dma_ch, 0);
+    for (int i = 0; i < 4; i++)
+        fdd_stop(fdc->fdd[i]);
+
+    fdc_ctrl_reset(fdc, 1);
+    fifo_reset(fdc->fifo_p);
+    fdc->stat      = 0;
+    fdc->interrupt = 0;
+    fdc->command = fdc->processed_cmd = 0;
+    fdc->fintr = fdc->data_ready = fdc->paramstogo = 0;
+    fdc->tc = fdc->error = fdc->format_state = fdc->reset_sis_mask = 0;
+}
+
+static int
+fdc_command_uses_media(uint8_t command)
+{
+    switch (command) {
+        case 0x02:
+        case 0x05:
+        case 0x06:
+        case 0x09:
+        case 0x0a:
+        case 0x0c:
+        case 0x0d:
+        case 0x11:
+        case 0x16:
+        case 0x19:
+        case 0x1d:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+int
+fdc_terminal_count(const fdc_t *fdc)
+{
+    return fdc->tc && (!fdc->fifo || fifo_get_empty(fdc->fifo_p));
 }
 
 int
@@ -332,6 +388,9 @@ int
 fdc_get_gap2(fdc_t *fdc, int drive)
 {
     int auto_gap2 = 22;
+
+    if (!fdc->mfm)
+        return 11;
 
     if (!(fdc->flags & FDC_FLAG_AT) || (fdc->flags & FDC_FLAG_PCJR))
         return 22;
@@ -539,13 +598,13 @@ fdc_set_media_id(fdc_t *fdc, int id, int set)
 }
 
 void
-fdc_set_flags(fdc_t *fdc, int flags)
+fdc_set_flags(fdc_t *fdc, uint64_t flags)
 {
     fdc->flags |= flags;
 }
 
 void
-fdc_clear_flags(fdc_t *fdc, int flags)
+fdc_clear_flags(fdc_t *fdc, uint64_t flags)
 {
     fdc->flags &= ~flags;
 }
@@ -632,10 +691,12 @@ void
 fdc_update_rate(fdc_t *fdc, int drive)
 {
     if (((fdc->rwc[drive] == 1) || (fdc->rwc[drive] == 2)) &&
-        fdc->enh_mode && !(fdc->flags & FDC_FLAG_SMC661))
+        fdc->enh_mode && !(fdc->flags & FDC_FLAG_SMC661) &&
+        !(fdc->flags & FDC_FLAG_W83977))
         fdc->bit_rate = 500;
     else if ((fdc->rwc[drive] == 3) && fdc->enh_mode &&
-        !(fdc->flags & FDC_FLAG_SMC661))
+             !(fdc->flags & FDC_FLAG_SMC661) &&
+             !(fdc->flags & FDC_FLAG_W83977))
         fdc->bit_rate = 250;
     else  switch (fdc->rate) {
             default:
@@ -693,13 +754,36 @@ fdc_get_bit_rate(fdc_t *fdc)
 int
 fdc_get_bitcell_period(fdc_t *fdc)
 {
+    if (!fdc->mfm && (fdc->bit_rate > 1))
+        return (2000000 / (fdc->bit_rate / 2));
+
     return fdc->bitcell_period;
 }
 
 static int
 fdc_get_densel(fdc_t *fdc, int drive)
 {
-    if (fdc->enh_mode && !(fdc->flags & FDC_FLAG_SMC661)) {
+    if (fdc->flags & FDC_FLAG_W83977) {
+        switch (fdc->rwc[drive]) {
+            case 1:
+                return 0;
+            case 2:
+                return 1;
+
+            case 3:
+                /*
+                   The datasheet only documents what happens when the
+                   rate is set to 01h, but not 00h, but the MSI MS-5156
+                   BIOS relies on this behavior for its implicit 3-mode
+                   floppy drive support to work.
+                 */
+                if (fdc->rate <= 1)
+                    return 0;
+                fallthrough;
+            default:
+                break;
+        }
+    } else if (fdc->enh_mode && !(fdc->flags & FDC_FLAG_SMC661)) {
         switch (fdc->rwc[drive]) {
             case 1:
             case 3:
@@ -818,6 +902,75 @@ fdc_diskchange_interrupt(fdc_t *fdc, int drive)
     }
 }
 
+/* The Tandy 2000 has no AT disk-change register; MS-DOS 2.11 IO.SYS counts
+   uPD765/8272 READY-change attentions (ST0 IC=11, C0h/C8h|unit) in its IRQ 4
+   handler when the controller is idle. */
+static uint8_t
+fdc_tandy2k_ready_lines(fdc_t *fdc)
+{
+    uint8_t ready = 0;
+
+    for (unsigned unit = 0; unit < 4; unit++) {
+        fdd_drive_t *drv = (fdd_drive_t *) fdc->fdd[real_drive(fdc, unit)];
+
+        if (drv && fdd_get_flags(drv) && !drv->empty && !drv->ready_spinup)
+            ready |= (uint8_t) (1u << unit);
+    }
+
+    return ready;
+}
+
+static void
+fdc_tandy2k_queue_sis(fdc_t *fdc, uint8_t st0)
+{
+    if (fdc->ready_sis_count >= sizeof(fdc->ready_sis_q))
+        return;
+
+    const uint8_t tail     = (uint8_t) ((fdc->ready_sis_head + fdc->ready_sis_count) & 7u);
+    fdc->ready_sis_q[tail] = st0;
+    fdc->ready_sis_count++;
+}
+
+static void
+fdc_tandy2k_ready_poll(void *priv)
+{
+    fdc_t *fdc = (fdc_t *) priv;
+
+    timer_advance_u64(&fdc->ready_poll_timer, 1000ULL * TIMER_USEC);
+
+    /* Report changes only once the controller is completely idle. */
+    if ((fdc->pnum != fdc->ptot) || fdc->paramstogo || (fdc->stat & 0x10u) || fdc->find_index)
+        return;
+
+    const uint8_t ready = fdc_tandy2k_ready_lines(fdc);
+    uint8_t       fell  = 0;
+
+    for (unsigned unit = 0; unit < 4; unit++) {
+        if (fdc->ready_dropped & (1u << real_drive(fdc, unit)))
+            fell |= (uint8_t) (1u << unit);
+    }
+    fell &= fdc->ready_seen;
+
+    const uint8_t seen = (uint8_t) (fdc->ready_seen & ~fell);
+    for (unsigned unit = 0; unit < 4; unit++) {
+        const uint8_t bit = (uint8_t) (1u << unit);
+
+        if (fell & bit)
+            fdc_tandy2k_queue_sis(fdc, (uint8_t) (0xc8u | unit));
+        if ((ready ^ seen) & bit)
+            fdc_tandy2k_queue_sis(fdc, (uint8_t) (0xc0u | unit | ((ready & bit) ? 0u : 0x08u)));
+    }
+    fdc->ready_seen    = ready;
+    fdc->ready_dropped = 0;
+
+    if (fdc->ready_sis_count && !fdc->fintr && !fdc->reset_sis_mask) {
+        fdc->st0            = fdc->ready_sis_q[fdc->ready_sis_head];
+        fdc->ready_sis_head = (uint8_t) ((fdc->ready_sis_head + 1u) & 7u);
+        fdc->ready_sis_count--;
+        fdc_int(fdc, 1);
+    }
+}
+
 /* FDD notifies FDC when seek operation is complete */
 void
 fdc_seek_complete_interrupt(fdc_t *fdc, int drive)
@@ -867,6 +1020,8 @@ fdc_xfer_sync(fdc_t *fdc)
         return;
 
     drv->xfer.dtl            = fdc->dtl;
+    drv->xfer.scan_result    = FDD_SCAN_EQUAL;
+    drv->xfer.scan_mask      = !!(fdc->flags & FDC_FLAG_NEC);
     drv->xfer.dma            = (!(fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) &&
                                 fdc->dma) ? 1 : 0;
     drv->xfer.sk             = (fdc->deleted & 0x20) ? 1 : 0;
@@ -895,6 +1050,32 @@ fdc_bad_command(fdc_t *fdc)
     fdc->stat      = 0x10;
     fdc->interrupt = 0xfc;
     timer_set_delay_u64(&fdc->timer, 100 * TIMER_USEC);
+}
+
+static int
+fdc_is_scan(const fdc_t *fdc)
+{
+    return fdc->interrupt == 0x11 || fdc->interrupt == 0x19 || fdc->interrupt == 0x1d;
+}
+
+static int
+fdc_is_sector_write(fdc_t *fdc)
+{
+    /* QIC-117 transfers do not pass through the floppy ID decoder. */
+    return ((fdc->interrupt == 0x05) || (fdc->interrupt == 0x09)) &&
+           !fdd_tape_present(fdc->fdd[real_drive(fdc, fdc->drive)]);
+}
+
+void
+fdc_write_sector_ready(fdc_t *fdc)
+{
+    if (!fdc_is_dma(fdc) && (fdc_is_sector_write(fdc) || fdc_is_scan(fdc)) && !fdc->paramstogo) {
+        /* An ID match may precede the first index pulse. Accept the requested
+           byte as payload even when the index search has not timed out. */
+        fdc->find_index = 0;
+        fdc->dat        = 0;
+        fdc->stat       = 0xb0;
+    }
 }
 
 static void
@@ -935,7 +1116,8 @@ fdc_io_command_phase1(fdc_t *fdc, int out)
     fdc->stat = out ? 0x10 : 0x50;
     if ((fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) || !fdc->dma) {
         fdc->stat |= 0x20;
-        if (out)
+        /* The media decoder requests the first PIO byte for writes and scans. */
+        if (out && fdd_tape_present(fdc->fdd[real_drive(fdc, fdc->drive)]))
             fdc->stat |= 0x80;
     } else {
         fdc_log("FDC command %02X: Raise DRQ on command phase 1\n", fdc->processed_cmd);
@@ -948,19 +1130,20 @@ fdc_sis(fdc_t *fdc)
 {
     fdc->stat = (fdc->stat & 0xf) | 0xd0;
 
-    if (fdc->reset_stat) {
-        const int drive_num = real_drive(fdc, 4 - fdc->reset_stat);
+    if (fdc->reset_sis_mask) {
+        unsigned unit = 0;
+        while (!(fdc->reset_sis_mask & (1u << unit)))
+            unit++;
+        fdc->reset_sis_mask &= ~(1u << unit);
+        const int drive_num = real_drive(fdc, unit);
         if (fdd_get_flags(fdc->fdd[drive_num])) {
             /* Without a DOR latch nothing in the guest can start a motor again,
                so a reset must not stop one. */
             if (!(fdc->flags & FDC_FLAG_TANDY2K))
                 fdd_stop(fdc->fdd[drive_num]);
             fdd_set_head(fdc->fdd[drive_num], 0);
-            fdc->res[9] = 0xc0 | (4 - fdc->reset_stat) | (fdd_get_head(fdc->fdd[drive_num]) ? 4 : 0);
-        } else
-            fdc->res[9] = 0xc0 | (4 - fdc->reset_stat);
-
-        fdc->reset_stat--;
+        }
+        fdc->res[9] = 0xc0 | unit;
     } else {
         if (fdc->fintr) {
             fdc->res[9] = (fdc->st0 & ~0x04) | (fdd_get_head(fdc->fdd[real_drive(fdc, fdc->drive)]) ? 4 : 0);
@@ -978,6 +1161,34 @@ fdc_sis(fdc_t *fdc)
     fdc->paramstogo = 2;
 }
 
+/* After a reset the 765 has forgotten every drive's READY state, and its
+   READY poll reports each drive that it finds ready as a ready change: an
+   interrupt, with SENSE INTERRUPT STATUS returning C0h + unit.  IBM PC
+   adapters tie READY high, so all four drives "change" and the generic core
+   raises the interrupt 8 us after any reset.  PC-98 wires the drives' real
+   READY to the 765, so with no drive ready there is no interrupt at all.
+   NEC's Windows 95 floppy driver (HSFLOP.PDR, the reset at its offset 7CFh in
+   object 3) depends on both halves: it reads ST3 with SENSE DRIVE STATUS
+   first, and
+     - with the drive not ready it resets the FDC and sends SPECIFY straight
+       away, expecting no interrupt.  An interrupt arriving then reached its
+       handler without a request and it jumped through null (exception 0E
+       at FD8008F0, the real-mode INT 2 vector), or, raised later, was taken
+       for the completion of its next command and the driver stalled;
+     - with the drive ready it releases the reset and polls SENSE INTERRUPT
+       STATUS within microseconds, draining C0h + unit until 80h, so the ready
+       change must already be pending when the reset ends. */
+static uint8_t
+fdc_pc98_ready_mask(fdc_t *fdc)
+{
+    uint8_t mask = 0;
+    for (int unit = 0; unit < 4; unit++) {
+        if (fdd_is_ready(fdc->fdd[real_drive(fdc, unit)]))
+            mask |= 1u << unit;
+    }
+    return mask;
+}
+
 static void
 fdc_soft_reset(fdc_t *fdc)
 {
@@ -988,8 +1199,13 @@ fdc_soft_reset(fdc_t *fdc)
         timer_set_delay_u64(&fdc->timer, 1000 * TIMER_USEC);
         fdc->interrupt = -5;
     } else {
-        timer_set_delay_u64(&fdc->timer, 8 * TIMER_USEC);
-        fdc->interrupt = -1;
+        if (fdc->flags & FDC_FLAG_PC98) {
+            timer_disable(&fdc->timer);
+            fdc->interrupt = 0;
+        } else {
+            timer_set_delay_u64(&fdc->timer, 8 * TIMER_USEC);
+            fdc->interrupt = -1;
+        }
 
         fdc->perp &= 0xfc;
 
@@ -999,6 +1215,15 @@ fdc_soft_reset(fdc_t *fdc)
         }
 
         fdc_ctrl_reset(fdc, 1);
+
+        /* PC-98: the READY poll's ready changes, at once (see above). */
+        if (fdc->flags & FDC_FLAG_PC98) {
+            memset(fdc->pcn, 0x00, 4 * sizeof(uint16_t));
+            fdc->reset_sis_mask = fdc_pc98_ready_mask(fdc);
+            if (fdc->reset_sis_mask)
+                fdc_int(fdc, 1);
+            fdc->fintr = 0; /* fdc_int() sets it; the ready changes are not a seek end */
+        }
     }
 }
 
@@ -1031,7 +1256,7 @@ fdc_pcjx_dor(fdc_t *fdc, uint8_t val)
         fdc_ctrl_reset(fdc, 1);
         fdc->stat = 0;
         fdc->fintr = fdc->data_ready = fdc->paramstogo = 0;
-        fdc->tc = fdc->error = fdc->format_state = fdc->reset_stat = 0;
+        fdc->tc = fdc->error = fdc->format_state = fdc->reset_sis_mask = 0;
         fdc->interrupt = 0;
     } else {
         if (!(fdc->dor & 0x80))
@@ -1067,7 +1292,7 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
     int drive;
     int drive_num;
 
-    fdc_log("Write FDC %04X %02X\n", addr, val);
+    fdc_log("[%04X:%08X] Write FDC %04X %02X\n", CS, cpu_state.pc, addr, val);
 
     cycles -= ISA_CYCLES(8);
 
@@ -1161,9 +1386,13 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
                         fdc_irq(fdc, 0);
                     }
                     if (!(val & 4)) {
-                        fdd_stop(fdc->fdd[real_drive(fdc, val & 3)]);
-                        fdc->stat = 0x00;
-                        fdc->pnum = fdc->ptot = 0;
+                        if (fdc->flags & FDC_FLAG_PC98)
+                            fdc_pc98_abort(fdc);
+                        else {
+                            fdd_stop(fdc->fdd[real_drive(fdc, val & 3)]);
+                            fdc->stat = 0x00;
+                            fdc->pnum = fdc->ptot = 0;
+                        }
                     }
                     if ((val & 4) && !(fdc->dor & 4))
                         fdc_soft_reset(fdc);
@@ -1225,6 +1454,8 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
                     if (fdc->power_down || ((val & 0x80) && !(fdc->dsr & 0x80)))
                         fdc_soft_reset(fdc);
                 }
+                if (fdc->flags & FDC_FLAG_DSR_RATE)
+                    fdc->rate = val & 0x03;
                 fdc->dsr = val;
                 return;
             case 5: /*Command register*/
@@ -1311,11 +1542,7 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
 #endif
                     fdc->error = 0;
 
-                    if (((fdc->command & 0x1f) == 0x02) || ((fdc->command & 0x1f) == 0x05) ||
-                        ((fdc->command & 0x1f) == 0x06) || ((fdc->command & 0x1f) == 0x0a) ||
-                        ((fdc->command & 0x1f) == 0x0c) || ((fdc->command & 0x1f) == 0x0d) ||
-                        ((fdc->command & 0x1f) == 0x11) || ((fdc->command & 0x1f) == 0x16) ||
-                        ((fdc->command & 0x1f) == 0x19) || ((fdc->command & 0x1f) == 0x1d))
+                    if (fdc_command_uses_media(fdc->command & 0x1f))
                         fdc->processed_cmd = fdc->command & 0x1f;
                     else
                         fdc->processed_cmd = fdc->command;
@@ -1331,7 +1558,8 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
                                 fdc_bad_command(fdc);
                             break;
                         case 0x02: /*Read track*/
-                            fdc->satisfying_sectors = 0;
+                            fdc->track_errors       = 0;
+                            fdc->deleted            = 0;
                             fdc->sc                 = 0;
                             fdc->wrong_am           = 0;
                             fdc->pnum               = 0;
@@ -1351,7 +1579,6 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
                             break;
                         case 0x05: /*Write data*/
                         case 0x09: /*Write deleted data*/
-                            fdc->satisfying_sectors = 0;
                             fdc->sc                 = 0;
                             fdc->wrong_am           = 0;
                             fdc->deleted            = ((fdc->command & 0x1F) == 9) ? 1 : 0;
@@ -1360,13 +1587,17 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
                             fdc->stat |= 0x90;
                             fdc->mfm = (fdc->command & 0x40) ? 1 : 0;
                             break;
+                        case 0x16: /*Verify*/
+                            if (fdc->flags & FDC_FLAG_NEC) {
+                                fdc_bad_command(fdc);
+                                break;
+                            }
+                            fallthrough;
                         case 0x06: /*Read data*/
                         case 0x0c: /*Read deleted data*/
                         case 0x11: /*Scan equal*/
                         case 0x19: /*Scan low or equal*/
-                        case 0x16: /*Verify*/
                         case 0x1d: /*Scan high or equal*/
-                            fdc->satisfying_sectors = 0;
                             fdc->sc                 = 0;
                             fdc->wrong_am           = 0;
                             fdc->deleted            = ((fdc->command & 0x1F) == 0xC) ? 1 : 0;
@@ -1390,7 +1621,7 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
                             fdc->stat |= 0x90;
                             break;
                         case 0x08: /*Sense interrupt status*/
-                            fdc_log("fdc->fintr = %i, fdc->reset_stat = %i\n", fdc->fintr, fdc->reset_stat);
+                            fdc_log("fdc->fintr = %i, fdc->reset_sis_mask = %i\n", fdc->fintr, fdc->reset_sis_mask);
                             fdc->lastdrive = fdc->drive;
                             fdc_sis(fdc);
                             break;
@@ -1466,7 +1697,9 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
                         if (command_has_drivesel[fdc->command & 0x1F]) {
                             if (fdc->flags & FDC_FLAG_PCJR)
                                 fdc->drive = 0;
-                            else if (fdc->flags & (FDC_FLAG_5550 | FDC_FLAG_PCJX | FDC_FLAG_TANDY2K))
+                            /* PC-98 has no IBM DOR drive-select bits; its
+                             * uPD765 command byte is the physical unit select. */
+                            else if (fdc->flags & (FDC_FLAG_5550 | FDC_FLAG_PCJX | FDC_FLAG_TANDY2K | FDC_FLAG_PC98))
                                 fdc->drive = fdc->params[0] & 3;
                             else
                                 fdc->drive = fdc->dor & 3;
@@ -1488,7 +1721,7 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
                             fdc_log(" [%d] %02x\n", i, fdc->params[i]);
                         fifo_reset(fdc->fifo_p);
                         fdc->interrupt  = fdc->processed_cmd;
-                        fdc->reset_stat = 0;
+                        fdc->reset_sis_mask = 0;
                         /* Disable timer if enabled. */
                         timer_disable(&fdc->timer);
                         /* Start timer if needed at this point. */
@@ -1547,14 +1780,24 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
                             }
                             return;
                         }
-                        /* Process the firt phase of the command. */
+                        /* Unlike IBM PC adapters, PC-98 exposes READY. An
+                         * absent mechanism has no poll timer to expire an ID
+                         * search, so reject media access before starting it. */
+                        if ((fdc->flags & FDC_FLAG_PC98) && fdc_command_uses_media(fdc->processed_cmd) && !fdd_is_ready(fdc->fdd[real_drive(fdc, fdc->drive)])) {
+                            if (fdc->processed_cmd != 0x0a && fdc->processed_cmd != 0x0d) {
+                                fdc->rw_track = fdc->params[1];
+                                fdc->head     = fdc->params[2];
+                                fdc->sector   = fdc->params[3];
+                            }
+                            fdc_error(fdc, 0, 0);
+                            fdc->st0 = fdc->res[4] = 0x48 | (fdc->params[0] & 7);
+                            return;
+                        }
+                        /* Process the first phase of the command. */
                         switch (fdc->processed_cmd) {
                             case 0x02: /* Read a track */
                                 fdc_io_command_phase1(fdc, 0);
-                                fdc->read_track_sector.id.c = fdc->params[1];
-                                fdc->read_track_sector.id.h = fdc->params[2];
-                                fdc->read_track_sector.id.r = 1;
-                                fdc->read_track_sector.id.n = fdc->params[4];
+                                fdc->sector = 1;
                                 if ((fdc->head & 0x01) &&
                                     !fdd_is_double_sided(fdc->fdd[real_drive(fdc, fdc->drive)])) {
                                     fdc_noidam(fdc);
@@ -1721,7 +1964,7 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
                                 fdc->format_sectors = fdc->params[2];
                                 fdc->format_n       = fdc->params[1];
                                 fdc->format_state   = 1;
-                                fdc->stat           = 0x10;
+                                fdc->stat           = fdc_is_dma(fdc) ? 0x10 : 0x30;
                                 break;
                             case 0x0f: {
                                 /* Seek */
@@ -1846,6 +2089,17 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
         }
 }
 
+static int
+fdc_data_pending(const fdc_t *fdc)
+{
+    if (fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX))
+        return fdc->data_ready ? 1 : 0;
+    else if (!fdc->dma)
+        return !fifo_get_empty(fdc->fifo_p);
+
+    return 0;
+}
+
 uint8_t
 fdc_read(uint16_t addr, void *priv)
 {
@@ -1891,7 +2145,7 @@ fdc_read(uint16_t addr, void *priv)
                         ret |= 0x20;
                     if (fdc_dma_get_drq(fdc))              /* DRQ */
                         ret |= 0x40;
-                    if (fdc->fintr || fdc->reset_stat)     /* INTR */
+                    if (fdc->fintr || fdc->reset_sis_mask)     /* INTR */
                         ret |= 0x80;
                 } else if (fdc->flags & FDC_FLAG_PS2_MCA) {
                     ret   = 0x04;
@@ -1909,7 +2163,7 @@ fdc_read(uint16_t addr, void *priv)
                         ret |= 0x20;
                     if (!fdd_get_type(fdc->fdd[1]))        /* -Drive 2 Installed */
                         ret |= 0x40;
-                    if (fdc->fintr || fdc->reset_stat)     /* INTR */
+                    if (fdc->fintr || fdc->reset_sis_mask)     /* INTR */
                         ret |= 0x80;
                 } else
                     ret = 0xff;
@@ -2037,13 +2291,22 @@ fdc_read(uint16_t addr, void *priv)
                 }
                 if ((fdc->stat & 0xf0) == 0xf0) {
                     fdc->stat &= ~0x80;
-                    if ((fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) || !fdc->fifo) {
+                    if (fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) {
+                        ret             = fdc->dat;
+                        fdc->data_ready = 0;
+                        if (fdc->paramstogo)
+                            fdc->stat = 0xd0;
+                    } else if (!fdc->dma) {
+                        ret = fifo_read(fdc->fifo_p);
+                        if (fifo_get_empty(fdc->fifo_p)) {
+                            fdc->stat       = fdc->paramstogo ? 0xd0 : 0x70;
+                            fdc->data_ready = 0;
+                        }
+                    } else if (!fdc->fifo) {
                         fdc->data_ready = 0;
                         ret             = fdc->dat;
                     } else
                         ret = fifo_read(fdc->fifo_p);
-                    if ((fdc->flags & FDC_FLAG_PCJX) && fdc->paramstogo)
-                        fdc->stat = 0xd0;
                     break;
                 }
                 if (fdc->paramstogo) {
@@ -2178,27 +2441,19 @@ fdc_poll_common_finish(fdc_t *fdc, int compare, int st5)
         fdc->wrong_am = 0;
     }
     if (compare == 1) {
-        if (!fdc->satisfying_sectors)
-            fdc->res[6] |= 4;
-        else if (fdc->satisfying_sectors == (fdc->params[5] << ((fdc->command & 80) ? 1 : 0)))
-            fdc->res[6] |= 8;
+        if (fdc->scan_result == FDD_SCAN_MISS)
+            fdc->res[6] |= 0x04; /* SN */
+        else if (fdc->scan_result == FDD_SCAN_EQUAL)
+            fdc->res[6] |= 0x08; /* SH */
     } else if (compare == 2) {
-        if (fdc->satisfying_sectors & 1)
+        if (fdc->track_errors & 1)
             fdc->res[5] |= 0x20;
-        if (fdc->satisfying_sectors & 2) {
+        if (fdc->track_errors & 2) {
             fdc->res[5] |= 0x20;
             fdc->res[6] |= 0x20;
         }
-        if (fdc->satisfying_sectors & 4)
+        if (fdc->track_errors & 4)
             fdc->res[5] |= 0x04;
-        if (fdc->satisfying_sectors & 8) {
-            fdc->res[5] |= 0x04;
-            fdc->res[6] |= 0x02;
-        }
-        if (fdc->satisfying_sectors & 0x10) {
-            fdc->res[5] |= 0x04;
-            fdc->res[6] |= 0x10;
-        }
     }
     fdc->res[7]  = fdc->rw_track;
     fdc->res[8]  = fdc->head;
@@ -2207,10 +2462,11 @@ fdc_poll_common_finish(fdc_t *fdc, int compare, int st5)
     fdc_log("Read/write finish (%02X %02X %02X %02X %02X %02X %02X)\n", fdc->res[4], fdc->res[5], fdc->res[6], fdc->res[7], fdc->res[8], fdc->res[9], fdc->res[10]);
     ui_sb_update_icon(SB_FLOPPY | (fdc->bus + real_drive(fdc, fdc->drive)), 0);
     ui_sb_update_icon_write(SB_FLOPPY | (fdc->bus + real_drive(fdc, fdc->drive)), 0);
-    fdc->paramstogo = 7;
-    /* Turbo can finish before the CPU acknowledges the final PIO data byte. */
-    if ((fdc->flags & FDC_FLAG_PCJX) && fdc->data_ready)
+    /* Turbo can finish before the CPU acknowledges the final PIO data byte. Hold the
+       data phase until the host drains it; the read port then starts the result phase. */
+    if (fdd_get_turbo(fdc->fdd[real_drive(fdc, fdc->drive)]) && !fdc->tc && fdc_data_pending(fdc))
         fdc->stat = 0xf0;
+    fdc->paramstogo = 7;
     fdc_log("FDC command %02X: Lower DRQ on finish\n", fdc->processed_cmd);
     if (!(fdc->flags & FDC_FLAG_PCJX))
         fdc_dma_drq(fdc, 0);
@@ -2239,7 +2495,6 @@ static void
 fdc_callback(void *priv)
 {
     fdc_t *fdc        = (fdc_t *) priv;
-    int    compare    = 0;
     int    drive_num  = 0;
     int    old_sector = 0;
     fdc_log("fdc_callback(): %i\n", fdc->interrupt);
@@ -2273,7 +2528,7 @@ fdc_callback(void *priv)
             fdc_int(fdc, 1);
             fdc->fintr = 0;
             memset(fdc->pcn, 0x00, 4 * sizeof(uint16_t));
-            fdc->reset_stat = 4;
+            fdc->reset_sis_mask = 0x0f;
             return;
         case -6: /* DSR Reset clear */
             fdc->dsr |= 0x80;
@@ -2286,7 +2541,7 @@ fdc_callback(void *priv)
         case 0x02: /* Read track */
             ui_sb_update_icon(SB_FLOPPY | (fdc->bus + real_drive(fdc, fdc->drive)), 1);
             fdc->eot[fdc->drive]--;
-            fdc->read_track_sector.id.r++;
+            fdc->sector++;
             if (!fdc->eot[fdc->drive] || fdc->tc) {
                 fdc_poll_readwrite_finish(fdc, 2);
                 return;
@@ -2295,9 +2550,13 @@ fdc_callback(void *priv)
                 fdd_readsector(fdc->fdd[real_drive(fdc, fdc->drive)], SECTOR_NEXT,
                                fdc->rw_track, fdc->head,
                                fdc->rate, fdc->params[4]);
-                if ((fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) || !fdc->dma)
-                    fdc->stat = 0x70;
-                else {
+                if ((fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) || !fdc->dma) {
+                    if (fdd_get_turbo(fdc->fdd[real_drive(fdc, fdc->drive)]) &&
+                        !fdc->tc && fdc_data_pending(fdc))
+                        fdc->stat = 0xf0;
+                    else
+                        fdc->stat = 0x70;
+                } else {
                     fdc_log("FDC command %02X: Raise DRQ on callback\n", fdc->processed_cmd);
                     fdc_dma_drq(fdc, 1);
                     fdc->stat = 0x50;
@@ -2317,7 +2576,7 @@ fdc_callback(void *priv)
                    a position with no drive has no ready signal to report. */
                 if (fdd_is_double_sided(drv))
                     fdc->res[10] |= 0x08;
-                if (fdd_get_flags(drv))
+                if ((fdc->flags & FDC_FLAG_PC98) ? fdd_is_ready(drv) : fdd_get_flags(drv))
                     fdc->res[10] |= 0x20;
             }
             if ((real_drive(fdc, fdc->drive) != 1) || fdc->drv2en) {
@@ -2344,17 +2603,54 @@ fdc_callback(void *priv)
         case 0x11: /* Scan equal */
         case 0x16: /* Verify */
         case 0x19: /* Scan low or equal */
-        case 0x1d: /* Scan high or equal */
-            if ((fdc->interrupt == 0x11) || (fdc->interrupt == 0x19) || (fdc->interrupt == 0x1D))
-                compare = 1;
-            else
-                compare = 0;
-            if ((fdc->interrupt == 6) || (fdc->interrupt == 0xC)) {
-                if (fdc->wrong_am && !(fdc->deleted & 0x20)) {
-                    /* Mismatching data address mark and no skip, set TC. */
-                    fdc->tc = 1;
-                }
+        case 0x1d: { /* Scan high or equal */
+            fdd_drive_t *drv       = fdc->fdd[real_drive(fdc, fdc->drive)];
+            const int read_data    = (fdc->interrupt == 0x06) || (fdc->interrupt == 0x0c);
+            const int write_data   = fdc_is_sector_write(fdc);
+            const int sector_rw    = write_data || (read_data && !fdd_tape_present(drv));
+            const int scan         = fdc_is_scan(fdc);
+            const int stop_on_mark = (read_data || scan) && fdc->wrong_am && !(fdc->deleted & 0x20);
+
+            /* Discard any surplus write bytes before the next sector or result. */
+            if (write_data && !fdc_is_dma(fdc) && fdc->fifo)
+                fifo_reset(fdc->fifo_p);
+
+            /* Preserve the failing ID on an underrun. A mismatched data mark
+               with SK clear also stops here (82077AA tables 5-4 and 5-5). */
+            if ((sector_rw && stop_on_mark) || ((sector_rw || scan) && fdc->error)) {
+                fdc_poll_readwrite_finish(fdc, 0);
+                return;
             }
+            if (scan) {
+                const int step = (fdc->params[7] == 2) ? 2 : 1;
+
+                if (stop_on_mark)
+                    fdc->scan_result = FDD_SCAN_MISS;
+                if (stop_on_mark || fdc->scan_result != FDD_SCAN_MISS || fdc->tc ||
+                    (fdc->sector == fdc->params[5] && (!(fdc->command & 0x80) || (fdc->head & 1)))) {
+                    fdc_poll_readwrite_finish(fdc, 1);
+                    return;
+                }
+                if (fdc->sector == fdc->params[5]) {
+                    fdc->sector = (fdc->sector & 1) ? 1 : step;
+                    fdc->head ^= 1;
+                    fdd_set_head(drv, !fdd_get_head(drv));
+                    if (!fdd_is_double_sided(drv)) {
+                        fdc_noidam(fdc);
+                        return;
+                    }
+                } else
+                    fdc->sector += step;
+                fdc_xfer_sync(fdc);
+                if (!fdc_is_dma(fdc))
+                    fdc->stat = fdd_tape_present(drv) ? 0xb0 : 0x30;
+                else if (fifo_get_empty(fdc->fifo_p))
+                    fdc_dma_drq(fdc, 1);
+                fdd_comparesector(drv, fdc->sector, fdc->rw_track, fdc->head, fdc->rate, fdc->params[4]);
+                return;
+            }
+            if (stop_on_mark)
+                fdc->tc = 1;
             old_sector = fdc->sector;
             if (fdc->tc) {
                 /* This is needed so that the correct results are returned
@@ -2364,16 +2660,19 @@ fdc_callback(void *priv)
                         fdc->rw_track++;
                         fdc->sector = 1;
                     } else {
-                        if (fdc->head)
+                        if (fdc->head & 1)
                             fdc->rw_track++;
 
                         fdc->head ^= 1;
-                        fdd_set_head(fdc->fdd[real_drive(fdc, fdc->drive)], fdc->head);
+                        /* At TC only the result ID advances. ST0.HD reports the
+                           physical head at interrupt time. */
+                        if (!sector_rw)
+                            fdd_set_head(drv, fdc->head);
                         fdc->sector = 1;
                     }
                 } else
                     fdc->sector++;
-                fdc_poll_readwrite_finish(fdc, compare);
+                fdc_poll_readwrite_finish(fdc, 0);
                 return;
             }
             if ((fdc->interrupt == 0x16) && (fdc->params[0] & 0x80)) {
@@ -2394,6 +2693,15 @@ fdc_callback(void *priv)
                 }
             }
             if (fdc->sector == fdc->params[5]) {
+                /* Without TC the last side ends abnormally at the current ID
+                   (PC87306 sections 4.1.9 and 4.1.23). */
+                if (sector_rw && (!(fdc->command & 0x80) || (fdc->head & 1))) {
+                    fdc->error = 1;
+                    fdc->st5   = 0x80; /* End of cylinder */
+                    fdc->st6   = 0;
+                    fdc_poll_readwrite_finish(fdc, 0);
+                    return;
+                }
                 /* Reached end of track, MT bit is clear */
                 if (!(fdc->command & 0x80)) {
                     if (fdc->dma) {
@@ -2401,13 +2709,13 @@ fdc_callback(void *priv)
                         fdc->sector = 1;
                     }
                     if (!(fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) && fdc->dma && (old_sector == 255))
-                        fdc_no_dma_end(fdc, compare);
+                        fdc_no_dma_end(fdc, 0);
                     else
-                        fdc_poll_readwrite_finish(fdc, compare);
+                        fdc_poll_readwrite_finish(fdc, 0);
                     return;
                 }
                 /* Reached end of track, MT bit is set, head is 1 */
-                if (fdd_get_head(fdc->fdd[real_drive(fdc, fdc->drive)]) == 1) {
+                if (fdc->head & 1) {
                     if (fdc->dma) {
                         fdc->rw_track++;
                         fdc->sector = 1;
@@ -2415,21 +2723,20 @@ fdc_callback(void *priv)
                         fdd_set_head(fdc->fdd[real_drive(fdc, fdc->drive)], 0);
                     }
                     if (!(fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) && fdc->dma && (old_sector == 255))
-                        fdc_no_dma_end(fdc, compare);
+                        fdc_no_dma_end(fdc, 0);
                     else
-                        fdc_poll_readwrite_finish(fdc, compare);
+                        fdc_poll_readwrite_finish(fdc, 0);
                     return;
                 }
-                if (fdd_get_head(fdc->fdd[real_drive(fdc, fdc->drive)]) == 0) {
-                    fdc->sector = 1;
-                    fdc->head |= 1;
-                    fdd_set_head(fdc->fdd[real_drive(fdc, fdc->drive)], 1);
-                    if (!fdd_is_double_sided(fdc->fdd[real_drive(fdc, fdc->drive)])) {
-                        fdc_noidam(fdc);
-                        return;
-                    }
+                fdc->sector = 1;
+                fdc->head |= 1;
+                fdd_set_head(drv, !fdd_get_head(drv));
+                if (!fdd_is_double_sided(drv)) {
+                    fdc_noidam(fdc);
+                    return;
                 }
-            } else if ((fdc->sector < fdc->params[5]) || (fdc->params[5] == 0))
+            } else if (fdc->sector != fdc->params[5])
+                /* EOT matches a sector ID; reads may start beyond it. */
                 fdc->sector++;
             if (fdc->interrupt == 0x05 || fdc->interrupt == 0x09)
                 ui_sb_update_icon_write(SB_FLOPPY | (fdc->bus + real_drive(fdc, fdc->drive)), 1);
@@ -2443,7 +2750,7 @@ fdc_callback(void *priv)
                                     fdc->rw_track, fdc->head,
                                     fdc->rate, fdc->params[4]);
                     if ((fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) || !fdc->dma)
-                        fdc->stat = 0xb0;
+                        fdc->stat = write_data ? 0x30 : 0xb0;
                     else {
                         if (fifo_get_empty(fdc->fifo_p)) {
                             fdc_log("FDC command %02X: Raise DRQ on callback\n", fdc->processed_cmd);
@@ -2459,9 +2766,13 @@ fdc_callback(void *priv)
                     fdd_readsector(fdc->fdd[real_drive(fdc, fdc->drive)], fdc->sector,
                                    fdc->rw_track, fdc->head,
                                    fdc->rate, fdc->params[4]);
-                    if ((fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) || !fdc->dma)
-                        fdc->stat = 0x70;
-                    else {
+                    if ((fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) || !fdc->dma) {
+                        if (fdd_get_turbo(fdc->fdd[real_drive(fdc, fdc->drive)]) &&
+                            !fdc->tc && fdc_data_pending(fdc))
+                            fdc->stat = 0xf0;
+                        else
+                            fdc->stat = 0x70;
+                    } else {
                         if (fifo_get_empty(fdc->fifo_p)) {
                             fdc_log("FDC command %02X: Raise DRQ on callback\n", fdc->processed_cmd);
                             fdc_dma_drq(fdc, 1);
@@ -2469,29 +2780,14 @@ fdc_callback(void *priv)
                        fdc->stat = 0x50;
                     }
                     break;
-                case 0x11:
-                case 0x19:
-                case 0x1D:
-                    fdc_xfer_sync(fdc);
-                    fdd_comparesector(fdc->fdd[real_drive(fdc, fdc->drive)], fdc->sector,
-                                      fdc->rw_track, fdc->head,
-                                      fdc->rate, fdc->params[4]);
-                    if ((fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) || !fdc->dma)
-                        fdc->stat = 0xb0;
-                    else {
-                        if (fifo_get_empty(fdc->fifo_p)) {
-                            fdc_log("FDC command %02X: Raise DRQ on callback\n", fdc->processed_cmd);
-                            fdc_dma_drq(fdc, 1);
-                        }
-                        fdc->stat = 0x10;
-                    }
-                    break;
 
                 default:
                     break;
             }
             return;
+        }
         case 0x07: /* Recalibrate */
+        case 0x17: /*Powerdown mode*/
             fdc->pcn[fdc->params[0] & 3] = 0;
             drive_num                    = real_drive(fdc, fdc->rw_drive);
             fdc->st0                     = 0x20 | (fdc->params[0] & 3);
@@ -2575,11 +2871,23 @@ fdc_callback(void *priv)
             fdc->paramstogo = 1;
             fdc->interrupt  = 0;
             return;
+#if 0
         case 0x17: /*Powerdown mode*/
             fdc->stat       = (fdc->stat & 0xf) | 0xd0;
             fdc->res[10]    = fdc->params[0];
             fdc->paramstogo = 1;
             fdc->interrupt  = 0;
+            return;
+#endif
+        case 0x13: /*Configure*/
+            fdc->config = fdc->params[1];
+            fdc->pretrk = fdc->params[2];
+            fdc->fifo   = (fdc->params[1] & 0x20) ? 0 : 1;
+            fdc->tfifo  = (fdc->params[1] & 0xF);
+            fifo_reset(fdc->fifo_p);
+            fifo_set_len(fdc->fifo_p, fdc->tfifo + 1);
+            fifo_set_trigger_len(fdc->fifo_p, fdc->tfifo + 1);
+            fdc->stat   = 0x80;
             return;
         case 0x14: /*Unlock*/
         case 0x94: /*Lock*/
@@ -2653,7 +2961,9 @@ fdc_error(fdc_t *fdc, int st5, int st6)
     ui_sb_update_icon(SB_FLOPPY | (fdc->bus + real_drive(fdc, fdc->drive)), 0);
     ui_sb_update_icon_write(SB_FLOPPY | (fdc->bus + real_drive(fdc, fdc->drive)), 0);
     fdc->paramstogo = 7;
-    if ((fdc->flags & FDC_FLAG_PCJX) && fdc->data_ready)
+    /* The error result must not displace an unread final data byte either. */
+    if (fdd_get_turbo(fdc->fdd[real_drive(fdc, fdc->drive)]) && !fdc->tc &&
+        fdc_data_pending(fdc))
         fdc->stat = 0xf0;
 }
 
@@ -2671,6 +2981,28 @@ fdc_overrun(fdc_t *fdc)
 
     fdc_log("FDC error: DMA overrun\n");
     fdc_error(fdc, 0x10, 0);
+}
+
+void
+fdc_media_removed(fdc_t *fdc, int drive)
+{
+    /* PC-98 and Tandy 2000 wire the mechanism's READY input to the 765. IBM PC
+     * adapters tie it active and still detect absent media by searching for IDs. */
+    if (!(fdc->flags & (FDC_FLAG_PC98 | FDC_FLAG_TANDY2K)))
+        return;
+    fdc->ready_dropped |= 1 << (drive & 3);
+    if (!(fdc->flags & FDC_FLAG_PC98))
+        return;
+    if (real_drive(fdc, fdc->drive) != drive || fdc->pnum != fdc->ptot || !(fdc->stat & 0x10) || (fdc->stat & 0xf0) == 0xd0 || (fdc->stat & 0xf0) == 0x90)
+        return;
+
+    if (fdc_command_uses_media(fdc->processed_cmd)) {
+        fifo_reset(fdc->fifo_p);
+        fdc->data_ready = 0;
+        fdc_error(fdc, 0, 0);
+        /* uPD765 ST0 IC=11: READY changed during execution; NR=1. */
+        fdc->st0 = fdc->res[4] = 0xc8 | (fdc->params[0] & 7);
+    }
 }
 
 int
@@ -2692,7 +3024,7 @@ fdc_data(fdc_t *fdc, uint8_t data, int last)
         return 0;
     }
 
-    if ((fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) || !fdc->dma) {
+    if (fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) {
         if (fdc->tc)
             return 0;
 
@@ -2701,19 +3033,25 @@ fdc_data(fdc_t *fdc, uint8_t data, int last)
             return -1;
         }
 
-        if ((fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) || !fdc->fifo || (fdc->tfifo < 1)) {
-            fdc->dat        = data;
-            fdc->data_ready = 1;
-            fdc->stat       = 0xf0;
-        } else {
-            /* FIFO enabled */
-            fifo_write(data, fdc->fifo_p);
-            if (fifo_get_full(fdc->fifo_p)) {
-                /* We have wrapped around, means FIFO is over */
-                fdc->data_ready = 1;
-                fdc->stat       = 0xf0;
-            }
+        fdc->dat        = data;
+        fdc->stat       = 0xf0;
+        fdc->data_ready = 1;
+    } else if (!fdc->dma) {
+        /* The controller carries its 16-byte FIFO whether or not the FIFO
+           threshold is enabled: "FIFO disabled" only means a threshold of
+           one byte, not a single holding register. An overrun is a full
+           FIFO, not the second byte to arrive. */
+        if (fdc->tc)
+            return 0;
+
+        if (fifo_get_full(fdc->fifo_p)) {
+            fdc_overrun(fdc);
+            return -1;
         }
+
+        fifo_write(data, fdc->fifo_p);
+        fdc->stat       = 0xf0;
+        fdc->data_ready = 1;
     } else {
         if (fdc->tc)
             return -1;
@@ -2770,16 +3108,15 @@ void
 fdc_track_finishread(fdc_t *fdc, int condition)
 {
     fdc->stat = 0x10;
-    fdc->satisfying_sectors |= condition;
+    fdc->track_errors |= condition;
     fdc_callback(fdc);
 }
 
 void
-fdc_sector_finishcompare(fdc_t *fdc, int satisfying)
+fdc_sector_finishcompare(fdc_t *fdc, int result)
 {
-    fdc->stat = 0x10;
-    if (satisfying)
-        fdc->satisfying_sectors++;
+    fdc->stat        = 0x10;
+    fdc->scan_result = result;
     fdc_callback(fdc);
 }
 
@@ -2834,21 +3171,18 @@ void
 fdc_headercrcerror(fdc_t *fdc)
 {
     fdc_log("FDC error: Header CRC error\n");
-    fdc_error(fdc, 0x20, 0);
+    /* READ ID also sets No Data when the controller finds no valid ID. */
+    fdc_error(fdc, ((fdc->processed_cmd & 0x1f) == 0x0a) ? 0x24 : 0x20, 0);
 }
 
 void
-fdc_wrongcylinder(fdc_t *fdc)
+fdc_cylinder_error(fdc_t *fdc, int bad, int wrong)
 {
-    fdc_log("FDC error: Wrong cylinder\n");
-    fdc_error(fdc, 0x04, 0x10);
-}
-
-void
-fdc_badcylinder(fdc_t *fdc)
-{
-    fdc_log("FDC error: Bad cylinder\n");
-    fdc_error(fdc, 4, 0x02);
+    /* D765-003 sets BC separately. Interpret the 82077AA WC condition
+       (any cylinder mismatch) as including C=FF on enhanced controllers. */
+    if (bad && (fdc->flags & FDC_FLAG_AT) && !(fdc->flags & FDC_FLAG_NEC))
+        wrong = 1;
+    fdc_error(fdc, 0x04, (bad ? 0x02 : 0) | (wrong ? 0x10 : 0));
 }
 
 void
@@ -2863,17 +3197,44 @@ fdc_getdata(fdc_t *fdc, int last)
 {
     int data = 0;
 
+    /* Drain prefetched bytes before padding the rest of the sector. */
+    if (fdc_terminal_count(fdc)) {
+        if (fdc_is_scan(fdc))
+            return 0xff;
+        if (fdc_is_sector_write(fdc))
+            return 0;
+    }
+
     if (fdc->find_index)
         fdc->find_index = 0;
 
     if ((fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) || !fdc->dma) {
-        if ((fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) || !fdc->fifo || (fdc->tfifo < 1)) {
+        const int sector_write = fdc_is_sector_write(fdc) || fdc_is_scan(fdc);
+        const int use_fifo     = !(fdc->flags & (FDC_FLAG_PCJR | FDC_FLAG_PCJX)) && fdc->fifo &&
+                                 (sector_write || (fdc->tfifo >= 1));
+        if (sector_write) {
+            /* A PC-9821V200 still requests data after missing a byte. */
+            const int resume = fdc->flags & FDC_FLAG_PC98;
+            const int empty  = use_fifo ? fifo_get_empty(fdc->fifo_p) : (fdc->stat & 0x80);
+
+            if (empty || (fdc->error && !resume)) {
+                /* The 82077AA pads with zeros. The PC87306 repeats the last byte. */
+                fdc->error = 1;
+                fdc->st5   = 0x10;
+                fdc->st6   = 0;
+                fdc->stat  = (!last && resume) ? 0xb0 : 0x30;
+                return (fdc->flags & FDC_FLAG_NSC) ? fdc->dat : 0;
+            }
+        }
+        if (!use_fifo) {
             data = fdc->dat;
 
             if (!last)
                 fdc->stat = 0xb0;
         } else {
             data = fifo_read(fdc->fifo_p);
+            if (sector_write)
+                fdc->dat = data;
 
             if (!last && fifo_get_empty(fdc->fifo_p))
                 fdc->stat = 0xb0;
@@ -2890,7 +3251,7 @@ fdc_getdata(fdc_t *fdc, int last)
             if (data & DMA_OVER)
                 fdc->tc = 1;
 
-            if (!last) {
+            if (!last && !fdc->tc) {
                 fdc_log("FDC command %02X: Raise DRQ on data write to drive without FIFO\n", fdc->processed_cmd);
                 fdc_dma_drq(fdc, 1);
                 fdc->stat = 0x10;
@@ -2926,7 +3287,7 @@ fdc_getdata(fdc_t *fdc, int last)
             fdc_log("FDC command %02X: Reading data at FIFO position: %i\n", fdc->processed_cmd, fifo_get_count(fdc->fifo_p));
             data = fifo_read(fdc->fifo_p);
 
-            if (!last && fifo_get_empty(fdc->fifo_p)) {
+            if (!last && !fdc->tc && fifo_get_empty(fdc->fifo_p)) {
                 fdc_log("FDC command %02X: Raise DRQ on data write to drive with FIFO\n", fdc->processed_cmd);
                 fdc_dma_drq(fdc, 1);
                 fdc->stat = 0x10;
@@ -2941,6 +3302,12 @@ void
 fdc_sectorid(fdc_t *fdc, uint8_t track, uint8_t side, uint8_t sector, uint8_t size, UNUSED(uint8_t crc1), UNUSED(uint8_t crc2))
 {
     fdc_int(fdc, 1);
+    /* Like every other data command's completion: READ ID leaves no seek
+       status behind, so a later SENSE INTERRUPT STATUS must not report one.
+       A stale fintr here made the PC-98 Windows 98 floppy driver see a
+       second ST0=00 after its next SEEK and reject 1.25 MB media. */
+    if (!(fdc->flags & FDC_FLAG_FINTR))
+        fdc->fintr = 0;
     fdc->stat = 0xD0;
     fdc->st0 = fdc->res[4] = (fdd_get_head(fdc->fdd[real_drive(fdc, fdc->drive)]) ? 4 : 0) |
                              fdc->drive;
@@ -3048,7 +3415,11 @@ fdc_set_base(fdc_t *fdc, int base)
         io_sethandler(0x0080, 0x0001, fdc_read, NULL, NULL, fdc_write, NULL, NULL, fdc);
     } else {
         if ((fdc->flags & FDC_FLAG_AT) || (fdc->flags & FDC_FLAG_AMSTRAD)) {
-            io_sethandler(base + (super_io ? 2 : 0), super_io ? 0x0004 : 0x0006, fdc_read, NULL, NULL, fdc_write, NULL, NULL, fdc);
+            if (super_io && (fdc->flags & FDC_FLAG_NO_TDR)) {
+                io_sethandler(base + 2, 0x0001, fdc_read, NULL, NULL, fdc_write, NULL, NULL, fdc);
+                io_sethandler(base + 4, 0x0002, fdc_read, NULL, NULL, fdc_write, NULL, NULL, fdc);
+            } else
+                io_sethandler(base + (super_io ? 2 : 0), super_io ? 0x0004 : 0x0006, fdc_read, NULL, NULL, fdc_write, NULL, NULL, fdc);
             io_sethandler(base + 7, 0x0001, fdc_read, NULL, NULL, fdc_write, NULL, NULL, fdc);
         } else {
             if (fdc->flags & FDC_FLAG_PCJR)
@@ -3095,7 +3466,11 @@ fdc_remove(fdc_t *fdc)
         io_removehandler(0x0080, 0x0001, fdc_read, NULL, NULL, fdc_write, NULL, NULL, fdc);
     } else {
         if ((fdc->flags & FDC_FLAG_AT) || (fdc->flags & FDC_FLAG_AMSTRAD)) {
-            io_removehandler(fdc->base_address + (super_io ? 2 : 0), super_io ? 0x0004 : 0x0006, fdc_read, NULL, NULL, fdc_write, NULL, NULL, fdc);
+            if (super_io && (fdc->flags & FDC_FLAG_NO_TDR)) {
+                io_removehandler(fdc->base_address + 2, 0x0001, fdc_read, NULL, NULL, fdc_write, NULL, NULL, fdc);
+                io_removehandler(fdc->base_address + 4, 0x0002, fdc_read, NULL, NULL, fdc_write, NULL, NULL, fdc);
+            } else
+                io_removehandler(fdc->base_address + (super_io ? 2 : 0), super_io ? 0x0004 : 0x0006, fdc_read, NULL, NULL, fdc_write, NULL, NULL, fdc);
             io_removehandler(fdc->base_address + 7, 0x0001, fdc_read, NULL, NULL, fdc_write, NULL, NULL, fdc);
         } else {
             if (fdc->flags & FDC_FLAG_PCJR)
@@ -3120,6 +3495,9 @@ fdc_reset(void *priv)
 
     fdc_t *fdc = (fdc_t *) priv;
 
+    if (fdc->flags & FDC_FLAG_PC98)
+        fdc_pc98_abort(fdc);
+
     /* Reset boot status to POST on controller reset */
     fdd_boot_status_reset();
 
@@ -3128,10 +3506,10 @@ fdc_reset(void *priv)
     fdc->enable_3f1 = 1;
 
     fdc_update_enh_mode(fdc, 0);
-    if (fdc->flags & FDC_FLAG_DENSEL_INVERT)
-        fdc_update_densel_polarity(fdc, 0);
-    else
-        fdc_update_densel_polarity(fdc, 1);
+    /* PC-98 DENSEL is driven by the motherboard, not a resettable AT CCR.
+     * device_reset_all() visits that board before its nested FDC. */
+    if (!(fdc->flags & FDC_FLAG_PC98))
+        fdc_update_densel_polarity(fdc, !(fdc->flags & FDC_FLAG_DENSEL_INVERT));
     if (fdc->flags & FDC_FLAG_NSC)
         fdc_update_densel_force(fdc, 3);
     else
@@ -3187,13 +3565,18 @@ fdc_reset(void *priv)
     if (fdc->flags & FDC_FLAG_5550)
         fdc->stat = 0x00;
 
-    if (!(fdc->flags & FDC_FLAG_AT))
+    if (!(fdc->flags & (FDC_FLAG_AT | FDC_FLAG_PC98)))
         fdc->rate = 2;
+
+    if (fdc->flags & FDC_FLAG_PC98)
+        fdc_update_rates(fdc);
 
     fdc->max_track = (fdc->flags & FDC_FLAG_MORE_TRACKS) ? 85 : 79;
 
+    /* Native motherboard adapters own their port decoders.  A later reset
+     * must not install a second, IBM-style controller at 3F0h on PC-98. */
     /* The JX motherboard owns every programmable decode alias. */
-    if (!(fdc->flags & (FDC_FLAG_PCJX | FDC_FLAG_IBM5140 | FDC_FLAG_HOSTED))) {
+    if (!(fdc->flags & (FDC_FLAG_PCJX | FDC_FLAG_IBM5140 | FDC_FLAG_HOSTED | FDC_FLAG_PC98))) {
         if (!(fdc->flags & FDC_FLAG_PNP)) {
             fdc_remove(fdc);
             if (fdc->flags & FDC_FLAG_SEC)
@@ -3220,6 +3603,24 @@ fdc_reset(void *priv)
         fdc->power_down = 0;
 
     fdc->media_id   = 0;
+
+    /* The board may have released RESET before this device's reset callback.
+     * Recreate only the post-reset notification after cancelling old work. */
+    if (fdc->flags & FDC_FLAG_PC98) {
+        if (fdc->dor & 4)
+            fdc_soft_reset(fdc);
+        else
+            fdc->stat = 0;
+    }
+
+    if (fdc->flags & FDC_FLAG_TANDY2K) {
+        fdc->ready_seen      = fdc_tandy2k_ready_lines(fdc);
+        fdc->ready_dropped   = 0;
+        fdc->ready_sis_head  = 0;
+        fdc->ready_sis_count = 0;
+        if (fdc->ready_poll_timer.callback)
+            timer_set_delay_u64(&fdc->ready_poll_timer, 1000ULL * TIMER_USEC);
+    }
 }
 
 static void
@@ -3230,6 +3631,15 @@ fdc_close(void *priv)
     /* Stop timers. */
     timer_disable(&fdc->watchdog_timer);
     timer_disable(&fdc->timer);
+    if (fdc->flags & FDC_FLAG_TANDY2K)
+        timer_disable(&fdc->ready_poll_timer);
+
+    /* Detaching a native controller must also release its bus outputs. */
+    if (fdc->flags & FDC_FLAG_PC98) {
+        dma_set_drq(fdc->dma_ch, 0);
+        if (fdc->irq != 0xff)
+            picintc(1 << fdc->irq);
+    }
 
     fifo_close(fdc->fifo_p);
 
@@ -3238,6 +3648,15 @@ fdc_close(void *priv)
     next_bus = 0;
 
     for (int i = 0; i < 4; i++) {
+        fdd_drive_t *drv = (fdd_drive_t *) fdc->fdd[i];
+        /* A drive's decoder and deferred seek still reference this FDC.
+         * Cancel them before detaching the controller, retaining the media. */
+        fdd_stop(drv);
+        fdd_set_motor_enable(drv, 0);
+        timer_disable(&drv->seek_timer);
+        timer_disable(&drv->ready_timer);
+        drv->seek_in_progress = 0;
+        memset(&drv->pending, 0, sizeof(drv->pending));
         drives[fdc->bus + i].ctrl      = NULL;
         drives[fdc->bus + i].ctrl_priv = NULL;
     }
@@ -3281,7 +3700,7 @@ fdc_init(const device_t *info)
         drives[fdc->bus + i].ctrl_priv = fdc;
     }
 
-    fdc->flags = (int) info->local;
+    fdc->flags = (uint64_t) info->local;
 
     if (fdc->flags & (FDC_FLAG_5550 | FDC_FLAG_TANDY2K))
         fdc->irq = 4;
@@ -3300,6 +3719,8 @@ fdc_init(const device_t *info)
     fdc->fifo_p = (void *) fifo16_init();
 
     timer_add(&fdc->timer, fdc_callback, fdc, 0);
+    if (fdc->flags & FDC_FLAG_TANDY2K)
+        timer_add(&fdc->ready_poll_timer, fdc_tandy2k_ready_poll, fdc, 0);
 
     fdc_reset(fdc);
 
@@ -3323,6 +3744,22 @@ const device_t fdc_xt_device = {
     .internal_name = "fdc_xt",
     .flags         = DEVICE_ISA,
     .local         = 0,
+    .init          = fdc_init,
+    .close         = fdc_close,
+    .reset         = fdc_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+/* Native PC-98 on-board uPD765.  The motherboard owns its native decoders;
+ * this device never installs a generic 3F0h decoder. */
+const device_t fdc_pc98_device = {
+    .name          = "NEC PC-98 uPD765 FDC",
+    .internal_name = "fdc_pc98",
+    .flags         = DEVICE_CBUS | DEVICE_ONBOARD,
+    .local         = FDC_FLAG_NEC | FDC_FLAG_PC98,
     .init          = fdc_init,
     .close         = fdc_close,
     .reset         = fdc_reset,
@@ -3529,6 +3966,23 @@ const device_t fdc_hosted_device = {
     .config        = NULL
 };
 
+/* Same as the hosted controller, but with the 8272A's own answers: the AT
+   flag makes SENSE DRIVE STATUS report a ready double-sided drive whether or
+   not one is there, which boards with a real 8272A do not. */
+const device_t fdc_hosted_nec_device = {
+    .name          = "Hosted FDC (NEC)",
+    .internal_name = "fdc_hosted_nec",
+    .flags         = 0,
+    .local         = FDC_FLAG_NEC | FDC_FLAG_HOSTED,
+    .init          = fdc_init,
+    .close         = fdc_close,
+    .reset         = fdc_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
 const device_t fdc_at_compaq_device = {
     .name          = "PC/AT FDC (Compaq)",
     .internal_name = "fdc_at_compaq",
@@ -3601,7 +4055,7 @@ const device_t fdc_at_actlow_device = {
 
 const device_t fdc_at_smc_661_device = {
     .name          = "PC/AT FDC (SM(s)C FDC37C66x)",
-    .internal_name = "fdc_at_smc",
+    .internal_name = "fdc_at_smc_661",
     .flags         = DEVICE_ISA,
     .local         = FDC_FLAG_AT | FDC_FLAG_SUPERIO | FDC_FLAG_SMC661,
     .init          = fdc_init,
@@ -3685,7 +4139,7 @@ const device_t fdc_at_nsc_ignore_densel_device = {
 
 const device_t fdc_at_nsc_pc87310_device = {
     .name          = "PC/AT FDC (NSC PC8731x)",
-    .internal_name = "fdc_at_nsc",
+    .internal_name = "fdc_at_nsc_pc87310",
     .flags         = DEVICE_ISA,
     .local         = FDC_FLAG_AT | FDC_FLAG_MORE_TRACKS | FDC_FLAG_NSC | FDC_FLAG_NO_TDR,
     .init          = fdc_init,
@@ -3702,6 +4156,104 @@ const device_t fdc_at_nsc_dp8473_device = {
     .internal_name = "fdc_at_nsc_dp8473",
     .flags         = DEVICE_ISA,
     .local         = FDC_FLAG_AT | FDC_FLAG_NEC | FDC_FLAG_NO_DSR_RESET,
+    .init          = fdc_init,
+    .close         = fdc_close,
+    .reset         = fdc_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+const device_t fdc_at_nsc_dp8473_sec_device = {
+    .name          = "PC/AT Floppy Drive Controller (NSC DP8473) (Secondary)",
+    .internal_name = "fdc_at_nsc_dp8473_sec",
+    .flags         = 0,
+    .local         = FDC_FLAG_AT | FDC_FLAG_NEC | FDC_FLAG_NO_DSR_RESET | FDC_FLAG_SEC,
+    .init          = fdc_init,
+    .close         = fdc_close,
+    .reset         = fdc_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+const device_t fdc_at_nsc_dp8473_ter_device = {
+    .name          = "PC/AT Floppy Drive Controller (NSC DP8473) (Tertiary)",
+    .internal_name = "fdc_at_nsc_dp8473_ter",
+    .flags         = 0,
+    .local         = FDC_FLAG_AT | FDC_FLAG_NEC | FDC_FLAG_NO_DSR_RESET | FDC_FLAG_TER,
+    .init          = fdc_init,
+    .close         = fdc_close,
+    .reset         = fdc_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+const device_t fdc_at_nsc_dp8473_qua_device = {
+    .name          = "PC/AT Floppy Drive Controller (NSC DP8473) (Quaternary)",
+    .internal_name = "fdc_at_nsc_dp8473_qua",
+    .flags         = 0,
+    .local         = FDC_FLAG_AT | FDC_FLAG_NEC | FDC_FLAG_NO_DSR_RESET | FDC_FLAG_QUA,
+    .init          = fdc_init,
+    .close         = fdc_close,
+    .reset         = fdc_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+const device_t fdc_at_nsc_dp8477_device = {
+    .name          = "PC/AT Floppy Drive Controller (NSC DP8477)",
+    .internal_name = "fdc_at_nsc_dp8477",
+    .flags         = 0,
+    .local         = FDC_FLAG_AT | FDC_FLAG_SUPERIO | FDC_FLAG_NO_DSR_RESET,
+    .init          = fdc_init,
+    .close         = fdc_close,
+    .reset         = fdc_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+const device_t fdc_at_nsc_dp8477_sec_device = {
+    .name          = "PC/AT Floppy Drive Controller (NSC DP8477) (Secondary)",
+    .internal_name = "fdc_at_nsc_dp8477_sec",
+    .flags         = 0,
+    .local         = FDC_FLAG_AT | FDC_FLAG_SUPERIO | FDC_FLAG_NO_DSR_RESET | FDC_FLAG_SEC,
+    .init          = fdc_init,
+    .close         = fdc_close,
+    .reset         = fdc_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+const device_t fdc_at_nsc_dp8477_ter_device = {
+    .name          = "PC/AT Floppy Drive Controller (NSC DP8477) (Tertiary)",
+    .internal_name = "fdc_at_nsc_dp8477_ter",
+    .flags         = 0,
+    .local         = FDC_FLAG_AT | FDC_FLAG_SUPERIO | FDC_FLAG_NO_DSR_RESET | FDC_FLAG_TER,
+    .init          = fdc_init,
+    .close         = fdc_close,
+    .reset         = fdc_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+const device_t fdc_at_nsc_dp8477_qua_device = {
+    .name          = "PC/AT Floppy Drive Controller (NSC DP8477) (Quaternary)",
+    .internal_name = "fdc_at_nsc_dp8477_qua",
+    .flags         = 0,
+    .local         = FDC_FLAG_AT | FDC_FLAG_SUPERIO | FDC_FLAG_NO_DSR_RESET | FDC_FLAG_QUA,
     .init          = fdc_init,
     .close         = fdc_close,
     .reset         = fdc_reset,

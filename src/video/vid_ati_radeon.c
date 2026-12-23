@@ -284,7 +284,7 @@ radeon_lfb_writeb(uint32_t addr, uint8_t val, void *priv)
         return;
     radeon_lfb_sync_rt(dev, off, 1);
     dev->svga.vram[off]              = val;
-    dev->svga.changedvram[off >> 12] = changeframecount;
+    dev->svga.changedvram[off >> 12] = dev->svga.monitor->mon_changeframecount;
 }
 
 static void
@@ -297,7 +297,7 @@ radeon_lfb_writew(uint32_t addr, uint16_t val, void *priv)
         return;
     radeon_lfb_sync_rt(dev, off, 1);
     *(uint16_t *) &dev->svga.vram[off] = val;
-    dev->svga.changedvram[off >> 12]   = changeframecount;
+    dev->svga.changedvram[off >> 12]   = dev->svga.monitor->mon_changeframecount;
 }
 
 static void
@@ -310,7 +310,7 @@ radeon_lfb_writel(uint32_t addr, uint32_t val, void *priv)
         return;
     radeon_lfb_sync_rt(dev, off, 1);
     *(uint32_t *) &dev->svga.vram[off] = val;
-    dev->svga.changedvram[off >> 12]   = changeframecount;
+    dev->svga.changedvram[off >> 12]   = dev->svga.monitor->mon_changeframecount;
 }
 
 static __inline void
@@ -376,8 +376,8 @@ radeon_lfb_write_l_run(uint32_t addr, const uint32_t *src, uint32_t n, void *pri
     const uint32_t p0 = off >> 12;
     const uint32_t p1 = (end - 1u) >> 12;
     if (__builtin_expect(p0 == p1, 1)) {
-        if (dev->svga.changedvram[p0] != changeframecount)
-            dev->svga.changedvram[p0] = changeframecount;
+        if (dev->svga.changedvram[p0] != dev->svga.monitor->mon_changeframecount)
+            dev->svga.changedvram[p0] = dev->svga.monitor->mon_changeframecount;
         const uint32_t blk = (off >> 16) & 1023u;
         if (dev->r3d.lfb_last_dirty_block != blk) {
             dev->r3d.lfb_last_dirty_block = blk;
@@ -386,7 +386,7 @@ radeon_lfb_write_l_run(uint32_t addr, const uint32_t *src, uint32_t n, void *pri
         }
     } else {
         for (uint32_t p = p0; p <= p1; p++)
-            dev->svga.changedvram[p] = changeframecount;
+            dev->svga.changedvram[p] = dev->svga.monitor->mon_changeframecount;
         dev->r3d.lfb_last_dirty_block = 0xffffffffu;
         radeon_mark_vram_dirty_blocks(dev, off, len);
         dev->r3d.tex_gen++;
@@ -449,7 +449,7 @@ radeon_lfb_copy_l_run(uint32_t dst_addr, uint32_t src_addr, uint32_t n, void *pr
     uint32_t p0 = doff >> 12;
     uint32_t p1 = (dend - 1u) >> 12;
     for (uint32_t p = p0; p <= p1; p++)
-        dev->svga.changedvram[p] = changeframecount;
+        dev->svga.changedvram[p] = dev->svga.monitor->mon_changeframecount;
     radeon_mark_vram_dirty_blocks(dev, doff, len);
     dev->r3d.tex_gen++;
     return n;
@@ -747,7 +747,7 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
                 uint32_t off = dev->mm_index & RADEON_MM_INDEX_MM_ADDR;
                 if (off + 3 < dev->vram_size) {
                     *(uint32_t *) &dev->svga.vram[off] = val;
-                    dev->svga.changedvram[off >> 12]   = changeframecount;
+                    dev->svga.changedvram[off >> 12]   = dev->svga.monitor->mon_changeframecount;
                 }
             } else {
                 uint32_t reg = dev->mm_index & 0xfffcu;
@@ -1635,7 +1635,7 @@ radeon_init(const device_t *info)
     dev->vram_size = (uint32_t) cfg_vram_mb << 20;
     dev->vram_mask = dev->vram_size - 1u;
 
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, dev->is_agp ? &timing_radeon_agp : &timing_radeon_pci);
+    video_inform_card(&svga->timing, dev->is_agp ? &timing_radeon_agp : &timing_radeon_pci, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
 
     svga_init(info, svga, dev, dev->vram_size,
               radeon_recalctimings,

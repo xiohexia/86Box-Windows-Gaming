@@ -32,6 +32,8 @@
 #include "x86.h"
 #include "x87_sf.h"
 #include <86box/device.h>
+#include <86box/ini.h>
+#include <86box/config.h>
 #include <86box/machine.h>
 #include <86box/io.h>
 #include "x86_ops.h"
@@ -217,6 +219,9 @@ int reg_op_waitstates; /* Extra cycles added to pure register/branch instruction
                            8088 timing finishes far too quickly on an accelerated CPU unless
                            this is compensated too. Set by inboard386.c the same way as
                            io_waitstates. */
+int cpu_dram_line_fill; /* CPU cycles a 32-byte cache-line fill from DRAM takes beyond its
+                           leadoff, set by chipsets that implement a DRAM burst timing
+                           register; charged by the REP LODS loops per line read. */
 int cpu_cache_int_enabled;
 int cpu_cache_ext_enabled;
 int cpu_old_paging;
@@ -237,6 +242,7 @@ int cpu_cyrix_alignment;
 int cpu_cpurst_on_sr;
 int cpu_use_exec = 0;
 int cpu_override_interpreter;
+int cpu_legacy_808x;
 int CPUID;
 
 /* Board-supplied control of a stoppable CPU clock. Consulted only for the
@@ -284,6 +290,8 @@ int is_gxm;
 gxm_t gxm;
 int hasfpu;
 
+int fpu_irq = 13;
+
 int timing_rr;
 int timing_mr;
 int timing_mrl;
@@ -313,6 +321,7 @@ int timing_jmp_rm;
 int timing_jmp_pm;
 int timing_jmp_pm_gate;
 int timing_misaligned;
+int timing_misaligned_x87_state;
 
 uint32_t cpu_features;
 uint32_t cpu_fast_off_flags;
@@ -408,6 +417,147 @@ int
 cpu_has_feature(int feature)
 {
     return cpu_features & feature;
+}
+
+/* Speed of an XT-class CPU while it is slowed down. */
+#define CPU_XT_SLOW_SPEED 4772728
+
+static CPU        cpu_slowed;             /* the CPU's table entry at a reduced clock */
+static int        cpu_turbo         = 1;  /* turbo state set by the guest */
+static int        cpu_clock_divider = 1;  /* clock divider set by the guest */
+static int        cpu_turbo_pressed = 1;  /* state of the turbo button in effect */
+static ATOMIC_INT cpu_turbo_button  = 1;  /* state of the turbo button, set by the UI thread */
+
+/* The clock the board runs a CPU table entry at: its rated clock, unless the
+   machine runs it off it (machine_pc98_cpu_board_speed()). */
+static uint32_t
+cpu_board_speed(const cpu_family_t *family, const CPU *c)
+{
+    const uint32_t board = machine_pc98_cpu_board_speed(machine, family->internal_name, c->rspeed, c->multi);
+
+    return board ? board : c->rspeed;
+}
+
+/* Point cpu_s at the current CPU, or at a copy of it with a different clock
+   if the board runs it off its rated clock, or the guest or the turbo button
+   slows it down. */
+static void
+cpu_select_clock(void)
+{
+    const CPU *base  = &cpu_f->cpus[cpu_effective];
+    uint32_t   speed = cpu_board_speed(cpu_f, base) / cpu_clock_divider;
+
+    if ((base->cpu_type < CPU_286) && (!cpu_turbo || !cpu_turbo_pressed) && (speed > CPU_XT_SLOW_SPEED))
+        speed = CPU_XT_SLOW_SPEED;
+
+    if (speed == base->rspeed)
+        cpu_s = (CPU *) base;
+    else {
+        cpu_slowed        = *base;
+        cpu_slowed.rspeed = speed;
+        cpu_s             = &cpu_slowed;
+    }
+}
+
+/* Apply a change of the turbo state or the clock divider. Unlike cpu_set(),
+   this leaves the state of the CPU alone. */
+static void
+cpu_update_clock(void)
+{
+    if ((cpu_f == NULL) || (cpu_s == NULL))
+        return;
+
+    const uint32_t old_speed = cpu_s->rspeed;
+
+    cpu_select_clock();
+
+    if (cpu_s->rspeed == old_speed)
+        return;
+
+    if (cpu_s->multi)
+        cpu_busspeed = cpu_s->rspeed / cpu_s->multi;
+    else
+        cpu_busspeed = cpu_s->rspeed;
+
+    cpu_update_waitstates();
+
+    cpu_set_pci_speed(0);
+    cpu_set_agp_speed(0);
+    /* Last, as this updates everything that is timed from the CPU clock. */
+    cpu_set_isa_speed(0);
+}
+
+/* Back to full speed, for a hard reset: the machine is set up for the speed
+   of its CPU. cpu_turbo_button_process() then applies the button again. */
+void
+cpu_reset_clock(void)
+{
+    cpu_turbo_pressed = 1;
+    cpu_turbo         = 1;
+    cpu_clock_divider = 1;
+}
+
+/* The guest's turbo control: 0 runs an XT-class CPU at 4.77 MHz. */
+void
+cpu_set_turbo(int turbo)
+{
+    turbo = !!turbo;
+
+    if (cpu_turbo != turbo) {
+        cpu_turbo = turbo;
+        cpu_update_clock();
+    }
+}
+
+/* Run the CPU at a fraction of its clock. */
+void
+cpu_set_clock_divider(int divider)
+{
+    if (divider < 1)
+        divider = 1;
+
+    if (cpu_clock_divider != divider) {
+        cpu_clock_divider = divider;
+        cpu_update_clock();
+    }
+}
+
+/* Whether the turbo button has something to slow down: a PC or XT class
+   machine with a CPU faster than 4.77 MHz. The 80186 and 80188 are left out,
+   as their integrated peripherals run from the CPU clock. */
+int
+cpu_turbo_button_available(void)
+{
+    if ((cpu_f == NULL) || (cpu_f->package & CPU_PKG_186) || machine_has_bus(machine, MACHINE_BUS_CBUS) ||
+        (machines[machine].init == machine_xt_ibm5550_init))
+        return 0;
+
+    return (cpu_f->cpus[cpu].cpu_type < CPU_286) && (cpu_f->cpus[cpu].rspeed > CPU_XT_SLOW_SPEED);
+}
+
+int
+cpu_turbo_button_get(void)
+{
+    return cpu_turbo_button;
+}
+
+/* Any thread; cpu_turbo_button_process() applies it. */
+void
+cpu_turbo_button_set(int turbo)
+{
+    cpu_turbo_button = !!turbo;
+}
+
+/* Follow the turbo button; called on the CPU thread between blocks. */
+void
+cpu_turbo_button_process(void)
+{
+    const int pressed = cpu_turbo_button || !cpu_turbo_button_available();
+
+    if (cpu_turbo_pressed != pressed) {
+        cpu_turbo_pressed = pressed;
+        cpu_update_clock();
+    }
 }
 
 void
@@ -531,6 +681,25 @@ cpu_get_family(const char *internal_name)
     return NULL;
 }
 
+static int
+cpu_is_486_upgrade(const cpu_family_t *cpu_family, const CPU *cpu_s)
+{
+    const char *family   = cpu_family->internal_name;
+    const int   intel_sx = !strcmp(family, "i486sx") && cpu_s->cpu_type == CPU_i486SX;
+    const int   intel_dx = (!strcmp(family, "i486dx") || !strcmp(family, "i486dx2")) && cpu_s->cpu_type == CPU_i486DX;
+    /* Intel DX4 uses the SL-enhanced core in the catalogue. Admit
+       that requested family, but not the other enhanced families. */
+    const int      intel_dx4        = !strcmp(family, "idx4") && cpu_s->cpu_type == CPU_i486DX_SLENH;
+    const int      amd_sx           = !strcmp(family, "am486sx") && cpu_s->cpu_type == CPU_Am486SX;
+    const int      amd_dx           = (!strcmp(family, "am486dx") || !strcmp(family, "am486dx2") || !strcmp(family, "am486dx4")) && cpu_s->cpu_type == CPU_Am486DX;
+    const double   expected_multi   = (intel_dx4 || !strcmp(family, "am486dx4")) ? 3.0
+                                    : (!strcmp(family, "i486dx2") || !strcmp(family, "am486dx2")) ? 2.0
+                                                                                                  : 1.0;
+    const uint32_t expected_package = !strcmp(family, "am486dx4") ? CPU_PKG_SOCKET3 : CPU_PKG_SOCKET1;
+
+    return (intel_sx || intel_dx || intel_dx4 || amd_sx || amd_dx) && (cpu_family->package & expected_package) && cpu_s->multi == expected_multi && cpu_s->rspeed >= 16000000 && cpu_s->rspeed <= 100000000;
+}
+
 uint8_t
 cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
 {
@@ -541,8 +710,85 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
     uint8_t          i;
     double           multi;
 
+    /* Native PC-98 choices stay bounded even under full override. */
+    const int allow_override = !(machine_s->bus_flags & MACHINE_PC98);
+
+    /* The VX has only 8 and 10 MHz clocks. The usual bus tolerance would
+       also admit the 9.54 MHz V30. */
+    if (machine_s->init == machine_pc9801vx_init && ((cpu_s->rspeed != 8000000 && cpu_s->rspeed != 10000000) || cpu_s->multi != 1.0))
+        return 0;
+
+    /* The EC 1834 runs its K1810WM86 at 4.9152 MHz. The bus tolerance can't
+       tell that from the Mazovia 1016's 4.77 MHz. */
+    if ((cpu_family->package & CPU_PKG_8086_MAZOVIA) &&
+        ((machine_s->init == machine_xt_ec1834_init) != (cpu_s->rspeed == 4915200)))
+        return 0;
+
+    if (machine_s->init == machine_pc9801da_init) {
+        const device_t *cfg_device = machine_get_device(machine);
+        const int       upgraded   = cfg_device && config_get_int(cfg_device->name, "skip_timer_checks", 0);
+
+        /* Keep the DA's 486 upgrade path gated by the same option as before;
+           386SX and SX-package upgrades are excluded by the machine table. */
+        if (upgraded && cpu_is_486_upgrade(cpu_family, cpu_s))
+            return 1;
+    }
+
+    if (machine_s->init == machine_pc9801bx4_init) {
+        /* NEC's BX4/U2 has DX2-66; Intel DX4-100 is its documented ODP, and
+         * the 83 MHz Pentium OverDrive (P24T) matches its 33 MHz bus.
+         * Do not expose other Socket 3 CPUs merely because their package fits. */
+        const int dx2          = (!strcmp(cpu_family->internal_name, "i486dx2") || !strcmp(cpu_family->internal_name, "i486dx2_slenh")) && cpu_s->rspeed == 66666666 && cpu_s->multi == 2.0;
+        const int dx4          = !strcmp(cpu_family->internal_name, "idx4") && cpu_s->rspeed == 100000000 && cpu_s->multi == 3.0;
+        const int pentium_p24t = !strcmp(cpu_family->internal_name, "pentium_p24t") && (cpu_s->rspeed == 62500000 || cpu_s->rspeed == 83333333) && cpu_s->multi == 2.5;
+        if (!(dx2 || dx4 || pentium_p24t))
+            return 0;
+    }
+
+    if (machine_s->init == machine_pc9821xe10_init) {
+        /* The measured PC-9821Xe10's CPU is an Am486DX4 (reset signature
+         * 0432h, no CPUID), which the firmware's 063Dh strap turns into a
+         * DX4 at 100 MHz. */
+        const int idx4 = !strcmp(cpu_family->internal_name, "idx4") && cpu_s->rspeed == 100000000 && cpu_s->multi == 3.0;
+        const int am486dx4 = !strcmp(cpu_family->internal_name, "am486dx4") && cpu_s->rspeed == 100000000 && cpu_s->multi == 3.0;
+        const int pentium_p24t = !strcmp(cpu_family->internal_name, "pentium_p24t") && cpu_s->rspeed == 83333333 && cpu_s->multi == 2.5;
+        if (!(idx4 || am486dx4 || pentium_p24t))
+            return 0;
+    }
+
+    if (machine_s->init == machine_pc9821an_init) {
+        /* The PC-9821An runs a 60 MHz bus and a 1.5x multiplier strap, with no
+         * board setting for either: a faster P54C dropped in still runs at
+         * 90 MHz.  Its 296-hole socket takes no 320-pin OverDrive.  These drop
+         * in: the stock P90, the IDT WinChip C6 and WinChip 2, which read the
+         * 1.5x strap as 4x (240 MHz; Asset Core's AC98D-240An sold the
+         * WinChip 2 for the An), and the AMD K5 PR90 (SSA/5) and PR120
+         * (5k86), which run at 90 MHz on it; an An owner reports booting a K5.
+         * Owners also fitted these on interposers, offered as 86Box offers
+         * slotkets: a P54C 120 or 150, or a K5 PR150 (105 MHz, 1.75x), on a
+         * multiplier interposer (MTC-40001), and a Cyrix 6x86 PR150+
+         * (120 MHz) on an A20 interposer (MTSA-M1T, PK-686P125).  Upgrades
+         * needing CPU speeds 86Box has no 60 MHz entry for are not offered. */
+        const int p54c = !strcmp(cpu_family->internal_name, "pentium_p54c") &&
+                         (((cpu_s->rspeed == 90000000) && (cpu_s->multi == 1.5)) ||
+                          ((cpu_s->rspeed == 120000000) && (cpu_s->multi == 2.0)) ||
+                          ((cpu_s->rspeed == 150000000) && (cpu_s->multi == 2.5)));
+        const int wc   = (!strcmp(cpu_family->internal_name, "winchip") || !strcmp(cpu_family->internal_name, "winchip2")) &&
+                         cpu_s->rspeed == 240000000 && cpu_s->multi == 4.0;
+        const int k5   = (!strcmp(cpu_family->internal_name, "k5_ssa5") || !strcmp(cpu_family->internal_name, "k5_5k86")) &&
+                         (((cpu_s->rspeed == 90000000) && (cpu_s->multi == 1.5)) ||
+                          ((cpu_s->rspeed == 105000000) && (cpu_s->multi == 1.75)));
+        const int cx   = !strcmp(cpu_family->internal_name, "cx6x86") && cpu_s->rspeed == 120000000 && cpu_s->multi == 2.0;
+        /* 66 MHz parts on interposers, run at 60 MHz times their multiplier
+         * (cpu_select_clock()); the interposer supplies their voltage. */
+        if (machine_pc98_cpu_board_speed(machine, cpu_family->internal_name, cpu_s->rspeed, cpu_s->multi))
+            return 1;
+        if (!(p54c || wc || k5 || cx))
+            return 0;
+    }
+
     /* Full override. */
-    if (cpu_override > 1)
+    if (allow_override && cpu_override > 1)
         return 1;
 
     /* Add implicit CPU package compatibility. */
@@ -557,7 +803,7 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
         return 0;
 
     /* Partial override. */
-    if (cpu_override)
+    if (allow_override && cpu_override)
         return 1;
 
     /* Cyrix 6x86MX on the NuPRO 592. */
@@ -694,6 +940,15 @@ cpu_set(void)
     if (cpu_f == NULL)
         return;
 
+    fpu_irq = machine_has_bus(machine, MACHINE_BUS_CBUS) ? 8 : 13;
+
+    cpu_pc98_hooks_update();
+
+    if (machines[machine].init != machine_ibmxt_inboard386_init) {
+        io_waitstates     = 0;
+        reg_op_waitstates = 0;
+    }
+
     cpu_inited = 1;
     cpu_lapic_reset_all();
     /* Register callbacks after CPU-owned reset so LAPIC sees a coherent owner. */
@@ -703,7 +958,7 @@ cpu_set(void)
     fpu_int_line = NULL;
 
     cpu_effective = cpu;
-    cpu_s         = (CPU *) &cpu_f->cpus[cpu_effective];
+    cpu_select_clock();
 
     soft_reset_pci    = 0;
     soft_reset_387    = 0;
@@ -1174,6 +1429,8 @@ cpu_set(void)
     if ((machines[machine].init == machine_xt_ibm5550_init) ||
         (machines[machine].init == machine_xt_ibm5535_init))
         io_delay = 8;
+    else if (machines[machine].init == machine_xt_ibm5550m_init)
+        io_delay = 2;
     else if (is286) {
         io_delay = cpu_rom_prefetch_cycles;
         io_delay_multi = 1;
@@ -2205,7 +2462,6 @@ cpu_set(void)
                 CPUID = 0; /* Disabled on powerup by default */
             break;
 
-#ifdef USE_AMD_K5
         case CPU_K5:
         case CPU_5K86:
             /* No MMX on any K5 (AMD Processor Recognition, table 30): the
@@ -2223,6 +2479,13 @@ cpu_set(void)
             timing_rml = 2; /* register dest - memory src long */
             timing_mrl = 3; /* memory dest   - register src long */
             timing_mml = 3;
+            /* SDG p.42: "correctly predicted branches have no cost", and TRM
+               2.2.3 has the branch unit execute them "with zero delay", so a
+               taken branch adds nothing over the not-taken cost. The 1 is SDG
+               table 2-1's brn 1/1, which every Jcc form carries. The
+               three-clock misprediction penalty both documents state is not
+               here: the prediction it is conditional on is a fetch structure
+               this layer does not model. */
             timing_bt  = 0; /* branch taken */
             timing_bnt = 1; /* branch not taken */
 
@@ -2246,18 +2509,27 @@ cpu_set(void)
             timing_jmp_pm             = 3;
             timing_jmp_pm_gate        = 18;
 
-            timing_misaligned = 3;
+            /* K5 Technical Reference 18524C p.1-2: "Single-cycle
+               misalignment penalty". A PR133 measures it so: one clock
+               per misaligned access, the same for one crossing a cache
+               line */
+            timing_misaligned = 1;
 
             cpu_features = CPU_FEATURE_RDTSC | CPU_FEATURE_MSR | CPU_FEATURE_CR4 | CPU_FEATURE_VME;
             /* The K5 Technical Reference, table 3-1 */
             cpu_CR4_mask = CR4_VME | CR4_PVI | CR4_TSD | CR4_DE | CR4_PSE | CR4_MCE | CR4_PGE;
 
 #ifdef USE_DYNAREC
+            /* The two generations are not one part. The InstLatx64 dumps split
+               36 latency and 41 throughput figures cleanly along the CPUID
+               model line, FMUL by a factor of two, and chapter 2's tables are
+               the model 0 side of that split. Model 3 has no measured timings
+               anywhere and is assumed to follow models 1 and 2. */
+            k5_model_1_2 = (cpu_s->cpu_type == CPU_5K86);
             codegen_timing_set(&codegen_timing_k5);
 #endif /* USE_DYNAREC */
             break;
 
-#endif /* USE_AMD_K5 */
         case CPU_K6:
         case CPU_K6_2:
         case CPU_K6_2C:
@@ -2493,6 +2765,11 @@ cpu_set(void)
             fatal("cpu_set : unknown CPU type %" PRIu64 "\n", cpu_s->cpu_type);
     }
 
+    /* The charge inside the x87 whole-state helpers, see x87_state_xfer_begin() */
+    timing_misaligned_x87_state = timing_misaligned;
+    if ((cpu_s->cpu_type == CPU_K5) || (cpu_s->cpu_type == CPU_5K86))
+        timing_misaligned_x87_state = 0;
+
     switch (fpu_type) {
         case FPU_NONE:
             break;
@@ -2534,8 +2811,10 @@ cpu_set(void)
                 cpu_exec = exec386_2386;
     } else if (cpu_s->cpu_type >= CPU_286)
         cpu_exec = exec386_2386;
-    else if (is_nec)
+    else if (is_nec && cpu_legacy_808x)
         cpu_exec = execvx0;
+    else if (!is186 || is_nec)
+        cpu_exec = cpu_legacy_808x ? execx86 : execxtce;
     else
         cpu_exec = execx86;
     mmx_init();
@@ -2579,6 +2858,8 @@ cpu_set_isa_speed(int speed)
     if ((machines[machine].init == machine_xt_ibm5550_init) ||
         (machines[machine].init == machine_xt_ibm5535_init))
         io_delay = 8;
+    else if (machines[machine].init == machine_xt_ibm5550m_init)
+        io_delay = 2;
     else if (is286) {
         io_delay = cpu_rom_prefetch_cycles;
         io_delay_multi = 1;
@@ -2857,7 +3138,6 @@ cpu_CPUID(void)
                 EAX = EBX = ECX = EDX = 0;
             break;
 
-#ifdef USE_AMD_K5
         case CPU_K5:
             if (!EAX) {
                 EAX = 0x00000001;
@@ -2915,7 +3195,6 @@ cpu_CPUID(void)
                     break;
             }
             break;
-#endif /* USE_AMD_K5 */
 
         case CPU_K6:
             switch (EAX) {
@@ -3464,10 +3743,8 @@ cpu_ven_reset(void)
             msr.amd_psor = ((cpu_s->cpu_type >= CPU_K6_3) ? 0x000ULL : 0x100ULL) | ((CPUID & 0xf) << 4) | amd_k6_bf();
             fallthrough;
         case CPU_K6_2:
-#ifdef USE_AMD_K5
         case CPU_K5:
         case CPU_5K86:
-#endif /* USE_AMD_K5 */
         case CPU_K6:
             msr.amd_efer = (cpu_s->cpu_type >= CPU_K6_2C) ? 2ULL : 0ULL;
             break;
@@ -3743,10 +4020,8 @@ cpu_RDMSR(void)
             }
             break;
 
-#ifdef USE_AMD_K5
         case CPU_K5:
         case CPU_5K86:
-#endif /* USE_AMD_K5 */
         case CPU_K6:
         case CPU_K6_2:
         case CPU_K6_2C:
@@ -4663,10 +4938,8 @@ cpu_WRMSR(void)
             }
             break;
 
-#ifdef USE_AMD_K5
         case CPU_K5:
         case CPU_5K86:
-#endif /* USE_AMD_K5 */
         case CPU_K6:
         case CPU_K6_2:
         case CPU_K6_2C:
@@ -5463,7 +5736,7 @@ cpu_write(uint16_t addr, uint8_t val, UNUSED(void *priv))
     if (addr == 0xf0) {
         /* Writes to F0 clear FPU error and deassert the interrupt. */
         if (is286) {
-            picintc(1 << 13);
+            picintc(1 << fpu_irq);
             /* The board's IGNNE# latch: set only while FERR# is up, which
                clears it as it goes down (x87_ferr_clear) */
             if (fpu_ferr)
@@ -5692,7 +5965,7 @@ void
 cpu_update_waitstates(void)
 {
     if (cpu_f != NULL) {
-        cpu_s = (CPU *) &cpu_f->cpus[cpu_effective];
+        cpu_select_clock();
 
         if (is486)
             cpu_prefetch_width = 16;
@@ -5733,6 +6006,14 @@ cpu_update_waitstates(void)
         if (cpu_s->rspeed <= 8000000)
             cpu_rom_prefetch_cycles = cpu_mem_prefetch_cycles;
     }
+}
+
+/* Sets the cost of the DRAM burst part of a cache line fill (the three transfers
+   after the leadoff), given the chipset's clocks per transfer, 0 for none. */
+void
+cpu_set_dram_burst(int clocks)
+{
+    cpu_dram_line_fill = (int) ((3.0 * clocks * cpu_dmulti) + 0.5);
 }
 
 void

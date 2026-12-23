@@ -85,8 +85,8 @@ ropFSTs(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetc
     int     ea_reg;
 
     /* The single is rounded "according to the RC field of the control
-       word" (80387 PRM, 4.3.2); the host conversion rounds to nearest, so
-       another RC is the interpreter's (codegen_fpu_rc_nearest). */
+       word" (80387 PRM, 4.3.2); on backends with FPU RC support, MXCSR is
+       loaded from cpu_state.new_fp_control before FPU operations. */
     if (!codegen_fpu_rc_ready(ir))
         return 0;
     uop_FP_ENTER(ir);

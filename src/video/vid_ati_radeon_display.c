@@ -167,9 +167,7 @@ radeon_hwcursor_draw(svga_t *svga, int displine)
 {
     radeon_t *dev    = (radeon_t *) svga->priv;
     int       mode   = (int) ((dev->crtc_gen_cntl & RADEON_CRTC_CUR_MODE_MASK) >> RADEON_CRTC_CUR_MODE_SHIFT);
-    bitmap_t *target = (svga->monitor != NULL && svga->monitor->target_buffer != NULL)
-        ? svga->monitor->target_buffer
-        : buffer32;
+    bitmap_t *target = (svga->monitor != NULL) ? svga->monitor->target_buffer : NULL;
     if (target == NULL || displine < 0 || displine >= target->h || target->line[displine] == NULL)
         return;
     uint32_t *line   = target->line[displine] + svga->x_add;

@@ -17,10 +17,8 @@
  *          Copyright 2021-2022 Teemu Korhonen
  */
 #include "qt_softwarerenderer.hpp"
-#include <QApplication>
 #include <QPainter>
 #include <QResizeEvent>
-#include <QScreen>
 #include <QThread>
 #include <QTimer>
 #include <algorithm>
@@ -35,8 +33,9 @@ extern "C" {
 #include <86box/video.h>
 }
 
-SoftwareRenderer::SoftwareRenderer(QWidget *parent)
+SoftwareRenderer::SoftwareRenderer(QWidget *parent, monitor_t *monitor)
     : QWidget(parent)
+    , RendererCommon(monitor)
 {
     RendererCommon::parentWidget = parent;
 
@@ -126,7 +125,6 @@ SoftwareRenderer::exposeEvent(QExposeEvent *event)
     render();
 }
 
-extern void take_screenshot_clipboard_monitor(int sx, int sy, int sw, int sh, int i);
 
 void
 SoftwareRenderer::onBlit(int buf_idx, int x, int y, int w, int h)
@@ -174,8 +172,8 @@ SoftwareRenderer::onBlit(int buf_idx, int x, int y, int w, int h)
         scaleFrame(QRegion(dest.x(), dtop, dest.width(), dbottom - dtop), false);
     }
 
-    if (monitors[r_monitor_index].mon_screenshots || monitors[r_monitor_index].mon_screenshots_clipboard || monitors[r_monitor_index].mon_screenshots_raw_clipboard)
-        QMetaObject::invokeMethod(this, [this, x, y, w, h] { takeScreenshots(x, y, w, h); }, Qt::QueuedConnection);
+    if (r_monitor->mon_screenshots || r_monitor->mon_screenshots_clipboard)
+        QMetaObject::invokeMethod(this, &SoftwareRenderer::takeScreenshots, Qt::QueuedConnection);
 }
 
 void
@@ -263,9 +261,20 @@ SoftwareRenderer::frontBuffer()
 }
 
 void
-SoftwareRenderer::takeScreenshots(int x, int y, int w, int h)
+SoftwareRenderer::takeScreenshots()
 {
-    if (monitors[r_monitor_index].mon_screenshots) {
+    if (!r_monitor->mon_screenshots && !r_monitor->mon_screenshots_clipboard)
+        return;
+
+    /* Render directly at device resolution. In an unscaled window the
+       picture can be a pixel or two smaller than the rounded widget. */
+    QImage image(unscaled ? destination.size() : output_size, QImage::Format_RGB32);
+    image.setDevicePixelRatio(pixelRatio);
+    image.fill(Qt::black);
+    RendererCommon::parentWidget->render(&image);
+    image.setDevicePixelRatio(1.0);
+
+    if (r_monitor->mon_screenshots) {
         char path[1024];
         char fn[256];
 
@@ -279,40 +288,17 @@ SoftwareRenderer::takeScreenshots(int x, int y, int w, int h)
 
         path_slash(path);
         strcat(path, "Monitor_");
-        snprintf(&path[strlen(path)], 42, "%d_", r_monitor_index + 1);
+        snprintf(&path[strlen(path)], 42, "%d_", video_monitor_id(r_monitor) + 1);
 
         plat_tempfile(fn, NULL, (char *) ".png");
         strcat(path, fn);
 
-        qreal win_scale = util::screenOfWidget(this)->devicePixelRatio();
-        QSize qs = RendererCommon::parentWidget->size();
-        QPixmap pixmap(RendererCommon::parentWidget->size());
-        RendererCommon::parentWidget->render(&pixmap);
-        QImage image;
-        if (win_scale == 1.0)
-            image = pixmap.toImage();
-        else
-            image = pixmap.toImage().scaled(qs * win_scale, Qt::IgnoreAspectRatio,
-                                            Qt::SmoothTransformation);
         image.save(path, "png");
-        monitors[r_monitor_index].mon_screenshots--;
+        r_monitor->mon_screenshots--;
     }
-    if (monitors[r_monitor_index].mon_screenshots_clipboard) {
-        qreal win_scale = util::screenOfWidget(this)->devicePixelRatio();
-        QSize qs = RendererCommon::parentWidget->size();
-        QPixmap pixmap(RendererCommon::parentWidget->size());
-        RendererCommon::parentWidget->render(&pixmap);
-        QImage image;
-        if (win_scale == 1.0)
-            image = pixmap.toImage();
-        else
-            image = pixmap.toImage().scaled(qs * win_scale, Qt::IgnoreAspectRatio,
-                                            Qt::SmoothTransformation);
+    if (r_monitor->mon_screenshots_clipboard) {
         util::copyImageToClipboard(image);
-        monitors[r_monitor_index].mon_screenshots_clipboard--;
-    }
-    if (monitors[r_monitor_index].mon_screenshots_raw_clipboard) {
-        take_screenshot_clipboard_monitor(x, y, w, h, r_monitor_index);
+        r_monitor->mon_screenshots_clipboard--;
     }
 }
 

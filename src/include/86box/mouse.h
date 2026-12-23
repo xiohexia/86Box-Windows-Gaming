@@ -56,13 +56,18 @@ struct serial_backend_s;
 extern "C" {
 #endif
 
+struct monitor_t;
+
 extern int    mouse_type;
 extern int    tablet_type;
 extern int    mouse_input_mode_initial;
 extern int    mouse_input_mode; /* 2 = Absolute (Visible Crosshair), 1 = Absolute, 0 = Relative */
 extern int    mouse_timed; /* 1 = Timed, 0 = Constant */
 extern int    mouse_automation; /* input injected by the automation socket */
-extern int    mouse_tablet_in_proximity;
+extern struct monitor_t *mouse_get_input_monitor(void);
+extern void mouse_set_input_monitor(struct monitor_t *monitor);
+extern void mouse_clear_input_monitor(struct monitor_t *monitor);
+#define mouse_tablet_in_proximity (mouse_get_input_monitor() != NULL)
 extern double mouse_x_abs;
 extern double mouse_y_abs;
 extern int    tablet_tool_type;
@@ -95,6 +100,7 @@ extern const device_t mouse_elo_device;
 /* The IBM 7690 optical touch panel at interface-adapter ports F300h-F303h. */
 extern const device_t mouse_ibm7690_touch_device;
 extern const device_t mouse_cga_lightpen_device;
+extern const device_t mouse_ega_lightpen_device;
 /* DEC VAXmate three-button Digital mouse on the SCN2661 USART. */
 extern const device_t vaxmate_mouse_device;
 #endif
@@ -131,6 +137,7 @@ extern int             tablet_take_pressed(void);
 extern void            mouse_set_sample_rate(double new_rate);
 extern void            mouse_update_sample_rate(void);
 extern void            mouse_set_buttons(int buttons);
+extern void            tablet_set_buttons(int buttons);
 extern void            mouse_get_abs_coords(double *x_abs, double *y_abs);
 extern void            mouse_process(void);
 extern void            mouse_set_poll_ex(int (*poll_ex)(void*), void *arg);

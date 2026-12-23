@@ -71,6 +71,7 @@ public:
 
     fm_type  type() const { return m_type; }
     int8_t   flags() const { return m_flags; }
+    void     set_pos_clock(const int *clock) { if (clock != nullptr) m_buf_pos_global = clock; }
     void     set_do_cycles(int8_t do_cycles) { do_cycles ? m_flags |= FLAG_CYCLES : m_flags &= ~FLAG_CYCLES; }
     int32_t *buffer() const { return (int32_t *) m_buffer; }
     void     reset_buffer() { m_buf_pos = 0; }
@@ -86,7 +87,7 @@ public:
 protected:
     int32_t  m_buffer[MUSICBUFLEN * 2];
     int      m_buf_pos;
-    int      (*m_buf_pos_global)(void);
+    const int *m_buf_pos_global;
     int8_t   m_flags;
     fm_type  m_type;
     uint32_t m_samplerate;
@@ -109,7 +110,7 @@ public:
         m_subtract[0]    = 80.0;
         m_subtract[1]    = 320.0;
         m_type           = type;
-        m_buf_pos_global = (samplerate == FREQ_49716) ? music_pos_global_get : wavetable_pos_global_get;
+        m_buf_pos_global = (samplerate == FREQ_49716) ? &music_pos_global : &wavetable_pos_global;
 
         if (m_type == FM_YMF278B) {
             if (rom_load_linear("roms/sound/yamaha/yrw801.rom", 0, 0x200000, 0, m_yrw801) == 0) {
@@ -221,13 +222,12 @@ public:
 
     virtual int32_t *update() override
     {
-        const int target = m_buf_pos_global();
-        if (m_buf_pos >= target)
+        if (m_buf_pos >= *m_buf_pos_global)
             return m_buffer;
 
-        generate(&m_buffer[m_buf_pos * 2], target - m_buf_pos);
+        generate(&m_buffer[m_buf_pos * 2], *m_buf_pos_global - m_buf_pos);
 
-        for (; m_buf_pos < target; m_buf_pos++) {
+        for (; m_buf_pos < *m_buf_pos_global; m_buf_pos++) {
             m_buffer[m_buf_pos * 2] /= 2;
             m_buffer[(m_buf_pos * 2) + 1] /= 2;
         }
@@ -479,6 +479,14 @@ ymfm_opl2board_drv_reset_buffer(void *priv)
 }
 
 static void
+ymfm_opl2board_drv_set_clock(void *priv, const int *clock)
+{
+    OPLBOARDChipBase *drv = (OPLBOARDChipBase *) priv;
+
+    drv->set_pos_clock(clock);
+}
+
+static void
 ymfm_opl2board_drv_set_do_cycles(void *priv, int8_t do_cycles)
 {
     OPLBOARDChipBase *drv = (OPLBOARDChipBase *) priv;
@@ -515,6 +523,7 @@ const fm_drv_t ymfm_opl2board_drv {
     .update        = &ymfm_opl2board_drv_update,
     .reset_buffer  = &ymfm_opl2board_drv_reset_buffer,
     .set_do_cycles = &ymfm_opl2board_drv_set_do_cycles,
+    .set_clock     = &ymfm_opl2board_drv_set_clock,
     .priv          = NULL,
     .generate      = ymfm_opl2board_drv_generate
 };

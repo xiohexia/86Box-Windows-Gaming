@@ -32,8 +32,12 @@ fpu_set_tag_valid(ir_data_t *ir, int st_idx)
 
 /* Precision control 24-bit: the chip rounds every ADD/SUB/MUL/DIV/SQRT
    result to single. This resolves at compile time: the block key
-   (CPU_STATUS_FPU_PC24) or codegen_fpu_rc_nearest's check holds npxc's
-   precision to what it is now. */
+   (CPU_STATUS_FPU_PC24) or codegen_fpu_rc_nearest's (codegen_fpu_rc_any's)
+   check holds npxc's precision to what it is now.
+   Rounding control: an instruction whose interpreted form honours RC (FADD
+   and FIADD of memory, the FDIV family) compiles for RC nearest only
+   (codegen_fpu_rc_nearest); one whose interpreted form rounds to nearest
+   whatever RC says compiles under any RC (codegen_fpu_rc_any). */
 #define uop_FROUND_PC(ir, reg)                \
     do {                                      \
         if (!(cpu_state.npxc & 0x300))        \

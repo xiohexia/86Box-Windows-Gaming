@@ -41,6 +41,7 @@
 #include <86box/rom.h>
 #include <86box/sound.h>
 #include <86box/snd_speaker.h>
+#include <86box/snd_sn76489.h>
 #include <86box/video.h>
 #include <86box/keyboard.h>
 #include <86box/plat_unused.h>
@@ -73,6 +74,13 @@ enum {
     KBD_TYPE_XTCLONE
 };
 
+/* What bit 2 of port B does to the CPU clock. */
+enum {
+    KBD_TURBO_NONE = 0,
+    KBD_TURBO_LOW, /* 0 = turbo, 1 = 4.77 MHz */
+    KBD_TURBO_HIGH /* 1 = turbo, 0 = 4.77 MHz */
+};
+
 typedef struct xtkbd_t {
     int want_irq;
     int blocked;
@@ -89,6 +97,7 @@ typedef struct xtkbd_t {
     uint8_t pravetz_flags;
     uint8_t cpu_speed;
     uint8_t ignore;
+    uint8_t turbo_type;
 
     pc_timer_t send_delay_timer;
 
@@ -428,13 +437,11 @@ kbd_pb_w(xtkbd_t *kbd, uint8_t val)
         (kbd->type == KBD_TYPE_PRAVETZ)) && (cassette != NULL))
         pc_cas_set_motor(cassette, (kbd->pb & 0x08) == 0);
 
-    speaker_update();
-
-    speaker_gated  = val & 1;
-    speaker_enable = val & 2;
-
-    if (speaker_enable)
-        was_speaker_enable = 1;
+    speaker_set_input(val & 1, val & 2);
+    /* Tandy 1000: PB4 disables the internal speaker, which the 76496 drives
+       with its tones and the timer mixed in. */
+    if (kbd->type == KBD_TYPE_TANDY)
+        sn76489_mute = !!(val & 0x10);
     pit_devs[0].set_gate(pit_devs[0].data, 2, val & 1);
 
     if (val & 0x80) {
@@ -442,6 +449,9 @@ kbd_pb_w(xtkbd_t *kbd, uint8_t val)
         kbd->blocked = 0;
         picintc(2);
     }
+
+    if (kbd->turbo_type != KBD_TURBO_NONE)
+        cpu_set_turbo(!(val & 0x04) == (kbd->turbo_type == KBD_TURBO_LOW));
 
 #ifdef ENABLE_KEYBOARD_XT_LOG
     if ((kbd->type == KBD_TYPE_PC81) || (kbd->type == KBD_TYPE_PC82) || (kbd->type == KBD_TYPE_PRAVETZ))
@@ -696,13 +706,32 @@ kbd_has_ppi(int type)
         case KBD_TYPE_ZENITH:
         case KBD_TYPE_HYUNDAI:
         case KBD_TYPE_JUKOST:
-            return 1;
+            return ((machines[machine].init == machine_europc_init) ||
+                    (machines[machine].init == machine_xt_pb8810_init)) ? 0 : 1;
 
         default:
             /* Tandy 1000, Toshiba T1x00, VTech, Olivetti M19 and FE2010
                decode 60h-63h in their own logic. */
             return 0;
     }
+}
+
+/* The boards that switch the CPU clock with bit 2 of port B. They differ in
+   the state that means turbo; each gets the one its BIOS leaves on after POST. */
+static uint8_t
+kbd_get_turbo_type(void)
+{
+    const void *init = (const void *) machines[machine].init;
+
+    if ((init == (const void *) machine_genxt_init) || (init == (const void *) machine_xt_amixt_init) ||
+        (init == (const void *) machine_xt_dtk_init) || (init == (const void *) machine_xt_pxxt_init) ||
+        (init == (const void *) machine_xt_cp1000_init) || (init == (const void *) machine_xt_v20xt_init))
+        return KBD_TURBO_LOW;
+
+    if ((init == (const void *) machine_xt_openxt_init) || (init == (const void *) machine_xt_pcxt_init))
+        return KBD_TURBO_HIGH;
+
+    return KBD_TURBO_NONE;
 }
 
 static void
@@ -743,7 +772,8 @@ kbd_init(const device_t *info)
     keyboard_send = kbd_adddata_ex;
     kbd->type = info->local;
     if (kbd->type == KBD_TYPE_VTECH)
-        kbd->cpu_speed = (!!cpu) << 2;
+        kbd->cpu_speed = (!!cpu) << 7;
+    kbd->turbo_type = kbd_get_turbo_type();
     kbd_reset(kbd);
     /* Some boards add the keyboard before the PIT, so the 8255 is not reset
        (and port B not driven) here: the machine's hard reset does that. */

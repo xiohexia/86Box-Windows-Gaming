@@ -168,7 +168,7 @@ r100_write_pixel(radeon_t *dev, uint32_t base_vram, uint32_t pitch, int x, int y
         default:
             return;
     }
-    dev->svga.changedvram[off >> 12] = changeframecount;
+    dev->svga.changedvram[off >> 12] = dev->svga.monitor->mon_changeframecount;
 }
 
 static int
@@ -324,7 +324,7 @@ radeon_2d_materialize_fast_clear(radeon_t *dev)
                 p[i] = clr;
             uint32_t end_pg = (row_off + (uint32_t) w * 4u - 1u) >> 12;
             for (uint32_t pg = row_off >> 12; pg <= end_pg; pg++)
-                dev->svga.changedvram[pg] = changeframecount;
+                dev->svga.changedvram[pg] = dev->svga.monitor->mon_changeframecount;
         } else if (bpp == 2 && row_off + (uint32_t) w * 2u <= dev->vram_size) {
             uint16_t *p   = (uint16_t *) &dev->svga.vram[row_off];
             uint16_t  c16 = (uint16_t) clr;
@@ -332,12 +332,12 @@ radeon_2d_materialize_fast_clear(radeon_t *dev)
                 p[i] = c16;
             uint32_t end_pg = (row_off + (uint32_t) w * 2u - 1u) >> 12;
             for (uint32_t pg = row_off >> 12; pg <= end_pg; pg++)
-                dev->svga.changedvram[pg] = changeframecount;
+                dev->svga.changedvram[pg] = dev->svga.monitor->mon_changeframecount;
         } else if (bpp == 1 && row_off + (uint32_t) w <= dev->vram_size) {
             memset(&dev->svga.vram[row_off], (int) (clr & 0xffu), (size_t) w);
             uint32_t end_pg = (row_off + (uint32_t) w - 1u) >> 12;
             for (uint32_t pg = row_off >> 12; pg <= end_pg; pg++)
-                dev->svga.changedvram[pg] = changeframecount;
+                dev->svga.changedvram[pg] = dev->svga.monitor->mon_changeframecount;
         }
     }
 
@@ -560,7 +560,7 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
                     p[i] = clr;
                 uint32_t end_pg = (row_off + (uint32_t) cnt * 4u - 1u) >> 12;
                 for (uint32_t pg = row_off >> 12; pg <= end_pg; pg++)
-                    dev->svga.changedvram[pg] = changeframecount;
+                    dev->svga.changedvram[pg] = dev->svga.monitor->mon_changeframecount;
             } else if (bpp == 2 && row_off + (uint32_t) cnt * 2u <= dev->vram_size) {
                 uint16_t *p   = (uint16_t *) &dev->svga.vram[row_off];
                 uint16_t  c16 = (uint16_t) clr;
@@ -568,12 +568,12 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
                     p[i] = c16;
                 uint32_t end_pg = (row_off + (uint32_t) cnt * 2u - 1u) >> 12;
                 for (uint32_t pg = row_off >> 12; pg <= end_pg; pg++)
-                    dev->svga.changedvram[pg] = changeframecount;
+                    dev->svga.changedvram[pg] = dev->svga.monitor->mon_changeframecount;
             } else if (bpp == 1 && row_off + (uint32_t) cnt <= dev->vram_size) {
                 memset(&dev->svga.vram[row_off], (int) (clr & 0xffu), (size_t) cnt);
                 uint32_t end_pg = (row_off + (uint32_t) cnt - 1u) >> 12;
                 for (uint32_t pg = row_off >> 12; pg <= end_pg; pg++)
-                    dev->svga.changedvram[pg] = changeframecount;
+                    dev->svga.changedvram[pg] = dev->svga.monitor->mon_changeframecount;
             } else {
                 for (int x = x0; x <= x1; x++)
                     r100_write_pixel(dev, dst_base, dst_pitch, x, y, bpp, clr);
@@ -664,7 +664,7 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
                         memmove(&dev->svga.vram[d_off], &dev->svga.vram[s_off], len);
                         uint32_t end_pg = (d_off + len - 1u) >> 12;
                         for (uint32_t pg = d_off >> 12; pg <= end_pg; pg++)
-                            dev->svga.changedvram[pg] = changeframecount;
+                            dev->svga.changedvram[pg] = dev->svga.monitor->mon_changeframecount;
                         continue;
                     }
                 }
@@ -772,7 +772,7 @@ r100_2d_hostdata_dword(radeon_t *dev, uint32_t dw, int is_last)
                 uint32_t off = (dst_base + (uint32_t) dy * dst_pitch + (uint32_t) dx * (uint32_t) hd->bpp) & dev->vram_mask;
                 if (off + 4u <= dev->vram_size) {
                     *(uint32_t *) &dev->svga.vram[off] = dw;
-                    dev->svga.changedvram[off >> 12]   = changeframecount;
+                    dev->svga.changedvram[off >> 12]   = dev->svga.monitor->mon_changeframecount;
                     dev->r3d.vram_block_gen[(off >> 16) & 1023u]++;
                     hd->cur_x += pxs;
                     if (hd->cur_x >= hd->width) {
@@ -1555,7 +1555,7 @@ r100_2d_color_rect(radeon_t *dev, int x, int y, int w, int h,
                     memcpy(&dev->svga.vram[d_off], data + src_row_off + col_off, len);
                     uint32_t end_pg = (d_off + len - 1u) >> 12;
                     for (uint32_t pg = d_off >> 12; pg <= end_pg; pg++)
-                        dev->svga.changedvram[pg] = changeframecount;
+                        dev->svga.changedvram[pg] = dev->svga.monitor->mon_changeframecount;
                     radeon_mark_vram_dirty_blocks(dev, d_off, len);
                     continue;
                 }

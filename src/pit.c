@@ -438,19 +438,10 @@ pit_refresh_timer_at(int new_out, int old_out, UNUSED(void *priv))
 void
 pit_speaker_timer(int new_out, UNUSED(int old_out), UNUSED(void *priv))
 {
-    int l;
-
     if (cassette != NULL)
         pc_cas_set_out(cassette, new_out);
 
-    speaker_update();
-
-    uint16_t count = pit_devs[0].get_count(pit_devs[0].data, 2);
-    l              = count ? count : 0x10000;
-    if (l < 25)
-        speakon = 0;
-    else
-        speakon = new_out;
+    speaker_set_out(new_out);
 
     ppispeakon = new_out;
 }
@@ -539,8 +530,10 @@ pit_close(void *priv)
     if (dev == pit_ps2_watchdog)
         pit_ps2_watchdog = NULL;
 
-    if (dev != NULL)
+    if (dev != NULL) {
+        timer_disable(&dev->callback_timer);
         free(dev);
+    }
 }
 
 static void *
@@ -1569,19 +1562,10 @@ pit_refresh_timer_at(int new_out, int old_out, UNUSED(void *priv))
 void
 pit_speaker_timer(int new_out, UNUSED(int old_out), UNUSED(void *priv))
 {
-    int l;
-
     if (cassette != NULL)
         pc_cas_set_out(cassette, new_out);
 
-    speaker_update();
-
-    uint16_t count = pit_devs[0].get_count(pit_devs[0].data, 2);
-    l              = count ? count : 0x10000;
-    if (l < 25)
-        speakon = 0;
-    else
-        speakon = new_out;
+    speaker_set_out(new_out);
 
     ppispeakon = new_out;
 }
@@ -1668,8 +1652,10 @@ pit_close(void *priv)
     if (dev == pit_ps2_watchdog)
         pit_ps2_watchdog = NULL;
 
-    if (dev != NULL)
+    if (dev != NULL) {
+        timer_disable(&dev->callback_timer);
         free(dev);
+    }
 }
 
 static void *
@@ -1901,6 +1887,14 @@ pit_set_clock(uint32_t clock)
         xt_cpu_multi = 3ULL;
 
         switch (cpu_s->rspeed) {
+            case 4915200:
+                /* EC 1834: 14.7456 MHz crystal, CPU at a third of it. */
+                cpuclock = 14745600.0;
+                break;
+            case 6000000:
+                /* 6 MHz 80186/80188 core with xt_cpu_multi = 3. */
+                cpuclock = 18000000.0;
+                break;
             case 7159092:
                 if (cpu_s->cpu_flags & CPU_ALTERNATE_XTAL) {
                     cpuclock     = 28636368.0;
@@ -1952,7 +1946,7 @@ pit_set_clock(uint32_t clock)
 #endif
         }
         
-        if ((cpuclock == 24000000.0) || (cpuclock == 48000000.0))
+        if ((cpuclock == 18000000.0) || (cpuclock == 24000000.0) || (cpuclock == 48000000.0))
             ISACONST     = (uint64_t) ((cpuclock / 14318184.0) * (double) (1ULL << 32));
         else
             ISACONST = (1ULL << 32ULL);
@@ -1961,9 +1955,17 @@ pit_set_clock(uint32_t clock)
     /* The Multistation family clocks its 8253 from a 2.0 MHz source instead of
        the PC's 1.19318 MHz, on the 8086 (5550) and the 286 (5535-M) alike, so
        this must stay outside the CPU family branch above. */
-    if ((machines[machine].init == machine_xt_ibm5550_init) || (machines[machine].init == machine_xt_ibm5535_init)) {
+    if ((machines[machine].init == machine_xt_ibm5550_init) 
+    || (machines[machine].init == machine_xt_ibm5550m_init)
+    || (machines[machine].init == machine_xt_ibm5535_init)) {
         PITCONSTD = (cpuclock / 2000000.0); /* CLK input 2.0 MHz */
         PITCONST  = (uint64_t) (PITCONSTD * (double) (1ULL << 32));
+    }
+
+    /* The EC 1834 divides its 14.7456 MHz crystal by 12: 1.2288 MHz. */
+    if (machines[machine].init == machine_xt_ec1834_init) {
+        PITCONSTD = 12.0;
+        PITCONST  = (12ULL << 32ULL);
     }
 
     xt_cpu_multi <<= 32ULL;

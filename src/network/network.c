@@ -65,6 +65,7 @@
 #include <86box/ui.h>
 #include <86box/timer.h>
 #include <86box/network.h>
+#include <86box/net_lance.h>
 #include <86box/net_ne2000.h>
 #include <86box/net_pcnet.h>
 #include <86box/net_wd8003.h>
@@ -102,8 +103,6 @@ static const NETWORK_CARD net_cards[] = {
     { &wd8003e_device             },
     { &wd8003eb_device            },
     { &wd8013ebt_device           },
-    /* COM */
-    { &modem_device               },
     /* LPT */
     { &plip_device                },
     { &pe1_device                 },
@@ -113,6 +112,7 @@ static const NETWORK_CARD net_cards[] = {
     { &pcnet_am79c960_device      },
     { &pcnet_am79c961_device      },
     { &pcnet_am79c961a_device     },
+    { &de202_device               },
     { &de220p_device              },
     { &ne2000_compat_device       },
     { &ne2100_novell_device       },
@@ -126,6 +126,7 @@ static const NETWORK_CARD net_cards[] = {
     { &ibm_ethernet_efe5_device   },
     { &ibm_ethernet_efd5_device   },
     { &ibm_ethernet_efd4_device   },
+    { &ibm_lana_device            },
     { &ethernext_mc_device        },
     { &wd8003ea_device            },
     { &wd8003eta_device           },
@@ -133,6 +134,9 @@ static const NETWORK_CARD net_cards[] = {
     /* VLB */
     { &pcnet_am79c960_vlb_device  },
     /* PCI */
+    { &threec900b_device          },
+    { &threec905_device           },
+    { &threec905b_device          },
     { &pcnet_am79c971_device      },
     { &pcnet_am79c972_device      },
     { &pcnet_am79c973_device      },
@@ -154,6 +158,8 @@ static const NETWORK_CARD net_cards[] = {
     { &via_vt6102_device          },
     { &via_vt6105_device          },
     { &via_vt6105m_device         },
+    /* C-BUS */
+    { &lgy98_device               },
     { NULL                        }
     // clang-format on
 };
@@ -555,8 +561,7 @@ network_attach_internal(void *card_drv, uint8_t *mac, NETRXCB rx,
 
     const char *nic_name = internal_modem ? "modem"
                            : network_card_get_internal_name(net_cards_conf[net_card_current].device_num);
-    if ((internal_modem || !strcmp(nic_name, "modem") || !strcmp(nic_name, "plip"))
-        && (net_type >= NET_TYPE_PCAP)) {
+    if ((internal_modem || !strcmp(nic_name, "plip")) && (net_type >= NET_TYPE_PCAP)) {
         /* Force SLiRP here. Modem and PLIP only operate on non-Ethernet frames. */
         net_type = NET_TYPE_SLIRP;
     }

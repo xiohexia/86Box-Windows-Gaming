@@ -17,8 +17,8 @@
 #ifndef PLAT_DIR_H
 #define PLAT_DIR_H
 
-/* Windows (non-MinGW) and Termux need the POSIX re-implementations */
-#if (defined(_WIN32) && !defined(__MINGW32__)) || defined(__TERMUX__)
+/* Windows (non-MinGW) needs the POSIX re-implementations */
+#if defined(_WIN32) && !defined(__MINGW32__)
 #    ifdef _MAX_FNAME
 #        define MAXNAMLEN _MAX_FNAME
 #    else
@@ -767,6 +767,11 @@ extern "C" {
 #endif
 
 extern const char *plat_dir_get_path(plat_dir_t *context);
+
+/* Lists the names of the regular files in a directory, links to them included, in no particular order.
+   Returns how many there are, or -1 if the directory can't be read. plat_dir_free_list() frees the list. */
+extern int  plat_dir_list_files(const char *path, char ***names);
+extern void plat_dir_free_list(char **names, int count);
 
 #ifdef __cplusplus
 }

@@ -33,7 +33,10 @@ extern "C" {
 #include <86box/video.h>
 }
 
-RendererCommon::RendererCommon() = default;
+RendererCommon::RendererCommon(monitor_t *monitor)
+    : r_monitor(monitor)
+{
+}
 
 extern MainWindow *main_window;
 
@@ -123,22 +126,25 @@ RendererCommon::onResize(int width, int height)
 {
     /* The stretch mode applies in fullscreen and, if enabled, when the window
        holding this renderer (the main window or a monitor window) is maximized. */
-    bool apply_scale = video_fullscreen ||
-                       (video_fullscreen_scale_maximized && parentWidget->window()->isMaximized());
+    /* A monitor window takes the stretch mode only once it is fullscreen
+       on a screen of its own; one left windowed stays as it is. */
+    const QWidget *window = parentWidget->window();
+    bool apply_scale = (video_fullscreen && (window->isFullScreen() || window->inherits("QMainWindow"))) ||
+                       (video_fullscreen_scale_maximized && window->isMaximized());
 
     width  = round(pixelRatio * width);
     height = round(pixelRatio * height);
 
     output_size = QSize(width, height);
 
-    const auto &monitor = monitors[r_monitor_index];
+    const auto &monitor = *r_monitor;
     /* A window sized to the picture without HiDPI scaling can't always be made exactly
        that many device pixels large, so show the picture at its own size instead of
        stretching it by a pixel. */
-    const int  slack    = static_cast<int>(std::ceil(pixelRatio));
-    const bool unscaled = !apply_scale && !dpi_scale && (vid_resize == 0) &&
-                          (width >= monitor.mon_scrnsz_x) && (width - monitor.mon_scrnsz_x) <= slack &&
-                          (height >= monitor.mon_scrnsz_y) && (height - monitor.mon_scrnsz_y) <= slack;
+    const int slack = static_cast<int>(std::ceil(pixelRatio));
+    unscaled = !apply_scale && !dpi_scale && (vid_resize == 0) &&
+               (width >= monitor.mon_scrnsz_x) && (width - monitor.mon_scrnsz_x) <= slack &&
+               (height >= monitor.mon_scrnsz_y) && (height - monitor.mon_scrnsz_y) <= slack;
     if (unscaled)
         destination.setRect(0, 0, monitor.mon_scrnsz_x, monitor.mon_scrnsz_y);
     else if (!force_43 && force_device_aspect && monitor.mon_device_aspect_x > 0 && monitor.mon_device_aspect_y > 0) {
@@ -248,8 +254,8 @@ RendererCommon::onResize(int width, int height)
     if (destination.height() == 0) destination.setHeight(256);
 
     /* Mouse movement is scaled by the size of the picture in device-independent pixels. */
-    monitors[r_monitor_index].mon_picture_x = destination.width() / pixelRatio;
-    monitors[r_monitor_index].mon_picture_y = destination.height() / pixelRatio;
+    r_monitor->mon_picture_x = destination.width() / pixelRatio;
+    r_monitor->mon_picture_y = destination.height() / pixelRatio;
 
     destinationF.setRect((double) destination.x() / (double) width, (double) destination.y() / (double) height,
                          (double) destination.width() / (double) width, (double) destination.height() / (double) height);
@@ -295,6 +301,9 @@ RendererCommon::osdLayoutScaleHint() const
 bool
 RendererCommon::eventDelegate(QEvent *event, bool &result)
 {
+    if (!(r_monitor->flags & VIDEO_MONITOR_INPUT))
+        return false;
+
     switch (event->type()) {
         default:
             return false;

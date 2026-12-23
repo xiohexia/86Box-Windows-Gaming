@@ -21,6 +21,7 @@ add_library(char OBJECT
     char_file.c
     char_fujinet.c
     char_loopback.c
+    char_midi.c
     char_modem.c
     char_pipe.c
     char_serial.c
@@ -40,7 +41,7 @@ if(ENABLE_MODEM_IPV6)
 endif()
 
 if(ENABLE_VSERVER_WINS OR ENABLE_VSERVER_SMB OR ENABLE_VSERVER_NETBEUI OR ENABLE_VSERVER_IPX OR ENABLE_VSERVER_PPTP
-   OR ENABLE_VSERVER_FTP OR ENABLE_VSERVER_TFTP)
+   OR ENABLE_VSERVER_FTP)
     target_compile_definitions(char PRIVATE ENABLE_VSERVER)
 endif()
 
@@ -66,10 +67,6 @@ endif()
 
 if(ENABLE_VSERVER_FTP)
     target_compile_definitions(char PRIVATE ENABLE_VSERVER_FTP)
-endif()
-
-if(ENABLE_VSERVER_TFTP)
-    target_compile_definitions(char PRIVATE ENABLE_VSERVER_TFTP)
 endif()
 
 if(ENABLE_MODEM_RAW_CAPTURE)

@@ -262,8 +262,10 @@ device_set_context(device_context_t *ctx, const device_t *dev, int inst)
         { .old = "Adaptec AHA-2940 Ultra", .new = "Adaptec AHA-2940 Ultra (AIC-7880)" },
         { .old = "Adaptec AHA-2944 Ultra Wide (differential)", .new = "Adaptec AHA-2944UW" },
         { .old = "Cirrus Logic GD5428 (MCA)", .new = "Cirrus Logic GD5428 (MCA) (US/EMEA)" },
-        { .old = "ATI Mach64GX ISA", .new = "ATI Graphics Pro Turbo (Mach64GX) ISA" },
-        { .old = "ATI Mach64GX VLB", .new = "ATI Graphics Pro Turbo (Mach64GX) VLB" },
+        { .old = "ATI Mach64GX ISA", .new = "ATI Mach64GX (Graphics Pro Turbo) ISA" },
+        { .old = "ATI Mach64GX VLB", .new = "ATI Mach64GX (Graphics Pro Turbo) VLB" },
+        { .old = "ATI Graphics Pro Turbo (Mach64GX) ISA", .new = "ATI Mach64GX (Graphics Pro Turbo) ISA" }, // pre-7.0
+        { .old = "ATI Graphics Pro Turbo (Mach64GX) VLB", .new = "ATI Mach64GX (Graphics Pro Turbo) VLB" }, // pre-7.0
         { .old = "ATI Rage Fury Pro AGP", .new = "ATI Rage 128 Pro (Fury Pro)" },
         { .old = "ATI Xpert 128 PCI", .new = "ATI Rage 128 (Xpert 128)" }, // pre-7.0
         { .old = "ATI Rage 128 (Xpert 128)", .new = "ATI Rage 128 GL PCI (Xpert 128)" },
@@ -271,22 +273,49 @@ device_set_context(device_context_t *ctx, const device_t *dev, int inst)
         { .old = "ATI 3D Rage IIC AGP", .new = "ATI Rage IIc AGP" },
         { .old = "ATI 3D Rage Pro Turbo AGP (On-Board)", .new = "ATI Rage Pro Turbo AGP (On-Board)" },
         { .old = "Novell NE2100/NE1500T", .new = "Novell NE2100" },
+        { .old = "Rendition Verite V2200 (experimental)", .new = "Rendition Verite V2200" },
+        { .old = "Tertiary IDE Controller", .new = "Tertiary IDE controller" },
+        { .old = "Quaternary IDE Controller", .new = "Quaternary IDE controller" },
+        { .old = "PC/AT XTIDE (Primary Only)", .new = "PC/AT XTIDE (primary only)" },
+        { .old = "CMD PCI-0648 (Tertiary and Quaternary)", .new = "CMD PCI-0648 (tertiary and quaternary)" },
+        { .old = "CMD PCI-0649 (Tertiary and Quaternary)", .new = "CMD PCI-0649 (tertiary and quaternary)" },
+        { .old = "NEC PC-9801-92 SCSI (WD33C93)", .new = "NEC PC-9801-92 SCSI (WD33C93B)" },
+        { .old = "Pro Audio Spectrum", .new = "Media Vision Pro Audio Spectrum" },
+        { .old = "Pro Audio Spectrum Plus", .new = "Media Vision Pro Audio Spectrum Plus" },
+        { .old = "Pro Audio Spectrum 16", .new = "Media Vision Pro Audio Spectrum 16" },
+        { .old = "Pro Audio Spectrum 16D", .new = "Media Vision Pro Audio Spectrum 16D" },
+        { .old = "MediaVision ThunderBoard", .new = "Media Vision Thunder Board" },
+        { .old = "PC/XT XTIDE", .new = "PC/XT XTIDE Rev 1" },
+        { .old = "ATI-18800", .new = "ATI VGA Wonder 16" },
+        { .old = "ATI-28800 (VGA Wonder XL24)", .new = "ATI 28800-6 (VGA Wonder XL24)" },
+        { .old = "ATI Mach8 (ATI Graphics Ultra) (ISA)", .new = "ATI Mach8 (ISA)" },
+        { .old = "Tseng Labs ET4000AX (ISA)", .new = "Tseng Labs ET4000AX" },
+        { .old = "Tseng Labs ET4000AX (MCA)", .new = "Tseng Labs ET4000AX" },
+        { .old = "Video 7 VGA 1024i (HT208)", .new = "Headland HT208 (Video 7 VGA 1024i)" },
         { 0 }
     };
+
+    /* The INI reader encodes section names in the current locale. Use
+       ASCII keys for these UTF-8 labels and keep the V2200's existing key. */
+    const char *name = dev->name;
+    if (!strcmp(name, "Rendition Vérité V1000"))
+        name = "Rendition Verite V1000";
+    else if (!strcmp(name, "Rendition Vérité V2200"))
+        name = "Rendition Verite V2200";
 
     ctx->dev      = dev;
     ctx->instance = inst;
     if (inst)
-        sprintf(ctx->name, "%s #%i", dev->name, inst);
+        sprintf(ctx->name, "%s #%i", name, inst);
     else
-        strncpy(ctx->name, dev->name, sizeof(ctx->name) - 1);
+        strncpy(ctx->name, name, sizeof(ctx->name) - 1);
 
     if (!config_find_section(ctx->name)) {
         /* Find and migrate old config sections. */
         void *old_sec;
         char  old_name[2048];
         for (int i = 0; section_migrations[i].new; i++) {
-            if (!strcmp(dev->name, section_migrations[i].new)) {
+            if (!strcmp(name, section_migrations[i].new)) {
                 if (inst) {
                     sprintf(old_name, "%s #%i", section_migrations[i].old, inst);
                     old_sec = config_find_section(old_name);
@@ -306,7 +335,7 @@ device_set_context(device_context_t *ctx, const device_t *dev, int inst)
         if (inst) {
             /* If a numbered section is not present, but a non-numbered of
                the same name is, rename the non-numbered section to numbered. */
-            old_sec = config_find_section((char *) dev->name);
+            old_sec = config_find_section((char *) name);
             if (old_sec)
                 config_rename_section(old_sec, ctx->name);
         }
@@ -390,6 +419,19 @@ device_add_common(const device_t *dev, void *p, void *params, int inst)
     for (c = 0; c < DEVICE_MAX; c++) {
         if ((devices[c] == dev) && (device_state[c].local == init_dev->local) &&
             (device_state[c].inst == inst)) {
+            /*
+               A sub-device (RAMDAC, clock generator...) added with a plain
+               device_add() from the init of a second instance of a card
+               collides with the one the first card added. Give it the
+               instance of the device being initialized and look again.
+             */
+            if ((inst == 0) && (device_current.dev != NULL) && (device_current.instance > 0)) {
+                device_log("DEVICE: \"%s\" already exists, using parent instance %i\n",
+                           init_dev->name, device_current.instance);
+                inst = device_current.instance;
+                c    = -1;
+                continue;
+            }
             warning("DEVICE: Device \"%s\", local 0x%016" PRIX64 ", inst %i already exists!\n",
                        init_dev->name, (uint64_t) init_dev->local,
                        inst);
@@ -671,6 +713,19 @@ device_find_first_priv(uint32_t match_flags)
     return ret;
 }
 
+/* The name of the device instance that owns this private data, if any: the
+   callers that bind a device to a bus only carry its private pointer. */
+const char *
+device_get_name_from_priv(void *priv)
+{
+    for (uint16_t c = 0; c < DEVICE_MAX; c++) {
+        if ((device_priv[c] == priv) && (devices[c] != NULL) && (devices[c]->name != NULL))
+            return devices[c]->name;
+    }
+
+    return NULL;
+}
+
 void *
 device_get_priv(const device_t *dev)
 {
@@ -682,6 +737,16 @@ device_get_priv(const device_t *dev)
     }
 
     return (NULL);
+}
+
+void *
+device_get_priv_inst(const device_t *dev, int inst)
+{
+    for (uint16_t c = 0; c < DEVICE_MAX; c++) {
+        if (devices[c] == dev && device_state[c].inst == inst)
+            return device_priv[c];
+    }
+    return NULL;
 }
 
 int
@@ -963,6 +1028,12 @@ device_force_redraw(void)
                 devices[c]->force_redraw(device_priv[c]);
         }
     }
+}
+
+const device_t *
+device_get_current(void)
+{
+    return device_current.dev;
 }
 
 int

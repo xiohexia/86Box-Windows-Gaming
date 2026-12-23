@@ -1,7 +1,8 @@
 /*
  * 86Box       A hypervisor and IBM PC system emulator.
  *
- *             The PCMCIA settings page: the PC Card controller, and the card
+ *             The PCMCIA settings page: the PC Card controller (which one,
+ *             and its settings), and the card
  *             in each of its sockets with that card's settings -- the card's
  *             own (Configure), and for a network card its link, as on the
  *             Network page.
@@ -27,22 +28,31 @@ extern "C" {
 #include <86box/pcmcia.h>
 }
 
-#include <QCheckBox>
 #include <QComboBox>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
+#include <QSignalBlocker>
+#include <QStandardItemModel>
 #include <QVBoxLayout>
 
 #include "qt_settingspcmcia.hpp"
 #include "qt_deviceconfig.hpp"
+#include "qt_models_common.hpp"
+#include "qt_util.hpp"
 #include "qt_defs.hpp"
 
+/* The controller's bus: ISA (or a sidecar) for the CL-PD6722, PCI for the
+   CL-PD6729; the internal one only on a machine that has its own. */
 static bool
-hasIsaBus(int machineId)
+controllerAvailable(int machineId, int c)
 {
+    if (pcmcia_controller_is_internal(c))
+        return machine_get_pcmcia_device(machineId) != nullptr;
+    if (pcmcia_controller_is_pci(c))
+        return machine_has_bus(machineId, MACHINE_BUS_PCI) > 0;
     return machine_has_bus(machineId, MACHINE_BUS_ISA | MACHINE_BUS_SIDECAR) > 0;
 }
 
@@ -51,12 +61,39 @@ SettingsPcmcia::SettingsPcmcia(QWidget *parent)
 {
     auto *layout = new QVBoxLayout(this);
 
-    enable = new QCheckBox(tr("PC Card controller (Cirrus Logic CL-PD6722, ISA, ports 3E0h-3E1h)"));
-    enable->setChecked(pcmcia_enabled);
-    enable->setToolTip(tr("An Intel 82365SL-compatible PC Card (PCMCIA) controller with two sockets, "
-                          "as found in laptops and on PC Card adapter cards.\n"
-                          "DOS card and socket services, Windows 95/98 and Linux (i82365) find it."));
-    layout->addWidget(enable);
+    /* The PC Card bridge: none, one of pcmcia.c's controllers, each
+       offered on a machine with its bus, or the machine's own. */
+    auto *ctlRow = new QHBoxLayout;
+    auto *ctlLabel = new QLabel(tr("PC Card bridge:"));
+    controller          = new QComboBox;
+    controllerConfigure = new QPushButton(tr("Configure"));
+    controller->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    controller->setToolTip(tr("An Intel 82365SL-compatible PC Card (PCMCIA) controller with two sockets, "
+                              "as found in laptops and on PC Card adapter cards.\n"
+                              "DOS card and socket services, Windows 95/98 and Linux find it."));
+    controller->addItem(tr("None"), -1);
+    for (int c = 0; c < pcmcia_controller_count(); c++) {
+        if (pcmcia_controller_is_internal(c))
+            continue; /* listed by updateInternalItem(), only on a machine that has one */
+        controller->addItem(DeviceConfig::DeviceName(pcmcia_controller_get_device(c),
+                                                     pcmcia_controller_get_internal_name(c), 1),
+                            c);
+    }
+    updateInternalItem(::machine);
+    controller->setCurrentIndex(controller->findData(pcmcia_enabled ? pcmcia_controller_type : -1));
+    ctlRow->addWidget(ctlLabel);
+    ctlRow->addWidget(controller);
+    ctlRow->addWidget(controllerConfigure);
+    layout->addLayout(ctlRow);
+
+    connect(controller, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        controllerCfgChanged = 0;
+        updateState();
+    });
+    connect(controllerConfigure, &QPushButton::clicked, this, [this]() {
+        if (controllerOn())
+            controllerCfgChanged |= DeviceConfig::ConfigureDevice(controllerDevice());
+    });
 
     /* One label width for both sockets, so their boxes line up whichever
        rows each shows. */
@@ -75,6 +112,7 @@ SettingsPcmcia::SettingsPcmcia(QWidget *parent)
 
         k.group     = new QGroupBox(tr("Socket %1").arg(QChar('A' + s)));
         auto *form  = new QFormLayout(k.group);
+        util::setupFormLayout(form);
         auto *row   = new QHBoxLayout;
         k.card      = new QComboBox;
         k.configure = new QPushButton(tr("Configure"));
@@ -83,11 +121,11 @@ SettingsPcmcia::SettingsPcmcia(QWidget *parent)
         row->addWidget(k.configure);
         form->addRow(label(labels[0]), row);
 
-        for (int c = 0; c < pcmcia_card_count(); c++) {
+        for (const auto &card : Models::Devices(pcmcia_card_get_device, pcmcia_card_get_internal_name, nullptr, 0)) {
             /* A CompactFlash card is inserted with its image from the status bar. */
-            if (pcmcia_card_is_cf(c) && (c != pcmcia_card_type[s]))
+            if (pcmcia_card_is_cf(card.id) && (card.id != pcmcia_card_type[s]))
                 continue;
-            k.card->addItem((c == 0) ? tr("None") : DeviceConfig::DeviceName(pcmcia_card_get_device(c), pcmcia_card_get_internal_name(c), 0), c);
+            k.card->addItem(card.name, card.id);
         }
         k.card->setCurrentIndex(k.card->findData(pcmcia_card_type[s]));
 
@@ -109,6 +147,8 @@ SettingsPcmcia::SettingsPcmcia(QWidget *parent)
                 k.host->setCurrentIndex(k.host->count() - 1);
         }
         form->addRow(k.hostLabel, k.host);
+        k.slirpFwd = new QPushButton(tr("Port Forwarding…"));
+        form->addRow(QString(), k.slirpFwd);
 
         layout->addWidget(k.group);
 
@@ -120,29 +160,115 @@ SettingsPcmcia::SettingsPcmcia(QWidget *parent)
         connect(k.configure, &QPushButton::clicked, this, [this, s]() {
             sock[s].cfgChanged |= DeviceConfig::ConfigureDevice(pcmcia_card_get_device(sock[s].card->currentData().toInt()), s + 1);
         });
+        connect(k.slirpFwd, &QPushButton::clicked, this, [this, s]() {
+            /* The PC Card sockets follow the four adapters of the
+               Network settings in the forwarding rule numbering. */
+            SlirpForwardingDialog dlg(NET_CARD_MAX + s, this);
+            if (dlg.exec() == QDialog::Accepted) {
+                fwdNew[s]     = dlg.rules();
+                fwdChanged[s] = dlg.changed();
+            }
+        });
     }
     layout->addStretch();
 
-    connect(enable, &QCheckBox::toggled, this, [this](bool) { updateState(); });
     onCurrentMachineChanged(::machine);
 }
 
 void
 SettingsPcmcia::onCurrentMachineChanged(int machineId)
 {
+    /* Another machine with its own controller: that one, as internal video
+       is chosen for a machine that has it. The first call (the dialog
+       opening) keeps the setting as it is. */
+    const bool changedMachine = (this->machineId >= 0) && (this->machineId != machineId);
+
     this->machineId = machineId;
+    if (changedMachine && (machine_get_pcmcia_device(machineId) != nullptr)) {
+        for (int i = 0; i < controller->count(); i++) {
+            const int c = controller->itemData(i).toInt();
+            if ((c >= 0) && pcmcia_controller_is_internal(c)) {
+                controller->setCurrentIndex(i);
+                break;
+            }
+        }
+    }
     updateState();
+}
+
+/* "Internal device (the controller's own name)" right after None, as for
+   internal video, and only on a machine with its own controller. */
+void
+SettingsPcmcia::updateInternalItem(int m)
+{
+    int internal = -1;
+    for (int c = 0; c < pcmcia_controller_count(); c++)
+        if (pcmcia_controller_is_internal(c))
+            internal = c;
+
+    const QSignalBlocker block(controller);
+    const int            row = controller->findData(internal);
+    const auto          *dev = (m >= 0) ? machine_get_pcmcia_device(m) : nullptr;
+
+    if (dev == nullptr) {
+        if (row >= 0) {
+            const bool wasCurrent = (controller->currentIndex() == row);
+            controller->removeItem(row);
+            if (wasCurrent)
+                controller->setCurrentIndex(controller->findData(-1));
+        }
+        return;
+    }
+
+    const QString name = tr("Internal device") +
+                         QStringLiteral(" (%1)").arg(DeviceConfig::DeviceName(dev, dev->internal_name, 0));
+    if (row >= 0)
+        controller->setItemText(row, name);
+    else
+        controller->insertItem(1, name, internal);
+}
+
+/* The device the chosen controller is: for the internal one, the machine's. */
+const struct _device_ *
+SettingsPcmcia::controllerDevice() const
+{
+    const int c = controller->currentData().toInt();
+
+    if (c < 0)
+        return nullptr;
+    if (pcmcia_controller_is_internal(c))
+        return machine_get_pcmcia_device(machineId);
+    return pcmcia_controller_get_device(c);
+}
+
+bool
+SettingsPcmcia::controllerOn() const
+{
+    const int c = controller->currentData().toInt();
+
+    return (c >= 0) && controllerAvailable(machineId, c);
 }
 
 void
 SettingsPcmcia::updateState()
 {
-    const bool isa = hasIsaBus(machineId);
+    /* Offer only the bridges whose bus the machine has; none if the
+       chosen one is not. */
+    updateInternalItem(machineId);
+    auto *model = qobject_cast<QStandardItemModel *>(controller->model());
+    for (int i = 0; i < controller->count(); i++) {
+        const int  c  = controller->itemData(i).toInt();
+        const bool ok = (c < 0) || controllerAvailable(machineId, c);
+        if (auto *item = model ? model->item(i) : nullptr)
+            item->setEnabled(ok);
+    }
+    if ((controller->currentData().toInt() >= 0) && !controllerOn())
+        controller->setCurrentIndex(controller->findData(-1));
 
-    enable->setEnabled(isa);
+    controllerConfigure->setEnabled(controllerOn() && (controllerDevice() != nullptr) && device_has_config(controllerDevice()));
 
     for (int s = 0; s < PCMCIA_SOCKETS; s++) {
-        sock[s].group->setEnabled(isa && enable->isChecked());
+        sock[s].group->setEnabled(controllerOn());
         updateSocket(s);
     }
 }
@@ -154,12 +280,14 @@ SettingsPcmcia::updateSocket(int s)
     const int  c   = k.card->currentData().toInt();
     const bool net = pcmcia_card_is_network(c);
     const bool cap = net && (k.netType->currentData().toInt() == NET_TYPE_PCAP);
+    const bool slirp = net && (k.netType->currentData().toInt() == NET_TYPE_SLIRP);
 
     k.configure->setEnabled(pcmcia_card_has_config(c));
     k.netLabel->setVisible(net);
     k.netType->setVisible(net);
     k.hostLabel->setVisible(cap);
     k.host->setVisible(cap);
+    k.slirpFwd->setVisible(slirp);
 }
 
 int
@@ -179,22 +307,25 @@ SettingsPcmcia::cardSettingsChanged(int s) const
     if (pcmcia_card_is_network(c)) {
         const int t = sock[s].netType->currentData().toInt();
         changed |= (t != pcmcia_net_type[s]);
+        changed |= fwdChanged[s];
         if ((t == NET_TYPE_PCAP) && (hostIndex(s) >= 0))
             changed |= strcmp(network_devs[hostIndex(s)].device, pcmcia_net_host[s]) != 0;
     }
     return changed;
 }
 
-/* PC Cards are hot-pluggable, so with the controller fitted
+/* PC Cards are hot-pluggable, so with the same controller fitted
    before and after, a card put in, taken out, swapped or reconfigured is a
    soft change: save() hands it to the sockets as the PC Card icon does.
-   Fitting or removing the controller (an ISA card) takes a hard reset. */
+   Fitting, removing, changing or reconfiguring the controller (an ISA or a
+   PCI card) takes a hard reset. */
 int
 SettingsPcmcia::changed()
 {
-    const bool on = hasIsaBus(machineId) && enable->isChecked();
+    const bool on = controllerOn();
 
-    if (on != !!pcmcia_enabled)
+    if ((on != !!pcmcia_enabled) || (on && (controller->currentData().toInt() != pcmcia_controller_type)) ||
+        (on && controllerCfgChanged))
         return SETTINGS_CHANGED | SETTINGS_REQUIRE_HARD_RESET;
     if (!on)
         return 0;
@@ -213,7 +344,7 @@ SettingsPcmcia::changed()
 int
 SettingsPcmcia::socketCard(int s) const
 {
-    return (hasIsaBus(machineId) && enable->isChecked()) ? sock[s].card->currentData().toInt() : 0;
+    return controllerOn() ? sock[s].card->currentData().toInt() : 0;
 }
 
 void
@@ -228,7 +359,18 @@ SettingsPcmcia::save(int soft)
         again[s] = (type[s] == pcmcia_card_type[s]) && (type[s] > 0) && cardSettingsChanged(s);
     }
 
-    pcmcia_enabled = hasIsaBus(machineId) && enable->isChecked();
+    /* Write the port forwarding rules the dialog accepted, before the
+       requests below (re-)attach a card whose SLiRP reads them. */
+    for (int s = 0; s < PCMCIA_SOCKETS; s++) {
+        if (fwdChanged[s])
+            SlirpForwardingDialog::writeRules(NET_CARD_MAX + s, fwdNew[s]);
+        fwdChanged[s] = false;
+    }
+
+    pcmcia_enabled = controllerOn();
+    if (pcmcia_enabled)
+        pcmcia_controller_type = controller->currentData().toInt();
+    controllerCfgChanged = 0;
     for (int s = 0; s < PCMCIA_SOCKETS; s++) {
         pcmcia_net_type[s]  = sock[s].netType->currentData().toInt();
         if ((pcmcia_net_type[s] == NET_TYPE_PCAP) && (hostIndex(s) >= 0))
