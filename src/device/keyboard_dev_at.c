@@ -86,7 +86,8 @@ static int
 keyboard_at_snapshot_save(snapshot_stream_t *s, void *priv)
 {
     const atkbc_dev_t *dev = (const atkbc_dev_t *) priv;
-    if (snap_write(s, &dev->type, offsetof(atkbc_dev_t, scan) - offsetof(atkbc_dev_t, type)) < 0 ||
+    if (snap_write(s, &dev->type, offsetof(atkbc_dev_t, queue_lock) - offsetof(atkbc_dev_t, type)) < 0 ||
+        snap_write(s, &dev->fifo_mask, offsetof(atkbc_dev_t, scan) - offsetof(atkbc_dev_t, fifo_mask)) < 0 ||
         snap_write_pod(s, keyboard_set3_flags) < 0 ||
         snap_write_pod(s, keyboard_set3_all_repeat) < 0 ||
         snap_write_pod(s, keyboard_set3_all_break) < 0 ||
@@ -104,7 +105,8 @@ keyboard_at_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
     if (version != 1)
         return -1;
     atkbc_dev_t *dev = (atkbc_dev_t *) priv;
-    if (snap_read(s, &dev->type, offsetof(atkbc_dev_t, scan) - offsetof(atkbc_dev_t, type)) < 0 ||
+    if (snap_read(s, &dev->type, offsetof(atkbc_dev_t, queue_lock) - offsetof(atkbc_dev_t, type)) < 0 ||
+        snap_read(s, &dev->fifo_mask, offsetof(atkbc_dev_t, scan) - offsetof(atkbc_dev_t, fifo_mask)) < 0 ||
         snap_read_pod(s, keyboard_set3_flags) < 0 ||
         snap_read_pod(s, keyboard_set3_all_repeat) < 0 ||
         snap_read_pod(s, keyboard_set3_all_break) < 0 ||
