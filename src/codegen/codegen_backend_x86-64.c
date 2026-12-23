@@ -727,10 +727,14 @@ build_store_tracked(codeblock_t *block, int size, uint32_t **to_c)
     jump_long_here(add_evict);
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
-#        endif
+    host_x86_MOV32_REG_BASE_OFFSET(block, REG_EDI, REG_RSI, offsetof(page_t, smc_queued));
+    host_x86_TEST8_REG_IMM(block, REG_EDI, 0xff);
+    done[2] = host_x86_JNZ_long(block);
+#        else
     host_x86_MOV32_REG_BASE_OFFSET(block, REG_EDI, REG_RSI, offsetof(page_t, evict_prev));
     host_x86_CMP32_REG_IMM(block, REG_EDI, EVICT_NOT_IN_LIST);
     done[2] = host_x86_JNZ_long(block);
+#        endif
     host_x86_PUSH(block, REG_RAX);
     host_x86_PUSH(block, REG_RDX);
 #        if _WIN64
@@ -740,7 +744,11 @@ build_store_tracked(codeblock_t *block, int size, uint32_t **to_c)
     host_x86_SUB64_REG_IMM(block, REG_RSP, 0x8);
     host_x86_MOV64_REG_REG(block, REG_RDI, REG_RSI);
 #        endif
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    host_x86_CALL(block, (void *) page_on_code_write);
+#        else
     host_x86_CALL(block, (void *) page_add_to_evict_list);
+#        endif
 #        if _WIN64
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x28);
 #        else
@@ -3447,6 +3455,13 @@ build_link_routine(codeblock_t *block)
 #        endif
     rx_rm(block, 0, 0, 0x0fb7, REG_R9, REG_RBP, rx_state(&cpu_state.abrt)); /*abrt and smi_line*/
     lx_abs(block, 0, 0, 0x0b, REG_R9, &cpu_dr_armed);
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    /*Must exit to C before re-arming chain_stop whenever a code page was
+      modified (or queued for untrack) so stale direct/IBTC/RAS targets are
+      invalidated before any next chain runs.*/
+    lx_abs(block, 0, 0, 0x0b, REG_R9, &codegen_smc_pending);
+    lx_abs(block, 0, 0, 0x0b, REG_R9, &codegen_untrack_pending);
+#        endif
     lx_abs(block, 0, 1, 0x0b, REG_R9, &x86_was_reset);         /*and cpu_flush_pending*/
     lx_abs(block, 0, 1, 0x0b, REG_R9, &cpu_init);              /*and new_ne*/
     lx_abs(block, 0, 1, 0x0b, REG_R9, &cpu_force_interpreter); /*and cpu_override_dynarec*/

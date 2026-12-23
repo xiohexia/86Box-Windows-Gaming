@@ -272,6 +272,9 @@ typedef struct page_t {
     /*Opportunistic untrack probe for repurposed data pages:
       0 = eligible, 1 = probe queued/evicted once, 2 = confirmed mixed code+data.*/
     uint8_t  untrack_probe_state;
+    /*Non-zero while this page is queued in codegen_smc_queue[] to be flushed
+      before direct chaining / IBTC / RAS may re-arm chain_stop.*/
+    uint8_t  smc_queued;
     /*1-based bit index into mem_page_dirty_bitmap[] (0 = sentinel -> slow check)*/
     uint32_t dirty_bit;
 
@@ -323,6 +326,7 @@ page_in_evict_list(page_t *page)
 }
 void page_remove_from_evict_list(page_t *page);
 void page_add_to_evict_list(page_t *page);
+void page_on_code_write(page_t *page);
 
 extern uint8_t *ram;
 extern uint32_t rammask;

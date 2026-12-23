@@ -1038,6 +1038,8 @@ codegen_init(void)
 #endif
 }
 
+static int      codegen_smc_overflow = 0;
+
 void
 codegen_reset(void)
 {
@@ -1048,6 +1050,8 @@ codegen_reset(void)
     if (block_chunk_page)
         memset(block_chunk_page, 0, block_chunk_page_nr * sizeof(uint32_t));
     codegen_untrack_pending = 0;
+    codegen_smc_pending     = 0;
+    codegen_smc_overflow    = 0;
     for (c = 1; c < BLOCK_SIZE; c++) {
         codeblock_t *block = &codeblock[c];
 
@@ -1709,6 +1713,54 @@ codegen_check_flush(page_t *page, UNUSED(uint64_t mask), UNUSED(uint32_t phys_ad
         page_remove_from_evict_list(page);
     if ((page->block == 0) && (page->block_2 == 0) && (page->untrack_probe_state == 2u))
         page->untrack_probe_state = 0u;
+}
+
+#define CODEGEN_SMC_QUEUE_MAX 32u
+static uint32_t codegen_smc_queue[CODEGEN_SMC_QUEUE_MAX];
+int             codegen_smc_pending  = 0;
+
+void
+codegen_smc_queue_add(uint32_t pfn)
+{
+    if (pfn >= pages_sz)
+        return;
+    page_t *page = &pages[pfn];
+    if (page->smc_queued)
+        return;
+    if ((uint32_t) codegen_smc_pending < CODEGEN_SMC_QUEUE_MAX) {
+        page->smc_queued                         = 1u;
+        codegen_smc_queue[codegen_smc_pending++] = pfn;
+    } else {
+        codegen_smc_overflow = 1;
+    }
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    cpu_state.chain_stop = INT32_MAX;
+#endif
+}
+
+void
+codegen_drain_smc_queue(void)
+{
+    const int cnt      = codegen_smc_pending;
+    const int overflow = codegen_smc_overflow;
+
+    codegen_smc_pending  = 0;
+    codegen_smc_overflow = 0;
+    for (int i = 0; i < cnt; i++) {
+        const uint32_t pfn = codegen_smc_queue[i];
+
+        if (pfn >= pages_sz)
+            continue;
+        page_t *page     = &pages[pfn];
+        page->smc_queued = 0u;
+        if (page->dirty_mask)
+            codegen_check_flush(page, page->dirty_mask, pfn << 12);
+    }
+    if (UNLIKELY(overflow)) {
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        codegen_direct_unlink_all();
+#endif
+    }
 }
 
 #define CODEGEN_UNTRACK_QUEUE_MAX 16u

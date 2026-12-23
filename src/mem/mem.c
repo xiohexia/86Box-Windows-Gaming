@@ -929,6 +929,7 @@ static void mem_ap_fill(uint32_t addr, int read);
 static void mem_phys_written_range(uint32_t addr, uint32_t len);
 #ifdef USE_DYNAREC
 extern void codegen_untrack_queue_add(uint32_t pfn);
+extern void codegen_smc_queue_add(uint32_t pfn);
 #endif
 
 /* The aperture entry for a write at linear addr, while every value it was
@@ -5700,24 +5701,14 @@ mem_phys_written(uint32_t addr, uint32_t len)
             page->dirty_mask |= mask;
             mem_page_dirty_set(page->dirty_bit);
             page->byte_dirty_mask[c] |= bytes;
-            if ((page->code_present_mask & mask) || (page->byte_code_present_mask[c] & bytes)) {
-#ifdef USE_DYNAREC
-                cpu_state.chain_stop = INT32_MAX;
-#endif
-                if (!page_in_evict_list(page))
-                    page_add_to_evict_list(page);
-            }
+            if ((page->code_present_mask & mask) || (page->byte_code_present_mask[c] & bytes))
+                page_on_code_write(page);
         } else if (page->mem == page_ff) {
             uint64_t mask = (uint64_t) 1 << ((addr >> PAGE_BYTE_MASK_SHIFT) & PAGE_BYTE_MASK_OFFSET_MASK);
 
             page->dirty_mask |= mask;
-            if (page->code_present_mask & mask) {
-#ifdef USE_DYNAREC
-                cpu_state.chain_stop = INT32_MAX;
-#endif
-                if (!page_in_evict_list(page))
-                    page_add_to_evict_list(page);
-            }
+            if (page->code_present_mask & mask)
+                page_on_code_write(page);
         }
     }
 }
@@ -6048,6 +6039,18 @@ page_remove_from_evict_list(page_t *page)
 }
 
 void
+page_on_code_write(page_t *page)
+{
+    if (!page_in_evict_list(page))
+        page_add_to_evict_list(page);
+#ifdef USE_DYNAREC
+    cpu_state.chain_stop = INT32_MAX;
+    if (!page->smc_queued)
+        codegen_smc_queue_add((uint32_t) (page - pages));
+#endif
+}
+
+void
 mem_write_ramb_page(uint32_t addr, uint8_t val, page_t *page)
 {
     if (page == NULL)
@@ -6066,21 +6069,9 @@ mem_write_ramb_page(uint32_t addr, uint8_t val, page_t *page)
         mem_pt_on_write((uint32_t) (page - pages));
         page->dirty_mask |= mask;
         mem_page_dirty_set(page->dirty_bit);
-        if (page->code_present_mask & mask) {
-#    ifdef USE_DYNAREC
-            cpu_state.chain_stop = INT32_MAX;
-#    endif
-            if (!page_in_evict_list(page))
-                page_add_to_evict_list(page);
-        }
         page->byte_dirty_mask[byte_offset] |= byte_mask;
-        if (page->byte_code_present_mask[byte_offset] & byte_mask) {
-#    ifdef USE_DYNAREC
-            cpu_state.chain_stop = INT32_MAX;
-#    endif
-            if (!page_in_evict_list(page))
-                page_add_to_evict_list(page);
-        }
+        if ((page->code_present_mask & mask) || (page->byte_code_present_mask[byte_offset] & byte_mask))
+            page_on_code_write(page);
     }
 }
 
@@ -6098,6 +6089,7 @@ mem_write_ramw_page(uint32_t addr, uint16_t val, page_t *page)
         uint64_t mask        = (uint64_t) 1 << ((addr >> PAGE_MASK_SHIFT) & PAGE_MASK_MASK);
         int      byte_offset = (addr >> PAGE_BYTE_MASK_SHIFT) & PAGE_BYTE_MASK_OFFSET_MASK;
         uint64_t byte_mask   = (uint64_t) 1 << (addr & PAGE_BYTE_MASK_MASK);
+        int      hit_code    = 0;
 
         if ((addr & PAGE_BYTE_MASK_MASK) == PAGE_BYTE_MASK_MASK)
             mask |= (mask << 1);
@@ -6105,34 +6097,21 @@ mem_write_ramw_page(uint32_t addr, uint16_t val, page_t *page)
         mem_pt_on_write((uint32_t) (page - pages));
         page->dirty_mask |= mask;
         mem_page_dirty_set(page->dirty_bit);
-        if (page->code_present_mask & mask) {
-#    ifdef USE_DYNAREC
-            cpu_state.chain_stop = INT32_MAX;
-#    endif
-            if (!page_in_evict_list(page))
-                page_add_to_evict_list(page);
-        }
+        if (page->code_present_mask & mask)
+            hit_code = 1;
         if ((addr & PAGE_BYTE_MASK_MASK) == PAGE_BYTE_MASK_MASK) {
             page->byte_dirty_mask[byte_offset + 1] |= 1;
-            if (page->byte_code_present_mask[byte_offset + 1] & 1) {
-#    ifdef USE_DYNAREC
-                cpu_state.chain_stop = INT32_MAX;
-#    endif
-                if (!page_in_evict_list(page))
-                    page_add_to_evict_list(page);
-            }
+            if (page->byte_code_present_mask[byte_offset + 1] & 1)
+                hit_code = 1;
         } else
             byte_mask |= (byte_mask << 1);
 
         page->byte_dirty_mask[byte_offset] |= byte_mask;
 
-        if (page->byte_code_present_mask[byte_offset] & byte_mask) {
-#    ifdef USE_DYNAREC
-            cpu_state.chain_stop = INT32_MAX;
-#    endif
-            if (!page_in_evict_list(page))
-                page_add_to_evict_list(page);
-        }
+        if (page->byte_code_present_mask[byte_offset] & byte_mask)
+            hit_code = 1;
+        if (hit_code)
+            page_on_code_write(page);
     }
 }
 
@@ -6150,6 +6129,7 @@ mem_write_raml_page(uint32_t addr, uint32_t val, page_t *page)
         uint64_t mask        = (uint64_t) 1 << ((addr >> PAGE_MASK_SHIFT) & PAGE_MASK_MASK);
         int      byte_offset = (addr >> PAGE_BYTE_MASK_SHIFT) & PAGE_BYTE_MASK_OFFSET_MASK;
         uint64_t byte_mask   = (uint64_t) 0xf << (addr & PAGE_BYTE_MASK_MASK);
+        int      hit_code    = 0;
 
         if ((addr & PAGE_BYTE_MASK_MASK) > (PAGE_BYTE_MASK_MASK - 3))
             mask |= (mask << 1);
@@ -6158,25 +6138,17 @@ mem_write_raml_page(uint32_t addr, uint32_t val, page_t *page)
         page->dirty_mask |= mask;
         mem_page_dirty_set(page->dirty_bit);
         page->byte_dirty_mask[byte_offset] |= byte_mask;
-        if ((page->code_present_mask & mask) || (page->byte_code_present_mask[byte_offset] & byte_mask)) {
-#    ifdef USE_DYNAREC
-            cpu_state.chain_stop = INT32_MAX;
-#    endif
-            if (!page_in_evict_list(page))
-                page_add_to_evict_list(page);
-        }
+        if ((page->code_present_mask & mask) || (page->byte_code_present_mask[byte_offset] & byte_mask))
+            hit_code = 1;
         if ((addr & PAGE_BYTE_MASK_MASK) > (PAGE_BYTE_MASK_MASK - 3)) {
             uint32_t byte_mask_2 = 0xf >> (4 - (addr & 3));
 
             page->byte_dirty_mask[byte_offset + 1] |= byte_mask_2;
-            if (page->byte_code_present_mask[byte_offset + 1] & byte_mask_2) {
-#    ifdef USE_DYNAREC
-                cpu_state.chain_stop = INT32_MAX;
-#    endif
-                if (!page_in_evict_list(page))
-                    page_add_to_evict_list(page);
-            }
+            if (page->byte_code_present_mask[byte_offset + 1] & byte_mask_2)
+                hit_code = 1;
         }
+        if (hit_code)
+            page_on_code_write(page);
     }
 }
 
@@ -6325,26 +6297,16 @@ mem_phys_written_range(uint32_t addr, uint32_t len)
                         code = 1;
                 }
                 mem_page_dirty_set(page->dirty_bit);
-                if (code) {
-#ifdef USE_DYNAREC
-                    cpu_state.chain_stop = INT32_MAX;
-#endif
-                    if (!page_in_evict_list(page))
-                        page_add_to_evict_list(page);
-                }
+                if (code)
+                    page_on_code_write(page);
             } else if (page->mem == page_ff) {
                 /* Device memory code runs from (its mapping's exec), which
                    has no byte masks: its blocks go by the 64-byte chunk. */
                 uint64_t mask = (UINT64_MAX >> (63 - ((off + n - 1) >> PAGE_BYTE_MASK_SHIFT))) & (UINT64_MAX << (off >> PAGE_BYTE_MASK_SHIFT));
 
                 page->dirty_mask |= mask;
-                if (page->code_present_mask & mask) {
-#ifdef USE_DYNAREC
-                    cpu_state.chain_stop = INT32_MAX;
-#endif
-                    if (!page_in_evict_list(page))
-                        page_add_to_evict_list(page);
-                }
+                if (page->code_present_mask & mask)
+                    page_on_code_write(page);
             }
         }
         addr += n;
@@ -6660,11 +6622,7 @@ mem_invalidate_range(uint32_t start_addr, uint32_t end_addr)
             if ((page->mem != page_ff) && page->byte_dirty_mask)
                 memset(page->byte_dirty_mask, 0xff, 64 * sizeof(uint64_t));
 
-            if (!page_in_evict_list(page))
-                page_add_to_evict_list(page);
-#ifdef USE_DYNAREC
-            cpu_state.chain_stop = INT32_MAX;
-#endif
+            page_on_code_write(page);
         }
     }
 }
@@ -7883,6 +7841,7 @@ mem_reset_page_blocks(void)
         pages[c].block_2             = BLOCK_INVALID;
         pages[c].head                = BLOCK_INVALID;
         pages[c].untrack_probe_state = 0u;
+        pages[c].smc_queued          = 0u;
         mem_page_track_update(c);
     }
 }
