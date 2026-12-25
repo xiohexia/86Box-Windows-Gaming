@@ -3620,8 +3620,13 @@ cpu_CPUID(void)
                 EDX = 0x49656e69;
                 ECX = 0x6c65746e;
             } else if (EAX == 1) {
+                uint32_t brand_id = 0u;
+                if (CPUID >= 0x6b0)
+                    brand_id = 4u;
+                else if (CPUID >= 0x680)
+                    brand_id = 2u;
                 EAX = CPUID;
-                EBX = cpu_cpuid_apic_id_ebx() | ((CPUID >= 0x680) ? 2u : 0u);
+                EBX = cpu_cpuid_apic_id_ebx() | brand_id;
                 ECX = 0;
                 EDX = CPUID_FPU | CPUID_VME | CPUID_DE | CPUID_PSE | CPUID_TSC | CPUID_MSR | CPUID_PAE | CPUID_MCE
                     | CPUID_CMPXCHG8B | CPUID_MMX | CPUID_MTRR | CPUID_PGE | CPUID_MCA | CPUID_SEP | CPUID_FXSR
@@ -3631,8 +3636,11 @@ cpu_CPUID(void)
             } else if (EAX == 2) {
                 EAX = 0x03020101;
                 EBX = ECX = 0;
-                if (CPUID >= 0x680) {
-                    /* Coppermine: 256 KB on-die 8-way L2 cache (descriptor 0x82) */
+                if ((CPUID >= 0x6b0) && !strcmp(cpu_f->internal_name, "pentium3s_tualatin")) {
+                    /* Tualatin Pentium III-S: 512 KB on-die 8-way L2 cache (descriptor 0x83) */
+                    EDX = 0x0c040883;
+                } else if (CPUID >= 0x680) {
+                    /* Coppermine / Tualatin desktop: 256 KB on-die 8-way L2 cache (descriptor 0x82) */
                     EDX = 0x0c040882;
                 } else {
                     /* Katmai: 512 KB 4-way L2 cache (descriptor 0x43) */
@@ -4461,10 +4469,28 @@ pentium_invalid_rdmsr:
                         EAX |= ((1 << 25) | (1 << 24) | (0 << 23) | (1 << 22));
                     else if (cpu_dmulti == 8)
                         EAX |= ((1 << 25) | (0 << 24) | (1 << 23) | (0 << 22));
+                    else if (cpu_dmulti == 8.5)
+                        EAX |= ((1 << 27) | (0 << 25) | (1 << 24) | (1 << 23) | (0 << 22));
+                    else if (cpu_dmulti == 9)
+                        EAX |= (1 << 27);
+                    else if (cpu_dmulti == 9.5)
+                        EAX |= ((1 << 27) | (0 << 25) | (1 << 24) | (0 << 23) | (0 << 22));
+                    else if (cpu_dmulti == 10)
+                        EAX |= ((1 << 27) | (1 << 25) | (0 << 24) | (1 << 23) | (1 << 22));
+                    else if (cpu_dmulti == 10.5)
+                        EAX |= ((1 << 27) | (1 << 25) | (1 << 24) | (1 << 23) | (1 << 22));
+                    else if (cpu_dmulti == 11)
+                        EAX |= ((1 << 27) | (1 << 25) | (0 << 24) | (0 << 23) | (1 << 22));
+                    else if (cpu_dmulti == 11.5)
+                        EAX |= ((1 << 27) | (1 << 25) | (1 << 24) | (0 << 23) | (1 << 22));
+                    else if (cpu_dmulti == 12)
+                        EAX |= ((1 << 27) | (1 << 25) | (0 << 24) | (1 << 23) | (0 << 22));
                     else
                         EAX |= ((0 << 25) | (1 << 24) | (1 << 23) | (1 << 22));
                     if (cpu_s->cpu_type != CPU_PENTIUMPRO) {
-                        if (cpu_busspeed >= 84000000)
+                        if ((cpu_s->cpu_type == CPU_PENTIUM3) && (CPUID >= 0x680) && (cpu_busspeed >= 120000000))
+                            EAX |= (1 << 18);
+                        else if (cpu_busspeed >= 84000000)
                             EAX |= (1 << 19);
                     }
                     break;
