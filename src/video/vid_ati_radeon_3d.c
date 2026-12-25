@@ -3945,9 +3945,34 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
 
         case RADEON_PKT3_INDX_BUFFER:
             if (count >= 3u) {
-                uint32_t skip = (pl[0] >> 16) & 7u;
-                uint32_t addr = pl[1] & ~3u;
-                uint32_t sz   = pl[2] & 0x000fffffu;
+                uint32_t dst_reg = (pl[0] & 0x1fffu) << 2;
+                int      one_reg = !!(pl[0] & 0x80000000u);
+                uint32_t skip    = (pl[0] >> 16) & 7u;
+                uint32_t addr    = pl[1] & ~3u;
+                uint32_t sz      = pl[2] & 0x000fffffu;
+
+                /* General indirect register DMA (e.g. dst_reg = 0x2204 SE_TCL_VECTOR_DATA_REG,
+                   0x220c SE_TCL_SCALAR_DATA_REG, 0x22d4 VAP_PVS_UPLOAD_DATA): stream sz dwords
+                   from MC address into the target register without disturbing VF index state. */
+                if (dst_reg != 0x2040u && dst_reg != 0u) {
+                    if (sz > 0u) {
+                        if (sz > dev->r3d.scratch_ib_cap) {
+                            uint32_t *nb = realloc(dev->r3d.scratch_ib_dw, sz * sizeof(uint32_t));
+                            if (!nb)
+                                return 1;
+                            dev->r3d.scratch_ib_dw  = nb;
+                            dev->r3d.scratch_ib_cap = sz;
+                        }
+                        radeon_mc_read_bytes(dev, addr, (uint8_t *) dev->r3d.scratch_ib_dw, sz * 4u);
+                        const uint32_t *src = dev->r3d.scratch_ib_dw;
+                        for (uint32_t i = 0; i < sz; i++) {
+                            uint32_t reg = one_reg ? dst_reg : (dst_reg + i * 4u);
+                            radeon_3d_write(dev, reg, src[i]);
+                        }
+                    }
+                    return 1;
+                }
+
                 dev->r3d.indx_buf_addr = addr;
                 dev->r3d.indx_buf_size = sz;
                 dev->r3d.indx_buf_skip = skip;
@@ -4010,7 +4035,7 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
         case RADEON_PKT3_3D_RNDR_GEN_INDX_PRIM:
             if (count >= 4u) {
                 uint32_t vb_addr = pl[0];
-                uint32_t vtx_fmt = (dev->is_r200 && pl[2] == 0u) ? dev->r200.se_vtx_fmt_0 : pl[2];
+                uint32_t vtx_fmt = dev->is_r200 ? dev->r200.se_vtx_fmt_0 : pl[2];
                 uint32_t vf_cntl = pl[3];
                 if (dev->is_r200)
                     r200_3d_draw(dev, op, vtx_fmt, dev->r200.se_vtx_fmt_1, vf_cntl,
@@ -4028,9 +4053,10 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
         case RADEON_PKT3_3D_DRAW_VBUF:
         case RADEON_PKT3_3D_DRAW_INDX:
             if (count >= 2u) {
-                /* On R200, SE_VTX_FMT_0/1 are programmed via Type-0 register writes and pl[0]
-                   in 3D_DRAW_VBUF/IMMD/INDX is a dummy 0 dword; never clobber SE_VTX_FMT_0 with 0. */
-                uint32_t vtx_fmt    = (dev->is_r200 && pl[0] == 0u) ? dev->r200.se_vtx_fmt_0 : pl[0];
+                /* On R200, SE_VTX_FMT_0/1 are programmed via Type-0 register writes; pl[0]
+                   is the legacy R100 SE_VTX_FMT slot (ignored by R200 hardware and may hold
+                   0 or stale R100 bits such as 0x800000c9 in Catalyst D3D8 Z-clears). */
+                uint32_t vtx_fmt    = dev->is_r200 ? dev->r200.se_vtx_fmt_0 : pl[0];
                 uint32_t vf_cntl    = pl[1];
                 uint32_t inline_cnt = count - 2u;
                 uint32_t walk       = (vf_cntl >> RADEON_VF_PRIM_WALK_SHIFT) & 3u;

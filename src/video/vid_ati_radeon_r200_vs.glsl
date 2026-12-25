@@ -155,9 +155,6 @@ float pvs_swiz_comp(vec4 v, uint sel)
 vec4 pvs_read_src(uint src_word, vec4 tmps[12], int a0, uint param_off)
 {
     uint reg_class = src_word & 0x0fu;
-    if (reg_class == 9u)
-        return vec4(0.0);
-
     bool rel = ((src_word & 0x10u) != 0u);
     uint idx = (src_word >> 5u) & 0xffu;
 
@@ -170,6 +167,7 @@ vec4 pvs_read_src(uint src_word, vec4 tmps[12], int a0, uint param_off)
         int pidx = int(param_off) + int(idx) + (rel ? a0 : 0);
         raw = (pidx >= 0 && pidx < 192) ? get_pvs_param(uint(pidx)) : vec4(0.0);
     } else {
+        /* VSF_IN_CLASS_NONE (9) still applies swizzle (e.g. VSF_UNITY = ONE,ONE,ONE,ONE) and negate! */
         raw = vec4(0.0);
     }
 
@@ -325,11 +323,15 @@ void main()
             tmps[i] = vec4(0.0);
 
         vec4 out_pos  = vec4(0.0, 0.0, 0.0, 1.0);
-        vec4 out_col0 = vec4(1.0);
-        vec4 out_col1 = vec4(0.0, 0.0, 0.0, 1.0);
+        vec4 out_col0 = get_attr(ubo.in_vtx_addr.y & 15u);
+        vec4 out_col1 = get_attr((ubo.in_vtx_addr.y >> 8u) & 15u);
         vec4 out_tc[6];
-        for (int i = 0; i < 6; i++)
-            out_tc[i] = vec4(0.0, 0.0, 0.0, 1.0);
+        out_tc[0] = get_attr((ubo.in_vtx_addr.z >>  0u) & 15u);
+        out_tc[1] = get_attr((ubo.in_vtx_addr.z >>  8u) & 15u);
+        out_tc[2] = get_attr((ubo.in_vtx_addr.z >> 16u) & 15u);
+        out_tc[3] = get_attr((ubo.in_vtx_addr.z >> 24u) & 15u);
+        out_tc[4] = get_attr((ubo.in_vtx_addr.w >>  0u) & 15u);
+        out_tc[5] = get_attr((ubo.in_vtx_addr.w >>  8u) & 15u);
         float out_fog = 1.0;
         float out_psz = gl_PointSize;
         int   a0      = 0;
