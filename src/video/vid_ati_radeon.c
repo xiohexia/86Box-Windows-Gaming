@@ -1640,6 +1640,7 @@ radeon_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
     dev->r3d.async_rb_pending   = 0;
     dev->r3d.cp_drain_gen++;
     dev->r3d.mc_pg_cache_gen = 0u;
+    memset(dev->r3d.ib_minmax_cache, 0, sizeof(dev->r3d.ib_minmax_cache));
     svga_recalctimings(&dev->svga);
     return 0;
 }

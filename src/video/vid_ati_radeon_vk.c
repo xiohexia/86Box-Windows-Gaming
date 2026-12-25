@@ -2232,7 +2232,9 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
             continue;
         if (s->gpu_color_off == mc_addr && num_mips == 1u
             && ((s->w == w && s->h == h)
-                || (npot && s->w >= w && s->h >= h && (s->w - w) <= 8u && (s->h - h) <= 8u
+                || (npot && s->w >= w && s->h >= h
+                    && ((s->w - w) <= 8u || (s->w == s->gpu_color_pitch && (s->w - w) <= 64u))
+                    && (s->h - h) <= 8u
                     && (pitch == 0u || pitch == s->gpu_color_pitch * rvk_color_cpp(s->gpu_color_fmt))))
             && (int) i != vk->cur_rt_idx
             && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)
@@ -2883,7 +2885,9 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
             continue;
         if (!is_cube && !s->pending_fc && s->gpu_color_off == mc_addr && num_mips == 1u
             && ((s->w == w && s->h == h)
-                || (npot && s->w >= w && s->h >= h && (s->w - w) <= 8u && (s->h - h) <= 8u
+                || (npot && s->w >= w && s->h >= h
+                    && ((s->w - w) <= 8u || (s->w == s->gpu_color_pitch && (s->w - w) <= 64u))
+                    && (s->h - h) <= 8u
                     && (pitch == 0u || pitch == s->gpu_color_pitch * rvk_color_cpp(s->gpu_color_fmt))))
             && (int) i != vk->cur_rt_idx
             && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)

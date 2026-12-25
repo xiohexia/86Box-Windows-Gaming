@@ -477,6 +477,15 @@ typedef struct radeon_t {
 
         /* Ephemeral 64KB block write generation (covers up to 128MB VRAM; rebuilt on snapshot load) */
         uint32_t vram_block_gen[RADEON_VRAM_MAX_BLOCKS];
+
+        /* Ephemeral 4096-entry static VRAM IB min/max cache (skips repeated AVX2 IB scans) */
+        struct {
+            uint32_t ib_mc;
+            uint32_t eff_n;
+            uint32_t bgen;
+            uint16_t min_vi;
+            uint16_t max_vi;
+        } ib_minmax_cache[4096];
     } r3d;
 
     /* R200-specific display / MC / 3D extension state */
