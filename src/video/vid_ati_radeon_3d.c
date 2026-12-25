@@ -541,7 +541,7 @@ radeon_3d_read(radeon_t *dev, uint32_t addr, int *handled)
                     case 0x08: return dev->r200.tex[unit].offset;
                     case 0x0c: return dev->r3d.tex[unit].cblend;
                     case 0x10: return dev->r3d.tex[unit].ablend;
-                    case 0x14: return dev->r3d.tex[unit].tfactor;
+                    case 0x14: return dev->r200.tfactor[unit];
                 }
             }
             switch (sub) {
@@ -771,7 +771,7 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
                 case 0x08: dev->r200.tex[unit].offset = val; return 1;
                 case 0x0c: dev->r3d.tex[unit].cblend  = val; return 1;
                 case 0x10: dev->r3d.tex[unit].ablend  = val; return 1;
-                case 0x14: dev->r3d.tex[unit].tfactor = val; return 1;
+                case 0x14: SET_UBO(dev->r200.tfactor[unit], val); return 1;
             }
         }
         switch (sub) {
