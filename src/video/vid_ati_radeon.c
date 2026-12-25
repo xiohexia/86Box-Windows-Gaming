@@ -863,7 +863,11 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
                 radeon_3d_soft_reset(dev);
             return;
         case RADEON_CONFIG_MEMSIZE:
-            dev->config_memsize = val & 0x1fffffffu;
+            /* Keep configured VRAM size when a 64 MB VBIOS posts on a 128 MB board. */
+            if (dev->is_r200 && (val & 0x1fffffffu) < dev->vram_size)
+                dev->config_memsize = dev->vram_size & 0x1fffffffu;
+            else
+                dev->config_memsize = val & 0x1fffffffu;
             return;
         case RADEON_HOST_PATH_CNTL:
             dev->host_path_cntl = val & ~RADEON_HDP_SOFT_RESET;

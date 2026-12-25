@@ -2095,6 +2095,10 @@ MainWindow::processMacKeyboardInput(bool down, const QKeyEvent *event)
 void
 MainWindow::on_actionFullscreen_triggered()
 {
+    /* Release held shortcut modifiers (e.g. Ctrl+Alt+PgUp) so Alt/PgUp do not
+       leak into the guest and minimize fullscreen Direct3D apps. */
+    keyboard_all_up();
+
     if (video_fullscreen > 0) {
         video_fullscreen = 0;
         showNormal();
