@@ -494,6 +494,16 @@ radeon_3d_read(radeon_t *dev, uint32_t addr, int *handled)
         uint32_t unit = off / 0x18u;
         uint32_t sub  = off % 0x18u;
         if (unit < 3u) {
+            if (dev->is_r200) {
+                switch (sub) {
+                    case 0x00: return dev->r200.tex[unit].filter;
+                    case 0x04: return dev->r200.tex[unit].format;
+                    case 0x08: return dev->r200.tex[unit].offset;
+                    case 0x0c: return dev->r3d.tex[unit].cblend;
+                    case 0x10: return dev->r3d.tex[unit].ablend;
+                    case 0x14: return dev->r3d.tex[unit].tfactor;
+                }
+            }
             switch (sub) {
                 case 0x00: return dev->r3d.tex[unit].filter;
                 case 0x04: return dev->r3d.tex[unit].format;
@@ -508,15 +518,22 @@ radeon_3d_read(radeon_t *dev, uint32_t addr, int *handled)
     if (addr >= RADEON_PP_TEX_SIZE_0 && addr <= RADEON_PP_TEX_PITCH_2) {
         uint32_t off  = addr - RADEON_PP_TEX_SIZE_0;
         uint32_t unit = off >> 3;
-        if (unit < 3u)
+        if (unit < 3u) {
+            if (dev->is_r200)
+                return (off & 4u) ? dev->r200.tex[unit].pitch : dev->r200.tex[unit].size;
             return (off & 4u) ? dev->r3d.tex[unit].tex_pitch : dev->r3d.tex[unit].tex_size;
+        }
     }
 
-    if (addr >= RADEON_PP_BORDER_COLOR_0 && addr <= RADEON_PP_BORDER_COLOR_2)
-        return dev->r3d.tex[(addr - RADEON_PP_BORDER_COLOR_0) >> 2].border_color;
+    if (addr >= RADEON_PP_BORDER_COLOR_0 && addr <= RADEON_PP_BORDER_COLOR_2) {
+        uint32_t unit = (addr - RADEON_PP_BORDER_COLOR_0) >> 2;
+        return dev->is_r200 ? dev->r200.tex[unit].border_color : dev->r3d.tex[unit].border_color;
+    }
 
-    if (addr >= RADEON_PP_CUBIC_FACES_0 && addr <= RADEON_PP_CUBIC_FACES_2)
-        return dev->r3d.tex[(addr - RADEON_PP_CUBIC_FACES_0) >> 2].cubic_faces;
+    if (addr >= RADEON_PP_CUBIC_FACES_0 && addr <= RADEON_PP_CUBIC_FACES_2) {
+        uint32_t unit = (addr - RADEON_PP_CUBIC_FACES_0) >> 2;
+        return dev->is_r200 ? dev->r200.tex[unit].cubic_faces : dev->r3d.tex[unit].cubic_faces;
+    }
 
     *handled = 0;
     return 0;
@@ -698,11 +715,23 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
     }
 
     /* Hot path: texture unit registers (0x1c54 - 0x1c98) & sizes/pitches (0x1d04 - 0x1d18)
-       are written on nearly every material change; check before the large 3D switch. */
+       are written on nearly every material change; check before the large 3D switch.
+       On R200 silicon, legacy R100 TU0..2 filter/format/offset/size/pitch/border/cubic
+       addresses are direct hardware aliases of R200 TU0..2 (used by Catalyst 6.2). */
     if (addr >= RADEON_PP_TXFILTER_0 && addr <= RADEON_PP_TFACTOR_2) {
         uint32_t off  = addr - RADEON_PP_TXFILTER_0;
         uint32_t unit = (off >= 0x30u) ? 2u : ((off >= 0x18u) ? 1u : 0u);
         uint32_t sub  = off - unit * 0x18u;
+        if (dev->is_r200) {
+            switch (sub) {
+                case 0x00: SET_UBO(dev->r200.tex[unit].filter, val); return 1;
+                case 0x04: SET_UBO(dev->r200.tex[unit].format, val); return 1;
+                case 0x08: dev->r200.tex[unit].offset = val; return 1;
+                case 0x0c: dev->r3d.tex[unit].cblend  = val; return 1;
+                case 0x10: dev->r3d.tex[unit].ablend  = val; return 1;
+                case 0x14: dev->r3d.tex[unit].tfactor = val; return 1;
+            }
+        }
         switch (sub) {
             case 0x00: dev->r3d.tex[unit].filter  = val; return 1;
             case 0x04: SET_UBO(dev->r3d.tex[unit].format, val); return 1;
@@ -716,10 +745,17 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
         uint32_t off  = addr - RADEON_PP_TEX_SIZE_0;
         uint32_t unit = off >> 3;
         if (unit < 3u) {
-            if (off & 4u)
-                dev->r3d.tex[unit].tex_pitch = val;
-            else
-                dev->r3d.tex[unit].tex_size = val;
+            if (dev->is_r200) {
+                if (off & 4u)
+                    dev->r200.tex[unit].pitch = val;
+                else
+                    dev->r200.tex[unit].size = val;
+            } else {
+                if (off & 4u)
+                    dev->r3d.tex[unit].tex_pitch = val;
+                else
+                    dev->r3d.tex[unit].tex_size = val;
+            }
             return 1;
         }
     }
@@ -888,22 +924,39 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
     }
 
     if (addr >= RADEON_PP_BORDER_COLOR_0 && addr <= RADEON_PP_BORDER_COLOR_2) {
-        dev->r3d.tex[(addr - RADEON_PP_BORDER_COLOR_0) >> 2].border_color = val;
+        uint32_t unit = (addr - RADEON_PP_BORDER_COLOR_0) >> 2;
+        if (dev->is_r200)
+            dev->r200.tex[unit].border_color = val;
+        else
+            dev->r3d.tex[unit].border_color = val;
         return 1;
     }
 
     if (addr >= RADEON_PP_CUBIC_FACES_0 && addr <= RADEON_PP_CUBIC_FACES_2) {
-        dev->r3d.tex[(addr - RADEON_PP_CUBIC_FACES_0) >> 2].cubic_faces = val;
+        uint32_t unit = (addr - RADEON_PP_CUBIC_FACES_0) >> 2;
+        if (dev->is_r200)
+            dev->r200.tex[unit].cubic_faces = val;
+        else
+            dev->r3d.tex[unit].cubic_faces = val;
         return 1;
     }
 
     if (addr >= RADEON_PP_CUBIC_OFFSET_T0_0 && addr <= RADEON_PP_CUBIC_OFFSET_T2_4) {
-        if (addr <= 0x1de0u)
-            dev->r3d.tex[0].cubic_offset[(addr - 0x1dd0u) >> 2] = val;
-        else if (addr >= 0x1e00u && addr <= 0x1e10u)
-            dev->r3d.tex[1].cubic_offset[(addr - 0x1e00u) >> 2] = val;
-        else if (addr >= 0x1e14u && addr <= 0x1e24u)
-            dev->r3d.tex[2].cubic_offset[(addr - 0x1e14u) >> 2] = val;
+        if (dev->is_r200) {
+            if (addr <= 0x1de0u)
+                dev->r200.tex[0].cubic_offset[(addr - 0x1dd0u) >> 2] = val;
+            else if (addr >= 0x1e00u && addr <= 0x1e10u)
+                dev->r200.tex[1].cubic_offset[(addr - 0x1e00u) >> 2] = val;
+            else if (addr >= 0x1e14u && addr <= 0x1e24u)
+                dev->r200.tex[2].cubic_offset[(addr - 0x1e14u) >> 2] = val;
+        } else {
+            if (addr <= 0x1de0u)
+                dev->r3d.tex[0].cubic_offset[(addr - 0x1dd0u) >> 2] = val;
+            else if (addr >= 0x1e00u && addr <= 0x1e10u)
+                dev->r3d.tex[1].cubic_offset[(addr - 0x1e00u) >> 2] = val;
+            else if (addr >= 0x1e14u && addr <= 0x1e24u)
+                dev->r3d.tex[2].cubic_offset[(addr - 0x1e14u) >> 2] = val;
+        }
         return 1;
     }
 
@@ -3322,13 +3375,14 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
         if (mp0 >= R200_VS_VEC_COUNT)
             mp0 = 0x88u;
         radeon_log("R200 3D DRAW #%llu: op=0x%02x fmt=(0x%08x,0x%08x) vfc=0x%08x prim=%u walk=%u nv=%u ni=%u "
-                   "vap=0x%08x vte=0x%08x pp=0x%08x ppx=0x%08x rb=0x%08x t0=(0x%08x,0x%08x) ms2=0x%08x "
+                   "vap=0x%08x vte=0x%08x pp=0x%08x ppx=0x%08x rb=0x%08x t0=(0x%08x,0x%08x) cb0=0x%08x ms2=0x%08x "
                    "mvp0=(%.2f,%.2f,%.2f,%.2f) v0=(%.2f,%.2f,%.2f,%.2f) uv0=(%.2f,%.2f)\n",
                    (unsigned long long) dev->r3d.draw_count, op, fmt0, fmt1, vf_cntl,
                    prim_type, prim_walk, out_verts, num_inds,
                    dev->r200.se_vap_cntl, dev->r200.se_vte_cntl,
                    dev->r3d.pp_cntl, dev->r200.pp_cntl_x, dev->r3d.rb3d_cntl,
-                   dev->r200.tex[0].offset, dev->r200.tex[0].format, dev->r200.tcl_matrix_sel[2],
+                   dev->r200.tex[0].offset, dev->r200.tex[0].format,
+                   dev->r200.stage[0].cblend, dev->r200.tcl_matrix_sel[2],
                    r100_u32_to_f32(dev->r200.tcl_vec[mp0][0]), r100_u32_to_f32(dev->r200.tcl_vec[mp0][1]),
                    r100_u32_to_f32(dev->r200.tcl_vec[mp0][2]), r100_u32_to_f32(dev->r200.tcl_vec[mp0][3]),
                    verts[0].attr[0][0], verts[0].attr[0][1], verts[0].attr[0][2], verts[0].attr[0][3],
