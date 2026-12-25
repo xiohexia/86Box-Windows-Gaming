@@ -4106,20 +4106,23 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
 
             const uint16_t *ibp = ib16 + ib_skip;
 
-            /* Fast compact R200 vertex paths (16/24/32/40B vs 256B full vertex, with zero-copy
+            /* Fast compact R200 vertex paths (16/24/32/40/48B vs 256B full vertex, with zero-copy
                direct vram_buf binding when the guest VB resides in VRAM!):
-               - Mode 1 (compact=7,  32B): OGL FF/TCL POS3f + RGBA8 + TC0
-               - Mode 2 (compact=7,  32B): OGL FF/TCL POS3f + RGBA8 + TC0 + TC1
-               - Mode 3 (compact=9,  24B): D3D8 PVS   POS3f + BGRA8 + TC0
-               - Mode 4 (compact=8,  32B): D3D8 PVS   POS3f + BGRA8 + TC0 + TC1
-               - Mode 5 (compact=10, 16B): D3D8 PVS   POS3f + BGRA8
-               - Mode 6 (compact=11, 40B): D3D8 PVS   POS3f + pad + NORM3f + BGRA8 + TC0
-               - Mode 7 (compact=12, 24B): FF TCL     POS3f + BGRA8 + TC0 (non-PSC) */
+               - Mode 1  (compact=7,  32B): OGL FF/TCL POS3f + RGBA8 + TC0
+               - Mode 2  (compact=7,  32B): OGL FF/TCL POS3f + RGBA8 + TC0 + TC1
+               - Mode 3  (compact=9,  24B): D3D8 PVS   POS3f + BGRA8 + TC0
+               - Mode 4  (compact=8,  32B): D3D8 PVS   POS3f + BGRA8 + TC0 + TC1
+               - Mode 5  (compact=10, 16B): D3D8 PVS   POS3f + BGRA8
+               - Mode 6  (compact=11, 40B): D3D8 PVS   POS3f + pad + NORM3f + BGRA8 + TC0
+               - Mode 7  (compact=12, 24B): FF TCL     POS3f + BGRA8 + TC0 (non-PSC)
+               - Mode 8  (compact=13, 40B): D3D8 PVS   POS3f + BGRA8 + TC0 + TC1 + TC2
+               - Mode 9  (compact=14, 48B): D3D8 PVS   POS3f + BGRA8 + TC0 + TC1 + TC2 + TC3
+               - Mode 10 (compact=15, 40B): D3D8 PVS   POS3f + skip16 + BGRA8 + TC0 */
             int r2_vtx_mode = 0;
             if ((vf_cntl & R200_VF_PROG_STREAM_ENA)
                 && dev->r200.vap_prog_stream_cntl_ext[0] == 0u
                 && dev->r200.vap_prog_stream_cntl_ext[1] == 0u
-                && (!use_gen_vb || vtx_dw <= 10u)) {
+                && (!use_gen_vb || vtx_dw <= 12u)) {
                 uint32_t psc0 = dev->r200.vap_prog_stream_cntl[0];
                 uint32_t psc1 = dev->r200.vap_prog_stream_cntl[1];
                 if (psc0 == 0x82044002u) {
@@ -4129,15 +4132,26 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                         r2_vtx_mode = 2;
                 } else if (dev->r200.se_vap_cntl & R200_VAP_PROG_VTX_SHADER_ENABLE) {
                     if (psc0 == 0x81054002u) {
-                        if ((psc1 & 0x3fffu) == 0x2201u)
+                        if ((psc1 & 0x3fffu) == 0x2201u) {
                             r2_vtx_mode = 3;
-                        else if ((psc1 & 0x3fff3fffu) == 0x23010201u)
+                        } else if ((psc1 & 0x3fff3fffu) == 0x23010201u) {
                             r2_vtx_mode = 4;
+                        } else if ((psc1 & 0x3fff3fffu) == 0x03010201u
+                                   && dev->r200.vap_prog_stream_cntl_ext[2] == 0u) {
+                            uint32_t psc2 = dev->r200.vap_prog_stream_cntl[2];
+                            if ((psc2 & 0x3fffu) == 0x2401u)
+                                r2_vtx_mode = 8;
+                            else if ((psc2 & 0x3fff3fffu) == 0x25010401u)
+                                r2_vtx_mode = 9;
+                        }
                     } else if (psc0 == 0xa1054002u) {
                         r2_vtx_mode = 5;
                     } else if ((psc0 & 0x3fff3fffu) == 0x02020012u
                                && (psc1 & 0x3fff3fffu) == 0x24010305u) {
                         r2_vtx_mode = 6;
+                    } else if ((psc0 & 0x3fff3fffu) == 0x03050042u
+                               && (psc1 & 0x3fffu) == 0x2401u) {
+                        r2_vtx_mode = 10;
                     }
                 }
             } else if (!(vf_cntl & R200_VF_PROG_STREAM_ENA)
@@ -4149,15 +4163,15 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
             }
 
             if (r2_vtx_mode != 0) {
-                static const uint8_t  mode_compact[8] = { 0, 7, 7, 9, 8, 10, 11, 12 };
-                static const uint8_t  mode_max_dw[8]  = { 0, 6, 8, 6, 8, 4, 10, 6 };
-                static const uint8_t  mode_out_dw[8]  = { 0, 8, 8, 6, 8, 4, 10, 6 };
+                static const uint8_t  mode_compact[11] = { 0, 7, 7, 9, 8, 10, 11, 12, 13, 14, 15 };
+                static const uint8_t  mode_max_dw[11]  = { 0, 6, 8, 6, 8, 4, 10, 6, 10, 12, 10 };
+                static const uint8_t  mode_out_dw[11]  = { 0, 8, 8, 6, 8, 4, 10, 6, 10, 12, 10 };
                 int      c_vtx      = (int) mode_compact[r2_vtx_mode];
                 uint32_t max_dw     = (uint32_t) mode_max_dw[r2_vtx_mode];
                 uint32_t out_dw     = (uint32_t) mode_out_dw[r2_vtx_mode];
                 uint32_t out_sbytes = out_dw * 4u;
                 uint32_t arr0_bytes = max_dw * 4u;
-                int      swap_bgra  = (r2_vtx_mode >= 3 && r2_vtx_mode <= 6 && !dev->r3d.vk_bgra_vtx);
+                int      swap_bgra  = (r2_vtx_mode >= 3 && !dev->r3d.vk_bgra_vtx);
                 int      fast_1arr  = (!use_gen_vb && dev->r3d.num_vb_arrays == 1u
                                        && dev->r3d.vb_arrays[0].asize == max_dw);
                 uint32_t arr0_base  = fast_1arr ? dev->r3d.vb_arrays[0].addr : 0u;
@@ -4244,7 +4258,7 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
 
                 uint32_t       p_mc  = 0xffffffffu;
                 const uint8_t *p_ptr = NULL;
-                uint32_t       cdw   = (r2_vtx_mode == 6) ? 7u : 3u;
+                uint32_t       cdw   = (r2_vtx_mode == 6 || r2_vtx_mode == 10) ? 7u : 3u;
 
                 for (uint32_t i = 0; i < eff_n; i++) {
                     uint32_t vi = (uint32_t) ibp[i];

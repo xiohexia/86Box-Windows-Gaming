@@ -393,20 +393,20 @@ void main()
                     a0  = int(floor(s0.x));
                     res = vec4(float(a0));
                     break;
-                case 65u: /* EXP (EXPP) */ {
-                    float fl = floor(s0.x);
-                    res = vec4(exp2(fl), s0.x - fl, exp2(s0.x), 1.0);
+                case 65u: /* ME_EXP_BASE2_DX (EXPP): reads s0.w on R200 */ {
+                    float fl = floor(s0.w);
+                    res = vec4(exp2(fl), s0.w - fl, exp2(s0.w), 1.0);
                     break;
                 }
-                case 66u: /* LOG (LOGP) */ {
-                    float ax = max(abs(s0.x), 1e-30);
+                case 66u: /* ME_LOG_BASE2_DX (LOGP): reads s0.w on R200 */ {
+                    float ax = max(abs(s0.w), 1e-30);
                     float lg = log2(ax);
                     float fl = floor(lg);
                     res = vec4(fl, ax * exp2(-fl), lg, 1.0);
                     break;
                 }
-                case 67u: /* EXP_E */
-                    res = vec4(exp(s0.x));
+                case 67u: /* ME_EXP_BASEE_FF (EXP_E): reads s0.w on R200 */
+                    res = vec4(exp(s0.w));
                     break;
                 case 68u: /* LIT */ {
                     float ndl = max(s0.x, 0.0);
@@ -421,21 +421,23 @@ void main()
                     res = vec4(pow(base, s0.z));
                     break;
                 }
-                case 70u: /* RCP */ {
-                    float d = (abs(s0.x) > 1e-30) ? (1.0 / s0.x) : 1e30;
+                case 70u: /* ME_RECIP_DX */
+                case 71u: /* ME_RECIP_FF / IEEE */ {
+                    float d = (abs(s0.w) > 1e-30) ? (1.0 / s0.w) : 1e30;
                     res = vec4(d);
                     break;
                 }
-                case 72u: /* RSQ */ {
-                    float d = inversesqrt(max(abs(s0.x), 1e-30));
+                case 72u: /* ME_RECIP_SQRT_DX */
+                case 73u: /* ME_RECIP_SQRT_FF / IEEE */ {
+                    float d = inversesqrt(max(abs(s0.w), 1e-30));
                     res = vec4(d);
                     break;
                 }
-                case 75u: /* EX2 */
-                    res = vec4(exp2(s0.x));
+                case 75u: /* ME_EXP_BASE2_IEEE (EX2): reads s0.w on R200 */
+                    res = vec4(exp2(s0.w));
                     break;
-                case 76u: /* LG2 */
-                    res = vec4(log2(max(abs(s0.x), 1e-30)));
+                case 76u: /* ME_LOG_BASE2_IEEE (LG2): reads s0.w on R200 */
+                    res = vec4(log2(max(abs(s0.w), 1e-30)));
                     break;
                 default:
                     break;
