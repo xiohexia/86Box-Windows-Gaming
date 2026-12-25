@@ -4010,7 +4010,7 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
         case RADEON_PKT3_3D_RNDR_GEN_INDX_PRIM:
             if (count >= 4u) {
                 uint32_t vb_addr = pl[0];
-                uint32_t vtx_fmt = pl[2];
+                uint32_t vtx_fmt = (dev->is_r200 && pl[2] == 0u) ? dev->r200.se_vtx_fmt_0 : pl[2];
                 uint32_t vf_cntl = pl[3];
                 if (dev->is_r200)
                     r200_3d_draw(dev, op, vtx_fmt, dev->r200.se_vtx_fmt_1, vf_cntl,
@@ -4028,7 +4028,9 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
         case RADEON_PKT3_3D_DRAW_VBUF:
         case RADEON_PKT3_3D_DRAW_INDX:
             if (count >= 2u) {
-                uint32_t vtx_fmt    = pl[0];
+                /* On R200, SE_VTX_FMT_0/1 are programmed via Type-0 register writes and pl[0]
+                   in 3D_DRAW_VBUF/IMMD/INDX is a dummy 0 dword; never clobber SE_VTX_FMT_0 with 0. */
+                uint32_t vtx_fmt    = (dev->is_r200 && pl[0] == 0u) ? dev->r200.se_vtx_fmt_0 : pl[0];
                 uint32_t vf_cntl    = pl[1];
                 uint32_t inline_cnt = count - 2u;
                 uint32_t walk       = (vf_cntl >> RADEON_VF_PRIM_WALK_SHIFT) & 3u;
