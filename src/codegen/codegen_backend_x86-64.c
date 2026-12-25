@@ -3391,12 +3391,12 @@ build_link_routine(codeblock_t *block)
     dirty_done = rx_here();
 
     /*Combined target flags + static FPU TOP check as one 16-bit load from
-      [RBX + offsetof(flags)]: low byte = flags (TWO_PAGE | CHK_DIRTY), high
-      byte = top_spec (bits 0..2 = top, bits 4..6 = mask 0|7, bit 7 = checked).
-      On ~90% of hits (non-FPU single-page non-chk_dirty blocks), (word & 0x70ff)
+      [RBX + offsetof(flags)]: low byte = flags (TWO_PAGE | CHK_DIRTY | ALIAS),
+      high byte = top_spec (bits 0..2 = top, bits 4..6 = mask 0|7, bit 7 = checked).
+      On ~90% of hits (non-FPU single-page non-chk_dirty blocks), (word & 0x7003)
       == 0 skips both cpu_state.TOP and 12.6 MB codeblock[] in 3 instructions.*/
     rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBX, LINK_SLOT(flags));
-    rx_test_ri(block, REG_RCX, 0x70ff);
+    rx_test_ri(block, REG_RCX, 0x7003);
     rare_flags      = rx_jcc(block, RX_CC_NZ);
     rare_flags_done = rx_here();
 
@@ -3626,7 +3626,7 @@ build_link_routine(codeblock_t *block)
     rx_test_ri(block, REG_RDX, 7);
     miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
     rx_patch(no_top, rx_here());
-    rx_alu_ri(block, 0, 4, REG_RCX, 0xff);
+    rx_alu_ri(block, 0, 4, REG_RCX, LINK_SLOT_FLAG_TWO_PAGE | LINK_SLOT_FLAG_CHK_DIRTY);
     no_flags = rx_jcc(block, RX_CC_Z);
     rx_patch(no_flags, rare_flags_done);
 
@@ -3802,7 +3802,7 @@ build_link_routine(codeblock_t *block)
     rx_alu_ri(block, 0, 7, REG_R9, 2); /*PG=1, CD=0*/
     ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_NZ);
     rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBX, LINK_SLOT(flags));
-    rx_test_ri(block, REG_RCX, 0x8803); /*TWO_PAGE | CHK_DIRTY | CHECKED | NO_IMMED*/
+    rx_test_ri(block, REG_RCX, 0x8807); /*TWO_PAGE | CHK_DIRTY | ALIAS | CHECKED | NO_IMMED*/
     ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_NZ);
     rx_rm(block, 0, 0, 0x0fb7, REG_R12, REG_RBX, LINK_SLOT(dirty_bit));
     rx_rr(block, 0, 0, 0x85, REG_R12, REG_R12);
@@ -4477,6 +4477,12 @@ codegen_ibtc_insert_nr(uint32_t nr, uint16_t dirty_bit)
             != (CPU_STATUS_PMODE | CPU_STATUS_USE32)))
         return;
 
+    /* Never cache virtual-aliased hits (virt != block->pc or cs != block->_cs)
+       so surgical O(1) IBTC invalidation on dst_nr's canonical (pc, _cs) key is
+       guaranteed to find every live IBTC entry for that block. */
+    if ((codeblock[nr].pc != (cs + cpu_state.pc)) || (codeblock[nr]._cs != cs))
+        return;
+
     const uint32_t        pc      = cpu_state.pc;
     const uint64_t        key     = ((uint64_t) cs << 32) | (uint64_t) pc;
     const uint32_t        set     = (pc ^ (pc >> CODEGEN_IBTC_SET_BITS)) & CODEGEN_IBTC_SET_MASK;
@@ -4561,29 +4567,30 @@ codegen_ras_unlink_target(uint32_t dst_nr)
         cl->next_in   = CODEGEN_DIRECT_NONE;
         c             = next;
     }
-    if (ent == NULL)
-        return;
-
     /* Surgically invalidate only dst_nr's 2-way IBTC set and any matching
        live RAS slot instead of incrementing codegen_ibtc_gen and wiping all
-       8,192 IBTC entries on every single block compile/eviction. */
+       8,192 IBTC entries on every single block compile/eviction. Match by BOTH
+       direct entry pointer (when non-NULL) and canonical (cs << 32 | pc) key
+       because to_ibtc_refill stores slot->entry (&block->data[...]) which can
+       differ from block_direct_entry_base. */
     {
         const uint32_t        pc  = codeblock[dst_nr].pc - codeblock[dst_nr]._cs;
+        const uint64_t        key = ((uint64_t) codeblock[dst_nr]._cs << 32) | (uint64_t) pc;
         const uint32_t        set = (pc ^ (pc >> CODEGEN_IBTC_SET_BITS)) & CODEGEN_IBTC_SET_MASK;
         codegen_ibtc_entry_t *e0  = &codegen_ibtc[set * 2u];
 
-        if (e0[0].entry == ent) {
+        if (((ent != NULL) && (e0[0].entry == ent)) || (e0[0].key == key)) {
             e0[0].gen   = 0u;
             e0[0].entry = NULL;
         }
-        if (e0[1].entry == ent) {
+        if (((ent != NULL) && (e0[1].entry == ent)) || (e0[1].key == key)) {
             e0[1].gen   = 0u;
             e0[1].entry = NULL;
         }
-    }
-    for (uint32_t i = 0; i < CODEGEN_RAS_SIZE; i++) {
-        if (codegen_ras[i].entry == ent)
-            codegen_ras[i].entry = CODEGEN_RAS_SKIP;
+        for (uint32_t i = 0; i < CODEGEN_RAS_SIZE; i++) {
+            if (((ent != NULL) && (codegen_ras[i].entry == ent)) || (codegen_ras[i].key == key))
+                codegen_ras[i].entry = CODEGEN_RAS_SKIP;
+        }
     }
 }
 

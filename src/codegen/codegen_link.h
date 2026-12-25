@@ -24,6 +24,7 @@
 #if defined(__amd64__) || defined(_M_X64)
 #    define LINK_SLOT_FLAG_TWO_PAGE  1u
 #    define LINK_SLOT_FLAG_CHK_DIRTY 2u
+#    define LINK_SLOT_FLAG_ALIAS     4u
 #    define LINK_SLOT_TOP_NO_IMMED   0x08u
 #    define LINK_SLOT_TOP_CHECKED    0x80u
 #    define LINK_SLOT_DIRECT_MASK    0x03u

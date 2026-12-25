@@ -1730,9 +1730,6 @@ mem_l0_uop_safe_no_r8r9(uint32_t t)
         case UOP_STORE_P_IMM_8 & UOP_MASK:
         case UOP_STORE_P_IMM_16 & UOP_MASK:
         case UOP_MOV_PTR & UOP_MASK:
-        case UOP_MOV_REG_PTR & UOP_MASK:
-        case UOP_MOVZX_REG_PTR_8 & UOP_MASK:
-        case UOP_MOVZX_REG_PTR_16 & UOP_MASK:
         case UOP_FADD & UOP_MASK:
         case UOP_FSUB & UOP_MASK:
         case UOP_FMUL & UOP_MASK:
