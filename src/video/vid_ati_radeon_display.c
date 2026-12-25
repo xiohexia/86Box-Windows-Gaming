@@ -1415,6 +1415,8 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
                 dev->crtc_pflip_pending = 1;
                 dev->crtc_flips_this_vsync++;
                 dev->perf_pflips++;
+                if (radeon_do_log)
+                    radeon_vk_perf_pflip(dev);
                 /* Pace fullscreen 3D page-flips submitted via CP to VSync so Frame N+1
                    cannot clear the active frontbuffer before CRTC scanout flips away. */
                 if ((dev->cp_in_ring || dev->cp_ib_depth == 1) && dev->cp_ib_depth <= 1

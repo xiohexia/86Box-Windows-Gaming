@@ -44,6 +44,10 @@
 #include <86box/snapshot.h>
 #include <86box/vid_svga_render.h>
 #include <86box/vid_xga_device.h>
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+#    include <emmintrin.h>
+#    define SVGA_HAVE_SSE2 1
+#endif
 
 void svga_doblit(int wx, int wy, svga_t *svga);
 void svga_poll(void *priv);
@@ -1947,9 +1951,31 @@ svga_poll(void *priv)
 
             svga->blink = (svga->blink + 1) & 0x7f;
 
-            for (x = 0; x < ((svga->vram_mask + 1) >> 12); x++) {
-                if (svga->changedvram[x])
-                    svga->changedvram[x]--;
+            {
+                const uint32_t n_pages = (svga->vram_mask + 1) >> 12;
+                uint8_t       *cv      = svga->changedvram;
+                x                      = 0;
+#ifdef SVGA_HAVE_SSE2
+                const __m128i v_zero = _mm_setzero_si128();
+                const __m128i v_one  = _mm_set1_epi8(1);
+                for (; x + 64u <= n_pages; x += 64u) {
+                    __m128i v0 = _mm_loadu_si128((const __m128i *) (cv + x));
+                    __m128i v1 = _mm_loadu_si128((const __m128i *) (cv + x + 16));
+                    __m128i v2 = _mm_loadu_si128((const __m128i *) (cv + x + 32));
+                    __m128i v3 = _mm_loadu_si128((const __m128i *) (cv + x + 48));
+                    __m128i m  = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+                    if (_mm_movemask_epi8(_mm_cmpeq_epi8(m, v_zero)) != 0xffff) {
+                        _mm_storeu_si128((__m128i *) (cv + x), _mm_subs_epu8(v0, v_one));
+                        _mm_storeu_si128((__m128i *) (cv + x + 16), _mm_subs_epu8(v1, v_one));
+                        _mm_storeu_si128((__m128i *) (cv + x + 32), _mm_subs_epu8(v2, v_one));
+                        _mm_storeu_si128((__m128i *) (cv + x + 48), _mm_subs_epu8(v3, v_one));
+                    }
+                }
+#endif
+                for (; x < n_pages; x++) {
+                    if (cv[x])
+                        cv[x]--;
+                }
             }
 
             if (svga->fullchange)

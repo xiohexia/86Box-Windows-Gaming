@@ -53,6 +53,26 @@ r100_f32_to_u32(float f)
     return u;
 }
 
+static void
+r200_copy_mc_to_wc(radeon_t *dev, uint32_t mc_addr, uint8_t *dst, uint32_t len)
+{
+    while (len > 0u) {
+        uint32_t       off   = mc_addr & 0x0fffu;
+        uint32_t       chunk = 0x1000u - off;
+        const uint8_t *pg;
+        if (chunk > len)
+            chunk = len;
+        pg = radeon_mc_page_ptr(dev, mc_addr & ~0x0fffu);
+        if (pg)
+            radeon_vk_copy_wc(dst, pg + off, chunk);
+        else
+            radeon_mc_read_bytes(dev, mc_addr, dst, chunk);
+        dst     += chunk;
+        mc_addr += chunk;
+        len     -= chunk;
+    }
+}
+
 static void r200_imm_flush(radeon_t *dev);
 static void r200_imm_write(radeon_t *dev, uint32_t addr, uint32_t val);
 
@@ -3973,7 +3993,7 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                     if (!dst_buf)
                         dst_buf = (uint8_t *) dev->r3d.scratch_verts;
                     if (fast1 && dev->r3d.vb_arrays[0].stride == 6u) {
-                        radeon_mc_read_bytes(dev, dev->r3d.vb_arrays[0].addr, dst_buf, out_n * 24u);
+                        r200_copy_mc_to_wc(dev, dev->r3d.vb_arrays[0].addr, dst_buf, out_n * 24u);
                     } else if (fast1) {
                         uint32_t       base = dev->r3d.vb_arrays[0].addr;
                         uint32_t       strb = dev->r3d.vb_arrays[0].stride * 4u;
@@ -4177,54 +4197,72 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                 uint32_t arr0_base  = fast_1arr ? dev->r3d.vb_arrays[0].addr : 0u;
                 uint32_t arr0_strb  = fast_1arr ? (dev->r3d.vb_arrays[0].stride * 4u) : 0u;
 
-                /* Zero-unpack direct VRAM -> Vulkan vram_buf fast path: skips r2_remap,
-                   vertex fetch, scratch copy, and ReBAR VB copy completely! */
-                if (fast_1arr && !swap_bgra && r2_vtx_mode != 1
-                    && arr0_strb == out_sbytes && radeon_mc_is_vram(dev, arr0_base)) {
-                    uint32_t min_vi, max_vi;
-                    int      ib_cached = 0;
-                    if (inline_cnt == 0u && ib_addr && eff_n > 0u && radeon_mc_is_vram(dev, ib_addr)) {
-                        uint32_t ib_mc   = ib_addr + ib_skip * 2u;
-                        uint32_t ib_voff = radeon_mc_to_vram(dev, ib_mc);
-                        uint32_t ib_end  = ib_voff + eff_n * 2u - 1u;
-                        if (ib_end < dev->vram_size) {
-                            uint32_t b0 = (ib_voff >> 16) & RADEON_VRAM_BLOCK_MASK;
-                            uint32_t b1 = (ib_end >> 16) & RADEON_VRAM_BLOCK_MASK;
-                            if (b1 - b0 <= 1u) {
-                                uint32_t bgen = dev->r3d.vram_block_gen[b0]
-                                    + ((b1 != b0) ? dev->r3d.vram_block_gen[b1] : 0u);
-                                uint32_t cidx = (((ib_mc >> 2) * 2654435761u) ^ (eff_n * 2246822519u)) & 4095u;
-                                if (dev->r3d.ib_minmax_cache[cidx].ib_mc == ib_mc
-                                    && dev->r3d.ib_minmax_cache[cidx].eff_n == eff_n
-                                    && dev->r3d.ib_minmax_cache[cidx].bgen == bgen) {
-                                    min_vi    = dev->r3d.ib_minmax_cache[cidx].min_vi;
-                                    max_vi    = dev->r3d.ib_minmax_cache[cidx].max_vi;
-                                    ib_cached = 1;
-                                } else {
-                                    r100_ib16_minmax(ibp, eff_n, &min_vi, &max_vi);
-                                    dev->r3d.ib_minmax_cache[cidx].ib_mc  = ib_mc;
-                                    dev->r3d.ib_minmax_cache[cidx].eff_n  = eff_n;
-                                    dev->r3d.ib_minmax_cache[cidx].bgen   = bgen;
-                                    dev->r3d.ib_minmax_cache[cidx].min_vi = (uint16_t) min_vi;
-                                    dev->r3d.ib_minmax_cache[cidx].max_vi = (uint16_t) max_vi;
-                                    ib_cached                             = 1;
+                /* Zero-unpack direct VRAM -> Vulkan vram_buf fast path (and direct
+                   page-chunk AGP -> Vulkan WC VB fast path): skips r2_remap[65536],
+                   per-vertex fetch, scratch copy, and index remapping completely! */
+                if (fast_1arr && !swap_bgra && r2_vtx_mode != 1 && arr0_strb == out_sbytes) {
+                    if (radeon_mc_is_vram(dev, arr0_base)) {
+                        uint32_t min_vi, max_vi;
+                        int      ib_cached = 0;
+                        if (inline_cnt == 0u && ib_addr && eff_n > 0u && radeon_mc_is_vram(dev, ib_addr)) {
+                            uint32_t ib_mc   = ib_addr + ib_skip * 2u;
+                            uint32_t ib_voff = radeon_mc_to_vram(dev, ib_mc);
+                            uint32_t ib_end  = ib_voff + eff_n * 2u - 1u;
+                            if (ib_end < dev->vram_size) {
+                                uint32_t b0 = (ib_voff >> 16) & RADEON_VRAM_BLOCK_MASK;
+                                uint32_t b1 = (ib_end >> 16) & RADEON_VRAM_BLOCK_MASK;
+                                if (b1 - b0 <= 1u) {
+                                    uint32_t bgen = dev->r3d.vram_block_gen[b0]
+                                        + ((b1 != b0) ? dev->r3d.vram_block_gen[b1] : 0u);
+                                    uint32_t cidx = (((ib_mc >> 2) * 2654435761u) ^ (eff_n * 2246822519u)) & 4095u;
+                                    if (dev->r3d.ib_minmax_cache[cidx].ib_mc == ib_mc
+                                        && dev->r3d.ib_minmax_cache[cidx].eff_n == eff_n
+                                        && dev->r3d.ib_minmax_cache[cidx].bgen == bgen) {
+                                        min_vi    = dev->r3d.ib_minmax_cache[cidx].min_vi;
+                                        max_vi    = dev->r3d.ib_minmax_cache[cidx].max_vi;
+                                        ib_cached = 1;
+                                    } else {
+                                        r100_ib16_minmax(ibp, eff_n, &min_vi, &max_vi);
+                                        dev->r3d.ib_minmax_cache[cidx].ib_mc  = ib_mc;
+                                        dev->r3d.ib_minmax_cache[cidx].eff_n  = eff_n;
+                                        dev->r3d.ib_minmax_cache[cidx].bgen   = bgen;
+                                        dev->r3d.ib_minmax_cache[cidx].min_vi = (uint16_t) min_vi;
+                                        dev->r3d.ib_minmax_cache[cidx].max_vi = (uint16_t) max_vi;
+                                        ib_cached                             = 1;
+                                    }
                                 }
                             }
                         }
-                    }
-                    if (!ib_cached)
+                        if (!ib_cached)
+                            r100_ib16_minmax(ibp, eff_n, &min_vi, &max_vi);
+                        uint32_t span    = max_vi - min_vi + 1u;
+                        uint32_t vbase   = radeon_mc_to_vram(dev, arr0_base);
+                        uint64_t end_off = (uint64_t) vbase + (uint64_t) (max_vi + 1u) * (uint64_t) out_sbytes;
+                        if (span <= 32768u && end_off <= (uint64_t) dev->vram_size
+                            && (span <= eff_n * 8u || span <= 1024u)) {
+                            dev->r3d.draw_count++;
+                            int tcl_en = !!(dev->r200.se_vap_cntl & R200_VAP_TCL_ENABLE);
+                            radeon_vk_draw(dev, vk_prim, tcl_en, c_vtx,
+                                           &dev->svga.vram[vbase + min_vi * out_sbytes], span,
+                                           ibp, eff_n, (int32_t) min_vi);
+                            return;
+                        }
+                    } else if (eff_n > 0u) {
+                        uint32_t min_vi, max_vi;
                         r100_ib16_minmax(ibp, eff_n, &min_vi, &max_vi);
-                    uint32_t span    = max_vi - min_vi + 1u;
-                    uint32_t vbase   = radeon_mc_to_vram(dev, arr0_base);
-                    uint64_t end_off = (uint64_t) vbase + (uint64_t) (max_vi + 1u) * (uint64_t) out_sbytes;
-                    if (span <= 32768u && end_off <= (uint64_t) dev->vram_size
-                        && (span <= eff_n * 8u || span <= 1024u)) {
-                        dev->r3d.draw_count++;
-                        int tcl_en = !!(dev->r200.se_vap_cntl & R200_VAP_TCL_ENABLE);
-                        radeon_vk_draw(dev, vk_prim, tcl_en, c_vtx,
-                                       &dev->svga.vram[vbase + min_vi * out_sbytes], span,
-                                       ibp, eff_n, (int32_t) min_vi);
-                        return;
+                        uint32_t span = max_vi - min_vi + 1u;
+                        if (span <= 8192u && (span <= eff_n * 2u || span <= 256u)) {
+                            uint8_t *agp_dst = (uint8_t *) radeon_vk_try_reserve_vb(dev, span, out_sbytes, eff_n);
+                            if (agp_dst) {
+                                r200_copy_mc_to_wc(dev, arr0_base + min_vi * out_sbytes,
+                                                   agp_dst, span * out_sbytes);
+                                dev->r3d.draw_count++;
+                                int tcl_en = !!(dev->r200.se_vap_cntl & R200_VAP_TCL_ENABLE);
+                                radeon_vk_draw(dev, vk_prim, tcl_en, c_vtx,
+                                               agp_dst, span, ibp, eff_n, (int32_t) min_vi);
+                                return;
+                            }
+                        }
                     }
                 }
 

@@ -770,6 +770,7 @@ void                radeon_vk_close(struct radeon_vk_t *vk);
 void                radeon_vk_reset(struct radeon_vk_t *vk);
 void               *radeon_vk_try_reserve_vb(radeon_t *dev, uint32_t max_verts,
                                              uint32_t vtx_stride, uint32_t max_indices);
+void                radeon_vk_copy_wc(void *dst, const void *src, size_t bytes);
 void                radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                                    const void *verts, uint32_t num_verts,
                                    const uint16_t *indices, uint32_t num_indices, int32_t vtx_bias);
@@ -784,6 +785,7 @@ void                radeon_vk_invalidate_mc(radeon_t *dev, uint32_t mc_start, ui
 int                 radeon_vk_try_slot_fast_clear(radeon_t *dev, uint32_t dst_mc, uint32_t dst_pitch,
                                                   int bpp, int w, int h, uint32_t clr);
 int                 radeon_vk_has_pending_draws(const radeon_t *dev);
+void                radeon_vk_perf_pflip(radeon_t *dev);
 void                radeon_vk_perf_vsync(radeon_t *dev);
 
 #endif /* VIDEO_ATI_RADEON_H */

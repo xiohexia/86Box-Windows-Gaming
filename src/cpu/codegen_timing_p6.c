@@ -557,6 +557,11 @@ static const macro_op_t emms_op = {
     .decode_type = DECODE_COMPLEX,
     .uop[0]      = {.type = UOP_ALU, .latency = 50}
 };
+static const macro_op_t emms_p3_op = {
+    .nr_uops     = 1,
+    .decode_type = DECODE_COMPLEX,
+    .uop[0]      = {.type = UOP_ALU, .latency = 3}
+};
 static const macro_op_t enter_op = {
     .nr_uops     = 3,
     .decode_type = DECODE_COMPLEX,
@@ -1975,6 +1980,8 @@ codegen_timing_p6_opcode(uint8_t opcode, UNUSED(uint32_t fetchdat), int op_32, U
       them on*/
     if ((last_prefix == 0x0f) && !cpu_has_feature(CPU_FEATURE_MMX) && (((opcode & 0xe0) == 0x60) || (opcode >= 0xd0)))
         decode_instruction(&complex_alu1_op, 0, fetchdat, op_32, bit8);
+    else if ((last_prefix == 0x0f) && (opcode == 0x77) && cpu_has_feature(CPU_FEATURE_SSE))
+        decode_instruction(&emms_p3_op, deps[opcode], fetchdat, op_32, bit8);
     else if (ins_table[opcode])
         decode_instruction(ins_table[opcode], deps[opcode], fetchdat, op_32, bit8);
     else

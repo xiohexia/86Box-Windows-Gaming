@@ -748,6 +748,12 @@ typedef struct radeon_vk_t {
     uint64_t perf_rec_us;
     uint64_t perf_wrec_us;
     uint64_t perf_flush_nested_us;
+    uint64_t perf_last_pflip_us;
+    uint32_t perf_last_pflip_frame;
+    uint32_t perf_pflip_dt_us[128];
+    uint32_t perf_pflip_dt_cnt;
+    uint32_t perf_pflip_max_vgap;
+    uint32_t perf_pflip_hitches;
 } radeon_vk_t;
 
 static uint32_t rvk_lut_rgb565[65536];
@@ -5881,6 +5887,36 @@ radeon_vk_has_pending_draws(const radeon_t *dev)
 }
 
 void
+radeon_vk_copy_wc(void *dst, const void *src, size_t bytes)
+{
+    rvk_copy_wc(dst, src, bytes);
+}
+
+void
+radeon_vk_perf_pflip(radeon_t *dev)
+{
+    radeon_vk_t *vk = dev->r3d.vk;
+    if (!vk || !vk->ready || !radeon_do_log)
+        return;
+
+    uint64_t now = rvk_now_us();
+    if (vk->perf_last_pflip_us != 0u && now >= vk->perf_last_pflip_us) {
+        uint64_t dt_us = now - vk->perf_last_pflip_us;
+        if (dt_us < 2000000u) {
+            if (vk->perf_pflip_dt_cnt < 128u)
+                vk->perf_pflip_dt_us[vk->perf_pflip_dt_cnt++] = (uint32_t) dt_us;
+            uint32_t vgap = (dev->crtc_crnt_frame - vk->perf_last_pflip_frame) & 0x000fffffu;
+            if (vgap > vk->perf_pflip_max_vgap)
+                vk->perf_pflip_max_vgap = vgap;
+            if (vgap >= 2u || dt_us >= 25000u)
+                vk->perf_pflip_hitches++;
+        }
+    }
+    vk->perf_last_pflip_us    = now;
+    vk->perf_last_pflip_frame = dev->crtc_crnt_frame;
+}
+
+void
 radeon_vk_perf_vsync(radeon_t *dev)
 {
     radeon_vk_t *vk = dev->r3d.vk;
@@ -5894,7 +5930,28 @@ radeon_vk_perf_vsync(radeon_t *dev)
     uint64_t wvk_us  = __atomic_exchange_n(&vk->perf_wvk_us, 0u, __ATOMIC_RELAXED);
     uint64_t wrec_us = __atomic_exchange_n(&vk->perf_wrec_us, 0u, __ATOMIC_RELAXED);
     if (vk->perf_flushes > 0u || dev->r3d.perf_hostdata_bytes > 0u || dev->perf_pflips > 0u) {
-        radeon_log("RADEON PERF(60v): pf=%u fl=%u(sub=%u) dr=%u(vbh=%u,vs=%u) tup=%u upc=%u(i=%u,d=%u,o=%u,p=%u) fcc=%u upz=%u fcz=%u lut=%d vk=%.1fms(w=%.1f) rb=%.1fms rec=%.1fms(w=%.1f) draw=%.1fms upk=%.1fms cp=%.1fms mmr=%u(0x%04x) hd=%uKB\n",
+        double   dt_avg_ms = 0.0;
+        double   dt_p95_ms = 0.0;
+        double   dt_max_ms = 0.0;
+        uint32_t cnt       = vk->perf_pflip_dt_cnt;
+        if (cnt > 0u) {
+            uint64_t sum = 0u;
+            for (uint32_t i = 0u; i < cnt; i++) {
+                uint32_t v = vk->perf_pflip_dt_us[i];
+                sum += v;
+                uint32_t j = i;
+                while (j > 0u && vk->perf_pflip_dt_us[j - 1u] > v) {
+                    vk->perf_pflip_dt_us[j] = vk->perf_pflip_dt_us[j - 1u];
+                    j--;
+                }
+                vk->perf_pflip_dt_us[j] = v;
+            }
+            uint32_t p95_idx = ((cnt - 1u) * 95u) / 100u;
+            dt_avg_ms        = (double) sum / ((double) cnt * 1000.0);
+            dt_p95_ms        = (double) vk->perf_pflip_dt_us[p95_idx] / 1000.0;
+            dt_max_ms        = (double) vk->perf_pflip_dt_us[cnt - 1u] / 1000.0;
+        }
+        radeon_log("RADEON PERF(60v): pf=%u fl=%u(sub=%u) dr=%u(vbh=%u,vs=%u) tup=%u upc=%u(i=%u,d=%u,o=%u,p=%u) fcc=%u upz=%u fcz=%u lut=%d vk=%.1fms(w=%.1f) rb=%.1fms rec=%.1fms(w=%.1f) draw=%.1fms upk=%.1fms cp=%.1fms mmr=%u(0x%04x) hd=%uKB dt=%.1f/%.1f/%.1fms(vg=%u,h=%u)\n",
                    dev->perf_pflips, vk->perf_flushes, vk->perf_submits, vk->perf_draws,
                    vk->perf_vb_hits, vk->perf_vram_syncs, vk->perf_tex_up,
                    vk->perf_up_col, vk->perf_up_inv, vk->perf_up_drt, vk->perf_up_off, vk->perf_up_pf,
@@ -5908,9 +5965,14 @@ radeon_vk_perf_vsync(radeon_t *dev)
                    (double) dev->r3d.perf_unpack_us / 1000.0,
                    (double) dev->r3d.perf_cp_us / 1000.0,
                    dev->r3d.perf_mmio_reads, dev->r3d.perf_top_rd_reg,
-                   dev->r3d.perf_hostdata_bytes >> 10);
+                   dev->r3d.perf_hostdata_bytes >> 10,
+                   dt_avg_ms, dt_p95_ms, dt_max_ms,
+                   vk->perf_pflip_max_vgap, vk->perf_pflip_hitches);
     }
     dev->perf_pflips             = 0;
+    vk->perf_pflip_dt_cnt        = 0;
+    vk->perf_pflip_max_vgap      = 0;
+    vk->perf_pflip_hitches       = 0;
     vk->perf_vsyncs              = 0;
     vk->perf_flushes             = 0;
     vk->perf_submits             = 0;
@@ -6789,6 +6851,12 @@ radeon_vk_try_reserve_vb(UNUSED(radeon_t *dev), UNUSED(uint32_t max_verts),
 }
 
 void
+radeon_vk_copy_wc(void *dst, const void *src, size_t bytes)
+{
+    memcpy(dst, src, bytes);
+}
+
+void
 radeon_vk_draw(UNUSED(radeon_t *dev), UNUSED(uint32_t prim_type), UNUSED(int tcl_en),
                UNUSED(int compact_vtx), UNUSED(const void *verts), UNUSED(uint32_t num_verts),
                UNUSED(const uint16_t *indices), UNUSED(uint32_t num_indices), UNUSED(int32_t vtx_bias))
@@ -6846,6 +6914,11 @@ int
 radeon_vk_has_pending_draws(UNUSED(const radeon_t *dev))
 {
     return 0;
+}
+
+void
+radeon_vk_perf_pflip(UNUSED(radeon_t *dev))
+{
 }
 
 void
