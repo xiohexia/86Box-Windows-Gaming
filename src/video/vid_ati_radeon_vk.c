@@ -1062,7 +1062,7 @@ static void rvk_submit_cmdbuf(radeon_t *dev);
 static void radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int async);
 
 static int
-rvk_ensure_rt(radeon_t *dev, radeon_vk_t *vk, uint32_t w, uint32_t h, uint32_t color_off)
+rvk_ensure_rt(radeon_t *dev, radeon_vk_t *vk, uint32_t w, uint32_t h, uint32_t color_off, uint32_t color_pitch)
 {
     if (w < 1u)
         w = 1u;
@@ -1073,19 +1073,40 @@ rvk_ensure_rt(radeon_t *dev, radeon_vk_t *vk, uint32_t w, uint32_t h, uint32_t c
     if (h > RVK_MAX_RT_H)
         h = RVK_MAX_RT_H;
 
-    if (vk->rt_w == w && vk->rt_h >= h && (vk->rt_h - h) <= 16u && vk->fb != VK_NULL_HANDLE
-        && (!vk->gpu_color_valid || vk->gpu_color_off == color_off))
-        return 1;
+    if (vk->fb != VK_NULL_HANDLE) {
+        if (vk->gpu_color_valid && vk->gpu_color_off == color_off && vk->gpu_color_pitch == color_pitch
+            && vk->rt_w >= w && vk->rt_h >= h)
+            return 1;
+        if (!vk->gpu_color_valid && vk->rt_w == w && vk->rt_h >= h && (vk->rt_h - h) <= 16u)
+            return 1;
+    }
 
     rvk_save_cur_rt(vk);
 
-    /* Fast path 1: exact (or slightly taller) slot match for (w, h, color_off) already hot on GPU */
+    /* Fast path 1: existing hot slot for the exact same VRAM RT (color_off + pitch)
+       whose image dimensions already cover (w, h). A sub-viewport / scissored pass
+       (e.g. pause UI with a shorter RE_WIDTH_HEIGHT) returning to a taller 2x FSAA
+       backbuffer MUST reuse the hot slot instead of spawning a duplicate smaller slot
+       that loses prior draws and forces VRAM color+depth uploads. */
     for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
         rvk_rt_slot_t *s = &vk->rt_slots[i];
-        if (s->fb != VK_NULL_HANDLE && s->w == w && s->h >= h && (s->h - h) <= 16u
-            && s->gpu_color_valid && s->gpu_color_off == color_off) {
+        if (s->fb != VK_NULL_HANDLE && s->gpu_color_valid
+            && s->gpu_color_off == color_off && s->gpu_color_pitch == color_pitch
+            && s->w >= w && s->h >= h) {
             rvk_load_cur_rt(vk, i);
             return 1;
+        }
+    }
+
+    /* If an older/smaller live slot aliases this same color_off (e.g. the RT grew
+       after an earlier sub-viewport pass), sync it to VRAM and invalidate it so two
+       slots never hold conflicting copies of the same VRAM render target. */
+    for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
+        rvk_rt_slot_t *s = &vk->rt_slots[i];
+        if (s->fb != VK_NULL_HANDLE && s->gpu_color_valid && s->gpu_color_off == color_off) {
+            if (s->vram_dirty)
+                rvk_sync_slot_vram(dev, i);
+            s->gpu_color_valid = 0;
         }
     }
 
@@ -3589,7 +3610,7 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         radeon_vk_flush(dev);
     }
 
-    if (!rvk_ensure_rt(dev, vk, rt_w, rt_h, color_off))
+    if (!rvk_ensure_rt(dev, vk, rt_w, rt_h, color_off, color_pitch))
         return;
 
     uint32_t vtx_stride = (compact_vtx == 6) ? (uint32_t) sizeof(radeon_r200_vertex_t)
