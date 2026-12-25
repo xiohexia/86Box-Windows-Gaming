@@ -1529,6 +1529,8 @@ radeon_snapshot_post_load(void *priv)
     dev->r3d.zb_dirty_from_vram = 1;
     dev->r3d.tex_gen++;
     dev->r3d.ubo_gen++;
+    dev->r3d.pvs_code_gen++;
+    dev->r3d.zb_fast_clear = 0;
     dev->svga.fullchange = dev->svga.monitor->mon_changeframecount;
 }
 

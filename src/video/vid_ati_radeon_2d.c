@@ -484,6 +484,12 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
                     return;
                 }
             }
+            /* Per-slot GPU fast-clear for offscreen/small RTTs (e.g. 128x128 cubemap & reflection targets)
+               cleared via 2D PAINT while RB3D_COLOROFFSET still points to another render target. */
+            if (dev->r3d.draw_count > 0u
+                && radeon_vk_try_slot_fast_clear(dev, dev->dst_offset, dev->dst_pitch,
+                                                 bpp, x1 + 1, y1 + 1, dev->dp_brush_frgd_clr))
+                return;
         }
     }
 

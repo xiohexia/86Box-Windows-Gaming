@@ -533,9 +533,13 @@ void main()
         uint it0 = ms1 & 0xffu;
         uint mp0 = ms2 & 0xffu;
         eye_pos  = mul_r200_mat(mv0, obj_pos);
-        clip_pos = mul_r200_mat(mp0, obj_pos);
-        if (dot(clip_pos, clip_pos) == 0.0)
+        if ((ucp_blend & (1u << 22u)) != 0u) {
             clip_pos = mul_mat_base(0xb8u, eye_pos);
+        } else {
+            clip_pos = mul_r200_mat(mp0, obj_pos);
+            if (dot(clip_pos, clip_pos) == 0.0)
+                clip_pos = mul_mat_base(0xb8u, eye_pos);
+        }
         eye_norm = mul_r200_mat3(it0, in_attr1.xyz);
     }
 

@@ -637,20 +637,26 @@ radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
                     uint32_t stride = (dev->r200.tcl_vec_indx >> 16) & 0xffu;
                     uint32_t comp   = dev->r200.tcl_vec_comp & 3u;
                     if (stride == 1u && comp == 0u && (take & 3u) == 0u && (idx + (take >> 2)) <= R200_VS_VEC_COUNT) {
-                        size_t bytes = (size_t) take * sizeof(uint32_t);
+                        size_t   bytes = (size_t) take * sizeof(uint32_t);
+                        uint32_t end_i = idx + (take >> 2);
                         if (memcmp(&dev->r200.tcl_vec[idx][0], &dws[i], bytes) != 0) {
                             memcpy(&dev->r200.tcl_vec[idx][0], &dws[i], bytes);
                             dev->r3d.ubo_gen++;
+                            if ((idx < 0xc0u && end_i > 0x80u) || (idx < 0x1c0u && end_i > 0x180u))
+                                dev->r3d.pvs_code_gen++;
                         }
-                        idx = (idx + (take >> 2)) & 0x1ffu;
+                        idx = end_i & 0x1ffu;
                         i  += take;
                     } else {
-                        int changed = 0;
+                        int changed  = 0;
+                        int code_chg = 0;
                         for (uint32_t k = 0; k < take; k++) {
                             uint32_t u = dws[i++];
                             if (idx < R200_VS_VEC_COUNT && dev->r200.tcl_vec[idx][comp] != u) {
                                 dev->r200.tcl_vec[idx][comp] = u;
                                 changed                      = 1;
+                                if ((idx >= 0x80u && idx < 0xc0u) || (idx >= 0x180u && idx < 0x1c0u))
+                                    code_chg = 1;
                             }
                             comp++;
                             if (comp >= 4u) {
@@ -660,6 +666,8 @@ radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
                         }
                         if (changed)
                             dev->r3d.ubo_gen++;
+                        if (code_chg)
+                            dev->r3d.pvs_code_gen++;
                     }
                     dev->r200.tcl_vec_comp = comp;
                     dev->r200.tcl_vec_indx = (dev->r200.tcl_vec_indx & ~0x1ffu) | idx;

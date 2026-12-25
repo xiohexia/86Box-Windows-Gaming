@@ -447,16 +447,19 @@ typedef struct radeon_t {
         int      rt_fast_clear_w;
         int      rt_fast_clear_h;
         uint32_t rt_fast_clear_val;
-        int      zb_fast_clear; /* 0 = none, 1 = 2D PAINT val, 2 = 3D_CLEAR_ZMASK (1.0f) */
+        int      zb_fast_clear; /* 0 = none, 1 = 2D PAINT val, 2 = 3D_CLEAR_ZMASK (1.0f), 3 = IM/quad float Z+stencil */
         uint32_t zb_fast_clear_off;
         uint32_t zb_fast_clear_val;
 
-        /* Per-second perf telemetry accumulator (RADEON_LOG=1) */
+        /* Per-second perf telemetry accumulator (RADEON_LOG=1) -- ephemeral, NOT snapshot-serialized */
         uint32_t perf_hostdata_bytes;
         uint32_t perf_mmio_reads;
         uint32_t perf_top_rd_reg;
         uint64_t perf_unpack_us;
         uint64_t perf_cp_us;
+        uint32_t pvs_code_gen;
+        float    zb_fast_clear_z;
+        uint32_t zb_fast_clear_stencil;
 
         /* Async readback & 2-slot zero-copy direct scanout state (owned by Vulkan backend) */
         int                async_rb_pending;
@@ -765,6 +768,9 @@ void                radeon_vk_finish_async(radeon_t *dev);
 void                radeon_vk_materialize_direct_fb(radeon_t *dev);
 void                radeon_vk_materialize_direct_fb_slot(radeon_t *dev, int slot);
 void                radeon_vk_invalidate_mc(radeon_t *dev, uint32_t mc_start, uint32_t mc_end);
+int                 radeon_vk_try_slot_fast_clear(radeon_t *dev, uint32_t dst_mc, uint32_t dst_pitch,
+                                                  int bpp, int w, int h, uint32_t clr);
+int                 radeon_vk_has_pending_draws(const radeon_t *dev);
 void                radeon_vk_perf_vsync(radeon_t *dev);
 
 #endif /* VIDEO_ATI_RADEON_H */
