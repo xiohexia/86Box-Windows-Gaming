@@ -166,7 +166,7 @@ rvk_copy_wc(void *dst, const void *src, size_t bytes)
 #    define RVK_IB_SIZE           (4u * 1024u * 1024u)
 #    define RVK_UBO_SIZE          (16u * 1024u * 1024u)
 #    define RVK_R200_UBO_SIZE     (32u * 1024u * 1024u)
-#    define RVK_TEX_STAGING_SIZE  (16u * 1024u * 1024u)
+#    define RVK_TEX_STAGING_SIZE  (32u * 1024u * 1024u)
 #    define RVK_MAX_DRAWS         4096u
 #    define RVK_MAX_TEX_UPLOADS   256u
 #    define RVK_MAX_TEX_CACHE     1024u
@@ -1057,6 +1057,7 @@ static void rvk_sync_slot_vram(radeon_t *dev, int slot_idx);
 static void rvk_submit_cmdbuf_ex(radeon_t *dev, int async, int has_rb,
                                  uint32_t rb_w, uint32_t rb_h, uint32_t rb_mc,
                                  uint32_t rb_pitch, uint32_t rb_fmt);
+static uint32_t rvk_color_cpp(uint32_t fmt);
 static void rvk_submit_cmdbuf(radeon_t *dev);
 static void radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int async);
 
@@ -1072,16 +1073,16 @@ rvk_ensure_rt(radeon_t *dev, radeon_vk_t *vk, uint32_t w, uint32_t h, uint32_t c
     if (h > RVK_MAX_RT_H)
         h = RVK_MAX_RT_H;
 
-    if (vk->rt_w == w && vk->rt_h == h && vk->fb != VK_NULL_HANDLE
+    if (vk->rt_w == w && vk->rt_h >= h && (vk->rt_h - h) <= 16u && vk->fb != VK_NULL_HANDLE
         && (!vk->gpu_color_valid || vk->gpu_color_off == color_off))
         return 1;
 
     rvk_save_cur_rt(vk);
 
-    /* Fast path 1: exact slot match for (w, h, color_off) already hot on GPU */
+    /* Fast path 1: exact (or slightly taller) slot match for (w, h, color_off) already hot on GPU */
     for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
         rvk_rt_slot_t *s = &vk->rt_slots[i];
-        if (s->fb != VK_NULL_HANDLE && s->w == w && s->h == h
+        if (s->fb != VK_NULL_HANDLE && s->w == w && s->h >= h && (s->h - h) <= 16u
             && s->gpu_color_valid && s->gpu_color_off == color_off) {
             rvk_load_cur_rt(vk, i);
             return 1;
@@ -1109,8 +1110,9 @@ rvk_ensure_rt(radeon_t *dev, radeon_vk_t *vk, uint32_t w, uint32_t h, uint32_t c
         }
     }
 
-    /* Prefer allocating a free slot over clobbering another active RT of the same size */
-    if (free_slot < 0 && reuse_same >= 0) {
+    /* Prefer allocating a free slot or evicting an old LRU slot over clobbering a recently
+       active double-buffer sibling of the same size. */
+    if (free_slot < 0 && reuse_same >= 0 && vk->rt_lru_tick > reuse_lru + 8u) {
         rvk_load_cur_rt(vk, reuse_same);
         return 1;
     }
@@ -2228,13 +2230,18 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
         rvk_rt_slot_t *s = &vk->rt_slots[i];
         if (!s->gpu_color_valid || !s->gpu_color_off || s->color_view == VK_NULL_HANDLE)
             continue;
-        if (s->gpu_color_off == mc_addr && s->w == w && s->h == h && num_mips == 1u
+        if (s->gpu_color_off == mc_addr && num_mips == 1u
+            && ((s->w == w && s->h == h)
+                || (npot && s->w >= w && s->h >= h && (s->w - w) <= 8u && (s->h - h) <= 8u
+                    && (pitch == 0u || pitch == s->gpu_color_pitch * rvk_color_cpp(s->gpu_color_fmt))))
             && (int) i != vk->cur_rt_idx
             && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)
                 || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_RGB565 && fmt == RADEON_TXFORMAT_RGB565)
                 || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB1555 && fmt == RADEON_TXFORMAT_ARGB1555)
                 || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB4444 && fmt == RADEON_TXFORMAT_ARGB4444))) {
             s->last_used = ++vk->rt_lru_tick;
+            *out_w       = s->w;
+            *out_h       = s->h;
             return s->color_view;
         }
         if (s->vram_dirty) {
@@ -2874,13 +2881,18 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
         rvk_rt_slot_t *s = &vk->rt_slots[i];
         if (!s->gpu_color_valid || !s->gpu_color_off || s->color_view == VK_NULL_HANDLE)
             continue;
-        if (!is_cube && !s->pending_fc && s->gpu_color_off == mc_addr && s->w == w && s->h == h && num_mips == 1u
+        if (!is_cube && !s->pending_fc && s->gpu_color_off == mc_addr && num_mips == 1u
+            && ((s->w == w && s->h == h)
+                || (npot && s->w >= w && s->h >= h && (s->w - w) <= 8u && (s->h - h) <= 8u
+                    && (pitch == 0u || pitch == s->gpu_color_pitch * rvk_color_cpp(s->gpu_color_fmt))))
             && (int) i != vk->cur_rt_idx
             && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)
                 || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_RGB565 && fmt == RADEON_TXFORMAT_RGB565)
                 || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB1555 && fmt == RADEON_TXFORMAT_ARGB1555)
                 || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB4444 && fmt == RADEON_TXFORMAT_ARGB4444))) {
             s->last_used = ++vk->rt_lru_tick;
+            *out_w       = s->w;
+            *out_h       = s->h;
             return s->color_view;
         }
         if (s->vram_dirty) {
@@ -3566,7 +3578,7 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
 
     /* If render target identity or size changed mid-batch, flush previous batch first. */
     if (vk->num_draws > 0u
-        && (vk->rt_w != rt_w || vk->rt_h != rt_h
+        && (vk->rt_w != rt_w || vk->rt_h < rt_h || (vk->rt_h - rt_h) > 16u
             || vk->batch_color_offset != color_off
             || vk->batch_color_pitch != color_pitch
             || vk->batch_color_fmt != color_fmt)) {
@@ -5389,8 +5401,8 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
 
     int use_fc_color = dev->r3d.rt_fast_clear
         && dev->r3d.rt_fast_clear_off == vk->batch_color_offset
-        && (uint32_t) dev->r3d.rt_fast_clear_w >= w
-        && (uint32_t) dev->r3d.rt_fast_clear_h >= h;
+        && ((uint32_t) dev->r3d.rt_fast_clear_w >= w || (w == 2048u && dev->r3d.rt_fast_clear_w >= 2047))
+        && ((uint32_t) dev->r3d.rt_fast_clear_h >= h || (h == 2048u && dev->r3d.rt_fast_clear_h >= 2047));
     int      use_slot_fc = 0;
     uint32_t fc_clr_val  = dev->r3d.rt_fast_clear_val;
     if (!use_fc_color && vk->cur_rt_idx >= 0 && vk->cur_rt_idx < (int) RVK_MAX_RT_SLOTS) {
@@ -5792,7 +5804,8 @@ radeon_vk_try_slot_fast_clear(radeon_t *dev, uint32_t dst_mc, uint32_t dst_pitch
         rvk_rt_slot_t *s = &vk->rt_slots[i];
         if (s->fb == VK_NULL_HANDLE || s->gpu_color_off != dst_mc)
             continue;
-        if ((uint32_t) w < s->w || (uint32_t) h < s->h)
+        if (((uint32_t) w < s->w && !(s->w == 2048u && w >= 2047))
+            || ((uint32_t) h < s->h && !(s->h == 2048u && h >= 2047)))
             continue;
         if (rvk_color_cpp(s->gpu_color_fmt) != (uint32_t) bpp)
             continue;

@@ -159,7 +159,7 @@ radeon_lfb_sync_rt_slow(radeon_t *dev, uint32_t off, int is_write)
         radeon_2d_materialize_fast_clear(dev);
     }
     if (off >= dev->r3d.col_vram_start && off < dev->r3d.col_vram_end) {
-        radeon_3d_flush_vram(dev);
+        radeon_3d_flush_target_vram(dev, dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK);
         if (is_write)
             dev->r3d.rt_dirty_from_vram = 1;
     } else if (is_write && off >= dev->r3d.zb_vram_start && off < dev->r3d.zb_vram_end) {
@@ -210,7 +210,7 @@ radeon_lfb_sync_rt_range_slow(radeon_t *dev, uint32_t off, uint32_t end, int is_
         && end > dev->r3d.fc_vram_start)
         radeon_2d_materialize_fast_clear(dev);
     if (off < dev->r3d.col_vram_end && end > dev->r3d.col_vram_start) {
-        radeon_3d_flush_vram(dev);
+        radeon_3d_flush_target_vram(dev, dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK);
         if (is_write)
             dev->r3d.rt_dirty_from_vram = 1;
     } else if (is_write && off < dev->r3d.zb_vram_end && end > dev->r3d.zb_vram_start) {

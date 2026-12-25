@@ -395,14 +395,16 @@ r100_2d_sync_3d(radeon_t *dev, int skip_fc_materialize_dst, int uses_src)
         || (uses_src && (s_off >= col_off && s_off < col_off + col_sz));
     int touch_zb  = (zb_off != 0u && d_off >= zb_off && d_off < zb_off + zb_sz);
 
-    if (touch_col || touch_zb) {
-        radeon_3d_flush_vram(dev);
+    if (touch_col) {
+        radeon_3d_flush_target_vram(dev, col_off);
         if (d_off >= col_off && d_off < col_off + col_sz)
             dev->r3d.rt_dirty_from_vram = 1;
-        if (touch_zb) {
-            dev->r3d.zb_dirty_from_vram = 1;
-            dev->r3d.zb_fast_clear      = 0;
-        }
+    } else if (touch_zb) {
+        radeon_3d_flush(dev);
+    }
+    if (touch_zb) {
+        dev->r3d.zb_dirty_from_vram = 1;
+        dev->r3d.zb_fast_clear      = 0;
     }
 }
 
@@ -446,7 +448,9 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
             uint32_t rt_w = 0u, rt_h = 0u;
             uint32_t cp   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
             radeon_3d_rt_dims(dev, &rt_w, &rt_h);
-            if (rt_w >= 64u && rt_h >= 64u && (uint32_t) (x1 + 1) >= rt_w && (uint32_t) (y1 + 1) >= rt_h) {
+            if (rt_w >= 64u && rt_h >= 64u
+                && ((uint32_t) (x1 + 1) >= rt_w || (rt_w == 2048u && x1 + 1 >= 2047))
+                && ((uint32_t) (y1 + 1) >= rt_h || (rt_h == 2048u && y1 + 1 >= 2047))) {
                 uint32_t clr      = dev->dp_brush_frgd_clr;
                 uint32_t zb_off   = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
                 uint32_t col_off  = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;

@@ -259,8 +259,13 @@ radeon_3d_rt_dims(const radeon_t *dev, uint32_t *out_w, uint32_t *out_h)
         h = disp_h;
         if (re_w > w && re_w <= cp)
             w = re_w;
-        if (re_h > h)
+        if (re_h > h) {
             h = re_h;
+            /* ATI Smoothvision 2x vertical FSAA renders into disp_w x (disp_h*2),
+               with per-draw RE_WIDTH_HEIGHT clipped to 11-bit max (2047) or 2044. */
+            if (disp_h * 2u <= 2048u && h + 16u >= disp_h * 2u && h < disp_h * 2u)
+                h = disp_h * 2u;
+        }
     } else {
         /* Offscreen render target or windowed surface */
         w = cp ? cp : (re_w ? re_w : disp_w);
@@ -335,7 +340,7 @@ radeon_3d_notify_vram_write(radeon_t *dev, uint32_t vram_off, uint32_t len)
         uint32_t col_pitch = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
         uint32_t col_sz    = (col_pitch ? col_pitch : rt_w) * 4u * rt_h;
         if (vram_off < col_off + col_sz && w_end > col_off) {
-            radeon_vk_flush_vram(dev);
+            radeon_vk_flush_target_vram(dev, dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK);
             dev->r3d.rt_dirty_from_vram = 1;
         }
 
@@ -3568,7 +3573,9 @@ r200_3d_submit_verts(radeon_t *dev, uint32_t op, uint32_t vf_cntl,
                 uint32_t sy0 = (dev->r3d.re_top_left >> 16) & 0x7ffu;
                 uint32_t sx1 = dev->r3d.re_width_height & 0x7ffu;
                 uint32_t sy1 = (dev->r3d.re_width_height >> 16) & 0x7ffu;
-                sc_ok        = (sx0 == 0u && sy0 == 0u && sx1 + 1u >= rt_w && sy1 + 1u >= rt_h);
+                sc_ok        = (sx0 == 0u && sy0 == 0u
+                                && (sx1 + 1u >= rt_w || (rt_w == 2048u && sx1 + 1u >= 2044u))
+                                && (sy1 + 1u >= rt_h || (rt_h == 2048u && sy1 + 1u >= 2044u)));
             }
             if (sc_ok && rt_w >= 64u && rt_h >= 64u) {
                 float min_x = verts[0].attr[0][0], max_x = verts[0].attr[0][0];
@@ -3582,8 +3589,10 @@ r200_3d_submit_verts(radeon_t *dev, uint32_t op, uint32_t vf_cntl,
                     if (verts[k].attr[0][1] > max_y) max_y = verts[k].attr[0][1];
                     if (fabsf(verts[k].attr[0][2] - z0) > 1e-5f) z_eq = 0;
                 }
+                float req_x = (rt_w == 2048u) ? 2043.5f : ((float) rt_w - 0.5f);
+                float req_y = (rt_h == 2048u) ? 2043.5f : ((float) rt_h - 0.5f);
                 if (z_eq && min_x <= 0.5f && min_y <= 0.5f
-                    && max_x >= (float) rt_w - 0.5f && max_y >= (float) rt_h - 0.5f) {
+                    && max_x >= req_x && max_y >= req_y) {
                     dev->r3d.zb_fast_clear         = 3;
                     dev->r3d.zb_fast_clear_off     = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
                     dev->r3d.zb_fast_clear_z       = z0;

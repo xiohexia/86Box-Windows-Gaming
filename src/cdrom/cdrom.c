@@ -3575,7 +3575,7 @@ cdrom_is_track_audio(cdrom_t *dev, const int sector,
     uint32_t lba   = cdrom_msf_to_lba(sector, ismsf,
                                       cdrom_sector_type, vendor_type);
 
-    if (dev->ops->get_track_type)
+    if (dev->ops && dev->ops->get_track_type)
         audio = dev->ops->get_track_type(dev->local, lba);
 
     audio        &= CD_TRACK_AUDIO;
