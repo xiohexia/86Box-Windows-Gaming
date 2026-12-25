@@ -572,6 +572,15 @@ typedef struct radeon_t {
             uint32_t ablend2;
         } stage[16];
     } r200;
+
+    /* Ephemeral R200 SE_VTX_ST_* immediate-mode vertex state (outside snapshotted r200 POD) */
+    struct {
+        float                        attr[16][4];
+        uint32_t                     vf_cntl;
+        uint32_t                     count;
+        uint32_t                     cap;
+        struct radeon_r200_vertex_t *verts;
+    } r200_imm;
 } radeon_t;
 
 /* R200 full 16-attribute vertex (256 bytes, matches PVS 1.1 attr[0..15] 1:1) */
@@ -721,6 +730,7 @@ int      radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t
 void     radeon_3d_init(radeon_t *dev);
 void     radeon_3d_close(radeon_t *dev);
 void     radeon_3d_reset(radeon_t *dev);
+void     radeon_3d_imm_reset(radeon_t *dev);
 void     radeon_3d_soft_reset(radeon_t *dev);
 void     radeon_3d_flush(radeon_t *dev);
 void     radeon_3d_flush_vram(radeon_t *dev);

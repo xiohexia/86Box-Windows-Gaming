@@ -1522,6 +1522,7 @@ radeon_snapshot_post_load(void *priv)
     radeon_t *dev = (radeon_t *) priv;
     if (dev->r3d.vk != NULL)
         radeon_vk_reset(dev->r3d.vk);
+    radeon_3d_imm_reset(dev);
     dev->r3d.lfb_last_dirty_block = 0xffffffffu;
     radeon_mark_vram_dirty_blocks(dev, 0, dev->vram_size);
     dev->r3d.rt_dirty_from_vram = 1;
