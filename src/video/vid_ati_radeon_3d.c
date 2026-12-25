@@ -134,6 +134,15 @@ radeon_3d_reset(radeon_t *dev)
 }
 
 void
+radeon_3d_soft_reset(radeon_t *dev)
+{
+    /* RBBM SOFT_RESET_SE/RE/PP/RB flushes in-flight 3D work without wiping
+       programmed 3D/TCL context registers. */
+    radeon_3d_flush(dev);
+    dev->r3d.pending_indx_draw = 0;
+}
+
+void
 radeon_3d_flush(radeon_t *dev)
 {
     dev->r3d.lfb_last_dirty_block = 0xffffffffu;

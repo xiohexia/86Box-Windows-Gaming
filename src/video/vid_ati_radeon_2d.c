@@ -949,6 +949,15 @@ radeon_2d_reset(radeon_t *dev)
     memset(&dev->host2d, 0, sizeof(dev->host2d));
 }
 
+void
+radeon_2d_soft_reset(radeon_t *dev)
+{
+    /* RBBM SOFT_RESET_E2 aborts in-flight 2D execution/host-data transfers
+       without erasing programmed default/context registers (DEFAULT_OFFSET,
+       DEFAULT_PITCH, DEFAULT_SC_BOTTOM_RIGHT, etc.). */
+    memset(&dev->host2d, 0, sizeof(dev->host2d));
+}
+
 uint32_t
 radeon_2d_read(radeon_t *dev, uint32_t addr, int *handled)
 {

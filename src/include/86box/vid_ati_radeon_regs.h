@@ -165,6 +165,7 @@
 
 /* Config & Memory Controller (0x00e0 - 0x01ff). */
 #define RADEON_DAC_CNTL2            0x007c
+#define RADEON_DAC2_PALETTE_ACC_CTL (1u << 5)
 #define RADEON_CONFIG_CNTL          0x00e0
 #define RADEON_CFG_VGA_IO_DIS       (1u << 9)
 #define RADEON_CFG_ATI_REV_A13      (2u << 16)

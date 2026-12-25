@@ -303,6 +303,13 @@ radeon_lut_is_identity(const svga_t *svga)
 static void
 radeon_palette_data_write(radeon_t *dev, uint32_t val, int is_30bit)
 {
+    if (dev->is_r200 && (dev->dac_cntl2 & RADEON_DAC2_PALETTE_ACC_CTL)) {
+        uint32_t idx2 = dev->r200.pal2_index & 0xffu;
+        dev->r200.pal2[idx2] = val;
+        dev->r200.pal2_index = (dev->r200.pal2_index & ~0xffu) | ((idx2 + 1u) & 0xffu);
+        return;
+    }
+
     svga_t *svga = &dev->svga;
     int     idx  = dev->palette_index & 0xff;
     uint8_t r, g, b;
@@ -334,6 +341,13 @@ radeon_palette_data_write(radeon_t *dev, uint32_t val, int is_30bit)
 static uint32_t
 radeon_palette_data_read(radeon_t *dev)
 {
+    if (dev->is_r200 && (dev->dac_cntl2 & RADEON_DAC2_PALETTE_ACC_CTL)) {
+        uint32_t idx2 = (dev->r200.pal2_index >> 16) & 0xffu;
+        uint32_t v2   = dev->r200.pal2[idx2];
+        dev->r200.pal2_index = (dev->r200.pal2_index & ~0xff0000u) | (((idx2 + 1u) & 0xffu) << 16);
+        return v2;
+    }
+
     svga_t  *svga = &dev->svga;
     int      idx  = (dev->palette_index >> 16) & 0xff;
     uint32_t v;
@@ -938,6 +952,8 @@ radeon_display_reset(radeon_t *dev)
     dev->r200.disp_hw_debug           = 0;
     dev->r200.disp_merge_cntl         = 0xffff0000u;
     dev->r200.disp2_merge_cntl        = 0xffff0000u;
+    dev->r200.pal2_index              = 0;
+    memset(dev->r200.pal2, 0, sizeof(dev->r200.pal2));
 
     dev->palette_index      = 0;
     dev->cur_offset         = 0;
@@ -1003,6 +1019,8 @@ radeon_display_read(radeon_t *dev, uint32_t addr, int *handled)
             return st;
         }
         case RADEON_PALETTE_INDEX:
+            if (dev->is_r200 && (dev->dac_cntl2 & RADEON_DAC2_PALETTE_ACC_CTL))
+                return dev->r200.pal2_index;
             return dev->palette_index;
         case RADEON_PALETTE_DATA:
         case RADEON_PALETTE_30_DATA:
@@ -1241,7 +1259,10 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
                 dev->crtc_status &= ~RADEON_CRTC_VBLANK_SAVE;
             return 1;
         case RADEON_PALETTE_INDEX:
-            dev->palette_index = val & 0x00ff00ffu;
+            if (dev->is_r200 && (dev->dac_cntl2 & RADEON_DAC2_PALETTE_ACC_CTL))
+                dev->r200.pal2_index = val & 0x00ff00ffu;
+            else
+                dev->palette_index = val & 0x00ff00ffu;
             return 1;
         case RADEON_PALETTE_DATA:
             if (radeon_do_log) {

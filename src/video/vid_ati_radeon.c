@@ -857,10 +857,10 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
             if (val & RADEON_SOFT_RESET_CP)
                 radeon_cp_soft_reset(dev);
             if (val & RADEON_SOFT_RESET_E2)
-                radeon_2d_reset(dev);
+                radeon_2d_soft_reset(dev);
             if (val & (RADEON_SOFT_RESET_SE | RADEON_SOFT_RESET_RE
                        | RADEON_SOFT_RESET_PP | RADEON_SOFT_RESET_RB))
-                radeon_3d_reset(dev);
+                radeon_3d_soft_reset(dev);
             return;
         case RADEON_CONFIG_MEMSIZE:
             dev->config_memsize = val & 0x1fffffffu;

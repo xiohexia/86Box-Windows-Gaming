@@ -500,6 +500,8 @@ typedef struct radeon_t {
         uint32_t disp_hw_debug;
         uint32_t disp_merge_cntl;
         uint32_t disp2_merge_cntl;
+        uint32_t pal2_index;
+        uint32_t pal2[256];
 
         /* R200 3D / VAP / VTE / HW TCL / PVS 1.1 / 6-TU / PS 1.4 state */
         uint32_t se_vap_cntl;
@@ -705,6 +707,7 @@ int      radeon_cp_write(radeon_t *dev, uint32_t addr, uint32_t val);
 
 /* 2D GUI engine module (vid_ati_radeon_2d.c) */
 void     radeon_2d_reset(radeon_t *dev);
+void     radeon_2d_soft_reset(radeon_t *dev);
 void     radeon_2d_materialize_fast_clear(radeon_t *dev);
 uint32_t radeon_2d_read(radeon_t *dev, uint32_t addr, int *handled);
 int      radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val);
@@ -714,6 +717,7 @@ int      radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t
 void     radeon_3d_init(radeon_t *dev);
 void     radeon_3d_close(radeon_t *dev);
 void     radeon_3d_reset(radeon_t *dev);
+void     radeon_3d_soft_reset(radeon_t *dev);
 void     radeon_3d_flush(radeon_t *dev);
 void     radeon_3d_flush_vram(radeon_t *dev);
 void     radeon_3d_flush_target_vram(radeon_t *dev, uint32_t target_mc);
