@@ -750,7 +750,7 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             case R200_PP_TAM_DEBUG3:                  dev->r200.pp_tam_debug3 = val; return 1;
             case R200_RB3D_BLENDCOLOR:                dev->r200.rb3d_blendcolor = val; return 1;
             case R200_RB3D_ABLENDCNTL:                dev->r200.rb3d_ablendcntl = val; return 1;
-            case R200_RB3D_CBLENDCNTL:                dev->r200.rb3d_cblendcntl = val; return 1;
+            case R200_RB3D_CBLENDCNTL:                dev->r200.rb3d_cblendcntl = val; dev->r3d.rb3d_blendcntl = val; return 1;
             default:
                 break;
         }
@@ -806,7 +806,11 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_PP_MISC:             SET_UBO(dev->r3d.pp_misc, val); return 1;
         case RADEON_PP_FOG_COLOR:        SET_UBO(dev->r3d.pp_fog_color, val); return 1;
         case RADEON_RE_SOLID_COLOR:      SET_UBO(dev->r3d.re_solid_color, val); return 1;
-        case RADEON_RB3D_BLENDCNTL:      dev->r3d.rb3d_blendcntl = val; return 1;
+        case RADEON_RB3D_BLENDCNTL:
+            dev->r3d.rb3d_blendcntl = val;
+            if (dev->is_r200)
+                dev->r200.rb3d_cblendcntl = val;
+            return 1;
         case RADEON_RB3D_DEPTHOFFSET:
             if (dev->r3d.rb3d_depthoffset != val) {
                 radeon_3d_flush(dev);
@@ -3500,6 +3504,17 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
     uint32_t vtx_dw    = ((vf_cntl & R200_VF_PROG_STREAM_ENA) && dev->r200.vap_prog_stream_cntl[0] != 0u)
         ? r200_prog_stream_dwords(dev)
         : r200_vtx_dwords(fmt0, fmt1);
+    /* In TCL-bypass Setup Engine mode (VAP_TCL_ENABLE == 0), Catalyst 6.2 emits
+       3D_DRAW_IMMD (0x29) Z-clear quads with fmt0=0x00000000 and 4-float XYZW
+       post-TCL vertices (SE_TCL_OUTPUT_VTX_FMT_0 semantics). */
+    if (!(dev->r200.se_vap_cntl & R200_VAP_TCL_ENABLE)
+        && !(vf_cntl & R200_VF_PROG_STREAM_ENA)
+        && prim_walk == RADEON_VF_PRIM_WALK_RING
+        && (fmt0 & (R200_VTX_Z0 | R200_VTX_W0)) == 0u
+        && inline_cnt >= n_verts * (vtx_dw + 2u)) {
+        fmt0   |= R200_VTX_Z0 | R200_VTX_W0;
+        vtx_dw += 2u;
+    }
     uint32_t max_verts = n_verts + ((prim_type == RADEON_VF_PRIM_TYPE_RECTANGLE_LIST) ? (n_verts / 3u + 1u) : 0u);
     uint32_t need_vb_bytes = max_verts * (uint32_t) sizeof(radeon_r200_vertex_t);
 
