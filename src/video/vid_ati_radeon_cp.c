@@ -120,6 +120,26 @@ radeon_mc_writel(radeon_t *dev, uint32_t mc_addr, uint32_t val)
         dma_bm_write(phys, (uint8_t *) &val, 4, 4);
 }
 
+const uint8_t *
+radeon_mc_page_ptr(radeon_t *dev, uint32_t mc_addr)
+{
+    uint32_t fb_start = radeon_mc_fb_start(dev);
+    uint32_t fb_end   = radeon_mc_fb_end(dev);
+    uint32_t page     = mc_addr & ~0x0fffu;
+
+    if (page >= fb_start && page <= fb_end) {
+        uint32_t off = (page - fb_start) & dev->vram_mask;
+        if (off + 0x1000u <= dev->vram_size)
+            return &dev->svga.vram[off];
+        return NULL;
+    }
+
+    uint32_t phys = 0;
+    if (radeon_mc_resolve_host_phys(dev, page, &phys))
+        return agpgart_bus_ptr(phys, 0x1000u);
+    return NULL;
+}
+
 void
 radeon_mc_read_bytes(radeon_t *dev, uint32_t mc_addr, uint8_t *dst, uint32_t len)
 {

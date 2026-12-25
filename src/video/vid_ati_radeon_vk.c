@@ -2727,6 +2727,26 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
                     else
                         for (uint32_t by = 0; by < hb; by++)
                             memcpy(dst + by * dst_row, &dev->svga.vram[vram_off + by * src_row], dst_row);
+                } else if (!src_is_vram && tile_mode != 0u) {
+                    uint32_t mip_bytes = src_row * hb_pad;
+                    uint8_t *tbuf      = (uint8_t *) malloc(mip_bytes);
+                    if (tbuf) {
+                        radeon_mc_read_bytes(dev, src_addr, tbuf, mip_bytes);
+                        int macro_on = !!(tile_mode & RADEON_TXO_MACRO_TILE);
+                        int micro_on = !!(tile_mode & RADEON_TXO_MICRO_TILE);
+                        if (src_row == dst_row) {
+                            rvk_detile_r100_mip(tbuf, dst, src_row, hb, macro_on, micro_on);
+                        } else {
+                            uint8_t *lbuf = (uint8_t *) malloc(mip_bytes);
+                            if (lbuf) {
+                                rvk_detile_r100_mip(tbuf, lbuf, src_row, hb, macro_on, micro_on);
+                                for (uint32_t by = 0; by < hb; by++)
+                                    memcpy(dst + by * dst_row, lbuf + by * src_row, dst_row);
+                                free(lbuf);
+                            }
+                        }
+                        free(tbuf);
+                    }
                 } else {
                     for (uint32_t by = 0; by < hb; by++)
                         radeon_mc_read_bytes(dev, src_addr + by * src_row, dst + by * dst_row, dst_row);
@@ -2740,6 +2760,20 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
                     const uint8_t *vsrc = &dev->svga.vram[vram_off];
                     for (uint32_t y = 0; y < mh; y++)
                         rvk_decode_tex_row(fmt, vsrc + y * row_bytes, (uint32_t *) (dst + y * mw * 4u), mw);
+                } else if (!src_is_vram && tile_mode != 0u) {
+                    uint32_t mip_bytes = row_bytes * mh_pad;
+                    uint8_t *tbuf      = (uint8_t *) malloc(mip_bytes);
+                    uint8_t *lbuf      = (uint8_t *) malloc(mip_bytes);
+                    if (tbuf && lbuf) {
+                        radeon_mc_read_bytes(dev, src_addr, tbuf, mip_bytes);
+                        rvk_detile_r100_mip(tbuf, lbuf, row_bytes, mh,
+                                            !!(tile_mode & RADEON_TXO_MACRO_TILE),
+                                            !!(tile_mode & RADEON_TXO_MICRO_TILE));
+                        for (uint32_t y = 0; y < mh; y++)
+                            rvk_decode_tex_row(fmt, lbuf + y * row_bytes, (uint32_t *) (dst + y * mw * 4u), mw);
+                    }
+                    free(lbuf);
+                    free(tbuf);
                 } else {
                     uint32_t copy_bytes = mw * cpp;
                     if (copy_bytes > sizeof(row_tmp))
@@ -3420,8 +3454,53 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
             uint8_t *dst_u = (uint8_t *) vk->ubo.mapped + ubo_off;
             rvk_copy_wc(dst_u, &tmp, offsetof(rvk_r200_ubo_t, tcl_vec));
             if (tcl_en) {
-                rvk_copy_wc(dst_u + offsetof(rvk_r200_ubo_t, tcl_vec), dev->r200.tcl_vec, sizeof(dev->r200.tcl_vec));
-                rvk_copy_wc(dst_u + offsetof(rvk_r200_ubo_t, tcl_scl), dev->r200.tcl_scl, sizeof(dev->r200.tcl_scl));
+                uint8_t *dst_vec = dst_u + offsetof(rvk_r200_ubo_t, tcl_vec);
+                int      pvs_en  = !!(dev->r200.se_vap_cntl & R200_VAP_PROG_VTX_SHADER_ENABLE);
+                if (pvs_en) {
+                    rvk_copy_wc(dst_vec, dev->r200.tcl_vec, sizeof(dev->r200.tcl_vec));
+                    rvk_copy_wc(dst_u + offsetof(rvk_r200_ubo_t, tcl_scl), dev->r200.tcl_scl, sizeof(dev->r200.tcl_scl));
+                } else {
+                    int lit     = !!(dev->r200.tcl_light_model_ctl[0] & 1u);
+                    int ucp_fog = !!(dev->r200.tcl_ucp_vert_blend_ctl & 0x3fcu);
+                    int skin    = (((dev->r200.se_vtx_fmt_0 >> 2) & 7u) != 0u);
+                    int tex_mat = !!(dev->r200.tcl_tex_proc_ctl[0] & 0x3f3fu);
+                    if (!lit && !ucp_fog && !skin && !tex_mat) {
+                        /* Unlit fixed-function TCL: only copy the active MV0, IT0, MVP0, and PROJ (0xb8) matrices (<= 256 B vs 8448 B). */
+                        uint32_t b0 = 0x80u + (dev->r200.tcl_matrix_sel[0] & 0x7fu) * 4u;
+                        uint32_t b1 = 0x80u + (dev->r200.tcl_matrix_sel[1] & 0x7fu) * 4u;
+                        uint32_t b2 = 0x80u + (dev->r200.tcl_matrix_sel[2] & 0x7fu) * 4u;
+                        if (b0 + 4u > R200_VS_VEC_COUNT) b0 = 0x80u;
+                        if (b1 + 4u > R200_VS_VEC_COUNT) b1 = 0x80u;
+                        if (b2 + 4u > R200_VS_VEC_COUNT) b2 = 0x80u;
+                        rvk_copy_wc(dst_vec + b0 * 16u, dev->r200.tcl_vec[b0], 64u);
+                        if (b1 != b0)
+                            rvk_copy_wc(dst_vec + b1 * 16u, dev->r200.tcl_vec[b1], 64u);
+                        if (b2 != b0 && b2 != b1)
+                            rvk_copy_wc(dst_vec + b2 * 16u, dev->r200.tcl_vec[b2], 64u);
+                        if (0xb8u != b0 && 0xb8u != b1 && 0xb8u != b2)
+                            rvk_copy_wc(dst_vec + 0xb8u * 16u, dev->r200.tcl_vec[0xb8], 64u);
+                    } else {
+                        /* Lit / fog / UCP / skinning / tex-matrix FF TCL: copy active vector range [0x28 .. max_end]. */
+                        uint32_t vstart = (lit || ucp_fog) ? 0x28u : 0x80u;
+                        uint32_t vend   = (dev->r200.se_vtx_fmt_0 & (1u << 5)) ? R200_VS_VEC_COUNT : 0xc0u;
+                        if (vend < R200_VS_VEC_COUNT) {
+                            for (int mi = 0; mi < 5; mi++) {
+                                uint32_t ms = dev->r200.tcl_matrix_sel[mi];
+                                for (int s = 0; s < 4; s++) {
+                                    uint32_t e = 0x80u + ((ms >> (s * 8)) & 0x7fu) * 4u + 4u;
+                                    if (e <= R200_VS_VEC_COUNT && e > vend)
+                                        vend = e;
+                                }
+                            }
+                        }
+                        rvk_copy_wc(dst_vec + vstart * 16u, dev->r200.tcl_vec[vstart], (vend - vstart) * 16u);
+                        if (lit) {
+                            uint8_t *dst_scl = dst_u + offsetof(rvk_r200_ubo_t, tcl_scl);
+                            rvk_copy_wc(dst_scl, dev->r200.tcl_scl, 0x30u * sizeof(float));
+                            rvk_copy_wc(dst_scl + 0x100u * sizeof(float), &dev->r200.tcl_scl[0x100], 2u * sizeof(float));
+                        }
+                    }
+                }
             }
 
             vk->ubo_used        += vk->ubo_stride;
