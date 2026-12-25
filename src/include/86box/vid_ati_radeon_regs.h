@@ -802,6 +802,139 @@
 #define RADEON_VS_FOG_PARAM_ADDR            123
 #define RADEON_VS_EYE_VECTOR_ADDR           124
 
+/* ------------------------------------------------------------------ */
+/* R200 (Radeon 8500) 3D / VAP / HW TCL / PVS 1.1 / 6-TU / PS 1.4.   */
+/* ------------------------------------------------------------------ */
+#define R200_PP_CNTL_TEX_0_ENABLE           (1u << 4)
+#define R200_PP_CNTL_TEX_ENABLE_MASK        (0x3fu << 4)
+#define R200_PP_CNTL_TEX_BLEND_7_ENABLE     (1u << 11)
+#define R200_PP_CNTL_TEX_BLEND_0_ENABLE     (1u << 12)
+#define R200_PP_CNTL_MULTI_PASS_ENABLE      (1u << 19)
+
+#define R200_RB3D_SEPARATE_ALPHA_ENABLE     (1u << 16)
+#define R200_RB3D_COMB_FCN_MASK             (7u << 12)
+#define R200_RB3D_DEPTHXY_OFFSET            0x1d60
+#define R200_RB3D_BLENDCOLOR                0x3218
+#define R200_RB3D_ABLENDCNTL                0x321c
+#define R200_RB3D_CBLENDCNTL                0x3220
+
+/* R200 RE_CNTL (overlaps R100 SE_COORD_FMT at 0x1c50) */
+#define R200_RE_CNTL                        0x1c50
+#define R200_RE_STIPPLE_ENABLE              (1u << 0)
+#define R200_RE_SCISSOR_ENABLE              (1u << 1)
+#define R200_RE_PATTERN_ENABLE              (1u << 2)
+#define R200_RE_PERSPECTIVE_ENABLE          (1u << 3)
+#define R200_RE_POINT_SMOOTH                (1u << 5)
+#define R200_RE_SCISSOR_TL_0                0x1cd8
+#define R200_RE_SCISSOR_BR_0                0x1cdc
+#define R200_RE_SCISSOR_TL_1                0x1ce0
+#define R200_RE_SCISSOR_BR_1                0x1ce4
+#define R200_RE_SCISSOR_TL_2                0x1ce8
+#define R200_RE_SCISSOR_BR_2                0x1cec
+#define R200_RE_POINTSIZE                   0x2648
+#define R200_RE_AUX_SCISSOR_CNTL            0x26f0
+#define R200_SCISSOR_ENABLE_0               (1u << 28)
+#define R200_SCISSOR_ENABLE_1               (1u << 29)
+#define R200_SCISSOR_ENABLE_2               (1u << 30)
+
+/* R200 Vertex Array Processor & Setup (0x2080 - 0x2180) */
+#define R200_SE_VAP_CNTL                    0x2080
+#define R200_VAP_TCL_ENABLE                 (1u << 0)
+#define R200_VAP_PROG_VTX_SHADER_ENABLE     (1u << 2)
+#define R200_VAP_SINGLE_BUF_STATE_ENABLE    (1u << 4)
+#define R200_VAP_FORCE_W_TO_ONE             (1u << 16)
+#define R200_VAP_D3D_TEX_DEFAULT            (1u << 17)
+#define R200_VAP_DX_CLIP_SPACE_DEF          (1u << 22)
+#define R200_VF_PRIM_POINT_SPRITES          11u
+#define R200_SE_VTX_FMT_0                   0x2088
+#define R200_VTX_Z0                         (1u << 0)
+#define R200_VTX_W0                         (1u << 1)
+#define R200_VTX_WEIGHT_COUNT_SHIFT         2
+#define R200_VTX_PV_MATRIX_SEL              (1u << 5)
+#define R200_VTX_N0                         (1u << 6)
+#define R200_VTX_POINT_SIZE                 (1u << 7)
+#define R200_VTX_DISCRETE_FOG               (1u << 8)
+#define R200_VTX_SHININESS_0                (1u << 9)
+#define R200_VTX_SHININESS_1                (1u << 10)
+#define R200_VTX_COLOR_0_SHIFT              11
+#define R200_VTX_XY1                        (1u << 28)
+#define R200_VTX_Z1                         (1u << 29)
+#define R200_VTX_W1                         (1u << 30)
+#define R200_VTX_N1                         (1u << 31)
+#define R200_SE_VTX_FMT_1                   0x208c
+#define R200_SE_TCL_OUTPUT_VTX_FMT_0        0x2090
+#define R200_SE_TCL_OUTPUT_VTX_FMT_1        0x2094
+#define R200_SE_VTE_CNTL                    0x20b0
+#define R200_VPORT_X_SCALE_ENA              (1u << 0)
+#define R200_VPORT_X_OFFSET_ENA             (1u << 1)
+#define R200_VPORT_Y_SCALE_ENA              (1u << 2)
+#define R200_VPORT_Y_OFFSET_ENA             (1u << 3)
+#define R200_VPORT_Z_SCALE_ENA              (1u << 4)
+#define R200_VPORT_Z_OFFSET_ENA             (1u << 5)
+#define R200_VTX_XY_FMT                     (1u << 8)
+#define R200_VTX_Z_FMT                      (1u << 9)
+#define R200_VTX_W0_FMT                     (1u << 10)
+#define R200_VTX_W0_NORMALIZE               (1u << 11)
+#define R200_VTX_ST_DENORMALIZED            (1u << 12)
+#define R200_SE_VTX_NUM_ARRAYS              0x20c0
+#define R200_SE_VTX_AOS_ATTR01              0x20c4
+#define R200_SE_VTX_AOS_ADDR11              0x2108
+#define R200_SE_VF_MAX_VTX_INDX             0x210c
+#define R200_SE_VF_MIN_VTX_INDX             0x2110
+#define R200_SE_VTX_STATE_CNTL              0x2180
+
+/* R200 HW TCL & PVS 1.1 registers (0x2200 - 0x22d8) */
+#define R200_VS_VEC_COUNT                   448u /* 0x000..0x1BF */
+#define R200_SS_SCL_COUNT                   320u /* 0x000..0x13F */
+#define R200_SE_TCL_MATRIX_SEL_0            0x2230
+#define R200_SE_TCL_MATRIX_SEL_1            0x2234
+#define R200_SE_TCL_MATRIX_SEL_2            0x2238
+#define R200_SE_TCL_MATRIX_SEL_3            0x223c
+#define R200_SE_TCL_MATRIX_SEL_4            0x2240
+#define R200_SE_TCL_OUTPUT_VTX_COMP_SEL     0x2250
+#define R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_0 0x2254
+#define R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_1 0x2258
+#define R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_2 0x225c
+#define R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_3 0x2260
+#define R200_SE_TCL_LIGHT_MODEL_CTL_0       0x2268
+#define R200_SE_TCL_LIGHT_MODEL_CTL_1       0x226c
+#define R200_SE_TCL_PER_LIGHT_CTL_0         0x2270
+#define R200_SE_TCL_PER_LIGHT_CTL_1         0x2274
+#define R200_SE_TCL_PER_LIGHT_CTL_2         0x2278
+#define R200_SE_TCL_PER_LIGHT_CTL_3         0x227c
+#define R200_SE_TCL_TEX_PROC_CTL_2          0x22a8
+#define R200_SE_TCL_TEX_PROC_CTL_3          0x22ac
+#define R200_SE_TCL_TEX_PROC_CTL_0          0x22b0
+#define R200_SE_TCL_TEX_PROC_CTL_1          0x22b4
+#define R200_SE_TC_TEX_CYL_WRAP_CTL         0x22b8
+#define R200_SE_TCL_UCP_VERT_BLEND_CTL      0x22c0
+#define R200_SE_TCL_POINT_SPRITE_CNTL       0x22c4
+#define R200_VAP_PVS_CNTL_1                 0x22d0
+#define R200_VAP_PVS_CNTL_2                 0x22d4
+
+/* R200 6-TU Texture & 2-Phase PS 1.4 Pixel Pipeline (0x2c00 - 0x2ffc) */
+#define R200_PP_TXFILTER_0                  0x2c00
+#define R200_PP_TXMULTI_CTL_5               0x2cbc
+#define R200_PP_CNTL_X                      0x2cc4
+#define R200_PP_TRI_PERF                    0x2cf8
+#define R200_PP_PERF_CNTL                   0x2cfc
+#define R200_PP_TXOFFSET_0                  0x2d00
+#define R200_PP_CUBIC_OFFSET_F5_5           0x2d8c
+#define R200_PP_TAM_DEBUG3                  0x2d9c
+#define R200_PP_TFACTOR_0                   0x2ee0
+#define R200_PP_TFACTOR_7                   0x2efc
+#define R200_PP_TXCBLEND_0                  0x2f00
+#define R200_PP_TXABLEND2_15                0x2ffc
+
+/* Extra R200 texture formats (PP_TXFORMAT[4:0]) */
+#define R200_TXFORMAT_DVDU88                18u
+#define R200_TXFORMAT_LDVDU655              19u
+#define R200_TXFORMAT_LDVDU8888             20u
+#define R200_TXFORMAT_GR1616                21u
+#define R200_TXFORMAT_ABGR8888              22u
+#define R200_TXFORMAT_BGR111110             23u
+#define R200_TXFORMAT_LOOKUP_DISABLE        (1u << 27)
+
 /* Raster Engine misc */
 #define RADEON_RE_TOP_LEFT                  0x26c0
 #define RADEON_RE_MISC                      0x26c4

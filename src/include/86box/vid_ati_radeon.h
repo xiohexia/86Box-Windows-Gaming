@@ -500,8 +500,78 @@ typedef struct radeon_t {
         uint32_t disp_hw_debug;
         uint32_t disp_merge_cntl;
         uint32_t disp2_merge_cntl;
+
+        /* R200 3D / VAP / VTE / HW TCL / PVS 1.1 / 6-TU / PS 1.4 state */
+        uint32_t se_vap_cntl;
+        uint32_t se_vtx_fmt_0;
+        uint32_t se_vtx_fmt_1;
+        uint32_t se_tcl_output_vtx_fmt_0;
+        uint32_t se_tcl_output_vtx_fmt_1;
+        uint32_t se_vte_cntl;
+        uint32_t re_cntl;
+        uint32_t se_vtx_state_cntl;
+        uint32_t se_vf_max_vtx_indx;
+        uint32_t se_vf_min_vtx_indx;
+        uint32_t re_pointsize;
+        uint32_t re_aux_scissor_cntl;
+        uint32_t re_scissor_tl[3];
+        uint32_t re_scissor_br[3];
+        uint32_t rb3d_blendcolor;
+        uint32_t rb3d_ablendcntl;
+        uint32_t rb3d_cblendcntl;
+        uint32_t pp_cntl_x;
+        uint32_t pp_tri_perf;
+        uint32_t pp_perf_cntl;
+        uint32_t pp_tam_debug3;
+
+        /* R200 TCL & PVS 1.1 */
+        uint32_t tcl_matrix_sel[5];
+        uint32_t tcl_output_vtx_comp_sel;
+        uint32_t tcl_input_vtx_vec_addr[4];
+        uint32_t tcl_light_model_ctl[2];
+        uint32_t tcl_per_light_ctl[4];
+        uint32_t tcl_tex_proc_ctl[4]; /* [0]=CTL_0, [1]=CTL_1, [2]=CTL_2, [3]=CTL_3 */
+        uint32_t tc_tex_cyl_wrap_ctl;
+        uint32_t tcl_ucp_vert_blend_ctl;
+        uint32_t tcl_point_sprite_cntl;
+        uint32_t vap_pvs_cntl_1;
+        uint32_t vap_pvs_cntl_2;
+
+        uint32_t tcl_vec_indx;
+        uint32_t tcl_vec_comp;
+        uint32_t tcl_scl_indx;
+        uint32_t tcl_vec[R200_VS_VEC_COUNT][4]; /* raw u32: floats for TCL/PVS params, u32 opcodes for PVS prog */
+        float    tcl_scl[R200_SS_SCL_COUNT];
+
+        /* R200 6 Texture Units & 8 PS Constants */
+        uint32_t tfactor[8];
+        struct {
+            uint32_t filter;
+            uint32_t format;
+            uint32_t format_x;
+            uint32_t size;
+            uint32_t pitch;
+            uint32_t border_color;
+            uint32_t cubic_faces;
+            uint32_t multi_ctl;
+            uint32_t offset;
+            uint32_t cubic_offset[5];
+        } tex[6];
+
+        /* R200 16 Combiner / PS 1.4 Stages (0..7 = Pass 2 / single-pass, 8..15 = Pass 1) */
+        struct {
+            uint32_t cblend;
+            uint32_t cblend2;
+            uint32_t ablend;
+            uint32_t ablend2;
+        } stage[16];
     } r200;
 } radeon_t;
+
+/* R200 full 16-attribute vertex (256 bytes, matches PVS 1.1 attr[0..15] 1:1) */
+typedef struct radeon_r200_vertex_t {
+    float attr[16][4];
+} radeon_r200_vertex_t;
 
 typedef struct radeon_vk_vertex_t {
     float pos[4];     /* x, y, z, w */

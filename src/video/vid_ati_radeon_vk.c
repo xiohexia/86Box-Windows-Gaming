@@ -34,6 +34,7 @@
 #        include <dlfcn.h>
 #    endif
 #    include <86box/vid_ati_radeon_spv.h>
+#    include <86box/vid_ati_radeon_r200_spv.h>
 #    if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
 #        if defined(__GNUC__) || defined(__clang__)
 #            include <immintrin.h>
@@ -163,6 +164,7 @@ rvk_copy_wc(void *dst, const void *src, size_t bytes)
 #    define RVK_VB_DEF_BYTES      128u /* First 128 B hold static binding-1 defaults for vtx32 */
 #    define RVK_IB_SIZE           (4u * 1024u * 1024u)
 #    define RVK_UBO_SIZE          (16u * 1024u * 1024u)
+#    define RVK_R200_UBO_SIZE     (32u * 1024u * 1024u)
 #    define RVK_TEX_STAGING_SIZE  (16u * 1024u * 1024u)
 #    define RVK_MAX_DRAWS         4096u
 #    define RVK_MAX_TEX_UPLOADS   256u
@@ -180,8 +182,10 @@ rvk_copy_wc(void *dst, const void *src, size_t bytes)
 
 typedef struct rvk_dset_slot_t {
     VkDescriptorSet dset;
-    VkImageView     views[3];
-    VkSampler       samplers[3];
+    VkImageView     views[6];
+    VkSampler       samplers[6];
+    VkImageView     cube_views[6];
+    VkSampler       cube_samplers[6];
 } rvk_dset_slot_t;
 
 typedef struct rvk_rt_slot_t {
@@ -230,6 +234,31 @@ typedef struct rvk_ubo_t {
     float    tcl_scl[64];
 } rvk_ubo_t;
 
+/* Must match std140 layout of R200UBO in vid_ati_radeon_r200_vs.glsl / fs.glsl */
+typedef struct rvk_r200_ubo_t {
+    float    rt_size[4];
+    float    vport_scale[4];
+    float    vport_offset[4];
+    uint32_t vap_vte[4];
+    uint32_t vtx_fmt[4];
+    uint32_t pp_regs[4];
+    uint32_t pp_regs2[4];
+    uint32_t mat_sel0[4];
+    uint32_t mat_sel1[4];
+    uint32_t per_light[4];
+    uint32_t tex_proc[4];
+    uint32_t in_vtx_addr[4];
+    uint32_t txformat[8];
+    uint32_t txformat_x[8];
+    uint32_t txmulti_ctl[8];
+    uint32_t txfilter[8];
+    float    tex_dims[6][4];
+    float    tfactor[8][4];
+    uint32_t stage[16][4];
+    uint32_t tcl_vec[R200_VS_VEC_COUNT][4];
+    float    tcl_scl[R200_SS_SCL_COUNT];
+} rvk_r200_ubo_t;
+
 typedef struct rvk_pipe_key_t {
     uint32_t topology;
     uint32_t cull_mode;
@@ -246,6 +275,10 @@ typedef struct rvk_pipe_key_t {
     uint32_t blend_op;
     uint32_t src_blend;
     uint32_t dst_blend;
+    uint32_t sep_alpha;
+    uint32_t blend_op_a;
+    uint32_t src_blend_a;
+    uint32_t dst_blend_a;
     uint32_t color_mask;
     uint32_t depth_bias;
     uint32_t compact_vtx;
@@ -264,6 +297,7 @@ typedef struct rvk_sampler_key_t {
     uint32_t wrap_s;
     uint32_t wrap_t;
     uint32_t max_aniso;
+    uint32_t min_mip;
     int32_t  lod_bias_q;
 } rvk_sampler_key_t;
 
@@ -274,7 +308,9 @@ typedef struct rvk_sampler_entry_t {
 
 typedef struct rvk_tex_entry_t {
     int            used;
+    int            is_cube;
     uint32_t       mc_addr;
+    uint32_t       cubic_offset[5];
     uint32_t       fmt;
     uint32_t       w;
     uint32_t       h;
@@ -296,14 +332,17 @@ typedef struct rvk_tex_upload_t {
     uint32_t w;
     uint32_t h;
     uint32_t mip_level;
+    uint32_t array_layer;
     uint32_t staging_offset;
 } rvk_tex_upload_t;
 
 typedef struct rvk_draw_cmd_t {
     VkPipeline  pipe;
     uint32_t    ubo_offset;
-    VkImageView tex_view[3];
-    VkSampler   tex_sampler[3];
+    VkImageView tex_view[6];
+    VkSampler   tex_sampler[6];
+    VkImageView cube_view[6];
+    VkSampler   cube_sampler[6];
     VkRect2D    scissor;
     int32_t     vtx_off;
     uint32_t    ib_offset;
@@ -311,6 +350,7 @@ typedef struct rvk_draw_cmd_t {
     uint32_t    num_indices;
     float       bias_const;
     float       bias_slope;
+    float       blend_const[4];
     uint32_t    stencil_ref;
     uint32_t    stencil_mask;
     uint32_t    stencil_wmask;
@@ -437,6 +477,7 @@ typedef struct rvk_job_t {
         X(vkCmdSetViewport)                 \
         X(vkCmdSetScissor)                  \
         X(vkCmdSetDepthBias)                \
+        X(vkCmdSetBlendConstants)           \
         X(vkCmdSetStencilCompareMask)       \
         X(vkCmdSetStencilWriteMask)         \
         X(vkCmdSetStencilReference)         \
@@ -515,10 +556,13 @@ typedef struct radeon_vk_t {
     uint32_t       gpu_depth_pitch;
     uint32_t       gpu_depth_fmt;
 
-    /* 1x1 White Dummy Texture */
+    /* 1x1 White Dummy 2D & Cube Textures */
     VkImage        dummy_img;
     VkDeviceMemory dummy_mem;
     VkImageView    dummy_view;
+    VkImage        dummy_cube_img;
+    VkDeviceMemory dummy_cube_mem;
+    VkImageView    dummy_cube_view;
     VkSampler      dummy_sampler;
 
     /* Streaming & Readback Buffers */
@@ -568,21 +612,23 @@ typedef struct radeon_vk_t {
     uint32_t            last_pipe_rb3d;
     uint32_t            last_pipe_zs;
     uint32_t            last_pipe_bl;
+    uint32_t            last_pipe_ab;
+    uint32_t            last_pipe_cb;
     uint32_t            last_pipe_pm;
     uint32_t            last_pipe_se;
-    int                 last_tex_valid[3];
-    uint32_t            last_tex_off[3];
-    uint32_t            last_tex_fmt[3];
-    uint32_t            last_tex_filt[3];
-    uint32_t            last_tex_size[3];
-    uint32_t            last_tex_pitch[3];
-    uint32_t            last_tex_mc[3];
-    uint32_t            last_tex_span[3];
-    uint64_t            last_tex_bgen[3];
-    VkImageView         last_tex_view[3];
-    uint32_t            last_tex_w[3];
-    uint32_t            last_tex_h[3];
-    uint32_t            last_tex_mips[3];
+    int                 last_tex_valid[6];
+    uint32_t            last_tex_off[6];
+    uint32_t            last_tex_fmt[6];
+    uint32_t            last_tex_filt[6];
+    uint32_t            last_tex_size[6];
+    uint32_t            last_tex_pitch[6];
+    uint32_t            last_tex_mc[6];
+    uint32_t            last_tex_span[6];
+    uint64_t            last_tex_bgen[6];
+    VkImageView         last_tex_view[6];
+    uint32_t            last_tex_w[6];
+    uint32_t            last_tex_h[6];
+    uint32_t            last_tex_mips[6];
     rvk_sampler_entry_t samplers[RVK_MAX_SAMPLERS];
     uint32_t            num_samplers;
     int                 has_last_sampler;
@@ -600,8 +646,8 @@ typedef struct radeon_vk_t {
     int      last_ubo_tcl_en;
     uint32_t last_ubo_rt_w;
     uint32_t last_ubo_rt_h;
-    uint32_t last_ubo_tex_w[3];
-    uint32_t last_ubo_tex_h[3];
+    uint32_t last_ubo_tex_w[6];
+    uint32_t last_ubo_tex_h[6];
     uint32_t last_ubo_off;
 
     /* Multi-pass command buffer state (per-slot descriptor pools & background worker) */
@@ -915,11 +961,9 @@ rvk_destroy_rt_slot(radeon_vk_t *vk, rvk_rt_slot_t *s)
         vk->vkFreeMemory(vk->device, s->depth_mem, NULL);
     memset(s, 0, sizeof(*s));
     memset(vk->dset_cache, 0, sizeof(vk->dset_cache));
-    vk->dset_dirty[0]     = 1;
-    vk->dset_dirty[1]     = 1;
-    vk->last_tex_valid[0] = 0;
-    vk->last_tex_valid[1] = 0;
-    vk->last_tex_valid[2] = 0;
+    vk->dset_dirty[0] = 1;
+    vk->dset_dirty[1] = 1;
+    memset(vk->last_tex_valid, 0, sizeof(vk->last_tex_valid));
 }
 
 static void
@@ -1160,10 +1204,24 @@ rvk_map_stencil(uint32_t op)
     }
 }
 
+static VkBlendOp
+rvk_map_blend_op(uint32_t op)
+{
+    switch (op & 7u) {
+        case 2:
+        case 3:  return VK_BLEND_OP_SUBTRACT;
+        case 4:  return VK_BLEND_OP_MIN;
+        case 5:  return VK_BLEND_OP_MAX;
+        case 6:
+        case 7:  return VK_BLEND_OP_REVERSE_SUBTRACT;
+        default: return VK_BLEND_OP_ADD;
+    }
+}
+
 static VkBlendFactor
 rvk_map_blend_factor(uint32_t f, int is_src)
 {
-    /* R100 RB3D_BLENDCNTL accepts BOTH D3D blend codes (1..11) and OpenGL codes (32..42). */
+    /* R100/R200 RB3D_BLENDCNTL accepts BOTH D3D blend codes (1..15) and OpenGL codes (32..46). */
     switch (f & 63u) {
         case 0:  return VK_BLEND_FACTOR_ZERO;
         case 1:  return VK_BLEND_FACTOR_ZERO;
@@ -1177,6 +1235,8 @@ rvk_map_blend_factor(uint32_t f, int is_src)
         case 9:  return VK_BLEND_FACTOR_DST_COLOR;
         case 10: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
         case 11: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+        case 14: return VK_BLEND_FACTOR_CONSTANT_COLOR;
+        case 15: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
         case 32: return VK_BLEND_FACTOR_ZERO;
         case 33: return VK_BLEND_FACTOR_ONE;
         case 34: return VK_BLEND_FACTOR_SRC_COLOR;
@@ -1188,6 +1248,10 @@ rvk_map_blend_factor(uint32_t f, int is_src)
         case 40: return VK_BLEND_FACTOR_DST_ALPHA;
         case 41: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
         case 42: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+        case 43: return VK_BLEND_FACTOR_CONSTANT_COLOR;
+        case 44: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+        case 45: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        case 46: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
         default: return is_src ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO;
     }
 }
@@ -1257,8 +1321,18 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
     vbinds[0].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
     uint32_t num_vbinds = 1u;
 
-    VkVertexInputAttributeDescription vattrs[8];
-    if (key->compact_vtx == 2u || key->compact_vtx == 3u || key->compact_vtx == 4u || key->compact_vtx == 5u) {
+    VkVertexInputAttributeDescription vattrs[16];
+    uint32_t                          num_vattrs = 8u;
+    if (key->compact_vtx == 6u) {
+        vbinds[0].stride = sizeof(radeon_r200_vertex_t);
+        num_vattrs       = 16u;
+        for (uint32_t i = 0; i < 16u; i++) {
+            vattrs[i].location = i;
+            vattrs[i].binding  = 0;
+            vattrs[i].format   = VK_FORMAT_R32G32B32A32_SFLOAT;
+            vattrs[i].offset   = i * 16u;
+        }
+    } else if (key->compact_vtx == 2u || key->compact_vtx == 3u || key->compact_vtx == 4u || key->compact_vtx == 5u) {
         int is_v24  = (key->compact_vtx == 3u);
         int is_v40  = (key->compact_vtx == 5u);
         int is_bgra = (key->compact_vtx >= 3u);
@@ -1349,7 +1423,7 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
     vi.sType                                = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
     vi.vertexBindingDescriptionCount        = num_vbinds;
     vi.pVertexBindingDescriptions           = vbinds;
-    vi.vertexAttributeDescriptionCount      = 8;
+    vi.vertexAttributeDescriptionCount      = num_vattrs;
     vi.pVertexAttributeDescriptions         = vattrs;
 
     VkPipelineInputAssemblyStateCreateInfo ia = { 0 };
@@ -1392,12 +1466,16 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
     cba.blendEnable                         = key->blend_enable ? VK_TRUE : VK_FALSE;
     cba.srcColorBlendFactor                 = rvk_map_blend_factor(key->src_blend, 1);
     cba.dstColorBlendFactor                 = rvk_map_blend_factor(key->dst_blend, 0);
-    cba.colorBlendOp                        = (key->blend_op == 2u || key->blend_op == 3u)
-        ? VK_BLEND_OP_SUBTRACT
-        : VK_BLEND_OP_ADD;
-    cba.srcAlphaBlendFactor                 = cba.srcColorBlendFactor;
-    cba.dstAlphaBlendFactor                 = cba.dstColorBlendFactor;
-    cba.alphaBlendOp                        = cba.colorBlendOp;
+    cba.colorBlendOp                        = rvk_map_blend_op(key->blend_op);
+    if (key->sep_alpha) {
+        cba.srcAlphaBlendFactor = rvk_map_blend_factor(key->src_blend_a, 1);
+        cba.dstAlphaBlendFactor = rvk_map_blend_factor(key->dst_blend_a, 0);
+        cba.alphaBlendOp        = rvk_map_blend_op(key->blend_op_a);
+    } else {
+        cba.srcAlphaBlendFactor = cba.srcColorBlendFactor;
+        cba.dstAlphaBlendFactor = cba.dstColorBlendFactor;
+        cba.alphaBlendOp        = cba.colorBlendOp;
+    }
     cba.colorWriteMask                      = (VkColorComponentFlags) key->color_mask;
 
     VkPipelineColorBlendStateCreateInfo cb = { 0 };
@@ -1405,17 +1483,18 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
     cb.attachmentCount                     = 1;
     cb.pAttachments                        = &cba;
 
-    VkDynamicState dyn_states[6] = {
+    VkDynamicState dyn_states[7] = {
         VK_DYNAMIC_STATE_VIEWPORT,
         VK_DYNAMIC_STATE_SCISSOR,
         VK_DYNAMIC_STATE_DEPTH_BIAS,
         VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
         VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-        VK_DYNAMIC_STATE_STENCIL_REFERENCE
+        VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+        VK_DYNAMIC_STATE_BLEND_CONSTANTS
     };
     VkPipelineDynamicStateCreateInfo dyn = { 0 };
     dyn.sType                            = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dyn.dynamicStateCount                = 6;
+    dyn.dynamicStateCount                = 7;
     dyn.pDynamicStates                   = dyn_states;
 
     VkGraphicsPipelineCreateInfo pci = { 0 };
@@ -1448,12 +1527,12 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
 }
 
 static VkSampler
-rvk_get_sampler(radeon_vk_t *vk, uint32_t txfilter, uint32_t num_mips)
+rvk_get_sampler_ex(radeon_vk_t *vk, uint32_t txfilter, uint32_t txformat_x, uint32_t num_mips, int is_r200)
 {
     rvk_sampler_key_t key;
     memset(&key, 0, sizeof(key));
 
-    uint32_t minf = (txfilter >> 1) & 15u;
+    uint32_t minf  = (txfilter >> 1) & 15u;
     key.mag_linear = txfilter & 1u;
     key.min_linear = (minf == 1u || minf == 6u || minf == 7u || minf == 9u || minf == 11u) ? 1u : 0u;
     key.mip_linear = (minf == 3u || minf == 7u || minf == 11u) ? 1u : 0u;
@@ -1462,8 +1541,13 @@ rvk_get_sampler(radeon_vk_t *vk, uint32_t txfilter, uint32_t num_mips)
     key.wrap_t     = (txfilter >> 27) & 7u;
     uint32_t aniso = (txfilter >> 5) & 7u;
     key.max_aniso  = (vk->aniso_supported && (minf >= 8u && minf <= 11u)) ? (1u << aniso) : 1u;
-    int8_t lb      = (int8_t) ((txfilter >> 8) & 0xffu);
-    key.lod_bias_q = (int32_t) lb;
+    if (is_r200) {
+        key.min_mip    = (txformat_x >> 12) & 15u;
+        key.lod_bias_q = ((int32_t) txformat_x) >> 19; /* 5.8 signed fixed point (/256.0f) */
+    } else {
+        int8_t lb      = (int8_t) ((txfilter >> 8) & 0xffu);
+        key.lod_bias_q = (int32_t) lb * 16; /* 4.4 -> scaled to /256.0f */
+    }
 
     if (vk->has_last_sampler && memcmp(&vk->last_sampler_key, &key, sizeof(key)) == 0)
         return vk->last_sampler;
@@ -1488,10 +1572,10 @@ rvk_get_sampler(radeon_vk_t *vk, uint32_t txfilter, uint32_t num_mips)
     sci.addressModeU        = rvk_map_wrap(key.wrap_s);
     sci.addressModeV        = rvk_map_wrap(key.wrap_t);
     sci.addressModeW        = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sci.mipLodBias          = (float) key.lod_bias_q / 16.0f;
+    sci.mipLodBias          = (float) key.lod_bias_q / 256.0f;
     sci.anisotropyEnable    = (key.max_aniso > 1u) ? VK_TRUE : VK_FALSE;
     sci.maxAnisotropy       = (float) key.max_aniso;
-    sci.minLod              = 0.0f;
+    sci.minLod              = key.has_mips ? (float) key.min_mip : 0.0f;
     sci.maxLod              = key.has_mips ? VK_LOD_CLAMP_NONE : 0.0f;
     sci.borderColor         = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
 
@@ -1506,6 +1590,12 @@ rvk_get_sampler(radeon_vk_t *vk, uint32_t txfilter, uint32_t num_mips)
     vk->last_sampler_key = key;
     vk->last_sampler     = s;
     return s;
+}
+
+static VkSampler
+rvk_get_sampler(radeon_vk_t *vk, uint32_t txfilter, uint32_t num_mips)
+{
+    return rvk_get_sampler_ex(vk, txfilter, 0u, num_mips, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1597,9 +1687,15 @@ rvk_tex_src_cpp(uint32_t fmt)
         case RADEON_TXFORMAT_ARGB4444:
         case RADEON_TXFORMAT_VYUY422:
         case RADEON_TXFORMAT_YVYU422:
+        case R200_TXFORMAT_DVDU88:
+        case R200_TXFORMAT_LDVDU655:
             return 2u;
         case RADEON_TXFORMAT_ARGB8888:
         case RADEON_TXFORMAT_RGBA8888:
+        case R200_TXFORMAT_LDVDU8888:
+        case R200_TXFORMAT_GR1616:
+        case R200_TXFORMAT_ABGR8888:
+        case R200_TXFORMAT_BGR111110:
             return 4u;
         default:
             return 4u;
@@ -1675,6 +1771,60 @@ rvk_decode_tex_row(uint32_t fmt, const uint8_t *src, uint32_t *dst, uint32_t w)
                 dst[x]     = (a << 24) | (v << 16) | (v << 8) | v;
             }
             break;
+        case R200_TXFORMAT_DVDU88:
+            /* R8G8B8A8_SNORM: R=du(s8), G=dv(s8), B=0, A=127 */
+            for (uint32_t x = 0; x < w; x++) {
+                uint8_t du = src[x * 2u + 0u];
+                uint8_t dv = src[x * 2u + 1u];
+                dst[x]     = (0x7fu << 24) | (0x00u << 16) | ((uint32_t) dv << 8) | du;
+            }
+            break;
+        case R200_TXFORMAT_LDVDU655:
+            /* R8G8B8A8_SNORM: R=du(s5), G=dv(s5), B=L(u6->s7), A=127 */
+            for (uint32_t x = 0; x < w; x++) {
+                uint16_t p  = ((const uint16_t *) src)[x];
+                int8_t   du = (int8_t) (((int16_t) (p << 11)) >> 8);
+                int8_t   dv = (int8_t) (((int16_t) ((p >> 5) << 11)) >> 8);
+                uint8_t  l  = (uint8_t) (((p >> 10) & 63u) << 1);
+                dst[x]      = (0x7fu << 24) | ((uint32_t) l << 16) | ((uint32_t) (uint8_t) dv << 8) | (uint8_t) du;
+            }
+            break;
+        case R200_TXFORMAT_LDVDU8888:
+            /* R8G8B8A8_SNORM: R=du(s8), G=dv(s8), B=L(u8->s7), A=127 */
+            for (uint32_t x = 0; x < w; x++) {
+                uint8_t du = src[x * 4u + 0u];
+                uint8_t dv = src[x * 4u + 1u];
+                uint8_t l  = src[x * 4u + 2u] >> 1;
+                dst[x]     = (0x7fu << 24) | ((uint32_t) l << 16) | ((uint32_t) dv << 8) | du;
+            }
+            break;
+        case R200_TXFORMAT_GR1616:
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t v = ((const uint32_t *) src)[x];
+                uint32_t r = (v >> 8) & 0xffu;
+                uint32_t g = (v >> 24) & 0xffu;
+                dst[x]     = 0xff000000u | (r << 16) | (g << 8);
+            }
+            break;
+        case R200_TXFORMAT_ABGR8888:
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t v = ((const uint32_t *) src)[x];
+                uint32_t r = v & 0xffu;
+                uint32_t g = (v >> 8) & 0xffu;
+                uint32_t b = (v >> 16) & 0xffu;
+                uint32_t a = (v >> 24) & 0xffu;
+                dst[x]     = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+            break;
+        case R200_TXFORMAT_BGR111110:
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t v = ((const uint32_t *) src)[x];
+                uint32_t r = ((v >> 0) & 0x7ffu) >> 3;
+                uint32_t g = ((v >> 11) & 0x7ffu) >> 3;
+                uint32_t b = ((v >> 22) & 0x3ffu) >> 2;
+                dst[x]     = 0xff000000u | (r << 16) | (g << 8) | b;
+            }
+            break;
         default:
             memset(dst, 0xff, w * 4u);
             break;
@@ -1718,11 +1868,9 @@ rvk_free_tex_entry(radeon_vk_t *vk, rvk_tex_entry_t *e)
         vk->vkFreeMemory(vk->device, e->mem, NULL);
     memset(e, 0, sizeof(*e));
     memset(vk->dset_cache, 0, sizeof(vk->dset_cache));
-    vk->dset_dirty[0]     = 1;
-    vk->dset_dirty[1]     = 1;
-    vk->last_tex_valid[0] = 0;
-    vk->last_tex_valid[1] = 0;
-    vk->last_tex_valid[2] = 0;
+    vk->dset_dirty[0] = 1;
+    vk->dset_dirty[1] = 1;
+    memset(vk->last_tex_valid, 0, sizeof(vk->last_tex_valid));
 }
 
 static void
@@ -2187,6 +2335,7 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
         up->w                = mw;
         up->h                = mh;
         up->mip_level        = m;
+        up->array_layer      = 0u;
         up->staging_offset   = stg_off;
     }
 
@@ -2194,19 +2343,445 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
         vk->perf_tex_us += rvk_now_us() - t_tex0;
     vk->perf_tex_up++;
 
-    e->used          = 1;
-    e->mc_addr       = mc_addr;
-    e->fmt           = fmt;
-    e->w             = w;
-    e->h             = h;
-    e->pitch         = pitch;
-    e->num_mips      = num_mips;
-    e->tile_mode     = tile_mode;
+    e->used               = 1;
+    e->is_cube            = 0;
+    e->mc_addr            = mc_addr;
+    e->fmt                = fmt;
+    e->w                  = w;
+    e->h                  = h;
+    e->pitch              = pitch;
+    e->num_mips           = num_mips;
+    e->tile_mode          = tile_mode;
     e->hash               = hash;
     e->verified_block_gen = cur_block_gen;
     e->vk_fmt             = vk_fmt;
-    e->last_used     = ++vk->tex_lru_tick;
-    e->last_batch_id = vk->batch_id;
+    e->last_used          = ++vk->tex_lru_tick;
+    e->last_batch_id      = vk->batch_id;
+    if (new_slot >= 0)
+        rvk_tex_hash_insert(vk, new_slot, mc_addr);
+    return e->view;
+}
+
+static VkImageView
+rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
+                     uint32_t *out_mips, int *out_is_cube)
+{
+    radeon_vk_t *vk      = dev->r3d.vk;
+    uint32_t     raw_off = dev->r200.tex[unit].offset;
+    uint32_t     txfmt   = dev->r200.tex[unit].format;
+    uint32_t     txfilt  = dev->r200.tex[unit].filter;
+    uint32_t     txsize  = dev->r200.tex[unit].size;
+    uint32_t     txpitch = dev->r200.tex[unit].pitch;
+    int          is_cube = !!(txfmt & RADEON_TXFORMAT_CUBIC_MAP_ENABLE);
+    *out_is_cube         = is_cube;
+
+    uint32_t mc_addr = raw_off & RADEON_TXO_OFFSET_MASK;
+    uint32_t fmt     = txfmt & RADEON_TXFORMAT_FORMAT_MASK;
+    int      npot    = !!(txfmt & RADEON_TXFORMAT_NON_POWER2) && !is_cube;
+    uint32_t w, h, pitch, num_mips;
+
+    if (npot) {
+        w        = (txsize & 0x7ffu) + 1u;
+        h        = ((txsize >> 16) & 0x7ffu) + 1u;
+        pitch    = (txpitch & 0x3fe0u) + 32u;
+        num_mips = 1u;
+    } else {
+        uint32_t lw = (txfmt >> RADEON_TXFORMAT_WIDTH_SHIFT) & 15u;
+        uint32_t lh = (txfmt >> RADEON_TXFORMAT_HEIGHT_SHIFT) & 15u;
+        if (lw > 11u) lw = 11u;
+        if (lh > 11u) lh = 11u;
+        w        = 1u << lw;
+        h        = 1u << lh;
+        if (is_cube)
+            h = w;
+        pitch    = 0u;
+        uint32_t minf    = (txfilt >> 1) & 15u;
+        uint32_t max_mip = (txfilt >> 16) & 15u;
+        if (minf >= 2u && minf != 8u && minf != 9u) {
+            num_mips     = max_mip + 1u;
+            uint32_t lim = 1u;
+            uint32_t tw = w, th = h;
+            while (tw > 1u || th > 1u) {
+                tw = (tw > 1u) ? (tw >> 1) : 1u;
+                th = (th > 1u) ? (th >> 1) : 1u;
+                lim++;
+            }
+            if (num_mips > lim)
+                num_mips = lim;
+        } else {
+            num_mips = 1u;
+        }
+    }
+
+    if (w > 2048u) w = 2048u;
+    if (h > 2048u) h = 2048u;
+    *out_w    = w;
+    *out_h    = h;
+    *out_mips = num_mips;
+
+    if (!mc_addr)
+        return is_cube ? vk->dummy_cube_view : vk->dummy_view;
+
+    /* Per-unit static VRAM fast path (2D) */
+    if (!is_cube && vk->last_tex_valid[unit]
+        && vk->last_tex_off[unit] == raw_off
+        && vk->last_tex_fmt[unit] == txfmt
+        && vk->last_tex_filt[unit] == txfilt
+        && vk->last_tex_size[unit] == txsize
+        && vk->last_tex_pitch[unit] == txpitch
+        && rvk_vram_blocks_gen(dev, vk->last_tex_mc[unit], vk->last_tex_span[unit]) == vk->last_tex_bgen[unit]) {
+        *out_w    = vk->last_tex_w[unit];
+        *out_h    = vk->last_tex_h[unit];
+        *out_mips = vk->last_tex_mips[unit];
+        return vk->last_tex_view[unit];
+    }
+
+    /* Render-to-texture coherency */
+    if (vk->inflight && vk->inflight_has_rb) {
+        uint32_t col_sz = (vk->inflight_rb_pitch >= vk->inflight_rb_w ? vk->inflight_rb_pitch : vk->inflight_rb_w) * 4u * vk->inflight_rb_h;
+        if (mc_addr >= vk->inflight_rb_mc && mc_addr < vk->inflight_rb_mc + col_sz)
+            rvk_finish_inflight(dev);
+    }
+    for (int s = 0; s < 2; s++) {
+        if (dev->r3d.direct_fb[s].valid
+            && mc_addr >= dev->r3d.direct_fb[s].mc
+            && mc_addr < dev->r3d.direct_fb[s].mc + dev->r3d.direct_fb[s].size)
+            radeon_vk_materialize_direct_fb_slot(dev, s);
+    }
+    if (vk->num_draws > 0u && vk->batch_color_offset) {
+        uint32_t col_sz = (vk->batch_color_pitch >= vk->rt_w ? vk->batch_color_pitch : vk->rt_w) * 4u * vk->rt_h;
+        if (mc_addr >= vk->batch_color_offset && mc_addr < vk->batch_color_offset + col_sz)
+            radeon_vk_flush(dev);
+    }
+    rvk_save_cur_rt(vk);
+    for (uint32_t i = 0; i < RVK_MAX_RT_SLOTS; i++) {
+        rvk_rt_slot_t *s = &vk->rt_slots[i];
+        if (!s->gpu_color_valid || !s->gpu_color_off || s->color_view == VK_NULL_HANDLE)
+            continue;
+        if (!is_cube && s->gpu_color_off == mc_addr && s->w == w && s->h == h && num_mips == 1u
+            && (int) i != vk->cur_rt_idx
+            && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)
+                || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_RGB565 && fmt == RADEON_TXFORMAT_RGB565)
+                || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB1555 && fmt == RADEON_TXFORMAT_ARGB1555)
+                || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB4444 && fmt == RADEON_TXFORMAT_ARGB4444))) {
+            s->last_used = ++vk->rt_lru_tick;
+            return s->color_view;
+        }
+        if (s->vram_dirty) {
+            uint32_t col_sz = (s->gpu_color_pitch >= s->w ? s->gpu_color_pitch : s->w) * 4u * s->h;
+            if (mc_addr >= s->gpu_color_off && mc_addr < s->gpu_color_off + col_sz)
+                rvk_sync_slot_vram(dev, (int) i);
+            if (is_cube) {
+                for (int f = 0; f < 5; f++) {
+                    uint32_t fmc = dev->r200.tex[unit].cubic_offset[f] & RADEON_TXO_OFFSET_MASK;
+                    if (fmc >= s->gpu_color_off && fmc < s->gpu_color_off + col_sz) {
+                        rvk_sync_slot_vram(dev, (int) i);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    int      is_dxt    = (fmt == RADEON_TXFORMAT_DXT1 || fmt == RADEON_TXFORMAT_DXT23 || fmt == RADEON_TXFORMAT_DXT45);
+    int      is_snorm  = (fmt == R200_TXFORMAT_DVDU88 || fmt == R200_TXFORMAT_LDVDU655 || fmt == R200_TXFORMAT_LDVDU8888);
+    uint32_t block_sz  = (fmt == RADEON_TXFORMAT_DXT1) ? 8u : 16u;
+    uint32_t cpp       = rvk_tex_src_cpp(fmt);
+    uint32_t level0_sz = is_dxt
+        ? (rvk_align_up(((w + 3u) / 4u) * block_sz, 16u) * ((h + 3u) / 4u))
+        : ((pitch ? pitch : rvk_align_up(w * cpp, 16u)) * h);
+    int      is_vram   = radeon_mc_is_vram(dev, mc_addr);
+    uint32_t tile_mode = (!is_vram && !npot)
+        ? (raw_off & (RADEON_TXO_MACRO_TILE | RADEON_TXO_MICRO_TILE))
+        : 0u;
+    uint32_t span_sz   = level0_sz;
+    if (num_mips > 1u) {
+        span_sz = 0u;
+        for (uint32_t m = 0; m < num_mips; m++) {
+            uint32_t mw = (w >> m) ? (w >> m) : 1u;
+            uint32_t mh = (h >> m) ? (h >> m) : 1u;
+            if (is_dxt) {
+                uint32_t wb      = (mw + 3u) / 4u;
+                uint32_t hb      = (mh + 3u) / 4u;
+                uint32_t src_row = rvk_align_up(wb * block_sz, 16u);
+                span_sz += src_row * ((hb < 2u) ? 2u : hb);
+            } else {
+                uint32_t row_bytes = (m == 0 && pitch) ? pitch : rvk_align_up(mw * cpp, 16u);
+                span_sz += row_bytes * ((mh < 2u) ? 2u : mh);
+            }
+        }
+    }
+
+    uint32_t faces[6];
+    faces[0] = mc_addr;
+    for (int f = 0; f < 5; f++)
+        faces[f + 1] = dev->r200.tex[unit].cubic_offset[f] & RADEON_TXO_OFFSET_MASK;
+    uint32_t num_faces = is_cube ? 6u : 1u;
+
+    uint64_t cur_block_gen = 0u;
+    if (is_vram) {
+        for (uint32_t f = 0; f < num_faces; f++) {
+            if (faces[f] && radeon_mc_is_vram(dev, faces[f]))
+                cur_block_gen += rvk_vram_blocks_gen(dev, faces[f], span_sz);
+        }
+    }
+    uint64_t hash      = 0u;
+    int      have_hash = 0;
+
+    int      reuse_slot = -1;
+    uint32_t bucket     = ((mc_addr >> 5) * 2654435761u) & (RVK_TEX_HASH_SIZE - 1u);
+    for (uint32_t p = 0; p < RVK_TEX_HASH_SIZE; p++) {
+        int16_t slot = vk->tex_hash[(bucket + p) & (RVK_TEX_HASH_SIZE - 1u)];
+        if (slot < 0)
+            break;
+        rvk_tex_entry_t *e = &vk->tex_cache[slot];
+        if (e->used && e->is_cube == is_cube && e->mc_addr == mc_addr && e->fmt == fmt
+            && e->w == w && e->h == h && e->pitch == pitch
+            && e->num_mips == num_mips && e->tile_mode == tile_mode
+            && (!is_cube || memcmp(e->cubic_offset, &faces[1], 5 * sizeof(uint32_t)) == 0)) {
+            if (is_vram && e->verified_block_gen == cur_block_gen) {
+                e->last_used     = ++vk->tex_lru_tick;
+                e->last_batch_id = vk->batch_id;
+                if (!is_cube) {
+                    vk->last_tex_valid[unit] = 1;
+                    vk->last_tex_off[unit]   = raw_off;
+                    vk->last_tex_fmt[unit]   = txfmt;
+                    vk->last_tex_filt[unit]  = txfilt;
+                    vk->last_tex_size[unit]  = txsize;
+                    vk->last_tex_pitch[unit] = txpitch;
+                    vk->last_tex_mc[unit]    = mc_addr;
+                    vk->last_tex_span[unit]  = span_sz;
+                    vk->last_tex_bgen[unit]  = cur_block_gen;
+                    vk->last_tex_view[unit]  = e->view;
+                    vk->last_tex_w[unit]     = w;
+                    vk->last_tex_h[unit]     = h;
+                    vk->last_tex_mips[unit]  = num_mips;
+                }
+                return e->view;
+            }
+            if (!have_hash) {
+                hash = rvk_hash_tex_sample(dev, mc_addr, level0_sz);
+                if (is_cube) {
+                    for (int f = 1; f < 6; f++)
+                        if (faces[f])
+                            hash ^= rvk_hash_tex_sample(dev, faces[f], level0_sz) * (uint64_t) (f * 2654435761u + 1u);
+                }
+                have_hash = 1;
+            }
+            if (e->hash == hash) {
+                e->verified_block_gen = cur_block_gen;
+                e->last_used          = ++vk->tex_lru_tick;
+                e->last_batch_id      = vk->batch_id;
+                return e->view;
+            }
+            reuse_slot = (int) slot;
+            break;
+        }
+    }
+    if (!have_hash) {
+        hash = rvk_hash_tex_sample(dev, mc_addr, level0_sz);
+        if (is_cube) {
+            for (int f = 1; f < 6; f++)
+                if (faces[f])
+                    hash ^= rvk_hash_tex_sample(dev, faces[f], level0_sz) * (uint64_t) (f * 2654435761u + 1u);
+        }
+    }
+
+    uint32_t per_face_bytes = 0u;
+    for (uint32_t m = 0; m < num_mips; m++) {
+        uint32_t mw = (w >> m) ? (w >> m) : 1u;
+        uint32_t mh = (h >> m) ? (h >> m) : 1u;
+        if (is_dxt && vk->bc_supported)
+            per_face_bytes += rvk_align_up(((mw + 3u) / 4u) * ((mh + 3u) / 4u) * block_sz, 16u);
+        else
+            per_face_bytes += rvk_align_up(mw * mh * 4u, 16u);
+    }
+    uint32_t total_upload_bytes = per_face_bytes * num_faces;
+    uint32_t total_uploads      = num_mips * num_faces;
+
+    if (vk->tex_staging_used + total_upload_bytes > vk->tex_staging_limit)
+        radeon_vk_flush_ex(dev, 0, 1, 1);
+    else if (vk->num_tex_uploads + total_uploads > RVK_MAX_TEX_UPLOADS)
+        radeon_vk_flush_ex(dev, 0, 0, 0);
+    if (total_upload_bytes > (vk->tex_staging.size >> 1))
+        return is_cube ? vk->dummy_cube_view : vk->dummy_view;
+
+    VkFormat vk_fmt = is_snorm ? VK_FORMAT_R8G8B8A8_SNORM : VK_FORMAT_B8G8R8A8_UNORM;
+    if (is_dxt && vk->bc_supported) {
+        if (fmt == RADEON_TXFORMAT_DXT1)
+            vk_fmt = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+        else if (fmt == RADEON_TXFORMAT_DXT23)
+            vk_fmt = VK_FORMAT_BC2_UNORM_BLOCK;
+        else
+            vk_fmt = VK_FORMAT_BC3_UNORM_BLOCK;
+    }
+
+    rvk_tex_entry_t *e        = NULL;
+    int              new_slot = -1;
+    if (reuse_slot >= 0) {
+        e = &vk->tex_cache[reuse_slot];
+        if (vk->inflight)
+            rvk_finish_inflight(dev);
+        if ((vk->num_draws > 0u || vk->num_tex_uploads > 0u || vk->cmd_recording) && e->last_batch_id == vk->batch_id)
+            radeon_vk_flush_ex(dev, 0, 1, 0);
+    } else {
+        int      slot     = -1;
+        uint64_t best_lru = UINT64_MAX;
+        for (uint32_t i = 0; i < RVK_MAX_TEX_CACHE; i++) {
+            if (!vk->tex_cache[i].used) {
+                slot = (int) i;
+                break;
+            }
+            if (vk->tex_cache[i].last_used < best_lru) {
+                best_lru = vk->tex_cache[i].last_used;
+                slot     = (int) i;
+            }
+        }
+        if (vk->tex_cache[slot].used) {
+            if (vk->inflight)
+                rvk_finish_inflight(dev);
+            if (vk->num_draws > 0u || vk->num_tex_uploads > 0u || vk->cmd_recording)
+                radeon_vk_flush_ex(dev, 0, 1, 0);
+            rvk_worker_wait_idle(vk);
+            rvk_free_tex_entry(vk, &vk->tex_cache[slot]);
+            rvk_tex_hash_rebuild(vk);
+        }
+        new_slot = slot;
+
+        VkImageCreateInfo ici = { 0 };
+        ici.sType             = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.flags             = is_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
+        ici.imageType         = VK_IMAGE_TYPE_2D;
+        ici.format            = vk_fmt;
+        ici.extent.width      = w;
+        ici.extent.height     = h;
+        ici.extent.depth      = 1;
+        ici.mipLevels         = num_mips;
+        ici.arrayLayers       = num_faces;
+        ici.samples           = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling            = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage             = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ici.sharingMode       = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        e = &vk->tex_cache[slot];
+        if (vk->vkCreateImage(vk->device, &ici, NULL, &e->image) != VK_SUCCESS)
+            return is_cube ? vk->dummy_cube_view : vk->dummy_view;
+
+        VkMemoryRequirements mr;
+        vk->vkGetImageMemoryRequirements(vk->device, e->image, &mr);
+        uint32_t mt = rvk_find_mem_type(vk, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt == UINT32_MAX)
+            mt = rvk_find_mem_type(vk, mr.memoryTypeBits, 0);
+        VkMemoryAllocateInfo mai = { 0 };
+        mai.sType                = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize       = mr.size;
+        mai.memoryTypeIndex      = mt;
+        if (vk->vkAllocateMemory(vk->device, &mai, NULL, &e->mem) != VK_SUCCESS) {
+            vk->vkDestroyImage(vk->device, e->image, NULL);
+            memset(e, 0, sizeof(*e));
+            return is_cube ? vk->dummy_cube_view : vk->dummy_view;
+        }
+        vk->vkBindImageMemory(vk->device, e->image, e->mem, 0);
+
+        VkImageViewCreateInfo ivci           = { 0 };
+        ivci.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image                           = e->image;
+        ivci.viewType                        = is_cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format                          = vk_fmt;
+        ivci.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+        ivci.subresourceRange.baseMipLevel   = 0;
+        ivci.subresourceRange.levelCount     = num_mips;
+        ivci.subresourceRange.baseArrayLayer = 0;
+        ivci.subresourceRange.layerCount     = num_faces;
+        if (vk->vkCreateImageView(vk->device, &ivci, NULL, &e->view) != VK_SUCCESS) {
+            vk->vkDestroyImage(vk->device, e->image, NULL);
+            vk->vkFreeMemory(vk->device, e->mem, NULL);
+            memset(e, 0, sizeof(*e));
+            return is_cube ? vk->dummy_cube_view : vk->dummy_view;
+        }
+    }
+
+    uint64_t t_tex0 = radeon_do_log ? rvk_now_us() : 0u;
+    uint8_t  row_tmp[8192];
+
+    for (uint32_t f = 0; f < num_faces; f++) {
+        uint32_t src_addr = faces[f] ? faces[f] : mc_addr;
+        for (uint32_t m = 0; m < num_mips; m++) {
+            uint32_t mw          = (w >> m) ? (w >> m) : 1u;
+            uint32_t mh          = (h >> m) ? (h >> m) : 1u;
+            uint32_t stg_off     = rvk_align_up(vk->tex_staging_used, 16u);
+            uint8_t *dst         = (uint8_t *) vk->tex_staging.mapped + stg_off;
+            int      src_is_vram = radeon_mc_is_vram(dev, src_addr);
+            uint32_t vram_off    = src_is_vram ? radeon_mc_to_vram(dev, src_addr) : 0u;
+
+            if (is_dxt && vk->bc_supported) {
+                uint32_t wb      = (mw + 3u) / 4u;
+                uint32_t hb      = (mh + 3u) / 4u;
+                uint32_t dst_row = wb * block_sz;
+                uint32_t src_row = rvk_align_up(dst_row, 16u);
+                uint32_t hb_pad  = (hb < 2u) ? 2u : hb;
+                if (src_is_vram && vram_off + src_row * hb <= dev->vram_size) {
+                    if (src_row == dst_row)
+                        memcpy(dst, &dev->svga.vram[vram_off], dst_row * hb);
+                    else
+                        for (uint32_t by = 0; by < hb; by++)
+                            memcpy(dst + by * dst_row, &dev->svga.vram[vram_off + by * src_row], dst_row);
+                } else {
+                    for (uint32_t by = 0; by < hb; by++)
+                        radeon_mc_read_bytes(dev, src_addr + by * src_row, dst + by * dst_row, dst_row);
+                }
+                src_addr += src_row * hb_pad;
+                vk->tex_staging_used = stg_off + dst_row * hb;
+            } else {
+                uint32_t row_bytes = (m == 0 && pitch) ? pitch : rvk_align_up(mw * cpp, 16u);
+                uint32_t mh_pad    = (mh < 2u) ? 2u : mh;
+                if (src_is_vram && vram_off + row_bytes * mh <= dev->vram_size) {
+                    const uint8_t *vsrc = &dev->svga.vram[vram_off];
+                    for (uint32_t y = 0; y < mh; y++)
+                        rvk_decode_tex_row(fmt, vsrc + y * row_bytes, (uint32_t *) (dst + y * mw * 4u), mw);
+                } else {
+                    uint32_t copy_bytes = mw * cpp;
+                    if (copy_bytes > sizeof(row_tmp))
+                        copy_bytes = sizeof(row_tmp);
+                    for (uint32_t y = 0; y < mh; y++) {
+                        radeon_mc_read_bytes(dev, src_addr + y * row_bytes, row_tmp, copy_bytes);
+                        rvk_decode_tex_row(fmt, row_tmp, (uint32_t *) (dst + y * mw * 4u), mw);
+                    }
+                }
+                src_addr += row_bytes * mh_pad;
+                vk->tex_staging_used = stg_off + mw * mh * 4u;
+            }
+
+            rvk_tex_upload_t *up = &vk->tex_uploads[vk->num_tex_uploads++];
+            up->image            = e->image;
+            up->w                = mw;
+            up->h                = mh;
+            up->mip_level        = m;
+            up->array_layer      = f;
+            up->staging_offset   = stg_off;
+        }
+    }
+
+    if (radeon_do_log)
+        vk->perf_tex_us += rvk_now_us() - t_tex0;
+    vk->perf_tex_up++;
+
+    e->used               = 1;
+    e->is_cube            = is_cube;
+    e->mc_addr            = mc_addr;
+    memcpy(e->cubic_offset, &faces[1], 5 * sizeof(uint32_t));
+    e->fmt                = fmt;
+    e->w                  = w;
+    e->h                  = h;
+    e->pitch              = pitch;
+    e->num_mips           = num_mips;
+    e->tile_mode          = tile_mode;
+    e->hash               = hash;
+    e->verified_block_gen = cur_block_gen;
+    e->vk_fmt             = vk_fmt;
+    e->last_used          = ++vk->tex_lru_tick;
+    e->last_batch_id      = vk->batch_id;
     if (new_slot >= 0)
         rvk_tex_hash_insert(vk, new_slot, mc_addr);
     return e->view;
@@ -2531,11 +3106,12 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     if (!rvk_ensure_rt(dev, vk, rt_w, rt_h, color_off))
         return;
 
-    uint32_t vtx_stride = (compact_vtx == 3) ? 24u
-        : ((compact_vtx == 5) ? 40u
-           : ((compact_vtx == 2 || compact_vtx == 4) ? (uint32_t) sizeof(radeon_vk_vtx32_t)
-              : ((compact_vtx == 1) ? (uint32_t) sizeof(radeon_vk_vtx64_t)
-                 : (uint32_t) sizeof(radeon_vk_vertex_t))));
+    uint32_t vtx_stride = (compact_vtx == 6) ? (uint32_t) sizeof(radeon_r200_vertex_t)
+        : ((compact_vtx == 3) ? 24u
+           : ((compact_vtx == 5) ? 40u
+              : ((compact_vtx == 2 || compact_vtx == 4) ? (uint32_t) sizeof(radeon_vk_vtx32_t)
+                 : ((compact_vtx == 1) ? (uint32_t) sizeof(radeon_vk_vtx64_t)
+                    : (uint32_t) sizeof(radeon_vk_vertex_t)))));
     uint32_t vb_bytes   = num_verts * vtx_stride;
     uint32_t ib_bytes   = num_indices * (uint32_t) sizeof(uint16_t);
     uint32_t ib_alloc   = rvk_align_up(ib_bytes, 16u);
@@ -2572,17 +3148,52 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
             vk->batch_writes_depth = 1;
     }
 
-    /* Resolve textures for units 0..2 BEFORE recording the draw */
-    VkImageView tex_views[3]    = { vk->dummy_view, vk->dummy_view, vk->dummy_view };
-    VkSampler   tex_samplers[3] = { vk->dummy_sampler, vk->dummy_sampler, vk->dummy_sampler };
-    uint32_t    tex_w[3]        = { 1u, 1u, 1u };
-    uint32_t    tex_h[3]        = { 1u, 1u, 1u };
+    /* Resolve textures BEFORE recording the draw (3 units on R100, 6 units + cubemaps on R200) */
+    VkImageView tex_views[6];
+    VkSampler   tex_samplers[6];
+    VkImageView cube_views[6];
+    VkSampler   cube_samplers[6];
+    uint32_t    tex_w[6];
+    uint32_t    tex_h[6];
+    for (int u = 0; u < 6; u++) {
+        tex_views[u]     = vk->dummy_view;
+        tex_samplers[u]  = vk->dummy_sampler;
+        cube_views[u]    = vk->dummy_cube_view;
+        cube_samplers[u] = vk->dummy_sampler;
+        tex_w[u]         = 1u;
+        tex_h[u]         = 1u;
+    }
 
-    for (int u = 0; u < 3; u++) {
-        if (dev->r3d.pp_cntl & (RADEON_TEX_0_ENABLE << u)) {
-            uint32_t mips = 1u;
-            tex_views[u]    = rvk_get_texture(dev, u, &tex_w[u], &tex_h[u], &mips);
-            tex_samplers[u] = rvk_get_sampler(vk, dev->r3d.tex[u].filter, mips);
+    if (dev->is_r200) {
+        int mp_en = !!(dev->r3d.pp_cntl & R200_PP_CNTL_MULTI_PASS_ENABLE);
+        for (int u = 0; u < 6; u++) {
+            int p2_en = !!(dev->r3d.pp_cntl & (R200_PP_CNTL_TEX_0_ENABLE << u));
+            int p1_en = mp_en && !!(dev->r200.pp_cntl_x & (1u << u));
+            if (!p2_en && !p1_en)
+                continue;
+            int p2_dis = p2_en && !!(dev->r200.tex[u].format & R200_TXFORMAT_LOOKUP_DISABLE);
+            int p1_dis = p1_en && !!(dev->r200.tex[u].multi_ctl & 1u);
+            if ((!p2_en || p2_dis) && (!p1_en || p1_dis))
+                continue;
+            uint32_t mips    = 1u;
+            int      is_cube = 0;
+            VkImageView view = rvk_get_r200_texture(dev, u, &tex_w[u], &tex_h[u], &mips, &is_cube);
+            VkSampler   samp = rvk_get_sampler_ex(vk, dev->r200.tex[u].filter, dev->r200.tex[u].format_x, mips, 1);
+            if (is_cube) {
+                cube_views[u]    = view;
+                cube_samplers[u] = samp;
+            } else {
+                tex_views[u]    = view;
+                tex_samplers[u] = samp;
+            }
+        }
+    } else {
+        for (int u = 0; u < 3; u++) {
+            if (dev->r3d.pp_cntl & (RADEON_TEX_0_ENABLE << u)) {
+                uint32_t mips = 1u;
+                tex_views[u]    = rvk_get_texture(dev, u, &tex_w[u], &tex_h[u], &mips);
+                tex_samplers[u] = rvk_get_sampler(vk, dev->r3d.tex[u].filter, mips);
+            }
         }
     }
 
@@ -2609,6 +3220,9 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         && vk->last_pipe_rb3d == dev->r3d.rb3d_cntl
         && vk->last_pipe_zs == dev->r3d.rb3d_zstencilcntl
         && vk->last_pipe_bl == dev->r3d.rb3d_blendcntl
+        && (!dev->is_r200
+            || (vk->last_pipe_ab == dev->r200.rb3d_ablendcntl
+                && vk->last_pipe_cb == dev->r200.rb3d_cblendcntl))
         && vk->last_pipe_pm == dev->r3d.rb3d_planemask
         && vk->last_pipe_se == dev->r3d.se_cntl) {
         pipe = vk->last_pipe;
@@ -2674,9 +3288,20 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         pkey.stencil_zfail  = (dev->r3d.rb3d_zstencilcntl >> RADEON_STENCIL_ZFAIL_SHIFT) & 7u;
 
         pkey.blend_enable = !!(dev->r3d.rb3d_cntl & RADEON_ALPHA_BLEND_ENABLE);
-        pkey.blend_op     = (dev->r3d.rb3d_blendcntl >> RADEON_COMB_FCN_SHIFT) & 3u;
-        pkey.src_blend    = (dev->r3d.rb3d_blendcntl >> RADEON_SRC_BLEND_SHIFT) & 63u;
-        pkey.dst_blend    = (dev->r3d.rb3d_blendcntl >> RADEON_DST_BLEND_SHIFT) & 63u;
+        if (dev->is_r200 && (dev->r3d.rb3d_cntl & R200_RB3D_SEPARATE_ALPHA_ENABLE)) {
+            pkey.sep_alpha   = 1u;
+            pkey.blend_op    = (dev->r200.rb3d_cblendcntl >> RADEON_COMB_FCN_SHIFT) & 7u;
+            pkey.src_blend   = (dev->r200.rb3d_cblendcntl >> RADEON_SRC_BLEND_SHIFT) & 63u;
+            pkey.dst_blend   = (dev->r200.rb3d_cblendcntl >> RADEON_DST_BLEND_SHIFT) & 63u;
+            pkey.blend_op_a  = (dev->r200.rb3d_ablendcntl >> RADEON_COMB_FCN_SHIFT) & 7u;
+            pkey.src_blend_a = (dev->r200.rb3d_ablendcntl >> RADEON_SRC_BLEND_SHIFT) & 63u;
+            pkey.dst_blend_a = (dev->r200.rb3d_ablendcntl >> RADEON_DST_BLEND_SHIFT) & 63u;
+        } else {
+            pkey.sep_alpha = 0u;
+            pkey.blend_op  = (dev->r3d.rb3d_blendcntl >> RADEON_COMB_FCN_SHIFT) & (dev->is_r200 ? 7u : 3u);
+            pkey.src_blend = (dev->r3d.rb3d_blendcntl >> RADEON_SRC_BLEND_SHIFT) & 63u;
+            pkey.dst_blend = (dev->r3d.rb3d_blendcntl >> RADEON_DST_BLEND_SHIFT) & 63u;
+        }
 
         if (dev->r3d.rb3d_cntl & RADEON_PLANE_MASK_ENABLE) {
             uint32_t pm = dev->r3d.rb3d_planemask;
@@ -2699,14 +3324,119 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         vk->last_pipe_rb3d    = dev->r3d.rb3d_cntl;
         vk->last_pipe_zs      = dev->r3d.rb3d_zstencilcntl;
         vk->last_pipe_bl      = dev->r3d.rb3d_blendcntl;
+        vk->last_pipe_ab      = dev->r200.rb3d_ablendcntl;
+        vk->last_pipe_cb      = dev->r200.rb3d_cblendcntl;
         vk->last_pipe_pm      = dev->r3d.rb3d_planemask;
         vk->last_pipe_se      = dev->r3d.se_cntl;
     }
 
-    /* Populate UBO snapshot (reuse previous draw's UBO when state is unchanged;
-       skip 2.3 KB TCL vector/scalar/material copy for non-TCL draws). */
+    /* Populate UBO snapshot */
     uint32_t ubo_off;
-    if (vk->has_last_ubo
+    if (dev->is_r200) {
+        int tex_same = 1;
+        for (int s = 0; s < 6; s++) {
+            if (vk->last_ubo_tex_w[s] != tex_w[s] || vk->last_ubo_tex_h[s] != tex_h[s]) {
+                tex_same = 0;
+                break;
+            }
+        }
+        if (vk->has_last_ubo
+            && vk->last_ubo_gen == dev->r3d.ubo_gen
+            && vk->last_ubo_tcl_en == tcl_en
+            && vk->last_ubo_rt_w == vk->rt_w
+            && vk->last_ubo_rt_h == vk->rt_h
+            && tex_same) {
+            ubo_off = vk->last_ubo_off;
+        } else {
+            ubo_off = vk->ubo_used;
+            rvk_r200_ubo_t tmp;
+            memset(&tmp, 0, offsetof(rvk_r200_ubo_t, tcl_vec));
+            tmp.rt_size[0]      = (float) vk->rt_w;
+            tmp.rt_size[1]      = (float) vk->rt_h;
+            tmp.rt_size[2]      = 1.0f / (float) vk->rt_w;
+            tmp.rt_size[3]      = 1.0f / (float) vk->rt_h;
+            tmp.vport_scale[0]  = rvk_u32_to_f32(dev->r3d.se_vport_xscale);
+            tmp.vport_scale[1]  = rvk_u32_to_f32(dev->r3d.se_vport_yscale);
+            tmp.vport_scale[2]  = rvk_u32_to_f32(dev->r3d.se_vport_zscale);
+            tmp.vport_scale[3]  = (float) (dev->r200.re_pointsize & 0xffffu) / 16.0f;
+            tmp.vport_offset[0] = rvk_u32_to_f32(dev->r3d.se_vport_xoffset);
+            tmp.vport_offset[1] = rvk_u32_to_f32(dev->r3d.se_vport_yoffset);
+            tmp.vport_offset[2] = rvk_u32_to_f32(dev->r3d.se_vport_zoffset);
+            tmp.vport_offset[3] = (float) ((dev->r200.re_pointsize >> 16) & 0xffffu) / 16.0f;
+
+            tmp.vap_vte[0]      = dev->r200.se_vap_cntl;
+            tmp.vap_vte[1]      = dev->r200.se_vte_cntl;
+            tmp.vap_vte[2]      = dev->r3d.se_cntl;
+            tmp.vap_vte[3]      = dev->r200.re_cntl;
+            tmp.vtx_fmt[0]      = dev->r200.se_vtx_fmt_0;
+            tmp.vtx_fmt[1]      = dev->r200.se_vtx_fmt_1;
+            tmp.vtx_fmt[2]      = dev->r200.tcl_output_vtx_comp_sel;
+            tmp.vtx_fmt[3]      = dev->r200.se_vtx_state_cntl;
+            tmp.pp_regs[0]      = dev->r3d.pp_cntl;
+            tmp.pp_regs[1]      = dev->r200.pp_cntl_x;
+            tmp.pp_regs[2]      = dev->r3d.pp_misc;
+            tmp.pp_regs[3]      = dev->r3d.pp_fog_color;
+            tmp.pp_regs2[0]     = dev->r3d.re_solid_color;
+            tmp.pp_regs2[1]     = dev->r200.vap_pvs_cntl_1;
+            tmp.pp_regs2[2]     = dev->r200.vap_pvs_cntl_2;
+            tmp.pp_regs2[3]     = dev->r200.tcl_ucp_vert_blend_ctl;
+            tmp.mat_sel0[0]     = dev->r200.tcl_matrix_sel[0];
+            tmp.mat_sel0[1]     = dev->r200.tcl_matrix_sel[1];
+            tmp.mat_sel0[2]     = dev->r200.tcl_matrix_sel[2];
+            tmp.mat_sel0[3]     = dev->r200.tcl_matrix_sel[3];
+            tmp.mat_sel1[0]     = dev->r200.tcl_matrix_sel[4];
+            tmp.mat_sel1[1]     = dev->r200.tcl_point_sprite_cntl;
+            tmp.mat_sel1[2]     = dev->r200.tcl_light_model_ctl[0];
+            tmp.mat_sel1[3]     = dev->r200.tcl_light_model_ctl[1];
+            for (int i = 0; i < 4; i++) {
+                tmp.per_light[i]   = dev->r200.tcl_per_light_ctl[i];
+                tmp.tex_proc[i]    = dev->r200.tcl_tex_proc_ctl[i];
+                tmp.in_vtx_addr[i] = dev->r200.tcl_input_vtx_vec_addr[i];
+            }
+            for (int s = 0; s < 6; s++) {
+                tmp.txformat[s]    = dev->r200.tex[s].format;
+                tmp.txformat_x[s]  = dev->r200.tex[s].format_x;
+                tmp.txmulti_ctl[s] = dev->r200.tex[s].multi_ctl;
+                tmp.txfilter[s]    = dev->r200.tex[s].filter;
+                tmp.tex_dims[s][0] = (float) tex_w[s];
+                tmp.tex_dims[s][1] = (float) tex_h[s];
+                tmp.tex_dims[s][2] = 1.0f / (float) tex_w[s];
+                tmp.tex_dims[s][3] = 1.0f / (float) tex_h[s];
+            }
+            for (int s = 0; s < 8; s++) {
+                uint32_t tf       = dev->r200.tfactor[s];
+                tmp.tfactor[s][0] = (float) ((tf >> 16) & 0xffu) * (1.0f / 255.0f);
+                tmp.tfactor[s][1] = (float) ((tf >> 8) & 0xffu) * (1.0f / 255.0f);
+                tmp.tfactor[s][2] = (float) (tf & 0xffu) * (1.0f / 255.0f);
+                tmp.tfactor[s][3] = (float) ((tf >> 24) & 0xffu) * (1.0f / 255.0f);
+            }
+            for (int s = 0; s < 16; s++) {
+                tmp.stage[s][0] = dev->r200.stage[s].cblend;
+                tmp.stage[s][1] = dev->r200.stage[s].cblend2;
+                tmp.stage[s][2] = dev->r200.stage[s].ablend;
+                tmp.stage[s][3] = dev->r200.stage[s].ablend2;
+            }
+
+            uint8_t *dst_u = (uint8_t *) vk->ubo.mapped + ubo_off;
+            rvk_copy_wc(dst_u, &tmp, offsetof(rvk_r200_ubo_t, tcl_vec));
+            if (tcl_en) {
+                rvk_copy_wc(dst_u + offsetof(rvk_r200_ubo_t, tcl_vec), dev->r200.tcl_vec, sizeof(dev->r200.tcl_vec));
+                rvk_copy_wc(dst_u + offsetof(rvk_r200_ubo_t, tcl_scl), dev->r200.tcl_scl, sizeof(dev->r200.tcl_scl));
+            }
+
+            vk->ubo_used        += vk->ubo_stride;
+            vk->has_last_ubo     = 1;
+            vk->last_ubo_gen     = dev->r3d.ubo_gen;
+            vk->last_ubo_tcl_en  = tcl_en;
+            vk->last_ubo_rt_w    = vk->rt_w;
+            vk->last_ubo_rt_h    = vk->rt_h;
+            for (int s = 0; s < 6; s++) {
+                vk->last_ubo_tex_w[s] = tex_w[s];
+                vk->last_ubo_tex_h[s] = tex_h[s];
+            }
+            vk->last_ubo_off = ubo_off;
+        }
+    } else if (vk->has_last_ubo
         && vk->last_ubo_gen == dev->r3d.ubo_gen
         && vk->last_ubo_tcl_en == tcl_en
         && vk->last_ubo_rt_w == vk->rt_w
@@ -2887,10 +3617,11 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         if ((const uint8_t *) verts != vb_dst)
             rvk_copy_wc(vb_dst, verts, vb_bytes);
         vk->vb_used = vb_off + vb_bytes;
-        base_vtx    = (vtx_stride == 24u) ? (vb_off / 24u)
-            : ((vtx_stride == 40u) ? (vb_off / 40u)
-               : ((vtx_stride == 32u) ? (vb_off >> 5)
-                  : ((vtx_stride == 64u) ? (vb_off >> 6) : (vb_off >> 7))));
+        base_vtx    = (vtx_stride == 256u) ? (vb_off >> 8)
+            : ((vtx_stride == 24u) ? (vb_off / 24u)
+               : ((vtx_stride == 40u) ? (vb_off / 40u)
+                  : ((vtx_stride == 32u) ? (vb_off >> 5)
+                     : ((vtx_stride == 64u) ? (vb_off >> 6) : (vb_off >> 7)))));
     }
 
     uint32_t ib_off = vk->ib_used;
@@ -2899,14 +3630,19 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         vk->ib_used += ib_alloc;
     }
 
-    /* On R100, PP_CNTL.SCISSOR_ENABLE (bit 1) enables the RE_TOP_LEFT..RE_WIDTH_HEIGHT
-       hardware scissor rectangle (and RE_SCISSOR_TL_0..BR_0 if programmed). */
+    /* On R100, PP_CNTL.SCISSOR_ENABLE (bit 1) enables RE_TOP_LEFT..RE_WIDTH_HEIGHT.
+       On R200, RE_CNTL.SCISSOR_ENABLE (bit 1) enables RE_TOP_LEFT..RE_WIDTH_HEIGHT,
+       and RE_AUX_SCISSOR_CNTL bits 28..30 enable aux scissors 0..2. */
     int32_t sx0 = 0;
     int32_t sy0 = 0;
     int32_t sx1 = (int32_t) vk->rt_w;
     int32_t sy1 = (int32_t) vk->rt_h;
 
-    if (dev->r3d.pp_cntl & RADEON_SCISSOR_ENABLE) {
+    int scissor_on = dev->is_r200
+        ? !!(dev->r200.re_cntl & R200_RE_SCISSOR_ENABLE)
+        : !!(dev->r3d.pp_cntl & RADEON_SCISSOR_ENABLE);
+
+    if (scissor_on) {
         if (dev->r3d.re_width_height != 0u) {
             int32_t rx0 = (int32_t) (dev->r3d.re_top_left & 0x7ffu);
             int32_t ry0 = (int32_t) ((dev->r3d.re_top_left >> 16) & 0x7ffu);
@@ -2917,7 +3653,21 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
             if (rx1 < sx1) sx1 = rx1;
             if (ry1 < sy1) sy1 = ry1;
         }
-        if (dev->r3d.re_scissor_br != 0u) {
+        if (dev->is_r200) {
+            for (int sc_i = 0; sc_i < 3; sc_i++) {
+                if ((dev->r200.re_aux_scissor_cntl & (R200_SCISSOR_ENABLE_0 << sc_i))
+                    && dev->r200.re_scissor_br[sc_i] != 0u) {
+                    int32_t cx0 = (int32_t) (dev->r200.re_scissor_tl[sc_i] & 0x7ffu);
+                    int32_t cy0 = (int32_t) ((dev->r200.re_scissor_tl[sc_i] >> 16) & 0x7ffu);
+                    int32_t cx1 = (int32_t) (dev->r200.re_scissor_br[sc_i] & 0x7ffu) + 1;
+                    int32_t cy1 = (int32_t) ((dev->r200.re_scissor_br[sc_i] >> 16) & 0x7ffu) + 1;
+                    if (cx0 > sx0) sx0 = cx0;
+                    if (cy0 > sy0) sy0 = cy0;
+                    if (cx1 < sx1) sx1 = cx1;
+                    if (cy1 < sy1) sy1 = cy1;
+                }
+            }
+        } else if (dev->r3d.re_scissor_br != 0u) {
             int32_t cx0 = (int32_t) (dev->r3d.re_scissor_tl & 0x7ffu);
             int32_t cy0 = (int32_t) ((dev->r3d.re_scissor_tl >> 16) & 0x7ffu);
             int32_t cx1 = (int32_t) (dev->r3d.re_scissor_br & 0x7ffu) + 1;
@@ -2945,9 +3695,12 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     rvk_draw_cmd_t *dc = &vk->draws[vk->num_draws++];
     dc->pipe           = pipe;
     dc->ubo_offset     = ubo_off;
-    for (int i = 0; i < 3; i++) {
-        dc->tex_view[i]    = tex_views[i];
-        dc->tex_sampler[i] = tex_samplers[i];
+    int n_tu           = dev->is_r200 ? 6 : 3;
+    for (int i = 0; i < n_tu; i++) {
+        dc->tex_view[i]     = tex_views[i];
+        dc->tex_sampler[i]  = tex_samplers[i];
+        dc->cube_view[i]    = cube_views[i];
+        dc->cube_sampler[i] = cube_samplers[i];
     }
     dc->scissor       = sc;
     dc->vtx_off       = (int32_t) base_vtx - vtx_bias;
@@ -2956,6 +3709,11 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     dc->num_indices   = num_indices;
     dc->bias_const    = rvk_u32_to_f32(dev->r3d.se_zbias_constant);
     dc->bias_slope    = rvk_u32_to_f32(dev->r3d.se_zbias_factor);
+    uint32_t bc       = dev->is_r200 ? dev->r200.rb3d_blendcolor : 0u;
+    dc->blend_const[0] = (float) ((bc >> 16) & 0xffu) * (1.0f / 255.0f);
+    dc->blend_const[1] = (float) ((bc >> 8) & 0xffu) * (1.0f / 255.0f);
+    dc->blend_const[2] = (float) (bc & 0xffu) * (1.0f / 255.0f);
+    dc->blend_const[3] = (float) ((bc >> 24) & 0xffu) * (1.0f / 255.0f);
     dc->stencil_ref   = dev->r3d.rb3d_stencilrefmask & 0xffu;
     dc->stencil_mask  = (dev->r3d.rb3d_stencilrefmask >> 16) & 0xffu;
     dc->stencil_wmask = (dev->r3d.rb3d_stencilrefmask >> 24) & 0xffu;
@@ -2989,9 +3747,7 @@ rvk_reset_ring_for_slot(radeon_vk_t *vk, uint32_t slot)
     vk->tex_staging_used  = slot ? tex_half : 0u;
     vk->tex_staging_limit = slot ? vk->tex_staging.size : tex_half;
     vk->has_last_ubo      = 0;
-    vk->last_tex_valid[0] = 0;
-    vk->last_tex_valid[1] = 0;
-    vk->last_tex_valid[2] = 0;
+    memset(vk->last_tex_valid, 0, sizeof(vk->last_tex_valid));
 }
 
 void
@@ -3101,7 +3857,7 @@ rvk_worker_record_tex_uploads(radeon_vk_t *vk, VkCommandBuffer cmd,
         bar.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
         bar.subresourceRange.baseMipLevel   = up->mip_level;
         bar.subresourceRange.levelCount     = 1;
-        bar.subresourceRange.baseArrayLayer = 0;
+        bar.subresourceRange.baseArrayLayer = up->array_layer;
         bar.subresourceRange.layerCount     = 1;
         bar.srcAccessMask                   = 0;
         bar.dstAccessMask                   = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -3112,6 +3868,7 @@ rvk_worker_record_tex_uploads(radeon_vk_t *vk, VkCommandBuffer cmd,
         reg.bufferOffset                = up->staging_offset;
         reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         reg.imageSubresource.mipLevel   = up->mip_level;
+        reg.imageSubresource.baseArrayLayer = up->array_layer;
         reg.imageSubresource.layerCount = 1;
         reg.imageExtent.width           = up->w;
         reg.imageExtent.height          = up->h;
@@ -3262,17 +4019,17 @@ rvk_worker_record_pass(radeon_vk_t *vk, const rvk_job_t *job)
     VkDescriptorPool dpool         = vk->desc_pools[slot];
     rvk_dset_slot_t *dset_cache    = vk->dset_cache[slot];
     VkDescriptorSet  last_dset     = VK_NULL_HANDLE;
-    VkImageView      last_dset_v0  = VK_NULL_HANDLE;
-    VkImageView      last_dset_v1  = VK_NULL_HANDLE;
-    VkImageView      last_dset_v2  = VK_NULL_HANDLE;
-    VkSampler        last_dset_s0  = VK_NULL_HANDLE;
-    VkSampler        last_dset_s1  = VK_NULL_HANDLE;
-    VkSampler        last_dset_s2  = VK_NULL_HANDLE;
+    VkImageView      last_dset_v[6]  = { 0 };
+    VkSampler        last_dset_s[6]  = { 0 };
+    VkImageView      last_dset_cv[6] = { 0 };
+    VkSampler        last_dset_cs[6] = { 0 };
+    int              is_r200       = vk->dev->is_r200;
     uint32_t         last_dyn_off  = UINT32_MAX;
     int              have_state    = 0;
     VkRect2D         last_scissor  = { { 0, 0 }, { 0, 0 } };
     float            last_bias_c   = 0.0f;
     float            last_bias_s   = 0.0f;
+    float            last_bconst[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
     uint32_t         last_st_ref   = 0u;
     uint32_t         last_st_mask  = 0u;
     uint32_t         last_st_wmask = 0u;
@@ -3287,18 +4044,38 @@ rvk_worker_record_pass(radeon_vk_t *vk, const rvk_job_t *job)
 
         /* 1-entry MRU descriptor-set fast path before hashing & probing dset_cache */
         VkDescriptorSet dset = VK_NULL_HANDLE;
-        if (last_dset != VK_NULL_HANDLE
-            && dc->tex_view[0] == last_dset_v0 && dc->tex_view[1] == last_dset_v1
-            && dc->tex_view[2] == last_dset_v2 && dc->tex_sampler[0] == last_dset_s0
-            && dc->tex_sampler[1] == last_dset_s1 && dc->tex_sampler[2] == last_dset_s2) {
+        int             mru  = 0;
+        if (last_dset != VK_NULL_HANDLE) {
+            if (!is_r200) {
+                mru = (dc->tex_view[0] == last_dset_v[0] && dc->tex_view[1] == last_dset_v[1]
+                       && dc->tex_view[2] == last_dset_v[2] && dc->tex_sampler[0] == last_dset_s[0]
+                       && dc->tex_sampler[1] == last_dset_s[1] && dc->tex_sampler[2] == last_dset_s[2]);
+            } else {
+                mru = (memcmp(dc->tex_view, last_dset_v, sizeof(last_dset_v)) == 0
+                       && memcmp(dc->tex_sampler, last_dset_s, sizeof(last_dset_s)) == 0
+                       && memcmp(dc->cube_view, last_dset_cv, sizeof(last_dset_cv)) == 0
+                       && memcmp(dc->cube_sampler, last_dset_cs, sizeof(last_dset_cs)) == 0);
+            }
+        }
+        if (mru) {
             dset = last_dset;
         } else {
-            uint64_t h = (uint64_t) (uintptr_t) dc->tex_view[0] * 11400714819323198485ull
-                       ^ (uint64_t) (uintptr_t) dc->tex_view[1] * 14029467366897019727ull
-                       ^ (uint64_t) (uintptr_t) dc->tex_view[2] * 1609587929392839161ull
-                       ^ (uint64_t) (uintptr_t) dc->tex_sampler[0] * 9650029242287828579ull
-                       ^ (uint64_t) (uintptr_t) dc->tex_sampler[1] * 2870177450012600261ull
-                       ^ (uint64_t) (uintptr_t) dc->tex_sampler[2] * 11400714819323198485ull;
+            uint64_t h = 0u;
+            if (!is_r200) {
+                h = (uint64_t) (uintptr_t) dc->tex_view[0] * 11400714819323198485ull
+                  ^ (uint64_t) (uintptr_t) dc->tex_view[1] * 14029467366897019727ull
+                  ^ (uint64_t) (uintptr_t) dc->tex_view[2] * 1609587929392839161ull
+                  ^ (uint64_t) (uintptr_t) dc->tex_sampler[0] * 9650029242287828579ull
+                  ^ (uint64_t) (uintptr_t) dc->tex_sampler[1] * 2870177450012600261ull
+                  ^ (uint64_t) (uintptr_t) dc->tex_sampler[2] * 11400714819323198485ull;
+            } else {
+                for (int u = 0; u < 6; u++) {
+                    h = (h * 1099511628211ull) ^ (uint64_t) (uintptr_t) dc->tex_view[u];
+                    h = (h * 1099511628211ull) ^ (uint64_t) (uintptr_t) dc->tex_sampler[u];
+                    h = (h * 1099511628211ull) ^ (uint64_t) (uintptr_t) dc->cube_view[u];
+                    h = (h * 1099511628211ull) ^ (uint64_t) (uintptr_t) dc->cube_sampler[u];
+                }
+            }
             uint32_t dslot = (uint32_t) ((h ^ (h >> 32)) & (RVK_DSET_HASH_SIZE - 1u));
             int      hit   = 0;
             for (uint32_t p = 0; p < 16u; p++) {
@@ -3307,9 +4084,15 @@ rvk_worker_record_pass(radeon_vk_t *vk, const rvk_job_t *job)
                     dslot = (dslot + p) & (RVK_DSET_HASH_SIZE - 1u);
                     break;
                 }
-                if (ds->views[0] == dc->tex_view[0] && ds->views[1] == dc->tex_view[1]
-                    && ds->views[2] == dc->tex_view[2] && ds->samplers[0] == dc->tex_sampler[0]
-                    && ds->samplers[1] == dc->tex_sampler[1] && ds->samplers[2] == dc->tex_sampler[2]) {
+                int eq = (!is_r200)
+                    ? (ds->views[0] == dc->tex_view[0] && ds->views[1] == dc->tex_view[1]
+                       && ds->views[2] == dc->tex_view[2] && ds->samplers[0] == dc->tex_sampler[0]
+                       && ds->samplers[1] == dc->tex_sampler[1] && ds->samplers[2] == dc->tex_sampler[2])
+                    : (memcmp(ds->views, dc->tex_view, sizeof(ds->views)) == 0
+                       && memcmp(ds->samplers, dc->tex_sampler, sizeof(ds->samplers)) == 0
+                       && memcmp(ds->cube_views, dc->cube_view, sizeof(ds->cube_views)) == 0
+                       && memcmp(ds->cube_samplers, dc->cube_sampler, sizeof(ds->cube_samplers)) == 0);
+                if (eq) {
                     dset = ds->dset;
                     hit  = 1;
                     break;
@@ -3327,15 +4110,22 @@ rvk_worker_record_pass(radeon_vk_t *vk, const rvk_job_t *job)
                     break;
                 __atomic_store_n(&vk->desc_sets_used[slot], vk->desc_sets_used[slot] + 1u, __ATOMIC_RELEASE);
 
-                VkDescriptorBufferInfo bi = { vk->ubo.buf, 0, sizeof(rvk_ubo_t) };
-                VkDescriptorImageInfo  ii[3];
-                for (int u = 0; u < 3; u++) {
+                VkDescriptorBufferInfo bi = { vk->ubo.buf, 0, is_r200 ? sizeof(rvk_r200_ubo_t) : sizeof(rvk_ubo_t) };
+                VkDescriptorImageInfo  ii[6];
+                VkDescriptorImageInfo  ci[6];
+                int                    ntu = is_r200 ? 6 : 3;
+                for (int u = 0; u < ntu; u++) {
                     ii[u].sampler     = dc->tex_sampler[u];
                     ii[u].imageView   = dc->tex_view[u];
                     ii[u].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    if (is_r200) {
+                        ci[u].sampler     = dc->cube_sampler[u];
+                        ci[u].imageView   = dc->cube_view[u];
+                        ci[u].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    }
                 }
 
-                VkWriteDescriptorSet writes[2];
+                VkWriteDescriptorSet writes[3];
                 memset(writes, 0, sizeof(writes));
                 writes[0].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 writes[0].dstSet          = dset;
@@ -3347,26 +4137,38 @@ rvk_worker_record_pass(radeon_vk_t *vk, const rvk_job_t *job)
                 writes[1].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 writes[1].dstSet          = dset;
                 writes[1].dstBinding      = 1;
-                writes[1].descriptorCount = 3;
+                writes[1].descriptorCount = (uint32_t) ntu;
                 writes[1].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[1].pImageInfo      = ii;
 
-                vk->vkUpdateDescriptorSets(vk->device, 2, writes, 0, NULL);
+                if (is_r200) {
+                    writes[2].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    writes[2].dstSet          = dset;
+                    writes[2].dstBinding      = 2;
+                    writes[2].descriptorCount = 6;
+                    writes[2].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    writes[2].pImageInfo      = ci;
+                }
+
+                vk->vkUpdateDescriptorSets(vk->device, is_r200 ? 3u : 2u, writes, 0, NULL);
 
                 if (dset_cache[dslot].dset == VK_NULL_HANDLE) {
                     dset_cache[dslot].dset = dset;
-                    for (int u = 0; u < 3; u++) {
-                        dset_cache[dslot].views[u]    = dc->tex_view[u];
-                        dset_cache[dslot].samplers[u] = dc->tex_sampler[u];
+                    for (int u = 0; u < ntu; u++) {
+                        dset_cache[dslot].views[u]         = dc->tex_view[u];
+                        dset_cache[dslot].samplers[u]      = dc->tex_sampler[u];
+                        dset_cache[dslot].cube_views[u]    = dc->cube_view[u];
+                        dset_cache[dslot].cube_samplers[u] = dc->cube_sampler[u];
                     }
                 }
             }
-            last_dset_v0 = dc->tex_view[0];
-            last_dset_v1 = dc->tex_view[1];
-            last_dset_v2 = dc->tex_view[2];
-            last_dset_s0 = dc->tex_sampler[0];
-            last_dset_s1 = dc->tex_sampler[1];
-            last_dset_s2 = dc->tex_sampler[2];
+            int ntu = is_r200 ? 6 : 3;
+            for (int u = 0; u < ntu; u++) {
+                last_dset_v[u]  = dc->tex_view[u];
+                last_dset_s[u]  = dc->tex_sampler[u];
+                last_dset_cv[u] = dc->cube_view[u];
+                last_dset_cs[u] = dc->cube_sampler[u];
+            }
         }
 
         uint32_t dyn_off = dc->ubo_offset;
@@ -3389,6 +4191,10 @@ rvk_worker_record_pass(radeon_vk_t *vk, const rvk_job_t *job)
             vk->vkCmdSetDepthBias(cmd, dc->bias_const, 0.0f, dc->bias_slope);
             last_bias_c = dc->bias_const;
             last_bias_s = dc->bias_slope;
+        }
+        if (!have_state || memcmp(dc->blend_const, last_bconst, sizeof(last_bconst)) != 0) {
+            vk->vkCmdSetBlendConstants(cmd, dc->blend_const);
+            memcpy(last_bconst, dc->blend_const, sizeof(last_bconst));
         }
         if (!have_state || dc->stencil_ref != last_st_ref) {
             vk->vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, dc->stencil_ref);
@@ -3912,9 +4718,7 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
     }
 
     uint64_t t_flush_start = radeon_do_log ? rvk_now_us() : 0u;
-    vk->last_tex_valid[0]  = 0;
-    vk->last_tex_valid[1]  = 0;
-    vk->last_tex_valid[2]  = 0;
+    memset(vk->last_tex_valid, 0, sizeof(vk->last_tex_valid));
 
     uint32_t w = vk->rt_w;
     uint32_t h = vk->rt_h;
@@ -4415,8 +5219,31 @@ rvk_create_dummy_texture(radeon_vk_t *vk)
     if (vk->vkCreateSampler(vk->device, &sci, NULL, &vk->dummy_sampler) != VK_SUCCESS)
         return 0;
 
-    /* Upload single white pixel 0xffffffff */
-    *(uint32_t *) vk->tex_staging.mapped = 0xffffffffu;
+    /* Upload single white pixel 0xffffffff (and 6 faces for dummy cube) */
+    uint32_t *stg = (uint32_t *) vk->tex_staging.mapped;
+    for (int f = 0; f < 6; f++)
+        stg[f] = 0xffffffffu;
+
+    /* 1x1 White Dummy Cube Texture */
+    ici.flags       = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    ici.arrayLayers = 6;
+    if (vk->vkCreateImage(vk->device, &ici, NULL, &vk->dummy_cube_img) != VK_SUCCESS)
+        return 0;
+    vk->vkGetImageMemoryRequirements(vk->device, vk->dummy_cube_img, &mr);
+    mt = rvk_find_mem_type(vk, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt == UINT32_MAX)
+        mt = rvk_find_mem_type(vk, mr.memoryTypeBits, 0);
+    mai.allocationSize  = mr.size;
+    mai.memoryTypeIndex = mt;
+    if (vk->vkAllocateMemory(vk->device, &mai, NULL, &vk->dummy_cube_mem) != VK_SUCCESS)
+        return 0;
+    vk->vkBindImageMemory(vk->device, vk->dummy_cube_img, vk->dummy_cube_mem, 0);
+    ivci.image                       = vk->dummy_cube_img;
+    ivci.viewType                    = VK_IMAGE_VIEW_TYPE_CUBE;
+    ivci.subresourceRange.layerCount = 6;
+    if (vk->vkCreateImageView(vk->device, &ivci, NULL, &vk->dummy_cube_view) != VK_SUCCESS)
+        return 0;
+
     vk->vkResetCommandPool(vk->device, vk->cmd_pool, 0);
     VkCommandBufferBeginInfo cbi = { 0 };
     cbi.sType                    = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -4441,6 +5268,31 @@ rvk_create_dummy_texture(radeon_vk_t *vk)
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+
+    VkImageMemoryBarrier cbar           = { 0 };
+    cbar.sType                          = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    cbar.oldLayout                      = VK_IMAGE_LAYOUT_UNDEFINED;
+    cbar.newLayout                      = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    cbar.srcQueueFamilyIndex            = VK_QUEUE_FAMILY_IGNORED;
+    cbar.dstQueueFamilyIndex            = VK_QUEUE_FAMILY_IGNORED;
+    cbar.image                          = vk->dummy_cube_img;
+    cbar.subresourceRange.aspectMask    = VK_IMAGE_ASPECT_COLOR_BIT;
+    cbar.subresourceRange.levelCount    = 1;
+    cbar.subresourceRange.layerCount    = 6;
+    cbar.dstAccessMask                  = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vk->vkCmdPipelineBarrier(vk->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &cbar);
+
+    reg.imageSubresource.layerCount = 6;
+    vk->vkCmdCopyBufferToImage(vk->cmd_buf, vk->tex_staging.buf, vk->dummy_cube_img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+
+    cbar.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    cbar.newLayout     = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    cbar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    cbar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vk->vkCmdPipelineBarrier(vk->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &cbar);
 
     vk->vkEndCommandBuffer(vk->cmd_buf);
     vk->vkResetFences(vk->device, 1, &vk->fence);
@@ -4678,21 +5530,21 @@ radeon_vk_init(radeon_t *dev)
     /* Shader modules */
     VkShaderModuleCreateInfo smci = { 0 };
     smci.sType                    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    smci.codeSize                 = sizeof(radeon_vs_spv);
-    smci.pCode                    = radeon_vs_spv;
+    smci.codeSize                 = dev->is_r200 ? sizeof(radeon_r200_vs_spv) : sizeof(radeon_vs_spv);
+    smci.pCode                    = dev->is_r200 ? radeon_r200_vs_spv : radeon_vs_spv;
     if (vk->vkCreateShaderModule(vk->device, &smci, NULL, &vk->vs_mod) != VK_SUCCESS) {
         radeon_vk_close(vk);
         return NULL;
     }
-    smci.codeSize = sizeof(radeon_fs_spv);
-    smci.pCode    = radeon_fs_spv;
+    smci.codeSize = dev->is_r200 ? sizeof(radeon_r200_fs_spv) : sizeof(radeon_fs_spv);
+    smci.pCode    = dev->is_r200 ? radeon_r200_fs_spv : radeon_fs_spv;
     if (vk->vkCreateShaderModule(vk->device, &smci, NULL, &vk->fs_mod) != VK_SUCCESS) {
         radeon_vk_close(vk);
         return NULL;
     }
 
     /* Descriptor set layout & pool */
-    VkDescriptorSetLayoutBinding bindings[2];
+    VkDescriptorSetLayoutBinding bindings[3];
     memset(bindings, 0, sizeof(bindings));
     bindings[0].binding         = 0;
     bindings[0].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
@@ -4700,12 +5552,16 @@ radeon_vk_init(radeon_t *dev)
     bindings[0].stageFlags      = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     bindings[1].binding         = 1;
     bindings[1].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    bindings[1].descriptorCount = 3;
+    bindings[1].descriptorCount = dev->is_r200 ? 6u : 3u;
     bindings[1].stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bindings[2].binding         = 2;
+    bindings[2].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[2].descriptorCount = 6u;
+    bindings[2].stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT;
 
     VkDescriptorSetLayoutCreateInfo dslci = { 0 };
     dslci.sType                           = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount                    = 2;
+    dslci.bindingCount                    = dev->is_r200 ? 3u : 2u;
     dslci.pBindings                       = bindings;
     if (vk->vkCreateDescriptorSetLayout(vk->device, &dslci, NULL, &vk->desc_layout) != VK_SUCCESS) {
         radeon_vk_close(vk);
@@ -4714,7 +5570,7 @@ radeon_vk_init(radeon_t *dev)
 
     VkDescriptorPoolSize psizes[2] = {
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, RVK_MAX_DESC_SETS },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, RVK_MAX_DESC_SETS * 3u }
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, RVK_MAX_DESC_SETS * (dev->is_r200 ? 12u : 3u) }
     };
     VkDescriptorPoolCreateInfo dpci = { 0 };
     dpci.sType                      = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -4807,9 +5663,10 @@ radeon_vk_init(radeon_t *dev)
     VkMemoryPropertyFlags host_cached = host_coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     int                   rt_cached   = 0;
     int                   vb_rebar    = 0;
+    uint32_t ubo_buf_sz = dev->is_r200 ? RVK_R200_UBO_SIZE : RVK_UBO_SIZE;
     if (!rvk_create_buf(vk, RVK_VB_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_rebar, host_coh, &vk->vb, &vb_rebar)
         || !rvk_create_buf(vk, RVK_IB_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_rebar, host_coh, &vk->ib, NULL)
-        || !rvk_create_buf(vk, RVK_UBO_SIZE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_rebar, host_coh, &vk->ubo, NULL)
+        || !rvk_create_buf(vk, ubo_buf_sz, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_rebar, host_coh, &vk->ubo, NULL)
         || !rvk_create_buf(vk, RVK_TEX_STAGING_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_rebar, host_coh, &vk->tex_staging, NULL)
         || !rvk_create_buf(vk, RVK_MAX_RT_W * RVK_MAX_RT_H * 4u,
                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -4829,7 +5686,8 @@ radeon_vk_init(radeon_t *dev)
     }
 
     uint32_t min_ubo = (uint32_t) vk->phys_props.limits.minUniformBufferOffsetAlignment;
-    vk->ubo_stride   = rvk_align_up((uint32_t) sizeof(rvk_ubo_t), min_ubo ? min_ubo : 256u);
+    uint32_t ubo_sz  = dev->is_r200 ? (uint32_t) sizeof(rvk_r200_ubo_t) : (uint32_t) sizeof(rvk_ubo_t);
+    vk->ubo_stride   = rvk_align_up(ubo_sz, min_ubo ? min_ubo : 256u);
 
     if (!rvk_create_dummy_texture(vk)) {
         radeon_vk_close(vk);
@@ -4984,6 +5842,12 @@ radeon_vk_close(radeon_vk_t *vk)
 
         if (vk->dummy_sampler)
             vk->vkDestroySampler(vk->device, vk->dummy_sampler, NULL);
+        if (vk->dummy_cube_view)
+            vk->vkDestroyImageView(vk->device, vk->dummy_cube_view, NULL);
+        if (vk->dummy_cube_img)
+            vk->vkDestroyImage(vk->device, vk->dummy_cube_img, NULL);
+        if (vk->dummy_cube_mem)
+            vk->vkFreeMemory(vk->device, vk->dummy_cube_mem, NULL);
         if (vk->dummy_view)
             vk->vkDestroyImageView(vk->device, vk->dummy_view, NULL);
         if (vk->dummy_img)
