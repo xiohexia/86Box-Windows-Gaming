@@ -3175,6 +3175,9 @@ addwritelookup_remapped(uint32_t virt, uint32_t phys, uint32_t ram_addr)
     if (GDBSTUB_WATCHED(virt))
         return;
 
+    if (UNLIKELY(read_mapping[phys >> MEM_GRANULARITY_BITS] != write_mapping[phys >> MEM_GRANULARITY_BITS]))
+        return;
+
     if (page_lookup[virt >> 12])
         return;
 
@@ -7036,9 +7039,14 @@ mem_exec_ram_bitmap_set(uint32_t g, const uint8_t *exec_ptr)
 }
 
 static __inline void
-mem_ram_write_bitmap_set(uint32_t g, const mem_mapping_t *map)
+mem_ram_write_bitmap_update(uint32_t g)
 {
-    if ((map != NULL) && (map->write_b == mem_write_ram) && (map->write_w == mem_write_ramw) && (map->write_l == mem_write_raml))
+    const mem_mapping_t *wm = write_mapping[g];
+    const mem_mapping_t *rm = read_mapping[g];
+
+    if ((wm != NULL) && (wm == rm)
+        && (wm->write_b == mem_write_ram) && (wm->write_w == mem_write_ramw) && (wm->write_l == mem_write_raml)
+        && (rm->read_b == mem_read_ram) && (rm->read_w == mem_read_ramw) && (rm->read_l == mem_read_raml))
         mem_ram_write_bitmap[g >> 6] |= (1ull << (g & 63));
     else
         mem_ram_write_bitmap[g >> 6] &= ~(1ull << (g & 63));
@@ -7056,14 +7064,13 @@ mem_mapping_apply_granule(mem_mapping_t *map, uint64_t c, int n)
         _mem_exec[g] = ep;
         mem_exec_ram_bitmap_set(g, ep);
     }
-    if (!wp && (map->write_b || map->write_w || map->write_l) && mem_mapping_access_allowed(map->flags, _mem_state[g].states[n].w)) {
+    if (!wp && (map->write_b || map->write_w || map->write_l) && mem_mapping_access_allowed(map->flags, _mem_state[g].states[n].w))
         write_mapping[g] = map;
-        mem_ram_write_bitmap_set(g, map);
-    }
     if ((map->read_b || map->read_w || map->read_l) && mem_mapping_access_allowed(map->flags, _mem_state[g].states[n].r)) {
         read_mapping[g] = map;
         mem_ram_read_bitmap_set(g, map);
     }
+    mem_ram_write_bitmap_update(g);
 
     n |= STATE_BUS;
     wp = _mem_wp_bus[g];
@@ -7204,7 +7211,6 @@ mem_mapping_recalc(uint64_t base, uint64_t size, uint32_t base_ignore)
                         mem_mapping_access_allowed(map->flags,
                                                    _mem_state[c >> MEM_GRANULARITY_BITS].states[n].w)) {
                         write_mapping[c >> MEM_GRANULARITY_BITS] = map;
-                        mem_ram_write_bitmap_set((uint32_t) (c >> MEM_GRANULARITY_BITS), map);
                     }
                     if ((map->read_b || map->read_w || map->read_l) &&
                         mem_mapping_access_allowed(map->flags,
@@ -7212,6 +7218,7 @@ mem_mapping_recalc(uint64_t base, uint64_t size, uint32_t base_ignore)
                         read_mapping[c >> MEM_GRANULARITY_BITS] = map;
                         mem_ram_read_bitmap_set((uint32_t) (c >> MEM_GRANULARITY_BITS), map);
                     }
+                    mem_ram_write_bitmap_update((uint32_t) (c >> MEM_GRANULARITY_BITS));
 
                     /* Bus */
                     n |= STATE_BUS;
@@ -7243,7 +7250,6 @@ mem_mapping_recalc(uint64_t base, uint64_t size, uint32_t base_ignore)
                         mem_mapping_access_allowed(map->flags,
                                                    _mem_state[c >> MEM_GRANULARITY_BITS].states[n].w)) {
                         write_mapping[c >> MEM_GRANULARITY_BITS] = map;
-                        mem_ram_write_bitmap_set((uint32_t) (c >> MEM_GRANULARITY_BITS), map);
                     }
                     if ((map->read_b || map->read_w || map->read_l) &&
                         mem_mapping_access_allowed(map->flags,
@@ -7251,6 +7257,7 @@ mem_mapping_recalc(uint64_t base, uint64_t size, uint32_t base_ignore)
                         read_mapping[c >> MEM_GRANULARITY_BITS] = map;
                         mem_ram_read_bitmap_set((uint32_t) (c >> MEM_GRANULARITY_BITS), map);
                     }
+                    mem_ram_write_bitmap_update((uint32_t) (c >> MEM_GRANULARITY_BITS));
 
                     /* Bus */
                     n |= STATE_BUS;

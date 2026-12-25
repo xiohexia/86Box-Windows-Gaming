@@ -1166,16 +1166,18 @@ codegen_FDIV_FLAGS_JSLOW_DEST(codeblock_t *block, uop_t *uop)
     if (!(REG_IS_L(dest_size) && REG_IS_D(q_size) && REG_IS_D(num_size) && REG_IS_D(den_size)))
         fatal("FDIV_FLAGS_JSLOW_DEST %02x %02x %02x %02x\n", uop->dest_reg_a_real, uop->src_reg_a_real, uop->src_reg_b_real, uop->src_reg_c_real);
 
-    if (pc24 && (block->status & CPU_STATUS_FPU_RC_NZ)) {
+    if (pc24) {
         uint32_t *fail_exp;
         uint32_t *fail_exact;
 
-        /* Directed rounding at 24-bit precision: q_reg is the host round-to-
-           nearest 53-bit quotient. When q is normal in single precision and
-           not on an exact 24-bit boundary (low 29 bits != 0), the exact
-           quotient lies strictly between adjacent 24-bit floats, so PE is set
-           and C1 (round up in magnitude) is ((rc + neg) == 2). The following
-           uop_FROUND_PC converts q_reg under MXCSR = new_fp_control. */
+        /* 24-bit precision (both round-to-nearest and directed rounding):
+           q_reg holds the 53-bit round-to-nearest host quotient num / den.
+           When q is normal in single precision (897 <= exp <= 1149, so rounding
+           cannot underflow or overflow) and its low 29 fraction bits are neither
+           0 (exact 24-bit boundary) nor 0x10000000 (exact 24-bit midpoint, for
+           round-to-nearest), the true quotient lies strictly between an adjacent
+           24-bit float and midpoint. Thus PE is guaranteed 1, no double-rounding
+           error is possible, and C1 follows directly without Dekker splitting. */
         host_x86_MOVZX_REG_ABS_32_16(block, REG_ECX, &cpu_state.npxc);
         host_x86_TEST32_REG_IMM(block, REG_ECX, FPU_SW_Precision);
         fail_pe = host_x86_JZ_long(block);
@@ -1188,22 +1190,37 @@ codegen_FDIV_FLAGS_JSLOW_DEST(codeblock_t *block, uop_t *uop)
         host_x86_CMP32_REG_IMM(block, REG_EDI, 1149 - 897);
         fail_exp = host_x86_JNBE_long(block);
 
-        host_x86_TEST32_REG_IMM(block, REG_ESI, 0x1fffffff);
-        fail_exact = host_x86_JZ_long(block);
+        if (block->status & CPU_STATUS_FPU_RC_NZ) {
+            host_x86_TEST32_REG_IMM(block, REG_ESI, 0x1fffffff);
+            fail_exact = host_x86_JZ_long(block);
 
-        host_x86_SHR32_IMM(block, REG_ECX, 10);
-        host_x86_AND32_REG_IMM(block, REG_ECX, 3);
-        host_x86_SHR64_IMM(block, REG_RSI, 63);
-        host_x86_ADD32_REG_REG(block, REG_ECX, REG_ESI);
-        host_x86_MOV32_REG_IMM(block, dest_reg, FPU_SW_Precision | FPU_SW_C1);
-        host_x86_MOV32_REG_IMM(block, REG_EDI, FPU_SW_Precision);
-        host_x86_CMP32_REG_IMM(block, REG_ECX, 2);
-        host_x86_CMOVNZ32_REG_REG(block, dest_reg, REG_EDI);
+            host_x86_SHR32_IMM(block, REG_ECX, 10);
+            host_x86_AND32_REG_IMM(block, REG_ECX, 3);
+            host_x86_SHR64_IMM(block, REG_RSI, 63);
+            host_x86_ADD32_REG_REG(block, REG_ECX, REG_ESI);
+            host_x86_MOV32_REG_IMM(block, dest_reg, FPU_SW_Precision | FPU_SW_C1);
+            host_x86_MOV32_REG_IMM(block, REG_EDI, FPU_SW_Precision);
+            host_x86_CMP32_REG_IMM(block, REG_ECX, 2);
+            host_x86_CMOVNZ32_REG_REG(block, dest_reg, REG_EDI);
+        } else {
+            host_x86_AND32_REG_IMM(block, REG_ESI, 0x1fffffff);
+            fail_exact = host_x86_JZ_long(block);
+            host_x86_CMP32_REG_IMM(block, REG_ESI, 0x10000000);
+            fail_mid = host_x86_JZ_long(block);
+
+            /* Bit 28 is 1 iff lo29 > 0x10000000 (rounds up in magnitude -> C1). */
+            host_x86_SHR32_IMM(block, REG_ESI, 28);
+            host_x86_SHL32_IMM(block, REG_ESI, 9);
+            host_x86_OR32_REG_IMM(block, REG_ESI, FPU_SW_Precision);
+            host_x86_MOV32_REG_REG(block, dest_reg, REG_ESI);
+        }
         ok = host_x86_JMP_long(block);
 
         *fail_pe    = (uintptr_t) &block_write_data[block_pos] - ((uintptr_t) fail_pe + 4);
         *fail_exp   = (uintptr_t) &block_write_data[block_pos] - ((uintptr_t) fail_exp + 4);
         *fail_exact = (uintptr_t) &block_write_data[block_pos] - ((uintptr_t) fail_exact + 4);
+        if (fail_mid)
+            *fail_mid = (uintptr_t) &block_write_data[block_pos] - ((uintptr_t) fail_mid + 4);
         uop->p      = host_x86_JMP_long(block);
         *ok         = (uintptr_t) &block_write_data[block_pos] - ((uintptr_t) ok + 4);
         return 0;
@@ -2908,6 +2925,9 @@ codegen_mem_load_range_consume(codeblock_t *block, uop_t *uop, int kind, int des
         case MEM_SINGLE:
             host_x86_CVTSS2SD_XREG_BASE_DISP(block, dest_reg, REG_R9, delta);
             break;
+        case MEM_X:
+            host_x86_MOVUPS_XREG_BASE_DISP(block, dest_reg, REG_R9, delta);
+            break;
         default: /* MEM_SS */
             host_x86_MOVSS_XREG_BASE_DISP(block, dest_reg, REG_R9, delta);
             break;
@@ -2945,6 +2965,9 @@ codegen_mem_store_range_consume(codeblock_t *block, uop_t *uop, int kind, int ad
         case MEM_SINGLE:
             host_x86_MOVD_BASE_DISP_XREG(block, REG_R9, delta, REG_XMM_TEMP);
             break;
+        case MEM_X:
+            host_x86_MOVUPS_BASE_DISP_XREG(block, REG_R9, delta, val_reg);
+            break;
         default: /* MEM_SS */
             host_x86_MOVSS_BASE_DISP_XREG(block, REG_R9, delta, val_reg);
             break;
@@ -2970,7 +2993,8 @@ codegen_mem_load_tail(codeblock_t *block, uop_t *uop, int kind, int dest_reg, in
 
         host_x86_SHR32_IMM(block, REG_ESI, 12);
         if ((l0_mode == MEM_L0_CONSUME)
-            && ((sz == 2) || (sz == 4) || ((sz == 1) && !((dest_reg >= 4) && (dest_reg < 8))))) {
+            && ((sz == 2) || (sz == 4) || ((sz == 16) && uop->mem_align16)
+                || ((sz == 1) && !((dest_reg >= 4) && (dest_reg < 8))))) {
             /* Intra-block L0 TLB hit: R8D holds verified page_nr (or -1 if
                producer/intervening slow path ran), R9 holds valid
                readlookup2[page_nr], and alignment is guaranteed by same-base
@@ -3081,7 +3105,8 @@ codegen_mem_store_tail(codeblock_t *block, uop_t *uop, int kind, int idx_reg, in
 
         host_x86_SHR32_IMM(block, REG_ESI, 12);
         if ((l0_mode == MEM_L0_CONSUME)
-            && ((sz == 2) || (sz == 4) || ((sz == 1) && !((val_reg >= 4) && (val_reg < 8))))) {
+            && ((sz == 2) || (sz == 4) || ((sz == 16) && uop->mem_align16)
+                || ((sz == 1) && !((val_reg >= 4) && (val_reg < 8))))) {
             /* Intra-block L0 TLB hit for writes: R8D holds verified page_nr
                (or -1), R9 holds valid writelookup2[page_nr]. */
             host_x86_CMP32_REG_REG(block, REG_ESI, REG_R8);
@@ -3291,7 +3316,8 @@ codegen_MEM_LOAD_REG(codeblock_t *block, uop_t *uop)
     }
 
     if ((uop->mem_l0_tlb == MEM_L0_RANGE_CONSUME)
-        && ((kind == MEM_W) || (kind == MEM_L) || ((kind == MEM_B) && !((dest_reg >= 4) && (dest_reg < 8))))) {
+        && ((kind == MEM_W) || (kind == MEM_L) || ((kind == MEM_X) && uop->mem_align16)
+            || ((kind == MEM_B) && !((dest_reg >= 4) && (dest_reg < 8))))) {
         codegen_mem_load_range_consume(block, uop, kind, dest_reg, addr_reg, (int32_t) uop->imm_data, rout);
         return 0;
     }
@@ -3508,7 +3534,8 @@ codegen_MEM_STORE_REG(codeblock_t *block, uop_t *uop)
         return 0;
     }
     if ((uop->mem_l0_tlb == MEM_L0_RANGE_CONSUME)
-        && ((kind == MEM_W) || (kind == MEM_L) || ((kind == MEM_B) && !((src_reg >= 4) && (src_reg < 8))))) {
+        && ((kind == MEM_W) || (kind == MEM_L) || ((kind == MEM_X) && uop->mem_align16)
+            || ((kind == MEM_B) && !((src_reg >= 4) && (src_reg < 8))))) {
         codegen_mem_store_range_consume(block, uop, kind, addr_reg, (int32_t) uop->imm_data, src_reg, rout);
         return 0;
     }

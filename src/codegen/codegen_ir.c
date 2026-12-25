@@ -1706,25 +1706,44 @@ mem_l0_uop_safe_no_r8r9(uint32_t t)
         case UOP_OR_IMM & UOP_MASK:
         case UOP_XOR & UOP_MASK:
         case UOP_XOR_IMM & UOP_MASK:
+        case UOP_ANDN & UOP_MASK:
         case UOP_SHL & UOP_MASK:
         case UOP_SHL_IMM & UOP_MASK:
         case UOP_SHR & UOP_MASK:
         case UOP_SHR_IMM & UOP_MASK:
         case UOP_SAR & UOP_MASK:
         case UOP_SAR_IMM & UOP_MASK:
+        case UOP_ROL & UOP_MASK:
         case UOP_ROL_IMM & UOP_MASK:
+        case UOP_ROR & UOP_MASK:
         case UOP_ROR_IMM & UOP_MASK:
+        case UOP_CMP_SET & UOP_MASK:
+        case UOP_TEST_SET & UOP_MASK:
+        case UOP_BSWAP & UOP_MASK:
+        case UOP_BSF & UOP_MASK:
+        case UOP_BSR & UOP_MASK:
         case UOP_IMUL & UOP_MASK:
         case UOP_IMUL_OV & UOP_MASK:
         case UOP_MUL_HI & UOP_MASK:
         case UOP_IMUL_HI & UOP_MASK:
+        case UOP_STORE_P_IMM & UOP_MASK:
+        case UOP_STORE_P_IMM_8 & UOP_MASK:
+        case UOP_STORE_P_IMM_16 & UOP_MASK:
+        case UOP_MOV_PTR & UOP_MASK:
+        case UOP_MOV_REG_PTR & UOP_MASK:
+        case UOP_MOVZX_REG_PTR_8 & UOP_MASK:
+        case UOP_MOVZX_REG_PTR_16 & UOP_MASK:
         case UOP_FADD & UOP_MASK:
         case UOP_FSUB & UOP_MASK:
         case UOP_FMUL & UOP_MASK:
         case UOP_FDIV & UOP_MASK:
+        case UOP_FCOM & UOP_MASK:
+        case UOP_FTST & UOP_MASK:
         case UOP_FSQRT & UOP_MASK:
         case UOP_FABS & UOP_MASK:
         case UOP_FCHS & UOP_MASK:
+        case UOP_FROUND_S & UOP_MASK:
+        case UOP_FRNDINT & UOP_MASK:
         case UOP_FP_ENTER & UOP_MASK:
         case UOP_MMX_ENTER & UOP_MASK:
         case UOP_MOV_DOUBLE_INT & UOP_MASK:
@@ -1748,7 +1767,7 @@ typedef struct mem_l0_op_t {
     int32_t  eff_off;       /* disp + reg_delta (exact when range_ok) */
     uint8_t  dir;           /* 1 = load, 2 = store */
     uint8_t  sz;            /* 1, 2, 4, 8, 16 */
-    uint8_t  eff_mod;       /* eff_off & 3 */
+    uint8_t  eff_mod;       /* eff_off & 15 */
     uint8_t  eligible;      /* can PRODUCE / CONSUME */
     uint8_t  r8_safe_nonl0; /* preserves R8/R9 on hot path when non-L0 */
     uint8_t  range_ok;      /* exact small signed eff_off valid for RANGE mode */
@@ -1759,8 +1778,11 @@ typedef struct mem_l0_op_t {
 static inline int
 mem_l0_compatible(const mem_l0_op_t *p, const mem_l0_op_t *q)
 {
+    /* A store producer (dir == 2) validates writelookup2[page], which mem.c
+       only populates for symmetric readable+writable RAM pages, so it can
+       serve both store and load consumers on the same base register group. */
     return p->eligible && q->eligible
-        && (p->dir == q->dir) && (p->group == q->group) && (q->sz <= p->sz)
+        && ((p->dir == q->dir) || (p->dir == 2)) && (p->group == q->group) && (q->sz <= p->sz)
         && (((uint32_t) (q->eff_mod - p->eff_mod) & (uint32_t) (q->sz - 1)) == 0u);
 }
 
@@ -1769,7 +1791,7 @@ mem_l0_start_chain(ir_data_t *ir, const mem_l0_op_t *ops, int k, int cand_hits, 
 {
     uop_t *u_prod = &ir->uops[ops[k].uop_idx];
 
-    if ((cand_hits >= 2) && ops[k].range_ok) {
+    if ((cand_hits >= 1) && ops[k].range_ok) {
         int32_t min_delta = 0;
         int32_t max_end   = (int32_t) ops[k].sz;
         int     ok        = 1;
@@ -1788,7 +1810,8 @@ mem_l0_start_chain(ir_data_t *ir, const mem_l0_op_t *ops, int k, int cand_hits, 
             if ((delta + (int32_t) ops[j].sz) > max_end)
                 max_end = delta + (int32_t) ops[j].sz;
         }
-        if (ok && (min_delta >= -2048) && (max_end <= 2048) && ((max_end - min_delta) <= 2048)) {
+        const int32_t max_span = (cand_hits >= 2) ? 512 : 256;
+        if (ok && (min_delta >= -max_span) && (max_end <= max_span) && ((max_end - min_delta) <= max_span)) {
             u_prod->mem_l0_tlb  = MEM_L0_RANGE_PRODUCE;
             u_prod->mem_l0_off  = (int16_t) (-min_delta);
             u_prod->mem_l0_span = (uint16_t) (max_end - min_delta);
@@ -2000,7 +2023,7 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
             if ((is_load_reg || is_store_reg)
                 && ir_reg_is_invalid(u->src_reg_a) && !u->is_a16
                 && !ir_reg_is_invalid(u->src_reg_b) && (IREG_GET_SIZE(u->src_reg_b.reg) == IREG_SIZE_L)
-                && ((sz == 1) || (sz == 2) || (sz == 4))) {
+                && ((sz == 1) || (sz == 2) || (sz == 4) || ((sz == 16) && u->mem_align16))) {
                 int bh_conflict = 0;
 
                 if (sz == 1) {
@@ -2015,7 +2038,7 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
 
                     op->eligible = 1;
                     op->group    = reg_group[breg];
-                    op->eff_mod  = (uint8_t) ((disp + (uint32_t) reg_delta[breg]) & 3u);
+                    op->eff_mod  = (uint8_t) ((disp + (uint32_t) reg_delta[breg]) & 15u);
                     if (reg_delta_ok[breg] && (sdisp >= -2048) && (sdisp <= 2048)) {
                         op->eff_off  = sdisp + reg_delta[breg];
                         op->range_ok = 1;
@@ -2067,7 +2090,7 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
                     reg_delta[dreg]    = nd;
                     reg_delta_ok[dreg] = 1;
                 } else {
-                    reg_delta[dreg]    = (int32_t) ((uint32_t) nd & 3u);
+                    reg_delta[dreg]    = (int32_t) ((uint32_t) nd & 15u);
                     reg_delta_ok[dreg] = 0;
                 }
             } else {

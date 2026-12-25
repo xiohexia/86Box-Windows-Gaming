@@ -733,6 +733,89 @@ radeon_render_32bpp_ext(svga_t *svga)
         }
     }
 
+    /* Plain VRAM 32bpp scanout (e.g. 2x Smoothvision FSAA resolved front buffer
+       or desktop 2D when direct_fb is inactive): offload full-frame conversion
+       to the background scanout worker thread + fast_scan_skip so the emulation
+       thread avoids both scalar svga_render_32bit_span/LUT loops and ~60k/s
+       per-scanline timer exits. */
+    if (y == 0
+        && !svga->force_old_addr && !svga->remap_required
+        && !dev->scan_busy
+        && !svga->interlace && !svga->vertical_linedbl && !svga->linedbl
+        && svga->rowcount == 0 && svga->split >= svga->dispend
+        && !svga->dac_hwcursor_on && !svga->overlay_on
+        && svga->dispend > 0
+        && svga->monitor != NULL && svga->monitor->target_buffer != NULL
+        && svga->y_add >= 0 && svga->y_add + svga->dispend <= svga->monitor->target_buffer->h
+        && svga->x_add >= 0) {
+        int      count       = svga->hdisp + svga->scrollcache + 1;
+        uint32_t mem_off     = svga->memaddr & svga->vram_display_mask;
+        uint32_t row_bytes   = (svga->adv_flags & FLAG_NO_SHIFT3)
+            ? (uint32_t) svga->rowoffset
+            : ((uint32_t) svga->rowoffset << 3);
+        uint32_t row_pixels  = row_bytes >> 2;
+        uint32_t frame_bytes = (uint32_t) svga->dispend * row_bytes;
+
+        if (count > 0
+            && row_pixels > 0
+            && svga->x_add + count <= svga->monitor->target_buffer->w
+            && (row_bytes & 3u) == 0u
+            && (mem_off & 3u) == 0u
+            && frame_bytes <= svga->vram_display_mask + 1u
+            && mem_off <= (svga->vram_display_mask + 1u) - frame_bytes) {
+            int n     = (count <= (int) row_pixels) ? count : (int) row_pixels;
+            int dirty = svga->fullchange;
+            if (!dirty) {
+                uint32_t p0 = mem_off >> 12;
+                uint32_t p1 = (mem_off + frame_bytes - 1u) >> 12;
+                for (uint32_t p = p0; p <= p1; p++) {
+                    if (svga->changedvram[p]) {
+                        dirty = 1;
+                        break;
+                    }
+                }
+            }
+            if (dirty) {
+                if (svga->lut_map)
+                    radeon_scan_update_lut(dev, svga->pallook);
+                if (radeon_scanout_kick(dev, -1, (const uint32_t *) &svga->vram[mem_off], row_pixels,
+                                        svga->monitor->target_buffer,
+                                        svga->x_add, svga->y_add, svga->dispend,
+                                        n, count, svga->lut_map)) {
+                    dev->scan_hwcursor_deferred = 0;
+                    if (svga->vc == 0 && svga->dispon && !svga->line_callback
+                        && !svga->dac_hwcursor_latch.ena && !svga->overlay_latch.ena
+                        && !(svga->crtc[0x17] & 4) && !(svga->cgastat & 8)
+                        && svga->dispend > 2) {
+                        if (svga->hwcursor_latch.ena) {
+                            dev->scan_hwcursor_deferred = 1;
+                            svga->hwcursor_on           = 0;
+                            svga->fast_scan_skip        = 2;
+                        } else {
+                            svga->fast_scan_skip = 1;
+                        }
+                    } else if (svga->hwcursor_on) {
+                        radeon_display_scanout_wait(dev);
+                    }
+                    if (svga->firstline_draw == 2000)
+                        svga->firstline_draw = 0;
+                    svga->lastline_draw = 0;
+                    svga->memaddr       = (svga->memaddr + (uint32_t) count * 4u) & svga->vram_display_mask;
+                    return;
+                }
+            } else if (svga->vc == 0 && svga->dispon && !svga->line_callback
+                       && !svga->hwcursor_latch.ena && !svga->dac_hwcursor_latch.ena
+                       && !svga->overlay_latch.ena && !(svga->crtc[0x17] & 4)
+                       && !(svga->cgastat & 8) && svga->dispend > 2) {
+                /* Unchanged VRAM frame with no cursor/overlay: skip remaining scanlines
+                   without kicking the scanout worker or marking target_buffer dirty. */
+                svga->fast_scan_skip = 1;
+                svga->memaddr        = (svga->memaddr + (uint32_t) count * 4u) & svga->vram_display_mask;
+                return;
+            }
+        }
+    }
+
     svga_render_32bpp_highres(svga);
 }
 
