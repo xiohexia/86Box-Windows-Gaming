@@ -3747,6 +3747,70 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
             uint32_t        gen_hi = r2_gen << 16;
             const uint16_t *ibp    = ib16 + ib_skip;
 
+            /* Fast 32-byte compact R200 vertex path for Catalyst 6.2 OpenGL PSC layouts:
+               POS3f + RGBA8_UNORM + TC0_2f [+ TC1_2f] (8x smaller than 256B full R200 vertex). */
+            int r2_v32_mode = 0;
+            if ((vf_cntl & R200_VF_PROG_STREAM_ENA)
+                && dev->r200.vap_prog_stream_cntl[0] == 0x82044002u
+                && dev->r200.vap_prog_stream_cntl_ext[0] == 0u
+                && dev->r200.vap_prog_stream_cntl_ext[1] == 0u
+                && (!use_gen_vb || vtx_dw <= 8u)) {
+                uint32_t psc1 = dev->r200.vap_prog_stream_cntl[1];
+                if ((psc1 & 0xbfffu) == 0x2601u)
+                    r2_v32_mode = 1;
+                else if ((psc1 & 0xbfffbfffu) == 0x27010601u)
+                    r2_v32_mode = 2;
+            }
+
+            if (r2_v32_mode != 0) {
+                radeon_vk_vtx32_t *v32    = (radeon_vk_vtx32_t *) dev->r3d.scratch_verts;
+                uint32_t           max_dw = (r2_v32_mode == 2) ? 8u : 6u;
+                for (uint32_t i = 0; i < eff_n; i++) {
+                    uint32_t vi = (uint32_t) ibp[i];
+                    uint32_t e  = r2_remap[vi];
+                    if ((e & 0xffff0000u) != gen_hi) {
+                        uint32_t  rv  = unpacked++;
+                        uint32_t *dst = (uint32_t *) &v32[rv];
+                        r2_remap[vi]  = gen_hi | rv;
+                        uint32_t got  = use_gen_vb
+                            ? r200_fetch_gen_vb_fast(dev, &vc, gen_vb_addr, vtx_dw, vi, dst)
+                            : r200_fetch_vb_vertex_fast(dev, &vc, vi, dst, max_dw);
+                        for (uint32_t k = got; k < 8u; k++)
+                            dst[k] = 0u;
+                        inds[i] = (uint16_t) rv;
+                    } else {
+                        inds[i] = (uint16_t) e;
+                    }
+                }
+
+                dev->r3d.draw_count++;
+                if (radeon_do_log && dev->r3d.draw_count <= 32u) {
+                    uint32_t mp0 = 0x80u + (dev->r200.tcl_matrix_sel[2] & 0x7fu) * 4u;
+                    if (mp0 >= R200_VS_VEC_COUNT)
+                        mp0 = 0x88u;
+                    radeon_log("R200 3D DRAW #%llu(v32): op=0x%02x fmt=(0x%08x,0x%08x) vfc=0x%08x prim=%u walk=%u nv=%u ni=%u "
+                               "vap=0x%08x vte=0x%08x pp=0x%08x ppx=0x%08x rb=0x%08x t0=(0x%08x,0x%08x) cb0=0x%08x ms2=0x%08x "
+                               "mvp0=(%.2f,%.2f,%.2f,%.2f) v0=(%.2f,%.2f,%.2f,1.00) uv0=(%.2f,%.2f)\n",
+                               (unsigned long long) dev->r3d.draw_count, op,
+                               dev->r200.se_vtx_fmt_0, dev->r200.se_vtx_fmt_1, vf_cntl,
+                               prim_type, prim_walk, unpacked, eff_n,
+                               dev->r200.se_vap_cntl, dev->r200.se_vte_cntl,
+                               dev->r3d.pp_cntl, dev->r200.pp_cntl_x, dev->r3d.rb3d_cntl,
+                               dev->r200.tex[0].offset, dev->r200.tex[0].format,
+                               dev->r200.stage[0].cblend, dev->r200.tcl_matrix_sel[2],
+                               r100_u32_to_f32(dev->r200.tcl_vec[mp0][0]), r100_u32_to_f32(dev->r200.tcl_vec[mp0][1]),
+                               r100_u32_to_f32(dev->r200.tcl_vec[mp0][2]), r100_u32_to_f32(dev->r200.tcl_vec[mp0][3]),
+                               v32[0].pos[0], v32[0].pos[1], v32[0].pos[2],
+                               v32[0].tc0[0], v32[0].tc0[1]);
+                }
+                if (unpacked > 0u && eff_n > 0u) {
+                    int tcl_en = !!(dev->r200.se_vap_cntl & R200_VAP_TCL_ENABLE);
+                    radeon_vk_draw(dev, vk_prim, tcl_en, 7 /* R200 32B compact */,
+                                   v32, unpacked, inds, eff_n, 0);
+                }
+                return;
+            }
+
             for (uint32_t i = 0; i < eff_n; i++) {
                 uint32_t vi = (uint32_t) ibp[i];
                 uint32_t e  = r2_remap[vi];

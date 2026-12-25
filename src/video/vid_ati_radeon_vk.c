@@ -161,6 +161,7 @@ rvk_copy_wc(void *dst, const void *src, size_t bytes)
 
 /* Sizing constants for persistently-mapped streaming buffers */
 #    define RVK_VB_SIZE           (16u * 1024u * 1024u)
+#    define RVK_R200_VB_SIZE      (32u * 1024u * 1024u)
 #    define RVK_VB_DEF_BYTES      128u /* First 128 B hold static binding-1 defaults for vtx32 */
 #    define RVK_IB_SIZE           (4u * 1024u * 1024u)
 #    define RVK_UBO_SIZE          (16u * 1024u * 1024u)
@@ -1332,6 +1333,36 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
             vattrs[i].format   = VK_FORMAT_R32G32B32A32_SFLOAT;
             vattrs[i].offset   = i * 16u;
         }
+    } else if (key->compact_vtx == 7u) {
+        /* R200 compact 32-byte vertex: POS3f + RGBA8_UNORM + TC0_2f + TC1_2f; other attrs from binding 1 */
+        vbinds[0].stride    = (uint32_t) sizeof(radeon_vk_vtx32_t);
+        vbinds[1].binding   = 1;
+        vbinds[1].stride    = 0;
+        vbinds[1].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+        num_vbinds          = 2u;
+        num_vattrs          = 16u;
+        for (uint32_t i = 0; i < 16u; i++) {
+            vattrs[i].location = i;
+            vattrs[i].binding  = 1u;
+            vattrs[i].format   = VK_FORMAT_R32G32B32A32_SFLOAT;
+            vattrs[i].offset   = 16u; /* (0, 0, 0, 1) default for COLOR1..3, TEX2..5, POS1 */
+        }
+        vattrs[0].binding  = 0u;
+        vattrs[0].format   = VK_FORMAT_R32G32B32_SFLOAT;
+        vattrs[0].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, pos);
+        vattrs[1].offset   = 80u; /* R200 NORM0 = (0, 0, 1, 1) */
+        vattrs[2].binding  = 0u;
+        vattrs[2].format   = VK_FORMAT_R8G8B8A8_UNORM;
+        vattrs[2].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, diffuse);
+        vattrs[6].binding  = 0u;
+        vattrs[6].format   = VK_FORMAT_R32G32_SFLOAT;
+        vattrs[6].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, tc0);
+        vattrs[7].binding  = 0u;
+        vattrs[7].format   = VK_FORMAT_R32G32_SFLOAT;
+        vattrs[7].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, tc1);
+        vattrs[12].offset  = 48u; /* WEIGHTS = (1, 0, 0, 0) */
+        vattrs[14].offset  = 48u; /* PTSZ/SHIN/PVMS = (1, 0, 0, 0) */
+        vattrs[15].offset  = 64u; /* DISCRETE_FOG = (1, 0, 0, 1) */
     } else if (key->compact_vtx == 2u || key->compact_vtx == 3u || key->compact_vtx == 4u || key->compact_vtx == 5u) {
         int is_v24  = (key->compact_vtx == 3u);
         int is_v40  = (key->compact_vtx == 5u);
@@ -3143,7 +3174,7 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     uint32_t vtx_stride = (compact_vtx == 6) ? (uint32_t) sizeof(radeon_r200_vertex_t)
         : ((compact_vtx == 3) ? 24u
            : ((compact_vtx == 5) ? 40u
-              : ((compact_vtx == 2 || compact_vtx == 4) ? (uint32_t) sizeof(radeon_vk_vtx32_t)
+              : ((compact_vtx == 2 || compact_vtx == 4 || compact_vtx == 7) ? (uint32_t) sizeof(radeon_vk_vtx32_t)
                  : ((compact_vtx == 1) ? (uint32_t) sizeof(radeon_vk_vtx64_t)
                     : (uint32_t) sizeof(radeon_vk_vertex_t)))));
     uint32_t vb_bytes   = num_verts * vtx_stride;
@@ -5742,8 +5773,9 @@ radeon_vk_init(radeon_t *dev)
     VkMemoryPropertyFlags host_cached = host_coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     int                   rt_cached   = 0;
     int                   vb_rebar    = 0;
+    uint32_t vb_buf_sz  = dev->is_r200 ? RVK_R200_VB_SIZE : RVK_VB_SIZE;
     uint32_t ubo_buf_sz = dev->is_r200 ? RVK_R200_UBO_SIZE : RVK_UBO_SIZE;
-    if (!rvk_create_buf(vk, RVK_VB_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_rebar, host_coh, &vk->vb, &vb_rebar)
+    if (!rvk_create_buf(vk, vb_buf_sz, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_rebar, host_coh, &vk->vb, &vb_rebar)
         || !rvk_create_buf(vk, RVK_IB_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host_rebar, host_coh, &vk->ib, NULL)
         || !rvk_create_buf(vk, ubo_buf_sz, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host_rebar, host_coh, &vk->ubo, NULL)
         || !rvk_create_buf(vk, RVK_TEX_STAGING_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_rebar, host_coh, &vk->tex_staging, NULL)
@@ -5773,13 +5805,15 @@ radeon_vk_init(radeon_t *dev)
         return NULL;
     }
 
-    /* Populate static binding-1 default attributes in vb[0..63] for 32-byte vtx32 pipelines */
+    /* Populate static binding-1 default attributes in vb[0..95] for 32-byte vtx32 / R200 compact pipelines */
     {
-        static const float vtx32_defs[16] = {
-            0.0f, 0.0f, 1.0f, 0.0f, /* offset  0: def_norm */
-            0.0f, 0.0f, 0.0f, 1.0f, /* offset 16: def_spec */
-            0.0f, 0.0f, 1.0f, 1.0f, /* offset 32: def_tc2 */
-            1.0f, 0.0f, 0.0f, 0.0f  /* offset 48: def_weights */
+        static const float vtx32_defs[24] = {
+            0.0f, 0.0f, 1.0f, 0.0f, /* offset  0: R100 def_norm */
+            0.0f, 0.0f, 0.0f, 1.0f, /* offset 16: def_spec / R200 COLOR1..3, TEX2..5, POS1 */
+            0.0f, 0.0f, 1.0f, 1.0f, /* offset 32: R100 def_tc2 */
+            1.0f, 0.0f, 0.0f, 0.0f, /* offset 48: def_weights / R200 WEIGHTS, PTSZ */
+            1.0f, 0.0f, 0.0f, 1.0f, /* offset 64: R200 DISCRETE_FOG */
+            0.0f, 0.0f, 1.0f, 1.0f  /* offset 80: R200 NORM0 */
         };
         rvk_copy_wc(vk->vb.mapped, vtx32_defs, sizeof(vtx32_defs));
         rvk_reset_ring_for_slot(vk, 0u);
