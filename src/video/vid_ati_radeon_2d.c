@@ -147,7 +147,7 @@ r100_write_pixel(radeon_t *dev, uint32_t base_vram, uint32_t pitch, int x, int y
 {
     uint32_t off = (base_vram + (uint32_t) y * pitch + (uint32_t) x * (uint32_t) bpp) & dev->vram_mask;
     uint8_t *p   = &dev->svga.vram[off];
-    dev->r3d.vram_block_gen[(off >> 16) & 1023u]++;
+    dev->r3d.vram_block_gen[(off >> 16) & RADEON_VRAM_BLOCK_MASK]++;
 
     switch (bpp) {
         case 1:
@@ -773,7 +773,7 @@ r100_2d_hostdata_dword(radeon_t *dev, uint32_t dw, int is_last)
                 if (off + 4u <= dev->vram_size) {
                     *(uint32_t *) &dev->svga.vram[off] = dw;
                     dev->svga.changedvram[off >> 12]   = dev->svga.monitor->mon_changeframecount;
-                    dev->r3d.vram_block_gen[(off >> 16) & 1023u]++;
+                    dev->r3d.vram_block_gen[(off >> 16) & RADEON_VRAM_BLOCK_MASK]++;
                     hd->cur_x += pxs;
                     if (hd->cur_x >= hd->width) {
                         hd->cur_x = 0;

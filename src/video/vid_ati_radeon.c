@@ -172,7 +172,7 @@ static inline void
 radeon_lfb_sync_rt(radeon_t *dev, uint32_t off, int is_write)
 {
     if (is_write) {
-        const uint32_t blk = (off >> 16) & 1023u;
+        const uint32_t blk = (off >> 16) & RADEON_VRAM_BLOCK_MASK;
         if (dev->r3d.lfb_last_dirty_block != blk) {
             dev->r3d.lfb_last_dirty_block = blk;
             dev->r3d.vram_block_gen[blk]++;
@@ -378,7 +378,7 @@ radeon_lfb_write_l_run(uint32_t addr, const uint32_t *src, uint32_t n, void *pri
     if (__builtin_expect(p0 == p1, 1)) {
         if (dev->svga.changedvram[p0] != dev->svga.monitor->mon_changeframecount)
             dev->svga.changedvram[p0] = dev->svga.monitor->mon_changeframecount;
-        const uint32_t blk = (off >> 16) & 1023u;
+        const uint32_t blk = (off >> 16) & RADEON_VRAM_BLOCK_MASK;
         if (dev->r3d.lfb_last_dirty_block != blk) {
             dev->r3d.lfb_last_dirty_block = blk;
             dev->r3d.vram_block_gen[blk]++;
@@ -616,9 +616,9 @@ radeon_reg_readl_inner(radeon_t *dev, uint32_t addr)
         case RADEON_CONFIG_APER_0_BASE:
             return dev->lfb_base;
         case RADEON_CONFIG_APER_1_BASE:
-            return dev->lfb_base + (RADEON_LFB_SIZE >> 1);
+            return dev->lfb_base + (dev->lfb_size >> 1);
         case RADEON_CONFIG_APER_SIZE:
-            return RADEON_LFB_SIZE;
+            return dev->lfb_size;
         case RADEON_CONFIG_REG_1_BASE:
             return dev->mmio_base;
         case RADEON_CONFIG_REG_APER_SIZE:
@@ -642,6 +642,8 @@ radeon_reg_readl_inner(radeon_t *dev, uint32_t addr)
             return dev->mem_sdram_mode_reg;
         case RADEON_MEM_REFRESH_CNTL:
             return dev->mem_refresh_cntl;
+        case RADEON_MC_AGP_BASE_2:
+            return dev->r200.mc_agp_base_2;
         case RADEON_AGP_BASE:
             return dev->agp_base;
         case RADEON_AGP_CNTL:
@@ -707,7 +709,7 @@ radeon_reg_readl_inner(radeon_t *dev, uint32_t addr)
         uint32_t       slot = (addr >> 2) & 16383u;
         if (!logged_r[slot]) {
             logged_r[slot] = 1;
-            radeon_log("RADEON R100: unhandled RD reg 0x%04x\n", addr);
+            radeon_log("RADEON %s: unhandled RD reg 0x%04x\n", dev->is_r200 ? "R200" : "R100", addr);
         }
     }
     return 0;
@@ -891,6 +893,9 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_MEM_REFRESH_CNTL:
             dev->mem_refresh_cntl = val;
             return;
+        case RADEON_MC_AGP_BASE_2:
+            dev->r200.mc_agp_base_2 = val;
+            return;
         case RADEON_AGP_BASE:
             dev->agp_base = val;
             return;
@@ -968,7 +973,7 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
         uint32_t       slot = (addr >> 2) & 16383u;
         if (!logged_w[slot]) {
             logged_w[slot] = 1;
-            radeon_log("RADEON R100: unhandled WR reg 0x%04x = 0x%08x\n", addr, val);
+            radeon_log("RADEON %s: unhandled WR reg 0x%04x = 0x%08x\n", dev->is_r200 ? "R200" : "R100", addr, val);
         }
     }
 }
@@ -1120,7 +1125,7 @@ radeon_update_mappings(radeon_t *dev)
     int mem_en = !!(dev->pci_regs[PCI_REG_COMMAND] & PCI_COMMAND_MEM);
 
     if (mem_en && dev->lfb_base) {
-        mem_mapping_set_addr(&dev->lfb_mapping, dev->lfb_base, RADEON_LFB_SIZE);
+        mem_mapping_set_addr(&dev->lfb_mapping, dev->lfb_base, dev->lfb_size);
         mem_mapping_enable(&dev->lfb_mapping);
     } else {
         mem_mapping_disable(&dev->lfb_mapping);
@@ -1294,7 +1299,7 @@ radeon_pci_write(UNUSED(int func), int addr, UNUSED(int len), uint8_t val, void 
             dev->pci_regs[addr] = val;
             break;
         case PCI_REG_BAR0_BYTE3:
-            dev->lfb_base = ((uint32_t) val << 24) & ~(RADEON_LFB_SIZE - 1u);
+            dev->lfb_base = ((uint32_t) val << 24) & ~(dev->lfb_size - 1u);
             radeon_update_mappings(dev);
             break;
         case PCI_REG_BAR1_BYTE1:
@@ -1416,14 +1421,15 @@ radeon_reset(void *priv)
     dev->test_debug_mux  = 0;
     dev->se_cntl_status  = 0;
 
-    /* R100 128-bit SDR memory controller defaults (2 channels, SDR). */
+    /* R100 128-bit SDR / R200 128-bit DDR memory controller defaults (2 channels). */
     dev->mem_cntl           = 0x00000001u; /* 2 channels (128-bit) */
     dev->mem_timing_cntl    = 0x00000000u;
     dev->mc_fb_location     = ((dev->vram_size - 1u) & 0xffff0000u); /* [0 .. vram_size-1] */
     dev->mc_agp_location    = 0x00ffffffu;                           /* disabled by default */
     dev->mem_init_lat_timer = 0x34444444u;
-    dev->mem_sdram_mode_reg = 0x20000000u; /* SDR (bit 30 = 0) */
+    dev->mem_sdram_mode_reg = dev->is_r200 ? 0x60000000u : 0x20000000u; /* bit 30 = DDR */
     dev->mem_refresh_cntl   = 0x00000000u;
+    dev->r200.mc_agp_base_2 = 0;
     dev->agp_base           = 0;
     dev->agp_cntl           = 0x000e0000u;
     dev->aic_cntl           = 0;
@@ -1551,13 +1557,15 @@ radeon_snapshot_save(snapshot_stream_t *s, void *priv)
         snap_write(s, &dev->r3d.rt_dirty_from_vram,
                    offsetof(radeon_t, r3d.perf_hostdata_bytes) - offsetof(radeon_t, r3d.rt_dirty_from_vram)) < 0)
         return -1;
+    if (dev->is_r200 && snap_write_pod(s, dev->r200) < 0)
+        return -1;
     return 0;
 }
 
 static int
 radeon_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
 {
-    if (version != 1)
+    if (version != 1 && version != 2)
         return -1;
     radeon_t *dev = (radeon_t *) priv;
 
@@ -1582,10 +1590,25 @@ radeon_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
         radeon_pm4_stream_load(s, &dev->cp_ind_stream) < 0 ||
         radeon_pm4_stream_load(s, &dev->cp_ib_stream) < 0 ||
         snap_read(s, &dev->default_offset, offsetof(radeon_t, r3d) - offsetof(radeon_t, default_offset)) < 0 ||
-        snap_read(s, &dev->r3d.pp_cntl, offsetof(radeon_t, r3d.scratch_verts) - offsetof(radeon_t, r3d.pp_cntl)) < 0 ||
-        snap_read(s, &dev->r3d.rt_dirty_from_vram,
-                  offsetof(radeon_t, r3d.perf_hostdata_bytes) - offsetof(radeon_t, r3d.rt_dirty_from_vram)) < 0)
+        snap_read(s, &dev->r3d.pp_cntl, offsetof(radeon_t, r3d.scratch_verts) - offsetof(radeon_t, r3d.pp_cntl)) < 0)
         return -1;
+
+    if (version == 1) {
+        /* v1 snapshots stored ephemeral vram_block_gen[1024] between lfb_last_dirty_block and ubo_gen. */
+        uint32_t old_gen[1024];
+        if (snap_read(s, &dev->r3d.rt_dirty_from_vram,
+                      offsetof(radeon_t, r3d.ubo_gen) - offsetof(radeon_t, r3d.rt_dirty_from_vram)) < 0 ||
+            snap_read(s, old_gen, sizeof(old_gen)) < 0 ||
+            snap_read(s, &dev->r3d.ubo_gen,
+                      offsetof(radeon_t, r3d.perf_hostdata_bytes) - offsetof(radeon_t, r3d.ubo_gen)) < 0)
+            return -1;
+    } else {
+        if (snap_read(s, &dev->r3d.rt_dirty_from_vram,
+                      offsetof(radeon_t, r3d.perf_hostdata_bytes) - offsetof(radeon_t, r3d.rt_dirty_from_vram)) < 0)
+            return -1;
+        if (dev->is_r200 && snap_read_pod(s, dev->r200) < 0)
+            return -1;
+    }
 
     /* Re-apply PCI BAR, ROM BAR, I/O, VGA decode, banking, DAC, and IRQ state. */
     radeon_update_mappings(dev);
@@ -1624,16 +1647,23 @@ radeon_init(const device_t *info)
 
     dev->pci_slot      = 0xff;
     dev->is_agp        = !!(info->flags & DEVICE_AGP);
-    dev->pci_device_id = RADEON_PCI_DEVICE_R100_QD;
+    dev->is_r200       = (info->local != 0);
+    dev->pci_device_id = dev->is_r200 ? RADEON_PCI_DEVICE_R200_QL : RADEON_PCI_DEVICE_R100_QD;
     dev->ref_freq_hz   = RADEON_REF_FREQ_HZ;
     dev->vga_disabled  = (device_get_instance() > 1);
     dev->has_bios_rom  = 1;
 
     int cfg_vram_mb = device_get_config_int("memory");
-    if (cfg_vram_mb != 32 && cfg_vram_mb != 64)
-        cfg_vram_mb = 64;
+    if (dev->is_r200) {
+        if (cfg_vram_mb != 64 && cfg_vram_mb != 128)
+            cfg_vram_mb = 64;
+    } else {
+        if (cfg_vram_mb != 32 && cfg_vram_mb != 64)
+            cfg_vram_mb = 64;
+    }
     dev->vram_size = (uint32_t) cfg_vram_mb << 20;
     dev->vram_mask = dev->vram_size - 1u;
+    dev->lfb_size  = (dev->vram_size <= RADEON_LFB_SIZE) ? RADEON_LFB_SIZE : RADEON_LFB_SIZE_128MB;
 
     video_inform_card(&svga->timing, dev->is_agp ? &timing_radeon_agp : &timing_radeon_pci, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
 
@@ -1667,25 +1697,61 @@ radeon_init(const device_t *info)
     mem_mapping_disable(&dev->lfb_mapping);
     mem_mapping_disable(&dev->mmio_mapping);
 
-    rom_init(&dev->bios_rom, RADEON_ROM_PATH_7200,
+    const char *rom_path = RADEON_ROM_PATH_7200;
+    if (dev->is_r200) {
+        rom_path = rom_present(RADEON_ROM_PATH_8500_AIW) ? RADEON_ROM_PATH_8500_AIW : RADEON_ROM_PATH_8500;
+    }
+    rom_init(&dev->bios_rom, rom_path,
              0xc0000, RADEON_ROM_SIZE, RADEON_ROM_SIZE - 1u, 0, MEM_MAPPING_EXTERNAL);
-    /* Some Radeon 7200 .VBI dumps were captured from post-POST shadow RAM with
-     * non-zero cached BDF/CS/BAR1 at 0x130..0x135 (e.g. 0x0100/0xC000/0xD000).
-     * When 0x130 != 0, the VBIOS skips querying BAR1 via INT 1Ah and writes
-     * BIOS_1_SCRATCH to the stale I/O port (0xD000), hanging any board that
-     * assigns BAR1 elsewhere (such as 0xD800 on ASUS P3B-F). Clear the stale
-     * runtime cache and rebalance the 8-bit option-ROM checksum. */
-    if (dev->bios_rom.rom && dev->bios_rom.sz >= 0x140) {
-        uint32_t rom_sz = (uint32_t) dev->bios_rom.rom[2] * 512u;
-        if (rom_sz >= 0x140u && rom_sz <= (uint32_t) dev->bios_rom.sz
-            && dev->bios_rom.rom[0] == 0x55 && dev->bios_rom.rom[1] == 0xaa
-            && (dev->bios_rom.rom[0x130] != 0 || dev->bios_rom.rom[0x131] != 0)
-            && dev->bios_rom.rom[0x132] == 0x00 && dev->bios_rom.rom[0x133] == 0xc0) {
-            memset(&dev->bios_rom.rom[0x130], 0, 6);
-            uint8_t sum = 0;
-            for (uint32_t i = 0; i < rom_sz - 1u; i++)
-                sum = (uint8_t) (sum + dev->bios_rom.rom[i]);
-            dev->bios_rom.rom[rom_sz - 1u] = (uint8_t) (0u - sum);
+    if (dev->bios_rom.rom && dev->bios_rom.sz >= 0x180) {
+        uint8_t *rom    = dev->bios_rom.rom;
+        uint32_t rom_sz = (uint32_t) rom[2] * 512u;
+        if (rom_sz >= 0x180u && rom_sz <= (uint32_t) dev->bios_rom.sz
+            && rom[0] == 0x55 && rom[1] == 0xaa) {
+            int rom_patched = 0;
+            /* Auto-detect PCI device ID from PCIR header on R200 (supports 0x4242 AIW, 0x514C, 0x514D). */
+            if (dev->is_r200) {
+                uint32_t pcir_off = (uint32_t) (rom[0x18] | (rom[0x19] << 8));
+                if (pcir_off + 8u <= rom_sz && memcmp(&rom[pcir_off], "PCIR", 4) == 0) {
+                    uint16_t vid = (uint16_t) (rom[pcir_off + 4] | (rom[pcir_off + 5] << 8));
+                    uint16_t did = (uint16_t) (rom[pcir_off + 6] | (rom[pcir_off + 7] << 8));
+                    if (vid == RADEON_PCI_VENDOR && did != 0)
+                        dev->pci_device_id = did;
+                }
+            }
+            /* Some Radeon .VBI dumps were captured from post-POST shadow RAM with
+             * non-zero cached BDF/CS/BAR1 (at 0x130..0x135 on R100, or ati_hdr+0x16
+             * on R200). When non-zero, the VBIOS skips querying BAR1 via INT 1Ah and
+             * writes BIOS_1_SCRATCH to the stale I/O port (e.g. 0xD000), hanging any
+             * board that assigns BAR1 elsewhere (such as 0xD800 on ASUS P3B-F). */
+            uint32_t cache_off = 0x130u;
+            if (dev->is_r200) {
+                uint32_t ati_hdr = (uint32_t) (rom[0x48] | (rom[0x49] << 8));
+                cache_off        = ati_hdr + 0x16u;
+            }
+            if (cache_off + 6u <= rom_sz
+                && (rom[cache_off] != 0 || rom[cache_off + 1] != 0)
+                && rom[cache_off + 2] == 0x00 && rom[cache_off + 3] == 0xc0) {
+                memset(&rom[cache_off], 0, 6);
+                rom_patched = 1;
+            }
+            /* The AIW Radeon 8500DV post-POST VBI dump also contains a 6-byte unreal-mode
+             * companion-chip init call (0x632: call 0x777e; call 0x77ce) targeting a stale
+             * BAR2 (0xed120000) that leaves FS in 4 GB unreal mode without restoring it,
+             * breaking Win98SE EMM386/VMM32 real-mode MCB walking. Skip it cleanly. */
+            if (dev->is_r200 && rom_sz > 0x7800u
+                && rom[0x632] == 0xe8 && rom[0x633] == 0x49 && rom[0x634] == 0x71
+                && rom[0x635] == 0xe8 && rom[0x636] == 0x96 && rom[0x637] == 0x71
+                && rom[0x77ca] == 0x12 && rom[0x77cb] == 0xed) {
+                memset(&rom[0x632], 0x90, 6);
+                rom_patched = 1;
+            }
+            if (rom_patched) {
+                uint8_t sum = 0;
+                for (uint32_t i = 0; i < rom_sz - 1u; i++)
+                    sum = (uint8_t) (sum + rom[i]);
+                rom[rom_sz - 1u] = (uint8_t) (0u - sum);
+            }
         }
     }
     mem_mapping_set_handler(&dev->bios_rom.mapping,
@@ -1701,13 +1767,14 @@ radeon_init(const device_t *info)
     pci_add_card(dev->is_agp ? PCI_ADD_AGP : PCI_ADD_NORMAL,
                  radeon_pci_read, radeon_pci_write, dev, &dev->pci_slot);
 
-    snapshot_register("RADEON", 1, radeon_snapshot_save, radeon_snapshot_load, dev);
+    snapshot_register("RADEON", 2, radeon_snapshot_save, radeon_snapshot_load, dev);
     snapshot_register_quiesce(radeon_snapshot_pre_save, radeon_snapshot_post_load, dev);
 
-    radeon_log("RADEON R100: initialized (%s, %d MB VRAM, PCI %04x:%04x subsys %04x:%04x)\n",
-               dev->is_agp ? "AGP" : "PCI", cfg_vram_mb,
+    radeon_log("RADEON %s: initialized (%s, %d MB VRAM, LFB %u MB, PCI %04x:%04x subsys %04x:%04x, ROM %s)\n",
+               dev->is_r200 ? "R200" : "R100",
+               dev->is_agp ? "AGP" : "PCI", cfg_vram_mb, dev->lfb_size >> 20,
                RADEON_PCI_VENDOR, dev->pci_device_id,
-               dev->pci_subsys_vendor, dev->pci_subsys_id);
+               dev->pci_subsys_vendor, dev->pci_subsys_id, rom_path);
 
     return dev;
 }
@@ -1734,6 +1801,12 @@ static int
 radeon_available(void)
 {
     return rom_present(RADEON_ROM_PATH_7200);
+}
+
+static int
+radeon_8500_available(void)
+{
+    return rom_present(RADEON_ROM_PATH_8500_AIW) || rom_present(RADEON_ROM_PATH_8500);
 }
 
 static void
@@ -1796,5 +1869,38 @@ const device_t ati_radeon_7200_agp_device = {
     .speed_changed = radeon_speed_changed,
     .force_redraw  = radeon_force_redraw,
     .config        = radeon_7200_config
+};
+
+static const device_config_t radeon_8500_config[] = {
+    {
+        .name           = "memory",
+        .description    = "Memory size",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = 64,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "64 MB",  .value = 64  },
+            { .description = "128 MB", .value = 128 },
+            { .description = ""                     }
+        },
+        .bios           = { { 0 } }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+};
+
+const device_t ati_radeon_8500_agp_device = {
+    .name          = "ATI Radeon 8500 AGP (R200)",
+    .internal_name = "ati_radeon_8500_agp",
+    .flags         = DEVICE_AGP,
+    .local         = 1,
+    .init          = radeon_init,
+    .close         = radeon_close,
+    .reset         = radeon_reset,
+    .available     = radeon_8500_available,
+    .speed_changed = radeon_speed_changed,
+    .force_redraw  = radeon_force_redraw,
+    .config        = radeon_8500_config
 };
 /* clang-format on */

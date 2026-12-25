@@ -627,8 +627,8 @@ typedef struct radeon_vk_t {
     /* Persistent 1:1 GPU mirror of guest VRAM (lazily synced per 64 KB block via vram_block_gen):
        eliminates per-frame ReBAR re-uploads of static track/car vertex buffers! */
     rvk_buf_t       vram_buf;
-    uint32_t        vram_synced_gen[1024];
-    uint64_t        vram_block_used_batch[1024];
+    uint32_t        vram_synced_gen[RADEON_VRAM_MAX_BLOCKS];
+    uint64_t        vram_block_used_batch[RADEON_VRAM_MAX_BLOCKS];
     uint32_t        perf_vb_hits;
     uint32_t        perf_vram_syncs;
 
@@ -1519,8 +1519,8 @@ rvk_vram_off_blocks_gen(const radeon_t *dev, uint32_t start, uint32_t total_byte
     uint32_t end = start + total_bytes - 1u;
     if (end >= dev->vram_size)
         end = dev->vram_size - 1u;
-    uint32_t b0  = (start >> 16) & 1023u;
-    uint32_t b1  = (end >> 16) & 1023u;
+    uint32_t b0  = (start >> 16) & RADEON_VRAM_BLOCK_MASK;
+    uint32_t b1  = (end >> 16) & RADEON_VRAM_BLOCK_MASK;
     uint64_t sum = 0u;
     for (uint32_t b = b0; b <= b1; b++)
         sum += (uint64_t) dev->r3d.vram_block_gen[b];
@@ -2846,8 +2846,8 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     if (vk->vram_buf.buf != VK_NULL_HANDLE && v_ptr >= vram_lo && v_ptr < vram_hi) {
         uint32_t vram_off = (uint32_t) (v_ptr - vram_lo);
         if ((uint64_t) vram_off + (uint64_t) vb_bytes <= (uint64_t) vk->vram_buf.size) {
-            uint32_t b0 = (vram_off >> 16) & 1023u;
-            uint32_t b1 = ((vram_off + vb_bytes - 1u) >> 16) & 1023u;
+            uint32_t b0 = (vram_off >> 16) & RADEON_VRAM_BLOCK_MASK;
+            uint32_t b1 = ((vram_off + vb_bytes - 1u) >> 16) & RADEON_VRAM_BLOCK_MASK;
             int      ok = 1;
             for (uint32_t b = b0; b <= b1; b++) {
                 uint32_t g = dev->r3d.vram_block_gen[b];
@@ -4856,14 +4856,14 @@ radeon_vk_init(radeon_t *dev)
     /* Optional 1:1 persistent GPU mirror of guest VRAM for zero-copy static VBs across frames. */
     int      vram_buf_rebar = 0;
     uint32_t vram_mirror_sz = dev->vram_size;
-    if (vram_mirror_sz > (64u * 1024u * 1024u))
-        vram_mirror_sz = 64u * 1024u * 1024u;
+    if (vram_mirror_sz > RADEON_LFB_SIZE_128MB)
+        vram_mirror_sz = RADEON_LFB_SIZE_128MB;
     if (vram_mirror_sz > 0u) {
         rvk_create_buf(vk, vram_mirror_sz,
                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                        host_rebar, host_coh, &vk->vram_buf, &vram_buf_rebar);
     }
-    for (uint32_t i = 0; i < 1024u; i++) {
+    for (uint32_t i = 0; i < RADEON_VRAM_MAX_BLOCKS; i++) {
         vk->vram_synced_gen[i]       = UINT32_MAX;
         vk->vram_block_used_batch[i] = 0u;
     }
@@ -4912,7 +4912,7 @@ radeon_vk_reset(radeon_vk_t *vk)
         vk->draws        = vk->pass_bufs[0].draws;
         vk->tex_uploads  = vk->pass_bufs[0].tex_uploads;
     }
-    for (uint32_t i = 0; i < 1024u; i++) {
+    for (uint32_t i = 0; i < RADEON_VRAM_MAX_BLOCKS; i++) {
         vk->vram_synced_gen[i]       = UINT32_MAX;
         vk->vram_block_used_batch[i] = 0u;
     }

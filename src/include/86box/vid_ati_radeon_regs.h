@@ -15,9 +15,12 @@
 #define VIDEO_ATI_RADEON_REGS_H
 /* clang-format off */
 
-/* PCI identity: ATI Radeon R100 (QD = 0x5144, Radeon DDR/SDR / Radeon 7200). */
+/* PCI identity: ATI Radeon R100 (QD = 0x5144, Radeon 7200) and R200 (Radeon 8500). */
 #define RADEON_PCI_VENDOR           0x1002
 #define RADEON_PCI_DEVICE_R100_QD   0x5144
+#define RADEON_PCI_DEVICE_R200_QL   0x514c /* Radeon 8500 Retail / LE */
+#define RADEON_PCI_DEVICE_R200_QM   0x514d /* Radeon 9100 */
+#define RADEON_PCI_DEVICE_R200_BB   0x4242 /* All-in-Wonder Radeon 8500DV */
 #define RADEON_ROM_STRAP_SUBSYS     0x74 /* ROM bytes 0x74-0x77: subsys VID, DID (LE) */
 
 /* PCI capability chain:
@@ -34,15 +37,20 @@
 #define RADEON_PMI_PMC              0x0602     /* PMI 1.1, D1/D2 */
 
 /* BAR sizes:
-   BAR0: 64 MB linear framebuffer aperture (covers full 32/64 MB VRAM cleanly on PCI/AGP)
+   BAR0: 64 MB or 128 MB linear framebuffer aperture
    BAR1: 256-byte I/O register block
-   BAR2: 64 KB memory-mapped register block (R100 3D/TCL regs extend past 0x2000) */
+   BAR2: 64 KB memory-mapped register block (R100/R200 3D/TCL regs extend past 0x2000) */
 #define RADEON_LFB_SIZE             0x04000000u /* 64 MB */
+#define RADEON_LFB_SIZE_128MB       0x08000000u /* 128 MB */
+#define RADEON_VRAM_MAX_BLOCKS      2048u       /* 2048 x 64 KB = 128 MB max VRAM */
+#define RADEON_VRAM_BLOCK_MASK      2047u
 #define RADEON_IO_SIZE              0x00000100u /* 256 B */
 #define RADEON_MMIO_SIZE            0x00010000u /* 64 KB */
 #define RADEON_ROM_SIZE             0x00020000u /* 128 KB ROM BAR window */
 
 #define RADEON_ROM_PATH_7200        "roms/video/ati_radeon/radeon7200_155-155mhz.VBI"
+#define RADEON_ROM_PATH_8500_AIW    "roms/video/ati_radeon/radeon8500_AIW.VBI"
+#define RADEON_ROM_PATH_8500        "roms/video/ati_radeon/radeon8500.VBI"
 
 /* Reference oscillator (XTALIN): 27.00 MHz from Radeon 7200 PLL info block. */
 #define RADEON_REF_FREQ_HZ          27000000.0
@@ -246,16 +254,41 @@
 #define RADEON_CUR_CLR0             0x026c
 #define RADEON_CUR_CLR1             0x0270
 
-/* Display misc / TV / FP stubs. */
+/* Display misc / TV / FP stubs & R200 dual-head CRTC2/DAC2. */
 #define RADEON_FP_GEN_CNTL          0x0284
+#define RADEON_FP2_GEN_CNTL         0x0288
 #define RADEON_FP_HORZ_STRETCH      0x028c
 #define RADEON_FP_VERT_STRETCH      0x0290
 #define RADEON_LVDS_GEN_CNTL        0x02d0
 #define RADEON_GRPH_BUFFER_CNTL     0x02f0
 #define RADEON_TMDS_TRANSMITTER_CNTL 0x02a4
+#define RADEON_CRTC2_H_TOTAL_DISP   0x0300
+#define RADEON_CRTC2_H_SYNC_STRT_WID 0x0304
+#define RADEON_CRTC2_V_TOTAL_DISP   0x0308
+#define RADEON_CRTC2_V_SYNC_STRT_WID 0x030c
+#define RADEON_CRTC2_VLINE_CRNT_VLINE 0x0310
+#define RADEON_CRTC2_CRNT_FRAME     0x0314
+#define RADEON_CRTC2_GUI_TRIG_VLINE 0x0318
+#define RADEON_CRTC2_OFFSET         0x0324
+#define RADEON_CRTC2_OFFSET_CNTL    0x0328
+#define RADEON_CRTC2_PITCH          0x032c
+#define RADEON_CRTC2_DISPLAY_BASE_ADDR 0x033c
+#define RADEON_CUR2_OFFSET          0x0360
+#define RADEON_CUR2_HORZ_VERT_POSN  0x0364
+#define RADEON_CUR2_HORZ_VERT_OFF   0x0368
+#define RADEON_CUR2_CLR0            0x036c
+#define RADEON_CUR2_CLR1            0x0370
+#define RADEON_GRPH2_BUFFER_CNTL    0x03f0
+#define RADEON_CRTC2_GEN_CNTL       0x03f8
+#define RADEON_CRTC2_STATUS         0x03fc
+#define RADEON_TV_MASTER_CNTL       0x0800
+#define RADEON_TV_DAC_CNTL          0x088c
 #define RADEON_DISP_MISC_CNTL       0x0d00
 #define RADEON_DISP_PWR_MAN         0x0d08
+#define RADEON_DISP_HW_DEBUG        0x0d14
+#define RADEON_DISP_MERGE_CNTL      0x0d60
 #define RADEON_DISP_OUTPUT_CNTL     0x0d64
+#define RADEON_DISP2_MERGE_CNTL     0x0d68
 #define RADEON_DAC_EXT_CNTL         0x0280
 #define RADEON_SE_CNTL_STATUS       0x2140
 
@@ -380,6 +413,10 @@
 #define RADEON_PLL_MCLK_CNTL        0x12
 #define RADEON_PLL_TEST_CNTL        0x13
 #define RADEON_PLL_CLK_PWRMGT_CNTL  0x14
+#define RADEON_PLL_P2PLL_CNTL       0x2a
+#define RADEON_PLL_P2PLL_REF_DIV    0x2b
+#define RADEON_PLL_P2PLL_DIV_0      0x2c
+#define RADEON_PLL_PIXCLKS_CNTL     0x2d
 #define RADEON_PLL_COUNT            64
 
 #define RADEON_PPLL_RESET           (1u << 0)

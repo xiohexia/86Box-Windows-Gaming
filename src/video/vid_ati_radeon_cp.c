@@ -110,7 +110,7 @@ radeon_mc_writel(radeon_t *dev, uint32_t mc_addr, uint32_t val)
         if (off + 3u < dev->vram_size) {
             *(uint32_t *) &dev->svga.vram[off] = val;
             dev->svga.changedvram[off >> 12]   = dev->svga.monitor->mon_changeframecount;
-            dev->r3d.vram_block_gen[(off >> 16) & 1023u]++;
+            dev->r3d.vram_block_gen[(off >> 16) & RADEON_VRAM_BLOCK_MASK]++;
         }
         return;
     }

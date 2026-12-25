@@ -75,10 +75,12 @@ typedef struct radeon_t {
     uint16_t pci_subsys_vendor;
     uint16_t pci_subsys_id;
     int      is_agp;
+    int      is_r200;
     int      vga_disabled;
     int      has_bios_rom;
 
     uint32_t lfb_base;
+    uint32_t lfb_size;
     uint32_t io_base;
     uint32_t mmio_base;
     uint32_t io_mapped_base;
@@ -427,7 +429,6 @@ typedef struct radeon_t {
         uint32_t zb_dirty_from_vram;
         uint32_t tex_gen;
         uint32_t lfb_last_dirty_block; /* Coalesced 64KB VRAM block already bumped since last CP/3D/2D consumer */
-        uint32_t vram_block_gen[1024]; /* 64KB block write generation (covers up to 64MB VRAM) */
         uint32_t ubo_gen;
         uint64_t draw_count;
         uint32_t prev_col_off;
@@ -466,7 +467,40 @@ typedef struct radeon_t {
         /* Opaque native Vulkan backend context */
         int                 vk_bgra_vtx;
         struct radeon_vk_t *vk;
+
+        /* Ephemeral 64KB block write generation (covers up to 128MB VRAM; rebuilt on snapshot load) */
+        uint32_t vram_block_gen[RADEON_VRAM_MAX_BLOCKS];
     } r3d;
+
+    /* R200-specific display / MC / 3D extension state */
+    struct {
+        uint32_t mc_agp_base_2;
+        uint32_t fp2_gen_cntl;
+        uint32_t crtc2_h_total_disp;
+        uint32_t crtc2_h_sync_strt_wid;
+        uint32_t crtc2_v_total_disp;
+        uint32_t crtc2_v_sync_strt_wid;
+        uint32_t crtc2_vline_crnt_vline;
+        uint32_t crtc2_crnt_frame;
+        uint32_t crtc2_gui_trig_vline;
+        uint32_t crtc2_offset;
+        uint32_t crtc2_offset_cntl;
+        uint32_t crtc2_pitch;
+        uint32_t crtc2_display_base_addr;
+        uint32_t cur2_offset;
+        uint32_t cur2_horz_vert_posn;
+        uint32_t cur2_horz_vert_off;
+        uint32_t cur2_clr0;
+        uint32_t cur2_clr1;
+        uint32_t grph2_buffer_cntl;
+        uint32_t crtc2_gen_cntl;
+        uint32_t crtc2_status;
+        uint32_t tv_master_cntl;
+        uint32_t tv_dac_cntl;
+        uint32_t disp_hw_debug;
+        uint32_t disp_merge_cntl;
+        uint32_t disp2_merge_cntl;
+    } r200;
 } radeon_t;
 
 typedef struct radeon_vk_vertex_t {
@@ -506,7 +540,7 @@ radeon_mark_vram_dirty_blocks(radeon_t *dev, uint32_t vram_off, uint32_t len)
     if (len == 0u || dev->vram_size == 0u)
         return;
     if (len >= dev->vram_size) {
-        for (uint32_t b = 0; b < 1024u; b++)
+        for (uint32_t b = 0; b < RADEON_VRAM_MAX_BLOCKS; b++)
             dev->r3d.vram_block_gen[b]++;
         return;
     }
@@ -514,8 +548,8 @@ radeon_mark_vram_dirty_blocks(radeon_t *dev, uint32_t vram_off, uint32_t len)
     uint32_t end   = start + len - 1u;
     if (end >= dev->vram_size)
         end = dev->vram_size - 1u;
-    uint32_t b0 = (start >> 16) & 1023u;
-    uint32_t b1 = (end >> 16) & 1023u;
+    uint32_t b0 = (start >> 16) & RADEON_VRAM_BLOCK_MASK;
+    uint32_t b1 = (end >> 16) & RADEON_VRAM_BLOCK_MASK;
     for (uint32_t b = b0; b <= b1; b++)
         dev->r3d.vram_block_gen[b]++;
 }

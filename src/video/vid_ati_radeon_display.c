@@ -913,6 +913,32 @@ radeon_display_reset(radeon_t *dev)
     dev->disp_pwr_man          = 0;
     dev->disp_output_cntl      = 0;
 
+    dev->r200.fp2_gen_cntl            = 0;
+    dev->r200.crtc2_h_total_disp      = 0;
+    dev->r200.crtc2_h_sync_strt_wid   = 0;
+    dev->r200.crtc2_v_total_disp      = 0;
+    dev->r200.crtc2_v_sync_strt_wid   = 0;
+    dev->r200.crtc2_vline_crnt_vline  = 0;
+    dev->r200.crtc2_crnt_frame        = 0;
+    dev->r200.crtc2_gui_trig_vline    = 0;
+    dev->r200.crtc2_offset            = 0;
+    dev->r200.crtc2_offset_cntl       = 0;
+    dev->r200.crtc2_pitch             = 0;
+    dev->r200.crtc2_display_base_addr = 0;
+    dev->r200.cur2_offset             = 0;
+    dev->r200.cur2_horz_vert_posn     = 0;
+    dev->r200.cur2_horz_vert_off      = 0;
+    dev->r200.cur2_clr0               = 0;
+    dev->r200.cur2_clr1               = 0;
+    dev->r200.grph2_buffer_cntl       = 0;
+    dev->r200.crtc2_gen_cntl          = 0x04000000u; /* CRTC2_DISP_REQ_EN_B = 1 */
+    dev->r200.crtc2_status            = 0;
+    dev->r200.tv_master_cntl          = 0;
+    dev->r200.tv_dac_cntl             = 0;
+    dev->r200.disp_hw_debug           = 0;
+    dev->r200.disp_merge_cntl         = 0xffff0000u;
+    dev->r200.disp2_merge_cntl        = 0xffff0000u;
+
     dev->palette_index      = 0;
     dev->cur_offset         = 0;
     dev->cur_horz_vert_posn = 0;
@@ -937,7 +963,8 @@ radeon_display_read(radeon_t *dev, uint32_t addr, int *handled)
         case RADEON_CLOCK_CNTL_DATA: {
             uint32_t idx = dev->clock_cntl_index & RADEON_PLL_ADDR_MASK;
             uint32_t val = dev->pll_regs[idx];
-            if (idx >= RADEON_PLL_PPLL_REF_DIV && idx <= RADEON_PLL_PPLL_DIV_3)
+            if ((idx >= RADEON_PLL_PPLL_REF_DIV && idx <= RADEON_PLL_PPLL_DIV_3)
+                || idx == RADEON_PLL_P2PLL_REF_DIV || idx == RADEON_PLL_P2PLL_DIV_0)
                 val &= ~RADEON_PPLL_ATOMIC_UPDATE_R; /* atomic update done immediately */
             else if (idx == RADEON_PLL_TEST_CNTL) {
                 if (!(dev->pll_regs[RADEON_PLL_TEST_CNTL] & (1u << 9)))
@@ -1032,6 +1059,8 @@ radeon_display_read(radeon_t *dev, uint32_t addr, int *handled)
             return dev->cur_clr1;
         case RADEON_FP_GEN_CNTL:
             return dev->fp_gen_cntl;
+        case RADEON_FP2_GEN_CNTL:
+            return dev->r200.fp2_gen_cntl;
         case RADEON_FP_HORZ_STRETCH:
             return dev->fp_horz_stretch;
         case RADEON_FP_VERT_STRETCH:
@@ -1042,12 +1071,61 @@ radeon_display_read(radeon_t *dev, uint32_t addr, int *handled)
             return dev->grph_buffer_cntl;
         case RADEON_TMDS_TRANSMITTER_CNTL:
             return dev->tmds_transmitter_cntl;
+        case RADEON_CRTC2_H_TOTAL_DISP:
+            return dev->r200.crtc2_h_total_disp;
+        case RADEON_CRTC2_H_SYNC_STRT_WID:
+            return dev->r200.crtc2_h_sync_strt_wid;
+        case RADEON_CRTC2_V_TOTAL_DISP:
+            return dev->r200.crtc2_v_total_disp;
+        case RADEON_CRTC2_V_SYNC_STRT_WID:
+            return dev->r200.crtc2_v_sync_strt_wid;
+        case RADEON_CRTC2_VLINE_CRNT_VLINE:
+            return dev->r200.crtc2_vline_crnt_vline;
+        case RADEON_CRTC2_CRNT_FRAME:
+            return dev->r200.crtc2_crnt_frame;
+        case RADEON_CRTC2_GUI_TRIG_VLINE:
+            return dev->r200.crtc2_gui_trig_vline;
+        case RADEON_CRTC2_OFFSET:
+            return dev->r200.crtc2_offset;
+        case RADEON_CRTC2_OFFSET_CNTL:
+            return dev->r200.crtc2_offset_cntl;
+        case RADEON_CRTC2_PITCH:
+            return dev->r200.crtc2_pitch;
+        case RADEON_CRTC2_DISPLAY_BASE_ADDR:
+            return dev->r200.crtc2_display_base_addr;
+        case RADEON_CUR2_OFFSET:
+            return dev->r200.cur2_offset;
+        case RADEON_CUR2_HORZ_VERT_POSN:
+            return dev->r200.cur2_horz_vert_posn;
+        case RADEON_CUR2_HORZ_VERT_OFF:
+            return dev->r200.cur2_horz_vert_off;
+        case RADEON_CUR2_CLR0:
+            return dev->r200.cur2_clr0;
+        case RADEON_CUR2_CLR1:
+            return dev->r200.cur2_clr1;
+        case RADEON_GRPH2_BUFFER_CNTL:
+            return dev->r200.grph2_buffer_cntl;
+        case RADEON_CRTC2_GEN_CNTL:
+            return dev->r200.crtc2_gen_cntl;
+        case RADEON_CRTC2_STATUS:
+            return dev->r200.crtc2_status;
+        case RADEON_TV_MASTER_CNTL:
+            return dev->r200.tv_master_cntl;
+        case RADEON_TV_DAC_CNTL:
+            /* Report no CRT2/TV monitor attached on DAC2 comparator bits [30:28]. */
+            return dev->r200.tv_dac_cntl & ~(7u << 28);
         case RADEON_DISP_MISC_CNTL:
             return dev->disp_misc_cntl;
         case RADEON_DISP_PWR_MAN:
             return dev->disp_pwr_man;
+        case RADEON_DISP_HW_DEBUG:
+            return dev->r200.disp_hw_debug;
+        case RADEON_DISP_MERGE_CNTL:
+            return dev->r200.disp_merge_cntl;
         case RADEON_DISP_OUTPUT_CNTL:
             return dev->disp_output_cntl;
+        case RADEON_DISP2_MERGE_CNTL:
+            return dev->r200.disp2_merge_cntl;
         default:
             *handled = 0;
             return 0;
@@ -1323,6 +1401,9 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_FP_GEN_CNTL:
             dev->fp_gen_cntl = val;
             return 1;
+        case RADEON_FP2_GEN_CNTL:
+            dev->r200.fp2_gen_cntl = val;
+            return 1;
         case RADEON_FP_HORZ_STRETCH:
             dev->fp_horz_stretch = val;
             return 1;
@@ -1338,14 +1419,87 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_TMDS_TRANSMITTER_CNTL:
             dev->tmds_transmitter_cntl = val;
             return 1;
+        case RADEON_CRTC2_H_TOTAL_DISP:
+            dev->r200.crtc2_h_total_disp = val;
+            return 1;
+        case RADEON_CRTC2_H_SYNC_STRT_WID:
+            dev->r200.crtc2_h_sync_strt_wid = val;
+            return 1;
+        case RADEON_CRTC2_V_TOTAL_DISP:
+            dev->r200.crtc2_v_total_disp = val;
+            return 1;
+        case RADEON_CRTC2_V_SYNC_STRT_WID:
+            dev->r200.crtc2_v_sync_strt_wid = val;
+            return 1;
+        case RADEON_CRTC2_VLINE_CRNT_VLINE:
+            dev->r200.crtc2_vline_crnt_vline = val;
+            return 1;
+        case RADEON_CRTC2_CRNT_FRAME:
+            dev->r200.crtc2_crnt_frame = val;
+            return 1;
+        case RADEON_CRTC2_GUI_TRIG_VLINE:
+            dev->r200.crtc2_gui_trig_vline = val;
+            return 1;
+        case RADEON_CRTC2_OFFSET:
+            dev->r200.crtc2_offset = val;
+            return 1;
+        case RADEON_CRTC2_OFFSET_CNTL:
+            dev->r200.crtc2_offset_cntl = val;
+            return 1;
+        case RADEON_CRTC2_PITCH:
+            dev->r200.crtc2_pitch = val;
+            return 1;
+        case RADEON_CRTC2_DISPLAY_BASE_ADDR:
+            dev->r200.crtc2_display_base_addr = val;
+            return 1;
+        case RADEON_CUR2_OFFSET:
+            dev->r200.cur2_offset = val;
+            return 1;
+        case RADEON_CUR2_HORZ_VERT_POSN:
+            dev->r200.cur2_horz_vert_posn = val;
+            return 1;
+        case RADEON_CUR2_HORZ_VERT_OFF:
+            dev->r200.cur2_horz_vert_off = val;
+            return 1;
+        case RADEON_CUR2_CLR0:
+            dev->r200.cur2_clr0 = val;
+            return 1;
+        case RADEON_CUR2_CLR1:
+            dev->r200.cur2_clr1 = val;
+            return 1;
+        case RADEON_GRPH2_BUFFER_CNTL:
+            dev->r200.grph2_buffer_cntl = val;
+            return 1;
+        case RADEON_CRTC2_GEN_CNTL:
+            dev->r200.crtc2_gen_cntl = val;
+            return 1;
+        case RADEON_CRTC2_STATUS:
+            if (val & RADEON_CRTC_VBLANK_SAVE_CLR)
+                dev->r200.crtc2_status &= ~RADEON_CRTC_VBLANK_SAVE;
+            return 1;
+        case RADEON_TV_MASTER_CNTL:
+            dev->r200.tv_master_cntl = val;
+            return 1;
+        case RADEON_TV_DAC_CNTL:
+            dev->r200.tv_dac_cntl = val & ~(7u << 28);
+            return 1;
         case RADEON_DISP_MISC_CNTL:
             dev->disp_misc_cntl = val;
             return 1;
         case RADEON_DISP_PWR_MAN:
             dev->disp_pwr_man = val;
             return 1;
+        case RADEON_DISP_HW_DEBUG:
+            dev->r200.disp_hw_debug = val;
+            return 1;
+        case RADEON_DISP_MERGE_CNTL:
+            dev->r200.disp_merge_cntl = val;
+            return 1;
         case RADEON_DISP_OUTPUT_CNTL:
             dev->disp_output_cntl = val;
+            return 1;
+        case RADEON_DISP2_MERGE_CNTL:
+            dev->r200.disp2_merge_cntl = val;
             return 1;
         default:
             return 0;

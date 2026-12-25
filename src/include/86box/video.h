@@ -448,6 +448,7 @@ extern const device_t ati_aiw128_pci_device;
 extern const device_t ati_rage128_maxx_device;
 extern const device_t ati_radeon_7200_pci_device;
 extern const device_t ati_radeon_7200_agp_device;
+extern const device_t ati_radeon_8500_agp_device;
 
 /* ATi 18800 */
 extern const device_t ati18800_wonder_device;
