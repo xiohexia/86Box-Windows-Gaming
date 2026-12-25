@@ -53,6 +53,7 @@ agpgart_gart_invalidate(agpgart_t *dev)
 {
     atomic_store_explicit(&dev->gart_ptr, NULL, memory_order_relaxed);
     atomic_store_explicit(&dev->gart_gen, mem_mapping_gen - 1, memory_order_release);
+    mem_agp_gart_unwatch();
 }
 
 void
@@ -139,6 +140,11 @@ agpgart_gart_recalc(agpgart_t *dev)
     }
 
     mem_mapping_unlock();
+
+    if (base != NULL)
+        mem_agp_gart_watch(dev->gart_base, len);
+    else
+        mem_agp_gart_unwatch();
 }
 
 /* The live GART instances, so agpgart_bus_ptr can tell an aperture
@@ -282,6 +288,27 @@ agpgart_cpu_entry(const mem_mapping_t *map, uint32_t addr, _Atomic uint32_t **ge
         return (const uint32_t *) &(p[off]);
     }
     return NULL;
+}
+
+/* Return the guest physical range [base, base + len) of the RAM-backed GART
+   table for aperture mapping map, or 0 if not RAM-backed at the current gen. */
+int
+agpgart_get_gart_range(const mem_mapping_t *map, uint32_t *base, uint32_t *len)
+{
+    for (int i = 0; i < AGPGART_MAX_INST; i++) {
+        const agpgart_t *dev = agpgart_inst[i];
+
+        if ((dev == NULL) || (map != &dev->aperture_mapping))
+            continue;
+        if (atomic_load_explicit(&dev->gart_gen, memory_order_acquire) != mem_mapping_gen)
+            return 0;
+        if (atomic_load_explicit(&dev->gart_ptr, memory_order_relaxed) == NULL)
+            return 0;
+        *base = dev->gart_base;
+        *len  = ((dev->aperture_mask >> 10) & 0xfffffffc) + 4;
+        return 1;
+    }
+    return 0;
 }
 
 static uint8_t
@@ -450,6 +477,7 @@ agpgart_close(void *priv)
 
     /* Disable aperture. */
     mem_mapping_disable(&dev->aperture_mapping);
+    mem_agp_gart_unwatch();
 
     for (int i = 0; i < AGPGART_MAX_INST; i++)
         if (agpgart_inst[i] == dev)

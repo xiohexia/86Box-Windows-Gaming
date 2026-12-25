@@ -659,11 +659,17 @@ typedef struct radeon_vk_t {
     uint32_t            last_tex_w[6];
     uint32_t            last_tex_h[6];
     uint32_t            last_tex_mips[6];
+    uint32_t            last_tex_gen[6];
     rvk_sampler_entry_t samplers[RVK_MAX_SAMPLERS];
     uint32_t            num_samplers;
     int                 has_last_sampler;
     rvk_sampler_key_t   last_sampler_key;
     VkSampler           last_sampler;
+    int                 has_last_sampler_raw;
+    uint32_t            last_samp_filt;
+    uint32_t            last_samp_fmtx;
+    uint32_t            last_samp_mips;
+    int                 last_samp_r200;
     rvk_tex_entry_t     tex_cache[RVK_MAX_TEX_CACHE];
     int16_t             tex_hash[RVK_TEX_HASH_SIZE];
     uint64_t            tex_lru_tick;
@@ -679,6 +685,9 @@ typedef struct radeon_vk_t {
     uint32_t last_ubo_tex_w[6];
     uint32_t last_ubo_tex_h[6];
     uint32_t last_ubo_off;
+    int      has_tfactor_cache;
+    uint32_t last_tfactor_raw[8];
+    float    last_tfactor_f[8][4];
 
     /* Multi-pass command buffer state (per-slot descriptor pools & background worker) */
     int             cmd_recording;
@@ -1404,9 +1413,18 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
         vattrs[12].offset  = 48u; /* WEIGHTS = (1, 0, 0, 0) */
         vattrs[14].offset  = 48u; /* PTSZ/SHIN/PVMS = (1, 0, 0, 0) */
         vattrs[15].offset  = 64u; /* DISCRETE_FOG = (1, 0, 0, 1) */
-    } else if (key->compact_vtx == 8u) {
-        /* R200 compact 32-byte D3D8 PVS vertex: attr0=POS3f, attr1=BGRA8/RGBA8, attr2=TC0_2f, attr3=TC1_2f */
-        vbinds[0].stride    = (uint32_t) sizeof(radeon_vk_vtx32_t);
+    } else if (key->compact_vtx == 8u || key->compact_vtx == 9u || key->compact_vtx == 10u
+               || key->compact_vtx == 11u || key->compact_vtx == 12u) {
+        /* R200 compact native vertex layouts (zero-copy eligible with vram_buf):
+           - 8  (32B): D3D8 PVS attr0=POS3f, attr1=BGRA8, attr2=TC0_2f, attr3=TC1_2f
+           - 9  (24B): D3D8 PVS attr0=POS3f, attr1=BGRA8, attr2=TC0_2f
+           - 10 (16B): D3D8 PVS attr0=POS3f, attr1=BGRA8
+           - 11 (40B): D3D8 PVS attr0=POS3f@0, [skip 4B], attr2=FLOAT3@16, attr3=BGRA8@28, attr4=TC0_2f@32
+           - 12 (24B): FF TCL   attr0=POS3f@0, attr2=BGRA8@12, attr6=TC0_2f@16 */
+        VkFormat cfmt       = vk->bgra_vtx_supported ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+        vbinds[0].stride    = (key->compact_vtx == 10u) ? 16u
+                            : ((key->compact_vtx == 9u || key->compact_vtx == 12u) ? 24u
+                               : ((key->compact_vtx == 11u) ? 40u : (uint32_t) sizeof(radeon_vk_vtx32_t)));
         vbinds[1].binding   = 1;
         vbinds[1].stride    = 0;
         vbinds[1].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
@@ -1420,16 +1438,41 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
         }
         vattrs[0].binding  = 0u;
         vattrs[0].format   = VK_FORMAT_R32G32B32_SFLOAT;
-        vattrs[0].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, pos);
-        vattrs[1].binding  = 0u;
-        vattrs[1].format   = vk->bgra_vtx_supported ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
-        vattrs[1].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, diffuse);
-        vattrs[2].binding  = 0u;
-        vattrs[2].format   = VK_FORMAT_R32G32_SFLOAT;
-        vattrs[2].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, tc0);
-        vattrs[3].binding  = 0u;
-        vattrs[3].format   = VK_FORMAT_R32G32_SFLOAT;
-        vattrs[3].offset   = (uint32_t) offsetof(radeon_vk_vtx32_t, tc1);
+        vattrs[0].offset   = 0u;
+        if (key->compact_vtx == 11u) {
+            vattrs[1].offset  = 80u; /* R200 NORM0 default = (0, 0, 1, 1) */
+            vattrs[2].binding = 0u;
+            vattrs[2].format  = VK_FORMAT_R32G32B32_SFLOAT;
+            vattrs[2].offset  = 16u;
+            vattrs[3].binding = 0u;
+            vattrs[3].format  = cfmt;
+            vattrs[3].offset  = 28u;
+            vattrs[4].binding = 0u;
+            vattrs[4].format  = VK_FORMAT_R32G32_SFLOAT;
+            vattrs[4].offset  = 32u;
+        } else if (key->compact_vtx == 12u) {
+            vattrs[1].offset  = 80u; /* R200 NORM0 default = (0, 0, 1, 1) */
+            vattrs[2].binding = 0u;
+            vattrs[2].format  = cfmt;
+            vattrs[2].offset  = 12u;
+            vattrs[6].binding = 0u;
+            vattrs[6].format  = VK_FORMAT_R32G32_SFLOAT;
+            vattrs[6].offset  = 16u;
+        } else {
+            vattrs[1].binding = 0u;
+            vattrs[1].format  = cfmt;
+            vattrs[1].offset  = 12u;
+            if (key->compact_vtx == 8u || key->compact_vtx == 9u) {
+                vattrs[2].binding = 0u;
+                vattrs[2].format  = VK_FORMAT_R32G32_SFLOAT;
+                vattrs[2].offset  = 16u;
+            }
+            if (key->compact_vtx == 8u) {
+                vattrs[3].binding = 0u;
+                vattrs[3].format  = VK_FORMAT_R32G32_SFLOAT;
+                vattrs[3].offset  = 24u;
+            }
+        }
         vattrs[12].offset  = 48u;
         vattrs[14].offset  = 48u;
         vattrs[15].offset  = 64u;
@@ -1630,6 +1673,13 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
 static VkSampler
 rvk_get_sampler_ex(radeon_vk_t *vk, uint32_t txfilter, uint32_t txformat_x, uint32_t num_mips, int is_r200)
 {
+    if (vk->has_last_sampler_raw
+        && vk->last_samp_filt == txfilter
+        && vk->last_samp_fmtx == txformat_x
+        && vk->last_samp_mips == num_mips
+        && vk->last_samp_r200 == is_r200)
+        return vk->last_sampler;
+
     rvk_sampler_key_t key;
     memset(&key, 0, sizeof(key));
 
@@ -1650,14 +1700,25 @@ rvk_get_sampler_ex(radeon_vk_t *vk, uint32_t txfilter, uint32_t txformat_x, uint
         key.lod_bias_q = (int32_t) lb * 16; /* 4.4 -> scaled to /256.0f */
     }
 
-    if (vk->has_last_sampler && memcmp(&vk->last_sampler_key, &key, sizeof(key)) == 0)
+    if (vk->has_last_sampler && memcmp(&vk->last_sampler_key, &key, sizeof(key)) == 0) {
+        vk->has_last_sampler_raw = 1;
+        vk->last_samp_filt       = txfilter;
+        vk->last_samp_fmtx       = txformat_x;
+        vk->last_samp_mips       = num_mips;
+        vk->last_samp_r200       = is_r200;
         return vk->last_sampler;
+    }
 
     for (uint32_t i = 0; i < vk->num_samplers; i++) {
         if (memcmp(&vk->samplers[i].key, &key, sizeof(key)) == 0) {
-            vk->has_last_sampler = 1;
-            vk->last_sampler_key = key;
-            vk->last_sampler     = vk->samplers[i].sampler;
+            vk->has_last_sampler     = 1;
+            vk->last_sampler_key     = key;
+            vk->last_sampler         = vk->samplers[i].sampler;
+            vk->has_last_sampler_raw = 1;
+            vk->last_samp_filt       = txfilter;
+            vk->last_samp_fmtx       = txformat_x;
+            vk->last_samp_mips       = num_mips;
+            vk->last_samp_r200       = is_r200;
             return vk->samplers[i].sampler;
         }
     }
@@ -2477,6 +2538,23 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     int          is_cube = !!(txfmt & RADEON_TXFORMAT_CUBIC_MAP_ENABLE);
     *out_is_cube         = is_cube;
 
+    /* Per-unit static VRAM fast path (2D) — check BEFORE decoding dims/mips or scanning VRAM blocks */
+    if (!is_cube && vk->last_tex_valid[unit]
+        && vk->last_tex_off[unit] == raw_off
+        && vk->last_tex_fmt[unit] == txfmt
+        && vk->last_tex_filt[unit] == txfilt
+        && vk->last_tex_size[unit] == txsize
+        && vk->last_tex_pitch[unit] == txpitch) {
+        if (vk->last_tex_gen[unit] == dev->r3d.tex_gen
+            || rvk_vram_blocks_gen(dev, vk->last_tex_mc[unit], vk->last_tex_span[unit]) == vk->last_tex_bgen[unit]) {
+            vk->last_tex_gen[unit] = dev->r3d.tex_gen;
+            *out_w                 = vk->last_tex_w[unit];
+            *out_h                 = vk->last_tex_h[unit];
+            *out_mips              = vk->last_tex_mips[unit];
+            return vk->last_tex_view[unit];
+        }
+    }
+
     uint32_t mc_addr = raw_off & RADEON_TXO_OFFSET_MASK;
     uint32_t fmt     = txfmt & RADEON_TXFORMAT_FORMAT_MASK;
     int      npot    = !!(txfmt & RADEON_TXFORMAT_NON_POWER2) && !is_cube;
@@ -2523,20 +2601,6 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
 
     if (!mc_addr)
         return is_cube ? vk->dummy_cube_view : vk->dummy_view;
-
-    /* Per-unit static VRAM fast path (2D) */
-    if (!is_cube && vk->last_tex_valid[unit]
-        && vk->last_tex_off[unit] == raw_off
-        && vk->last_tex_fmt[unit] == txfmt
-        && vk->last_tex_filt[unit] == txfilt
-        && vk->last_tex_size[unit] == txsize
-        && vk->last_tex_pitch[unit] == txpitch
-        && rvk_vram_blocks_gen(dev, vk->last_tex_mc[unit], vk->last_tex_span[unit]) == vk->last_tex_bgen[unit]) {
-        *out_w    = vk->last_tex_w[unit];
-        *out_h    = vk->last_tex_h[unit];
-        *out_mips = vk->last_tex_mips[unit];
-        return vk->last_tex_view[unit];
-    }
 
     uint32_t faces[6];
     faces[0] = mc_addr;
@@ -2856,6 +2920,7 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
                     vk->last_tex_w[unit]     = w;
                     vk->last_tex_h[unit]     = h;
                     vk->last_tex_mips[unit]  = num_mips;
+                    vk->last_tex_gen[unit]   = dev->r3d.tex_gen;
                 }
                 return e->view;
             }
@@ -3442,11 +3507,12 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         return;
 
     uint32_t vtx_stride = (compact_vtx == 6) ? (uint32_t) sizeof(radeon_r200_vertex_t)
-        : ((compact_vtx == 3) ? 24u
-           : ((compact_vtx == 5) ? 40u
-              : ((compact_vtx == 2 || compact_vtx == 4 || compact_vtx == 7 || compact_vtx == 8) ? (uint32_t) sizeof(radeon_vk_vtx32_t)
-                 : ((compact_vtx == 1) ? (uint32_t) sizeof(radeon_vk_vtx64_t)
-                    : (uint32_t) sizeof(radeon_vk_vertex_t)))));
+        : ((compact_vtx == 10) ? 16u
+           : ((compact_vtx == 3 || compact_vtx == 9 || compact_vtx == 12) ? 24u
+              : ((compact_vtx == 5 || compact_vtx == 11) ? 40u
+                 : ((compact_vtx == 2 || compact_vtx == 4 || compact_vtx == 7 || compact_vtx == 8) ? (uint32_t) sizeof(radeon_vk_vtx32_t)
+                    : ((compact_vtx == 1) ? (uint32_t) sizeof(radeon_vk_vtx64_t)
+                       : (uint32_t) sizeof(radeon_vk_vertex_t))))));
     uint32_t vb_bytes   = num_verts * vtx_stride;
     uint32_t ib_bytes   = num_indices * (uint32_t) sizeof(uint16_t);
     uint32_t ib_alloc   = rvk_align_up(ib_bytes, 16u);
@@ -3685,7 +3751,6 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         } else {
             ubo_off = vk->ubo_used;
             rvk_r200_ubo_t tmp;
-            memset(&tmp, 0, offsetof(rvk_r200_ubo_t, tcl_vec));
             tmp.rt_size[0]      = (float) vk->rt_w;
             tmp.rt_size[1]      = (float) vk->rt_h;
             tmp.rt_size[2]      = 1.0f / (float) vk->rt_w;
@@ -3693,11 +3758,11 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
             tmp.vport_scale[0]  = rvk_u32_to_f32(dev->r3d.se_vport_xscale);
             tmp.vport_scale[1]  = rvk_u32_to_f32(dev->r3d.se_vport_yscale);
             tmp.vport_scale[2]  = rvk_u32_to_f32(dev->r3d.se_vport_zscale);
-            tmp.vport_scale[3]  = (float) (dev->r200.re_pointsize & 0xffffu) / 16.0f;
+            tmp.vport_scale[3]  = (float) (dev->r200.re_pointsize & 0xffffu) * (1.0f / 16.0f);
             tmp.vport_offset[0] = rvk_u32_to_f32(dev->r3d.se_vport_xoffset);
             tmp.vport_offset[1] = rvk_u32_to_f32(dev->r3d.se_vport_yoffset);
             tmp.vport_offset[2] = rvk_u32_to_f32(dev->r3d.se_vport_zoffset);
-            tmp.vport_offset[3] = (float) ((dev->r200.re_pointsize >> 16) & 0xffffu) / 16.0f;
+            tmp.vport_offset[3] = (float) ((dev->r200.re_pointsize >> 16) & 0xffffu) * (1.0f / 16.0f);
 
             tmp.vap_vte[0]      = dev->r200.se_vap_cntl;
             tmp.vap_vte[1]      = dev->r200.se_vte_cntl;
@@ -3733,24 +3798,39 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                 tmp.txformat_x[s]  = dev->r200.tex[s].format_x;
                 tmp.txmulti_ctl[s] = dev->r200.tex[s].multi_ctl;
                 tmp.txfilter[s]    = dev->r200.tex[s].filter;
-                tmp.tex_dims[s][0] = (float) tex_w[s];
-                tmp.tex_dims[s][1] = (float) tex_h[s];
-                tmp.tex_dims[s][2] = 1.0f / (float) tex_w[s];
-                tmp.tex_dims[s][3] = 1.0f / (float) tex_h[s];
+                if (tex_w[s] == 1u && tex_h[s] == 1u) {
+                    tmp.tex_dims[s][0] = 1.0f;
+                    tmp.tex_dims[s][1] = 1.0f;
+                    tmp.tex_dims[s][2] = 1.0f;
+                    tmp.tex_dims[s][3] = 1.0f;
+                } else {
+                    tmp.tex_dims[s][0] = (float) tex_w[s];
+                    tmp.tex_dims[s][1] = (float) tex_h[s];
+                    tmp.tex_dims[s][2] = 1.0f / (float) tex_w[s];
+                    tmp.tex_dims[s][3] = 1.0f / (float) tex_h[s];
+                }
             }
-            for (int s = 0; s < 8; s++) {
-                uint32_t tf       = dev->r200.tfactor[s];
-                tmp.tfactor[s][0] = (float) ((tf >> 16) & 0xffu) * (1.0f / 255.0f);
-                tmp.tfactor[s][1] = (float) ((tf >> 8) & 0xffu) * (1.0f / 255.0f);
-                tmp.tfactor[s][2] = (float) (tf & 0xffu) * (1.0f / 255.0f);
-                tmp.tfactor[s][3] = (float) ((tf >> 24) & 0xffu) * (1.0f / 255.0f);
+            tmp.txformat[6]    = 0u;
+            tmp.txformat[7]    = 0u;
+            tmp.txformat_x[6]  = 0u;
+            tmp.txformat_x[7]  = 0u;
+            tmp.txmulti_ctl[6] = 0u;
+            tmp.txmulti_ctl[7] = 0u;
+            tmp.txfilter[6]    = 0u;
+            tmp.txfilter[7]    = 0u;
+            if (!vk->has_tfactor_cache || memcmp(vk->last_tfactor_raw, dev->r200.tfactor, sizeof(vk->last_tfactor_raw)) != 0) {
+                for (int s = 0; s < 8; s++) {
+                    uint32_t tf              = dev->r200.tfactor[s];
+                    vk->last_tfactor_raw[s]  = tf;
+                    vk->last_tfactor_f[s][0] = (float) ((tf >> 16) & 0xffu) * (1.0f / 255.0f);
+                    vk->last_tfactor_f[s][1] = (float) ((tf >> 8) & 0xffu) * (1.0f / 255.0f);
+                    vk->last_tfactor_f[s][2] = (float) (tf & 0xffu) * (1.0f / 255.0f);
+                    vk->last_tfactor_f[s][3] = (float) ((tf >> 24) & 0xffu) * (1.0f / 255.0f);
+                }
+                vk->has_tfactor_cache = 1;
             }
-            for (int s = 0; s < 16; s++) {
-                tmp.stage[s][0] = dev->r200.stage[s].cblend;
-                tmp.stage[s][1] = dev->r200.stage[s].cblend2;
-                tmp.stage[s][2] = dev->r200.stage[s].ablend;
-                tmp.stage[s][3] = dev->r200.stage[s].ablend2;
-            }
+            memcpy(tmp.tfactor, vk->last_tfactor_f, sizeof(tmp.tfactor));
+            memcpy(tmp.stage, dev->r200.stage, sizeof(tmp.stage));
 
             uint8_t *dst_u = (uint8_t *) vk->ubo.mapped + ubo_off;
             rvk_copy_wc(dst_u, &tmp, offsetof(rvk_r200_ubo_t, tcl_vec));
@@ -4050,8 +4130,9 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                     : ((vtx_stride == 40u) ? (vram_off % 40u) : (vram_off & (vtx_stride - 1u)));
                 base_vtx      = (vtx_stride == 24u) ? ((vram_off - boff) / 24u)
                     : ((vtx_stride == 40u) ? ((vram_off - boff) / 40u)
-                       : ((vtx_stride == 32u) ? (vram_off >> 5)
-                          : ((vtx_stride == 64u) ? (vram_off >> 6) : (vram_off >> 7))));
+                       : ((vtx_stride == 16u) ? (vram_off >> 4)
+                          : ((vtx_stride == 32u) ? (vram_off >> 5)
+                             : ((vtx_stride == 64u) ? (vram_off >> 6) : (vram_off >> 7)))));
                 use_vram_vb   = 1u;
                 vb_bind_off   = (uint8_t) boff;
                 vk->perf_vb_hits++;
@@ -4067,8 +4148,9 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         base_vtx    = (vtx_stride == 256u) ? (vb_off >> 8)
             : ((vtx_stride == 24u) ? (vb_off / 24u)
                : ((vtx_stride == 40u) ? (vb_off / 40u)
-                  : ((vtx_stride == 32u) ? (vb_off >> 5)
-                     : ((vtx_stride == 64u) ? (vb_off >> 6) : (vb_off >> 7)))));
+                  : ((vtx_stride == 16u) ? (vb_off >> 4)
+                     : ((vtx_stride == 32u) ? (vb_off >> 5)
+                        : ((vtx_stride == 64u) ? (vb_off >> 6) : (vb_off >> 7))))));
     }
 
     uint32_t ib_off = vk->ib_used;

@@ -275,15 +275,20 @@ radeon_cp_ib_exec(radeon_t *dev, uint32_t ib_base, uint32_t count_dw)
                 slice = chunk_buf;
             }
         } else {
-            /* Bulk-read up to one 4 KB page at a time to avoid per-dword GART PTE lookups. */
+            /* Zero-copy direct page pointer for AGP/RAM IBs (avoids 4 KB memcpy per page). */
             uint32_t page_dw = (0x1000u - (addr & 0x0fffu)) >> 2;
             if (page_dw == 0u)
                 page_dw = 1024u;
             n = (rem < page_dw) ? rem : page_dw;
             if (n > 1024u)
                 n = 1024u;
-            radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, n * 4u);
-            slice = chunk_buf;
+            const uint8_t *pg = radeon_mc_page_ptr(dev, addr);
+            if (pg) {
+                slice = (const uint32_t *) (pg + (addr & 0x0fffu));
+            } else {
+                radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, n * 4u);
+                slice = chunk_buf;
+            }
         }
         uint32_t consumed = radeon_pm4_push_slice(dev, st, slice, n, dev->cp_ib_depth == 1);
         addr += consumed * 4u;
@@ -337,8 +342,13 @@ radeon_cp_ib_resume(radeon_t *dev)
             n = (rem < page_dw) ? rem : page_dw;
             if (n > 1024u)
                 n = 1024u;
-            radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, n * 4u);
-            slice = chunk_buf;
+            const uint8_t *pg = radeon_mc_page_ptr(dev, addr);
+            if (pg) {
+                slice = (const uint32_t *) (pg + (addr & 0x0fffu));
+            } else {
+                radeon_mc_read_bytes(dev, addr, (uint8_t *) chunk_buf, n * 4u);
+                slice = chunk_buf;
+            }
         }
         uint32_t consumed = radeon_pm4_push_slice(dev, &dev->cp_ib_stream, slice, n, dev->cp_ib_depth == 1);
         addr += consumed * 4u;
@@ -772,7 +782,7 @@ radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
                     st->state = 0;
                 continue;
             }
-            if (!one && st->reg >= 0x1c00u && (st->reg + take * 4u) <= 0x3000u) {
+            if (!one && st->reg >= 0x1c00u && (st->reg + take * 4u) <= 0x3300u) {
                 /* Direct 3D register burst: single cross-TU call into vid_ati_radeon_3d.c */
                 uint32_t reg = st->reg;
                 st->reg      = (reg + take * 4u) & 0xfffcu;
@@ -861,8 +871,15 @@ radeon_cp_ring_drain(radeon_t *dev)
             n = 256u;
         if (guard + n > ring_dwords)
             n = ring_dwords - guard;
-        radeon_mc_read_bytes(dev, addr, (uint8_t *) rb_chunk, n * 4u);
-        uint32_t consumed = radeon_pm4_push_slice(dev, &dev->cp_ring_stream, rb_chunk, n, 1);
+        const uint32_t *rb_slice;
+        const uint8_t  *rb_pg = radeon_mc_page_ptr(dev, addr);
+        if (rb_pg) {
+            rb_slice = (const uint32_t *) (rb_pg + (addr & 0x0fffu));
+        } else {
+            radeon_mc_read_bytes(dev, addr, (uint8_t *) rb_chunk, n * 4u);
+            rb_slice = rb_chunk;
+        }
+        uint32_t consumed = radeon_pm4_push_slice(dev, &dev->cp_ring_stream, rb_slice, n, 1);
         rptr              = (rptr + consumed) & ring_mask;
         dev->cp_rb_rptr   = rptr;
         guard            += consumed;

@@ -25,7 +25,11 @@
 #include <86box/vid_svga.h>
 #include <86box/vid_ati_radeon.h>
 #if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
-#    include <emmintrin.h>
+#    if defined(__GNUC__) || defined(__clang__)
+#        include <immintrin.h>
+#    else
+#        include <emmintrin.h>
+#    endif
 #    define R100_HAVE_SSE 1
 #    define R100_HAVE_SSE2 1
 #elif defined(__SSE__)
@@ -1027,10 +1031,95 @@ void
 radeon_3d_write_burst(radeon_t *dev, uint32_t reg, const uint32_t *dws, uint32_t count)
 {
     uint32_t k = 0u;
+    if (dev->is_r200) {
+        while (k < count) {
+            uint32_t rem = count - k;
+            /* Fast path: R200 texture unit burst (0x2c00 + unit*0x20: filter..multi_ctl). */
+            if (reg >= R200_PP_TXFILTER_0 && reg <= R200_PP_TXMULTI_CTL_5) {
+                uint32_t off  = reg - R200_PP_TXFILTER_0;
+                uint32_t unit = off >> 5;
+                uint32_t sub  = off & 0x1fu;
+                if (unit < 6u && sub == 0u && rem >= 8u) {
+                    int chg = (dev->r200.tex[unit].filter != dws[k])
+                        | (dev->r200.tex[unit].format != dws[k + 1u])
+                        | (dev->r200.tex[unit].format_x != dws[k + 2u])
+                        | (dev->r200.tex[unit].multi_ctl != dws[k + 7u]);
+                    dev->r200.tex[unit].filter       = dws[k];
+                    dev->r200.tex[unit].format       = dws[k + 1u];
+                    dev->r200.tex[unit].format_x     = dws[k + 2u];
+                    dev->r200.tex[unit].size         = dws[k + 3u];
+                    dev->r200.tex[unit].pitch        = dws[k + 4u];
+                    dev->r200.tex[unit].border_color = dws[k + 5u];
+                    dev->r200.tex[unit].cubic_faces  = dws[k + 6u];
+                    dev->r200.tex[unit].multi_ctl    = dws[k + 7u];
+                    if (chg)
+                        dev->r3d.ubo_gen++;
+                    reg += 32u;
+                    k   += 8u;
+                    continue;
+                }
+            }
+            /* Fast path: R200 combiner stage burst (0x2f00 + st*0x10: cblend..ablend2). */
+            if (reg >= R200_PP_TXCBLEND_0 && reg <= R200_PP_TXABLEND2_15 && ((reg & 0x0fu) == 0u) && rem >= 4u) {
+                uint32_t st  = (reg - R200_PP_TXCBLEND_0) >> 4;
+                uint32_t nst = rem >> 2;
+                if (st + nst > 16u)
+                    nst = 16u - st;
+                size_t bytes = (size_t) nst * 16u;
+                if (memcmp(&dev->r200.stage[st], &dws[k], bytes) != 0) {
+                    memcpy(&dev->r200.stage[st], &dws[k], bytes);
+                    dev->r3d.ubo_gen++;
+                }
+                reg += nst * 16u;
+                k   += nst * 4u;
+                continue;
+            }
+            /* Fast path: R200 TFACTOR_0..7 burst (0x2ee0..0x2efc). */
+            if (reg >= R200_PP_TFACTOR_0 && reg <= R200_PP_TFACTOR_7) {
+                uint32_t idx = (reg - R200_PP_TFACTOR_0) >> 2;
+                uint32_t n   = 8u - idx;
+                if (rem < n)
+                    n = rem;
+                size_t bytes = (size_t) n * 4u;
+                if (memcmp(&dev->r200.tfactor[idx], &dws[k], bytes) != 0) {
+                    memcpy(&dev->r200.tfactor[idx], &dws[k], bytes);
+                    dev->r3d.ubo_gen++;
+                }
+                reg += n * 4u;
+                k   += n;
+                continue;
+            }
+            /* Fast path: R200 VAP_PROG_STREAM_CNTL_0..7 / EXT_0..7 bursts. */
+            if (reg >= R200_VAP_PROG_STREAM_CNTL_0 && reg <= R200_VAP_PROG_STREAM_CNTL_7) {
+                uint32_t idx = (reg - R200_VAP_PROG_STREAM_CNTL_0) >> 2;
+                uint32_t n   = 8u - idx;
+                if (rem < n)
+                    n = rem;
+                memcpy(&dev->r200.vap_prog_stream_cntl[idx], &dws[k], (size_t) n * 4u);
+                reg += n * 4u;
+                k   += n;
+                continue;
+            }
+            if (reg >= R200_VAP_PROG_STREAM_CNTL_EXT_0 && reg <= R200_VAP_PROG_STREAM_CNTL_EXT_7) {
+                uint32_t idx = (reg - R200_VAP_PROG_STREAM_CNTL_EXT_0) >> 2;
+                uint32_t n   = 8u - idx;
+                if (rem < n)
+                    n = rem;
+                memcpy(&dev->r200.vap_prog_stream_cntl_ext[idx], &dws[k], (size_t) n * 4u);
+                reg += n * 4u;
+                k   += n;
+                continue;
+            }
+            uint32_t v = dws[k++];
+            if (!radeon_3d_write(dev, reg, v))
+                radeon_reg_writel(dev, reg, v);
+            reg += 4u;
+        }
+        return;
+    }
     while (k < count) {
         /* Fast path: full 6-dword R100 texture-unit burst (PP_TXFILTER_n .. PP_TFACTOR_n). */
-        if (!dev->is_r200
-            && (reg == RADEON_PP_TXFILTER_0 || reg == RADEON_PP_TXFILTER_1 || reg == RADEON_PP_TXFILTER_2)
+        if ((reg == RADEON_PP_TXFILTER_0 || reg == RADEON_PP_TXFILTER_1 || reg == RADEON_PP_TXFILTER_2)
             && (count - k) >= 6u) {
             uint32_t unit = (reg == RADEON_PP_TXFILTER_0) ? 0u : ((reg == RADEON_PP_TXFILTER_1) ? 1u : 2u);
             uint32_t v0   = dws[k];
@@ -1783,9 +1872,65 @@ r100_unpack_vtx32_st1_bgra(const uint32_t *dw, radeon_vk_vtx32_t *v)
     memcpy(dst + 24, &q3, 8);
 }
 
+#if defined(R100_HAVE_SSE2) && (defined(__GNUC__) || defined(__clang__))
+static int r100_has_avx2 = -1;
+
+static __attribute__((target("avx2"), noinline)) void
+r100_ib16_minmax_avx2(const uint16_t *ib, uint32_t count, uint32_t *out_min, uint32_t *out_max)
+{
+    uint32_t i     = 0u;
+    __m256i  vmin0 = _mm256_set1_epi16((short) 0xffff);
+    __m256i  vmax0 = _mm256_setzero_si256();
+    __m256i  vmin1 = vmin0;
+    __m256i  vmax1 = vmax0;
+    for (; i + 32u <= count; i += 32u) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *) (ib + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *) (ib + i + 16u));
+        vmin0      = _mm256_min_epu16(vmin0, v0);
+        vmax0      = _mm256_max_epu16(vmax0, v0);
+        vmin1      = _mm256_min_epu16(vmin1, v1);
+        vmax1      = _mm256_max_epu16(vmax1, v1);
+    }
+    vmin0 = _mm256_min_epu16(vmin0, vmin1);
+    vmax0 = _mm256_max_epu16(vmax0, vmax1);
+    for (; i + 16u <= count; i += 16u) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *) (ib + i));
+        vmin0      = _mm256_min_epu16(vmin0, v0);
+        vmax0      = _mm256_max_epu16(vmax0, v0);
+    }
+    __m128i mn = _mm_min_epu16(_mm256_castsi256_si128(vmin0), _mm256_extracti128_si256(vmin0, 1));
+    __m128i mx = _mm_max_epu16(_mm256_castsi256_si128(vmax0), _mm256_extracti128_si256(vmax0, 1));
+    mn         = _mm_min_epu16(mn, _mm_srli_si128(mn, 8));
+    mn         = _mm_min_epu16(mn, _mm_srli_si128(mn, 4));
+    mn         = _mm_min_epu16(mn, _mm_srli_si128(mn, 2));
+    mx         = _mm_max_epu16(mx, _mm_srli_si128(mx, 8));
+    mx         = _mm_max_epu16(mx, _mm_srli_si128(mx, 4));
+    mx         = _mm_max_epu16(mx, _mm_srli_si128(mx, 2));
+    uint32_t min_v = (uint16_t) _mm_cvtsi128_si32(mn);
+    uint32_t max_v = (uint16_t) _mm_cvtsi128_si32(mx);
+    for (; i < count; i++) {
+        uint32_t v = ib[i];
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+    }
+    *out_min = min_v;
+    *out_max = max_v;
+}
+#endif
+
 static inline void
 r100_ib16_minmax(const uint16_t *ib, uint32_t count, uint32_t *out_min, uint32_t *out_max)
 {
+#if defined(R100_HAVE_SSE2) && (defined(__GNUC__) || defined(__clang__))
+    if (count >= 32u) {
+        if (r100_has_avx2 < 0)
+            r100_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+        if (r100_has_avx2 > 0) {
+            r100_ib16_minmax_avx2(ib, count, out_min, out_max);
+            return;
+        }
+    }
+#endif
     uint32_t min_v = 0xffffu;
     uint32_t max_v = 0u;
     uint32_t i     = 0u;
@@ -3712,6 +3857,132 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
             r200_unpack_vertex(dev, fmt0, fmt1, vf_cntl, inline_dw + i * vtx_dw, vtx_dw, &verts[i]);
         unpacked = n_verts;
     } else if (prim_walk == RADEON_VF_PRIM_WALK_LIST) {
+        /* Fast 24-byte compact FF TCL path for fmt=(0x00000801, 0x00000002) (palm fronds, HUD quads, billboards). */
+        if (!(vf_cntl & R200_VF_PROG_STREAM_ENA)
+            && !(dev->r200.se_vap_cntl & R200_VAP_PROG_VTX_SHADER_ENABLE)
+            && !(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA)
+            && dev->r3d.vk_bgra_vtx
+            && fmt0 == 0x00000801u && fmt1 == 0x00000002u
+            && prim_type != RADEON_VF_PRIM_TYPE_RECTANGLE_LIST
+            && prim_type != RADEON_VF_PRIM_TYPE_LINE_LOOP
+            && prim_type != RADEON_VF_PRIM_TYPE_QUAD_STRIP) {
+            uint32_t vk_prim  = RADEON_VF_PRIM_TYPE_TRIANGLE_LIST;
+            uint32_t out_n    = n_verts;
+            uint32_t num_inds = 0u;
+            int      ok_prim  = 1;
+            switch (prim_type) {
+                case RADEON_VF_PRIM_TYPE_POINT_LIST:
+                case RADEON_VF_PRIM_TYPE_POINT_LIST_3:
+                case R200_VF_PRIM_POINT_SPRITES:
+                    vk_prim = RADEON_VF_PRIM_TYPE_POINT_LIST;
+                    break;
+                case RADEON_VF_PRIM_TYPE_LINE_LIST:
+                case RADEON_VF_PRIM_TYPE_LINE_LIST_3:
+                    vk_prim = RADEON_VF_PRIM_TYPE_LINE_LIST;
+                    out_n  -= (out_n & 1u);
+                    ok_prim = (out_n >= 2u);
+                    break;
+                case RADEON_VF_PRIM_TYPE_LINE_STRIP:
+                    vk_prim = RADEON_VF_PRIM_TYPE_LINE_STRIP;
+                    ok_prim = (out_n >= 2u);
+                    break;
+                case RADEON_VF_PRIM_TYPE_TRIANGLE_LIST:
+                case RADEON_VF_PRIM_TYPE_TRIANGLE_FLAG:
+                    vk_prim = RADEON_VF_PRIM_TYPE_TRIANGLE_LIST;
+                    out_n  -= (out_n % 3u);
+                    ok_prim = (out_n >= 3u);
+                    break;
+                case RADEON_VF_PRIM_TYPE_TRIANGLE_FAN:
+                case RADEON_VF_PRIM_TYPE_POLYGON:
+                    vk_prim = RADEON_VF_PRIM_TYPE_TRIANGLE_FAN;
+                    ok_prim = (out_n >= 3u);
+                    break;
+                case RADEON_VF_PRIM_TYPE_TRIANGLE_STRIP:
+                    vk_prim = RADEON_VF_PRIM_TYPE_TRIANGLE_STRIP;
+                    ok_prim = (out_n >= 3u);
+                    break;
+                case RADEON_VF_PRIM_TYPE_QUAD_LIST:
+                    vk_prim  = RADEON_VF_PRIM_TYPE_TRIANGLE_LIST;
+                    num_inds = (out_n / 4u) * 6u;
+                    ok_prim  = (num_inds >= 6u);
+                    break;
+                default:
+                    ok_prim = 0;
+                    break;
+            }
+            if (ok_prim) {
+                uint16_t *inds = NULL;
+                if (num_inds > 0u) {
+                    if (num_inds > dev->r3d.scratch_inds_cap) {
+                        uint16_t *ni = realloc(dev->r3d.scratch_inds, num_inds * sizeof(uint16_t));
+                        if (!ni)
+                            return;
+                        dev->r3d.scratch_inds     = ni;
+                        dev->r3d.scratch_inds_cap = num_inds;
+                    }
+                    inds = dev->r3d.scratch_inds;
+                    uint32_t k = 0u;
+                    for (uint32_t i = 0; i + 3u < out_n; i += 4u) {
+                        inds[k++] = (uint16_t) i;
+                        inds[k++] = (uint16_t) (i + 1u);
+                        inds[k++] = (uint16_t) (i + 2u);
+                        inds[k++] = (uint16_t) i;
+                        inds[k++] = (uint16_t) (i + 2u);
+                        inds[k++] = (uint16_t) (i + 3u);
+                    }
+                }
+                const void *vptr   = NULL;
+                int         fast1  = (!use_gen_vb && dev->r3d.num_vb_arrays == 1u
+                                      && dev->r3d.vb_arrays[0].asize == 6u);
+                if (fast1 && dev->r3d.vb_arrays[0].stride == 6u
+                    && radeon_mc_is_vram(dev, dev->r3d.vb_arrays[0].addr)) {
+                    uint32_t vbase = radeon_mc_to_vram(dev, dev->r3d.vb_arrays[0].addr);
+                    if ((uint64_t) vbase + (uint64_t) out_n * 24u <= (uint64_t) dev->vram_size)
+                        vptr = &dev->svga.vram[vbase];
+                }
+                if (!vptr) {
+                    uint8_t *dst_buf = (uint8_t *) radeon_vk_try_reserve_vb(dev, out_n, 24u, num_inds);
+                    if (!dst_buf)
+                        dst_buf = (uint8_t *) dev->r3d.scratch_verts;
+                    if (fast1 && dev->r3d.vb_arrays[0].stride == 6u) {
+                        radeon_mc_read_bytes(dev, dev->r3d.vb_arrays[0].addr, dst_buf, out_n * 24u);
+                    } else if (fast1) {
+                        uint32_t       base = dev->r3d.vb_arrays[0].addr;
+                        uint32_t       strb = dev->r3d.vb_arrays[0].stride * 4u;
+                        uint32_t       p_mc = 0xffffffffu;
+                        const uint8_t *p_pt = NULL;
+                        for (uint32_t i = 0; i < out_n; i++) {
+                            uint32_t addr = base + i * strb;
+                            uint32_t off  = addr & 0x0fffu;
+                            if (off + 24u <= 0x1000u) {
+                                uint32_t pg = addr & ~0x0fffu;
+                                if (pg != p_mc) {
+                                    p_mc = pg;
+                                    p_pt = radeon_mc_page_ptr(dev, pg);
+                                }
+                                if (p_pt) {
+                                    memcpy(dst_buf + i * 24u, p_pt + off, 24u);
+                                    continue;
+                                }
+                            }
+                            radeon_mc_read_bytes(dev, addr, dst_buf + i * 24u, 24u);
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < out_n; i++) {
+                            uint32_t got = use_gen_vb
+                                ? r200_fetch_gen_vb_fast(dev, &vc, gen_vb_addr, vtx_dw, i, (uint32_t *) (dst_buf + i * 24u))
+                                : r200_fetch_vb_vertex_fast(dev, &vc, i, (uint32_t *) (dst_buf + i * 24u), 6u);
+                            (void) got;
+                        }
+                    }
+                    vptr = dst_buf;
+                }
+                dev->r3d.draw_count++;
+                int tcl_en = !!(dev->r200.se_vap_cntl & R200_VAP_TCL_ENABLE);
+                radeon_vk_draw(dev, vk_prim, tcl_en, 12, vptr, out_n, inds, num_inds, 0);
+                return;
+            }
+        }
         for (uint32_t i = 0; i < n_verts; i++) {
             uint32_t got = use_gen_vb
                 ? r200_fetch_gen_vb_fast(dev, &vc, gen_vb_addr, vtx_dw, i, tmp_dw)
@@ -3745,16 +4016,28 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                     eff_n = inline_cnt * 2u;
                 ib_skip = 0u;
             } else {
-                uint32_t need_dw = (eff_n + ib_skip + 1u) >> 1;
-                if (need_dw > dev->r3d.scratch_ib_cap) {
-                    uint32_t *nb = realloc(dev->r3d.scratch_ib_dw, need_dw * sizeof(uint32_t));
-                    if (!nb)
-                        return;
-                    dev->r3d.scratch_ib_dw  = nb;
-                    dev->r3d.scratch_ib_cap = need_dw;
+                uint32_t need_dw    = (eff_n + ib_skip + 1u) >> 1;
+                uint32_t need_bytes = need_dw * 4u;
+                if (radeon_mc_is_vram(dev, ib_addr)) {
+                    uint32_t ib_off = radeon_mc_to_vram(dev, ib_addr);
+                    if ((uint64_t) ib_off + (uint64_t) need_bytes <= (uint64_t) dev->vram_size)
+                        ib16 = (const uint16_t *) &dev->svga.vram[ib_off];
+                } else if ((ib_addr & 0x0fffu) + need_bytes <= 0x1000u) {
+                    const uint8_t *pg = radeon_mc_page_ptr(dev, ib_addr & ~0x0fffu);
+                    if (pg)
+                        ib16 = (const uint16_t *) (pg + (ib_addr & 0x0fffu));
                 }
-                radeon_mc_read_bytes(dev, ib_addr, (uint8_t *) dev->r3d.scratch_ib_dw, need_dw * 4u);
-                ib16 = (const uint16_t *) dev->r3d.scratch_ib_dw;
+                if (!ib16) {
+                    if (need_dw > dev->r3d.scratch_ib_cap) {
+                        uint32_t *nb = realloc(dev->r3d.scratch_ib_dw, need_bytes);
+                        if (!nb)
+                            return;
+                        dev->r3d.scratch_ib_dw  = nb;
+                        dev->r3d.scratch_ib_cap = need_dw;
+                    }
+                    radeon_mc_read_bytes(dev, ib_addr, (uint8_t *) dev->r3d.scratch_ib_dw, need_bytes);
+                    ib16 = (const uint16_t *) dev->r3d.scratch_ib_dw;
+                }
             }
 
             uint32_t vk_prim = RADEON_VF_PRIM_TYPE_TRIANGLE_LIST;
@@ -3793,71 +4076,124 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                     break;
             }
 
-            if (eff_n > dev->r3d.scratch_inds_cap) {
-                uint16_t *ni = realloc(dev->r3d.scratch_inds, eff_n * sizeof(uint16_t));
-                if (!ni)
-                    return;
-                dev->r3d.scratch_inds     = ni;
-                dev->r3d.scratch_inds_cap = eff_n;
-            }
-            uint16_t *inds = dev->r3d.scratch_inds;
+            const uint16_t *ibp = ib16 + ib_skip;
 
-            static uint32_t r2_remap[65536];
-            static uint32_t r2_gen = 0u;
-            r2_gen++;
-            if (r2_gen >= 0x10000u) {
-                memset(r2_remap, 0, sizeof(r2_remap));
-                r2_gen = 1u;
-            }
-            uint32_t        gen_hi = r2_gen << 16;
-            const uint16_t *ibp    = ib16 + ib_skip;
-
-            /* Fast 32-byte compact R200 vertex paths (8x smaller than 256B full R200 vertex):
-               - Modes 1..2 (compact_vtx=7): Catalyst OpenGL FF/TCL POS3f + RGBA8_UNORM + TC0 [+ TC1]
-               - Modes 3..5 (compact_vtx=8): Catalyst D3D8 PVS 1.1 POS3f + BGRA8_UNORM [+ TC0 [+ TC1]] */
-            int r2_v32_mode = 0;
+            /* Fast compact R200 vertex paths (16/24/32/40B vs 256B full vertex, with zero-copy
+               direct vram_buf binding when the guest VB resides in VRAM!):
+               - Mode 1 (compact=7,  32B): OGL FF/TCL POS3f + RGBA8 + TC0
+               - Mode 2 (compact=7,  32B): OGL FF/TCL POS3f + RGBA8 + TC0 + TC1
+               - Mode 3 (compact=9,  24B): D3D8 PVS   POS3f + BGRA8 + TC0
+               - Mode 4 (compact=8,  32B): D3D8 PVS   POS3f + BGRA8 + TC0 + TC1
+               - Mode 5 (compact=10, 16B): D3D8 PVS   POS3f + BGRA8
+               - Mode 6 (compact=11, 40B): D3D8 PVS   POS3f + pad + NORM3f + BGRA8 + TC0
+               - Mode 7 (compact=12, 24B): FF TCL     POS3f + BGRA8 + TC0 (non-PSC) */
+            int r2_vtx_mode = 0;
             if ((vf_cntl & R200_VF_PROG_STREAM_ENA)
                 && dev->r200.vap_prog_stream_cntl_ext[0] == 0u
                 && dev->r200.vap_prog_stream_cntl_ext[1] == 0u
-                && (!use_gen_vb || vtx_dw <= 8u)) {
+                && (!use_gen_vb || vtx_dw <= 10u)) {
                 uint32_t psc0 = dev->r200.vap_prog_stream_cntl[0];
                 uint32_t psc1 = dev->r200.vap_prog_stream_cntl[1];
                 if (psc0 == 0x82044002u) {
                     if ((psc1 & 0xbfffu) == 0x2601u)
-                        r2_v32_mode = 1;
+                        r2_vtx_mode = 1;
                     else if ((psc1 & 0xbfffbfffu) == 0x27010601u)
-                        r2_v32_mode = 2;
+                        r2_vtx_mode = 2;
                 } else if (dev->r200.se_vap_cntl & R200_VAP_PROG_VTX_SHADER_ENABLE) {
                     if (psc0 == 0x81054002u) {
                         if ((psc1 & 0x3fffu) == 0x2201u)
-                            r2_v32_mode = 3;
+                            r2_vtx_mode = 3;
                         else if ((psc1 & 0x3fff3fffu) == 0x23010201u)
-                            r2_v32_mode = 4;
+                            r2_vtx_mode = 4;
                     } else if (psc0 == 0xa1054002u) {
-                        r2_v32_mode = 5;
+                        r2_vtx_mode = 5;
+                    } else if ((psc0 & 0x3fff3fffu) == 0x02020012u
+                               && (psc1 & 0x3fff3fffu) == 0x24010305u) {
+                        r2_vtx_mode = 6;
                     }
                 }
+            } else if (!(vf_cntl & R200_VF_PROG_STREAM_ENA)
+                       && !(dev->r200.se_vap_cntl & R200_VAP_PROG_VTX_SHADER_ENABLE)
+                       && !(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA)
+                       && dev->r3d.vk_bgra_vtx
+                       && fmt0 == 0x00000801u && fmt1 == 0x00000002u) {
+                r2_vtx_mode = 7;
             }
 
-            if (r2_v32_mode != 0) {
-                radeon_vk_vtx32_t *v32       = (radeon_vk_vtx32_t *) dev->r3d.scratch_verts;
-                uint32_t           max_dw    = (r2_v32_mode == 2 || r2_v32_mode == 4) ? 8u
-                                             : ((r2_v32_mode == 5) ? 4u : 6u);
-                int                swap_bgra = (r2_v32_mode >= 3 && !dev->r3d.vk_bgra_vtx);
-                int                fast_1arr = (!use_gen_vb && dev->r3d.num_vb_arrays == 1u
-                                                && dev->r3d.vb_arrays[0].asize == max_dw);
-                uint32_t           arr0_base = fast_1arr ? dev->r3d.vb_arrays[0].addr : 0u;
-                uint32_t           arr0_strb = fast_1arr ? (dev->r3d.vb_arrays[0].stride * 4u) : 0u;
-                uint32_t           arr0_bytes = max_dw * 4u;
-                uint32_t           p_mc       = 0xffffffffu;
-                const uint8_t     *p_ptr      = NULL;
+            if (r2_vtx_mode != 0) {
+                static const uint8_t  mode_compact[8] = { 0, 7, 7, 9, 8, 10, 11, 12 };
+                static const uint8_t  mode_max_dw[8]  = { 0, 6, 8, 6, 8, 4, 10, 6 };
+                static const uint8_t  mode_out_dw[8]  = { 0, 8, 8, 6, 8, 4, 10, 6 };
+                int      c_vtx      = (int) mode_compact[r2_vtx_mode];
+                uint32_t max_dw     = (uint32_t) mode_max_dw[r2_vtx_mode];
+                uint32_t out_dw     = (uint32_t) mode_out_dw[r2_vtx_mode];
+                uint32_t out_sbytes = out_dw * 4u;
+                uint32_t arr0_bytes = max_dw * 4u;
+                int      swap_bgra  = (r2_vtx_mode >= 3 && r2_vtx_mode <= 6 && !dev->r3d.vk_bgra_vtx);
+                int      fast_1arr  = (!use_gen_vb && dev->r3d.num_vb_arrays == 1u
+                                       && dev->r3d.vb_arrays[0].asize == max_dw);
+                uint32_t arr0_base  = fast_1arr ? dev->r3d.vb_arrays[0].addr : 0u;
+                uint32_t arr0_strb  = fast_1arr ? (dev->r3d.vb_arrays[0].stride * 4u) : 0u;
+
+                /* Zero-unpack direct VRAM -> Vulkan vram_buf fast path: skips r2_remap,
+                   vertex fetch, scratch copy, and ReBAR VB copy completely! */
+                if (fast_1arr && !swap_bgra && r2_vtx_mode != 1
+                    && arr0_strb == out_sbytes && radeon_mc_is_vram(dev, arr0_base)) {
+                    uint32_t min_vi, max_vi;
+                    r100_ib16_minmax(ibp, eff_n, &min_vi, &max_vi);
+                    uint32_t span    = max_vi - min_vi + 1u;
+                    uint32_t vbase   = radeon_mc_to_vram(dev, arr0_base);
+                    uint64_t end_off = (uint64_t) vbase + (uint64_t) (max_vi + 1u) * (uint64_t) out_sbytes;
+                    if (span <= 32768u && end_off <= (uint64_t) dev->vram_size
+                        && (span <= eff_n * 8u || span <= 1024u)) {
+                        dev->r3d.draw_count++;
+                        int tcl_en = !!(dev->r200.se_vap_cntl & R200_VAP_TCL_ENABLE);
+                        radeon_vk_draw(dev, vk_prim, tcl_en, c_vtx,
+                                       &dev->svga.vram[vbase + min_vi * out_sbytes], span,
+                                       ibp, eff_n, (int32_t) min_vi);
+                        return;
+                    }
+                }
+
+                if (eff_n > dev->r3d.scratch_inds_cap) {
+                    uint16_t *ni = realloc(dev->r3d.scratch_inds, eff_n * sizeof(uint16_t));
+                    if (!ni)
+                        return;
+                    dev->r3d.scratch_inds     = ni;
+                    dev->r3d.scratch_inds_cap = eff_n;
+                }
+                uint16_t *inds = dev->r3d.scratch_inds;
+
+                static uint32_t r2_remap[65536];
+                static uint32_t r2_gen = 0u;
+                r2_gen++;
+                if (r2_gen >= 0x10000u) {
+                    memset(r2_remap, 0, sizeof(r2_remap));
+                    r2_gen = 1u;
+                }
+                uint32_t gen_hi = r2_gen << 16;
+
+                uint8_t *v_dst_base  = NULL;
+                int      using_wc_vb = 0;
+                if (!swap_bgra && r2_vtx_mode != 1 && fast_1arr) {
+                    v_dst_base = (uint8_t *) radeon_vk_try_reserve_vb(dev, eff_n, out_sbytes, eff_n);
+                    if (v_dst_base)
+                        using_wc_vb = 1;
+                }
+                if (!v_dst_base)
+                    v_dst_base = (uint8_t *) dev->r3d.scratch_verts;
+
+                uint32_t       p_mc  = 0xffffffffu;
+                const uint8_t *p_ptr = NULL;
+                uint32_t       cdw   = (r2_vtx_mode == 6) ? 7u : 3u;
 
                 for (uint32_t i = 0; i < eff_n; i++) {
                     uint32_t vi = (uint32_t) ibp[i];
                     uint32_t e  = r2_remap[vi];
                     if ((e & 0xffff0000u) != gen_hi) {
                         uint32_t  rv  = unpacked++;
-                        uint32_t *dst = (uint32_t *) &v32[rv];
+                        uint8_t  *d8  = v_dst_base + rv * out_sbytes;
+                        uint32_t *dst = (uint32_t *) d8;
                         r2_remap[vi]  = gen_hi | rv;
                         uint32_t got;
                         if (fast_1arr) {
@@ -3870,14 +4206,14 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                                     p_ptr = radeon_mc_page_ptr(dev, pg);
                                 }
                                 if (p_ptr) {
-                                    memcpy(dst, p_ptr + off, arr0_bytes);
+                                    memcpy(d8, p_ptr + off, arr0_bytes);
                                     got = max_dw;
                                 } else {
-                                    radeon_mc_read_bytes(dev, addr, (uint8_t *) dst, arr0_bytes);
+                                    radeon_mc_read_bytes(dev, addr, d8, arr0_bytes);
                                     got = max_dw;
                                 }
                             } else {
-                                radeon_mc_read_bytes(dev, addr, (uint8_t *) dst, arr0_bytes);
+                                radeon_mc_read_bytes(dev, addr, d8, arr0_bytes);
                                 got = max_dw;
                             }
                         } else {
@@ -3885,12 +4221,14 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                                 ? r200_fetch_gen_vb_fast(dev, &vc, gen_vb_addr, vtx_dw, vi, dst)
                                 : r200_fetch_vb_vertex_fast(dev, &vc, vi, dst, max_dw);
                         }
-                        if (swap_bgra && got >= 4u) {
-                            uint32_t c = dst[3];
-                            dst[3]     = (c & 0xff00ff00u) | ((c & 0xffu) << 16) | ((c >> 16) & 0xffu);
+                        if (swap_bgra && got > cdw) {
+                            uint32_t c = dst[cdw];
+                            dst[cdw]   = (c & 0xff00ff00u) | ((c & 0xffu) << 16) | ((c >> 16) & 0xffu);
                         }
-                        for (uint32_t k = got; k < 8u; k++)
-                            dst[k] = 0u;
+                        if (got < out_dw) {
+                            for (uint32_t k = got; k < out_dw; k++)
+                                dst[k] = 0u;
+                        }
                         inds[i] = (uint16_t) rv;
                     } else {
                         inds[i] = (uint16_t) e;
@@ -3898,14 +4236,15 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                 }
 
                 dev->r3d.draw_count++;
-                if (radeon_do_log && dev->r3d.draw_count <= 32u) {
-                    uint32_t mp0 = 0x80u + (dev->r200.tcl_matrix_sel[2] & 0x7fu) * 4u;
+                if (radeon_do_log && !using_wc_vb && dev->r3d.draw_count <= 32u) {
+                    const float *v0p = (const float *) v_dst_base;
+                    uint32_t     mp0 = 0x80u + (dev->r200.tcl_matrix_sel[2] & 0x7fu) * 4u;
                     if (mp0 >= R200_VS_VEC_COUNT)
                         mp0 = 0x88u;
-                    radeon_log("R200 3D DRAW #%llu(v32): op=0x%02x fmt=(0x%08x,0x%08x) vfc=0x%08x prim=%u walk=%u nv=%u ni=%u "
+                    radeon_log("R200 3D DRAW #%llu(c%d): op=0x%02x fmt=(0x%08x,0x%08x) vfc=0x%08x prim=%u walk=%u nv=%u ni=%u "
                                "vap=0x%08x vte=0x%08x pp=0x%08x ppx=0x%08x rb=0x%08x t0=(0x%08x,0x%08x) cb0=0x%08x ms2=0x%08x "
-                               "mvp0=(%.2f,%.2f,%.2f,%.2f) v0=(%.2f,%.2f,%.2f,1.00) uv0=(%.2f,%.2f)\n",
-                               (unsigned long long) dev->r3d.draw_count, op,
+                               "mvp0=(%.2f,%.2f,%.2f,%.2f) v0=(%.2f,%.2f,%.2f,1.00)\n",
+                               (unsigned long long) dev->r3d.draw_count, c_vtx, op,
                                dev->r200.se_vtx_fmt_0, dev->r200.se_vtx_fmt_1, vf_cntl,
                                prim_type, prim_walk, unpacked, eff_n,
                                dev->r200.se_vap_cntl, dev->r200.se_vte_cntl,
@@ -3914,24 +4253,41 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                                dev->r200.stage[0].cblend, dev->r200.tcl_matrix_sel[2],
                                r100_u32_to_f32(dev->r200.tcl_vec[mp0][0]), r100_u32_to_f32(dev->r200.tcl_vec[mp0][1]),
                                r100_u32_to_f32(dev->r200.tcl_vec[mp0][2]), r100_u32_to_f32(dev->r200.tcl_vec[mp0][3]),
-                               v32[0].pos[0], v32[0].pos[1], v32[0].pos[2],
-                               v32[0].tc0[0], v32[0].tc0[1]);
+                               v0p[0], v0p[1], v0p[2]);
                 }
                 if (unpacked > 0u && eff_n > 0u) {
                     int tcl_en = !!(dev->r200.se_vap_cntl & R200_VAP_TCL_ENABLE);
-                    radeon_vk_draw(dev, vk_prim, tcl_en, (r2_v32_mode >= 3) ? 8 : 7,
-                                   v32, unpacked, inds, eff_n, 0);
+                    radeon_vk_draw(dev, vk_prim, tcl_en, c_vtx,
+                                   v_dst_base, unpacked, inds, eff_n, 0);
                 }
                 return;
             }
 
+            if (eff_n > dev->r3d.scratch_inds_cap) {
+                uint16_t *ni = realloc(dev->r3d.scratch_inds, eff_n * sizeof(uint16_t));
+                if (!ni)
+                    return;
+                dev->r3d.scratch_inds     = ni;
+                dev->r3d.scratch_inds_cap = eff_n;
+            }
+            uint16_t *inds = dev->r3d.scratch_inds;
+
+            static uint32_t r2_remap2[65536];
+            static uint32_t r2_gen2 = 0u;
+            r2_gen2++;
+            if (r2_gen2 >= 0x10000u) {
+                memset(r2_remap2, 0, sizeof(r2_remap2));
+                r2_gen2 = 1u;
+            }
+            uint32_t gen_hi = r2_gen2 << 16;
+
             for (uint32_t i = 0; i < eff_n; i++) {
                 uint32_t vi = (uint32_t) ibp[i];
-                uint32_t e  = r2_remap[vi];
+                uint32_t e  = r2_remap2[vi];
                 if ((e & 0xffff0000u) != gen_hi) {
-                    uint32_t rv  = unpacked++;
-                    r2_remap[vi] = gen_hi | rv;
-                    uint32_t got = use_gen_vb
+                    uint32_t rv   = unpacked++;
+                    r2_remap2[vi] = gen_hi | rv;
+                    uint32_t got  = use_gen_vb
                         ? r200_fetch_gen_vb_fast(dev, &vc, gen_vb_addr, vtx_dw, vi, tmp_dw)
                         : r200_fetch_vb_vertex_fast(dev, &vc, vi, tmp_dw, 64u);
                     r200_unpack_vertex(dev, fmt0, fmt1, vf_cntl, tmp_dw, got, &verts[rv]);

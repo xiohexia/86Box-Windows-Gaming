@@ -42,6 +42,7 @@ extern void agpgart_set_gart(agpgart_t *dev, uint32_t base);
 extern const uint8_t *agpgart_bus_ptr(uint32_t addr, uint32_t len);
 extern int agpgart_is_aperture(const mem_mapping_t *map);
 extern const uint32_t *agpgart_cpu_entry(const mem_mapping_t *map, uint32_t addr, _Atomic uint32_t **gen, uint32_t *val, uint32_t *ra);
+extern int             agpgart_get_gart_range(const mem_mapping_t *map, uint32_t *base, uint32_t *len);
 
 #ifdef EMU_DEVICE_H
 /* AGP GART */
