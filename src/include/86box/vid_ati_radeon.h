@@ -514,6 +514,10 @@ typedef struct radeon_t {
         uint32_t se_vtx_state_cntl;
         uint32_t se_vf_max_vtx_indx;
         uint32_t se_vf_min_vtx_indx;
+        uint32_t vap_prog_stream_cntl[8];
+        uint32_t vap_prog_stream_cntl_ext[8];
+        uint32_t vap_vsm_vtx_assm;
+        uint32_t vap_psc_sgn_norm_cntl;
         uint32_t re_pointsize;
         uint32_t re_aux_scissor_cntl;
         uint32_t re_scissor_tl[3];

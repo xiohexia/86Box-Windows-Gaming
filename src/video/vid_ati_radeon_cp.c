@@ -611,39 +611,72 @@ radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
             uint32_t take  = (st->remain < avail) ? st->remain : avail;
             int      one   = st->one_reg;
             if (one && st->reg == RADEON_SE_TCL_VECTOR_DATA_REG) {
-                /* Bulk TCL Vector RAM upload (4x4 matrices / lights): skip per-float register dispatch */
-                uint32_t idx    = dev->r3d.tcl_vec_indx & 0x7fu;
-                uint32_t stride = (dev->r3d.tcl_vec_indx >> 16) & 0xffu;
-                uint32_t comp   = dev->r3d.tcl_vec_comp & 3u;
-                if (stride == 1u && comp == 0u && (take & 3u) == 0u && (idx + (take >> 2)) <= 128u) {
-                    size_t bytes = (size_t) take * sizeof(uint32_t);
-                    if (memcmp(&dev->r3d.tcl_vec[idx][0], &dws[i], bytes) != 0) {
-                        memcpy(&dev->r3d.tcl_vec[idx][0], &dws[i], bytes);
-                        dev->r3d.ubo_gen++;
+                /* Bulk TCL Vector RAM upload (4x4 matrices / lights / PVS): skip per-float register dispatch */
+                if (dev->is_r200) {
+                    uint32_t idx    = dev->r200.tcl_vec_indx & 0x1ffu;
+                    uint32_t stride = (dev->r200.tcl_vec_indx >> 16) & 0xffu;
+                    uint32_t comp   = dev->r200.tcl_vec_comp & 3u;
+                    if (stride == 1u && comp == 0u && (take & 3u) == 0u && (idx + (take >> 2)) <= R200_VS_VEC_COUNT) {
+                        size_t bytes = (size_t) take * sizeof(uint32_t);
+                        if (memcmp(&dev->r200.tcl_vec[idx][0], &dws[i], bytes) != 0) {
+                            memcpy(&dev->r200.tcl_vec[idx][0], &dws[i], bytes);
+                            dev->r3d.ubo_gen++;
+                        }
+                        idx = (idx + (take >> 2)) & 0x1ffu;
+                        i  += take;
+                    } else {
+                        int changed = 0;
+                        for (uint32_t k = 0; k < take; k++) {
+                            uint32_t u = dws[i++];
+                            if (idx < R200_VS_VEC_COUNT && dev->r200.tcl_vec[idx][comp] != u) {
+                                dev->r200.tcl_vec[idx][comp] = u;
+                                changed                      = 1;
+                            }
+                            comp++;
+                            if (comp >= 4u) {
+                                comp = 0u;
+                                idx  = (idx + stride) & 0x1ffu;
+                            }
+                        }
+                        if (changed)
+                            dev->r3d.ubo_gen++;
                     }
-                    idx = (idx + (take >> 2)) & 0x7fu;
-                    i  += take;
+                    dev->r200.tcl_vec_comp = comp;
+                    dev->r200.tcl_vec_indx = (dev->r200.tcl_vec_indx & ~0x1ffu) | idx;
                 } else {
-                    int changed = 0;
-                    for (uint32_t k = 0; k < take; k++) {
-                        float    f;
-                        uint32_t u = dws[i++];
-                        memcpy(&f, &u, sizeof(f));
-                        if (dev->r3d.tcl_vec[idx][comp] != f) {
-                            dev->r3d.tcl_vec[idx][comp] = f;
-                            changed                     = 1;
+                    uint32_t idx    = dev->r3d.tcl_vec_indx & 0x7fu;
+                    uint32_t stride = (dev->r3d.tcl_vec_indx >> 16) & 0xffu;
+                    uint32_t comp   = dev->r3d.tcl_vec_comp & 3u;
+                    if (stride == 1u && comp == 0u && (take & 3u) == 0u && (idx + (take >> 2)) <= 128u) {
+                        size_t bytes = (size_t) take * sizeof(uint32_t);
+                        if (memcmp(&dev->r3d.tcl_vec[idx][0], &dws[i], bytes) != 0) {
+                            memcpy(&dev->r3d.tcl_vec[idx][0], &dws[i], bytes);
+                            dev->r3d.ubo_gen++;
                         }
-                        comp++;
-                        if (comp >= 4u) {
-                            comp = 0u;
-                            idx  = (idx + stride) & 0x7fu;
+                        idx = (idx + (take >> 2)) & 0x7fu;
+                        i  += take;
+                    } else {
+                        int changed = 0;
+                        for (uint32_t k = 0; k < take; k++) {
+                            float    f;
+                            uint32_t u = dws[i++];
+                            memcpy(&f, &u, sizeof(f));
+                            if (dev->r3d.tcl_vec[idx][comp] != f) {
+                                dev->r3d.tcl_vec[idx][comp] = f;
+                                changed                     = 1;
+                            }
+                            comp++;
+                            if (comp >= 4u) {
+                                comp = 0u;
+                                idx  = (idx + stride) & 0x7fu;
+                            }
                         }
+                        if (changed)
+                            dev->r3d.ubo_gen++;
                     }
-                    if (changed)
-                        dev->r3d.ubo_gen++;
+                    dev->r3d.tcl_vec_comp = comp;
+                    dev->r3d.tcl_vec_indx = (dev->r3d.tcl_vec_indx & ~0x7fu) | idx;
                 }
-                dev->r3d.tcl_vec_comp = comp;
-                dev->r3d.tcl_vec_indx = (dev->r3d.tcl_vec_indx & ~0x7fu) | idx;
                 st->remain -= take;
                 if (st->remain == 0u)
                     st->state = 0;
@@ -651,32 +684,61 @@ radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
             }
             if (one && st->reg == RADEON_SE_TCL_SCALAR_DATA_REG) {
                 /* Bulk TCL Scalar RAM upload */
-                uint32_t idx    = dev->r3d.tcl_scl_indx & 0x3fu;
-                uint32_t stride = (dev->r3d.tcl_scl_indx >> 16) & 0xffu;
-                if (stride == 1u && (idx + take) <= 64u) {
-                    size_t bytes = (size_t) take * sizeof(uint32_t);
-                    if (memcmp(&dev->r3d.tcl_scl[idx], &dws[i], bytes) != 0) {
-                        memcpy(&dev->r3d.tcl_scl[idx], &dws[i], bytes);
-                        dev->r3d.ubo_gen++;
-                    }
-                    idx = (idx + take) & 0x3fu;
-                    i  += take;
-                } else {
-                    int changed = 0;
-                    for (uint32_t k = 0; k < take; k++) {
-                        float    f;
-                        uint32_t u = dws[i++];
-                        memcpy(&f, &u, sizeof(f));
-                        if (dev->r3d.tcl_scl[idx] != f) {
-                            dev->r3d.tcl_scl[idx] = f;
-                            changed               = 1;
+                if (dev->is_r200) {
+                    uint32_t idx    = dev->r200.tcl_scl_indx & 0x1ffu;
+                    uint32_t stride = (dev->r200.tcl_scl_indx >> 16) & 0xffu;
+                    if (stride == 1u && (idx + take) <= R200_SS_SCL_COUNT) {
+                        size_t bytes = (size_t) take * sizeof(uint32_t);
+                        if (memcmp(&dev->r200.tcl_scl[idx], &dws[i], bytes) != 0) {
+                            memcpy(&dev->r200.tcl_scl[idx], &dws[i], bytes);
+                            dev->r3d.ubo_gen++;
                         }
-                        idx = (idx + stride) & 0x3fu;
+                        idx = (idx + take) & 0x1ffu;
+                        i  += take;
+                    } else {
+                        int changed = 0;
+                        for (uint32_t k = 0; k < take; k++) {
+                            float    f;
+                            uint32_t u = dws[i++];
+                            memcpy(&f, &u, sizeof(f));
+                            if (idx < R200_SS_SCL_COUNT && dev->r200.tcl_scl[idx] != f) {
+                                dev->r200.tcl_scl[idx] = f;
+                                changed                = 1;
+                            }
+                            idx = (idx + stride) & 0x1ffu;
+                        }
+                        if (changed)
+                            dev->r3d.ubo_gen++;
                     }
-                    if (changed)
-                        dev->r3d.ubo_gen++;
+                    dev->r200.tcl_scl_indx = (dev->r200.tcl_scl_indx & ~0x1ffu) | idx;
+                } else {
+                    uint32_t idx    = dev->r3d.tcl_scl_indx & 0x3fu;
+                    uint32_t stride = (dev->r3d.tcl_scl_indx >> 16) & 0xffu;
+                    if (stride == 1u && (idx + take) <= 64u) {
+                        size_t bytes = (size_t) take * sizeof(uint32_t);
+                        if (memcmp(&dev->r3d.tcl_scl[idx], &dws[i], bytes) != 0) {
+                            memcpy(&dev->r3d.tcl_scl[idx], &dws[i], bytes);
+                            dev->r3d.ubo_gen++;
+                        }
+                        idx = (idx + take) & 0x3fu;
+                        i  += take;
+                    } else {
+                        int changed = 0;
+                        for (uint32_t k = 0; k < take; k++) {
+                            float    f;
+                            uint32_t u = dws[i++];
+                            memcpy(&f, &u, sizeof(f));
+                            if (dev->r3d.tcl_scl[idx] != f) {
+                                dev->r3d.tcl_scl[idx] = f;
+                                changed               = 1;
+                            }
+                            idx = (idx + stride) & 0x3fu;
+                        }
+                        if (changed)
+                            dev->r3d.ubo_gen++;
+                    }
+                    dev->r3d.tcl_scl_indx = (dev->r3d.tcl_scl_indx & ~0x3fu) | idx;
                 }
-                dev->r3d.tcl_scl_indx = (dev->r3d.tcl_scl_indx & ~0x3fu) | idx;
                 st->remain -= take;
                 if (st->remain == 0u)
                     st->state = 0;

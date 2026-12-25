@@ -763,6 +763,7 @@
 #define RADEON_VF_MAOS_ENABLE               (1u << 7)
 #define RADEON_VF_RADEON_MODE               (1u << 8)
 #define RADEON_VF_TCL_OUTPUT_CTL_ENA        (1u << 9)
+#define R200_VF_PROG_STREAM_ENA             (1u << 10)
 #define RADEON_VF_INDEX_SIZE_32             (1u << 11)
 #define RADEON_VF_NUM_VERTICES_SHIFT        16
 
@@ -882,7 +883,14 @@
 #define R200_SE_VTX_AOS_ADDR11              0x2108
 #define R200_SE_VF_MAX_VTX_INDX             0x210c
 #define R200_SE_VF_MIN_VTX_INDX             0x2110
+#define R200_VAP_PROG_STREAM_CNTL_0         0x2150
+#define R200_VAP_PROG_STREAM_CNTL_7         0x216c
 #define R200_SE_VTX_STATE_CNTL              0x2180
+#define R200_VAP_VSM_VTX_ASSM               0x2184
+#define R200_VAP_PSC_SGN_NORM_CNTL          0x21dc
+#define R200_VAP_PROG_STREAM_CNTL_EXT_0     0x21e0
+#define R200_VAP_PROG_STREAM_CNTL_EXT_7     0x21fc
+#define R200_VAP_PVS_STATE_FLUSH_REG        0x2284
 
 /* R200 HW TCL & PVS 1.1 registers (0x2200 - 0x22d8) */
 #define R200_VS_VEC_COUNT                   448u /* 0x000..0x1BF */
