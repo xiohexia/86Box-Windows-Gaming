@@ -146,15 +146,16 @@ ropF6(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchd
     switch (fetchdat & 0x38) {
         case 0x00:
         case 0x08: /*TEST*/
+            uop_MOVZX(ir, IREG_flags_res, reg);
             if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
                 LOAD_IMMEDIATE_FROM_RAM_8(block, ir, IREG_temp1, cs + op_pc + 1);
-                uop_AND(ir, IREG_flags_res_B, reg, IREG_temp1_B);
+                uop_MOVZX(ir, IREG_temp1, IREG_temp1_B);
+                uop_AND(ir, IREG_flags_res, IREG_flags_res, IREG_temp1);
             } else {
                 imm_data = fastreadb(cs + op_pc + 1);
                 codegen_mark_code_present(block, cs + op_pc + 1, 1);
-                uop_AND_IMM(ir, IREG_flags_res_B, reg, imm_data);
+                uop_AND_IMM(ir, IREG_flags_res, IREG_flags_res, imm_data);
             }
-            uop_MOVZX(ir, IREG_flags_res, IREG_flags_res_B);
             uop_MOV_IMM(ir, IREG_flags_op, FLAGS_ZN8);
 
             codegen_flags_changed = 1;

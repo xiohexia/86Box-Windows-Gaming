@@ -542,6 +542,12 @@ ropTEST_b_rm(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t
     if ((fetchdat & 0xc0) == 0xc0) {
         int src_reg = fetchdat & 7;
 
+        if (dest_reg == src_reg) {
+            uop_MOVZX(ir, IREG_flags_res, IREG_8(dest_reg));
+            uop_MOV_IMM(ir, IREG_flags_op, FLAGS_ZN8);
+            codegen_flags_changed = 1;
+            return op_pc + 1;
+        }
         uop_AND(ir, IREG_flags_res_B, IREG_8(dest_reg), IREG_8(src_reg));
     } else {
         x86seg *target_seg;
@@ -570,6 +576,12 @@ ropTEST_w_rm(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t
     if ((fetchdat & 0xc0) == 0xc0) {
         int src_reg = fetchdat & 7;
 
+        if (dest_reg == src_reg) {
+            uop_MOVZX(ir, IREG_flags_res, IREG_16(dest_reg));
+            uop_MOV_IMM(ir, IREG_flags_op, FLAGS_ZN16);
+            codegen_flags_changed = 1;
+            return op_pc + 1;
+        }
         uop_AND(ir, IREG_flags_res_W, IREG_16(dest_reg), IREG_16(src_reg));
     } else {
         x86seg *target_seg;
@@ -598,7 +610,10 @@ ropTEST_l_rm(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t
     if ((fetchdat & 0xc0) == 0xc0) {
         int src_reg = fetchdat & 7;
 
-        uop_AND(ir, IREG_flags_res, IREG_32(dest_reg), IREG_32(src_reg));
+        if (dest_reg == src_reg)
+            uop_MOV(ir, IREG_flags_res, IREG_32(dest_reg));
+        else
+            uop_AND(ir, IREG_flags_res, IREG_32(dest_reg), IREG_32(src_reg));
     } else {
         x86seg *target_seg;
         int     ea_reg;

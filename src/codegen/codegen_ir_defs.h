@@ -203,6 +203,18 @@
 /*UOP_TEST_IMM_JZ_DEST_COLD - if (!(src_reg_a & imm_data)) then jump to ptr, over a
   cold region*/
 #define UOP_TEST_IMM_JZ_DEST_COLD (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_PARAMS_POINTER | 0x7b | UOP_TYPE_COLD | UOP_TYPE_JUMP)
+/*UOP_TEST_IMM_JNZ_DEST_COLD - if (src_reg_a & imm_data) then jump to ptr, over a
+  cold region*/
+#define UOP_TEST_IMM_JNZ_DEST_COLD (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_PARAMS_POINTER | 0xe0 | UOP_TYPE_COLD | UOP_TYPE_JUMP)
+/*UOP_TEST_JZ_DEST_COLD - if (!(src_reg_a & src_reg_b)) then jump to ptr, over a
+  cold region*/
+#define UOP_TEST_JZ_DEST_COLD (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_POINTER | 0xe1 | UOP_TYPE_COLD | UOP_TYPE_JUMP)
+/*UOP_TEST_JNZ_DEST_COLD - if (src_reg_a & src_reg_b) then jump to ptr, over a
+  cold region*/
+#define UOP_TEST_JNZ_DEST_COLD (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_POINTER | 0xe2 | UOP_TYPE_COLD | UOP_TYPE_JUMP)
+/*UOP_CMP_IMM_JCC_DEST_COLD - if (src_reg_a <cc=imm_data2> imm_data) then jump
+  to ptr, over a cold region*/
+#define UOP_CMP_IMM_JCC_DEST_COLD (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_PARAMS_POINTER | 0xe3 | UOP_TYPE_COLD | UOP_TYPE_JUMP)
 
 /*UOP_CMP_JB_DEST - if (src_reg_a < src_reg_b) then jump to ptr*/
 #define UOP_CMP_JB_DEST (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_PARAMS_POINTER | 0x62 | UOP_TYPE_ORDER_BARRIER | UOP_TYPE_JUMP)
@@ -476,7 +488,7 @@
 /*UOP_FPU_CALL - dest_reg_D = fn(src_reg_a_D [, src_reg_b_D]) via C math helper*/
 #define UOP_FPU_CALL   (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_POINTER | 0xdf | UOP_TYPE_ORDER_BARRIER)
 
-#define UOP_MAX        0xe0
+#define UOP_MAX        0xe4
 
 enum {
     SSE_BINOP_ADDPS = 0,

@@ -232,6 +232,11 @@ host_x86_CALL(codeblock_t *block, void *p)
 }
 
 void
+host_x86_CMP8_REG_IMM(codeblock_t *block, int dst_reg, uint8_t imm_data)
+{
+    emit_alu8_imm(block, 0x3c, RM_OP_CMP, dst_reg, imm_data); /*CMP dst_reg, imm_data*/
+}
+void
 host_x86_CMP16_REG_IMM(codeblock_t *block, int dst_reg, uint16_t imm_data)
 {
     emit_alu16_imm(block, 0x3d, RM_OP_CMP, dst_reg, imm_data); /*CMP dst_reg, imm_data*/
@@ -1463,6 +1468,18 @@ host_x86_TEST8_REG_IMM(codeblock_t *block, int dst_reg, uint8_t imm_data)
     emit_head(block, 0, rex, 1, 0xf6, 2);
     codegen_addbyte(block, 0xc0 | (dst_reg & 7)); /*TEST dst_reg, imm_data*/
     codegen_addbyte(block, imm_data);
+}
+
+/*TEST on a byte register (AL-BL, AH-BH, R8B-R15B) following emit_alu8_imm
+  conventions: 4-7 encode AH-BH with no REX prefix.*/
+void
+host_x86_TEST8_REG_IMM_BYTE(codeblock_t *block, int dst_reg, uint8_t imm_data)
+{
+    if (dst_reg == REG_EAX) {
+        emit_head(block, 0, 0, 1, 0xa8, 1); /*TEST AL, imm_data*/
+        codegen_addbyte(block, imm_data);
+    } else
+        emit_ext(block, 0, 0, 1, 1, 0xf6, 0, dst_reg, 1, imm_data); /*TEST dst_reg, imm_data*/
 }
 
 void

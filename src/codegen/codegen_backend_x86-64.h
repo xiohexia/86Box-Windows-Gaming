@@ -29,6 +29,8 @@
 #define BLOCK_MAX   0x3c0
 
 #define CODEGEN_BACKEND_HAS_MOV_IMM
+#define CODEGEN_BACKEND_HAS_ADD_CYCLES_MEM
+void codegen_backend_add_cycles_mem(codeblock_t *block, int32_t delta);
 /* Native x86-64 SSE1 JIT: 128-bit XMM registers (IREG_XMM0..7) and SSE1 uops. */
 #define CODEGEN_BACKEND_HAS_SSE
 /* The integer uops of the SETcc, BSWAP, BSF/BSR, CMPXCHG and multiply

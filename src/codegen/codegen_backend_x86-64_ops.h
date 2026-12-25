@@ -21,6 +21,7 @@ void host_x86_AND32_REG_REG(codeblock_t *block, int dst_reg, int src_reg);
 
 void host_x86_CALL(codeblock_t *block, void *p);
 
+void host_x86_CMP8_REG_IMM(codeblock_t *block, int dst_reg, uint8_t imm_data);
 void host_x86_CMP16_REG_IMM(codeblock_t *block, int dst_reg, uint16_t imm_data);
 void host_x86_CMP32_REG_IMM(codeblock_t *block, int dst_reg, uint32_t imm_data);
 void host_x86_CMP64_REG_IMM(codeblock_t *block, int dst_reg, uint64_t imm_data);
@@ -235,6 +236,7 @@ void host_x86_TEST32_REG(codeblock_t *block, int src_reg, int dst_reg);
 void host_x86_TEST64_REG(codeblock_t *block, int src_reg, int dst_reg);
 void host_x86_TEST32_REG_IMM(codeblock_t *block, int dst_reg, uint32_t imm_data);
 void host_x86_TEST8_REG_IMM(codeblock_t *block, int dst_reg, uint8_t imm_data);
+void host_x86_TEST8_REG_IMM_BYTE(codeblock_t *block, int dst_reg, uint8_t imm_data);
 
 void host_x86_XOR8_REG_IMM(codeblock_t *block, int dst_reg, uint8_t imm_data);
 void host_x86_XOR16_REG_IMM(codeblock_t *block, int dst_reg, uint16_t imm_data);

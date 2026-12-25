@@ -5548,6 +5548,13 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     }
 }
 
+void
+codegen_backend_add_cycles_mem(codeblock_t *block, int32_t delta)
+{
+    if (delta)
+        host_x86_ADD32_ABS_IMM(block, &cpu_state._cycles, (uint32_t) delta);
+}
+
 static void
 codegen_direct_emit_entry(codeblock_t *block)
 {

@@ -841,6 +841,8 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
     int      op;
     int      is_add;
     int      is_sub;
+    int      is_adc;
+    int      is_sbc;
     int      is_incdec;
     int      is_shl;
     int      is_shr;
@@ -862,6 +864,8 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
         case FLAGS_ZN8:
         case FLAGS_ADD8:
         case FLAGS_SUB8:
+        case FLAGS_ADC8:
+        case FLAGS_SBC8:
         case FLAGS_INC8:
         case FLAGS_DEC8:
         case FLAGS_SHL8:
@@ -873,6 +877,8 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
         case FLAGS_ZN16:
         case FLAGS_ADD16:
         case FLAGS_SUB16:
+        case FLAGS_ADC16:
+        case FLAGS_SBC16:
         case FLAGS_INC16:
         case FLAGS_DEC16:
         case FLAGS_SHL16:
@@ -884,6 +890,8 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
         case FLAGS_ZN32:
         case FLAGS_ADD32:
         case FLAGS_SUB32:
+        case FLAGS_ADC32:
+        case FLAGS_SBC32:
         case FLAGS_INC32:
         case FLAGS_DEC32:
         case FLAGS_SHL32:
@@ -895,8 +903,10 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
         default:
             return 0;
     }
-    is_add    = (op == FLAGS_ADD8) || (op == FLAGS_ADD16) || (op == FLAGS_ADD32) || (op == FLAGS_INC8) || (op == FLAGS_INC16) || (op == FLAGS_INC32);
-    is_sub    = (op == FLAGS_SUB8) || (op == FLAGS_SUB16) || (op == FLAGS_SUB32) || (op == FLAGS_DEC8) || (op == FLAGS_DEC16) || (op == FLAGS_DEC32);
+    is_adc    = (op == FLAGS_ADC8) || (op == FLAGS_ADC16) || (op == FLAGS_ADC32);
+    is_sbc    = (op == FLAGS_SBC8) || (op == FLAGS_SBC16) || (op == FLAGS_SBC32);
+    is_add    = (op == FLAGS_ADD8) || (op == FLAGS_ADD16) || (op == FLAGS_ADD32) || is_adc || (op == FLAGS_INC8) || (op == FLAGS_INC16) || (op == FLAGS_INC32);
+    is_sub    = (op == FLAGS_SUB8) || (op == FLAGS_SUB16) || (op == FLAGS_SUB32) || is_sbc || (op == FLAGS_DEC8) || (op == FLAGS_DEC16) || (op == FLAGS_DEC32);
     is_incdec = (op == FLAGS_INC8) || (op == FLAGS_INC16) || (op == FLAGS_INC32) || (op == FLAGS_DEC8) || (op == FLAGS_DEC16) || (op == FLAGS_DEC32);
     is_shl    = (op == FLAGS_SHL8) || (op == FLAGS_SHL16) || (op == FLAGS_SHL32);
     is_shr    = (op == FLAGS_SHR8) || (op == FLAGS_SHR16) || (op == FLAGS_SHR32);
@@ -912,11 +922,11 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
       REG_VERSION_MAX, which only ends the block after the current instruction*/
     {
 #if defined __amd64__ || defined _M_X64
-        const int need_t1 = carry_only ? 3 : 17;
-        const int need_t3 = carry_only ? 0 : 2;
+        const int need_t1 = carry_only ? 6 : 20;
+        const int need_t3 = carry_only ? 2 : 3;
 #else
-        const int need_t1 = carry_only ? 3 : 20;
-        const int need_t3 = carry_only ? 0 : 4;
+        const int need_t1 = carry_only ? 6 : 23;
+        const int need_t3 = carry_only ? 2 : 5;
 #endif
         const int need_fl = carry_only ? 2 : 8;
         const int need_op = carry_only ? 0 : 1;
@@ -943,7 +953,26 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
         uop_SHR_IMM(ir, IREG_temp1, IREG_temp1, (op == FLAGS_ADD8) ? 8 : 16);
     } else if (op == FLAGS_ADD32)
         uop_CMP_SET(ir, IREG_temp1, IREG_flags_res, IREG_flags_op1, UOP_CC_B);
-    else if (is_sub && !is_incdec)
+    else if (is_adc) {
+        /*Full-adder carry-out at bit width-1: ((op1 ^ op2) & ~res) | (op1 & op2)*/
+        uop_XOR(ir, IREG_temp1, IREG_flags_op1, IREG_flags_op2);
+        uop_XOR_IMM(ir, IREG_temp3, IREG_flags_res, (uint32_t) -1);
+        uop_AND(ir, IREG_temp1, IREG_temp1, IREG_temp3);
+        uop_AND(ir, IREG_temp3, IREG_flags_op1, IREG_flags_op2);
+        uop_OR(ir, IREG_temp1, IREG_temp1, IREG_temp3);
+        uop_SHR_IMM(ir, IREG_temp1, IREG_temp1, width - 1);
+        if (width < 32)
+            uop_AND_IMM(ir, IREG_temp1, IREG_temp1, 1);
+    } else if (is_sbc) {
+        /*Full-subtractor borrow-out at bit width-1: ((op1 ^ op2) & (op2 ^ res)) ^ res*/
+        uop_XOR(ir, IREG_temp1, IREG_flags_op1, IREG_flags_op2);
+        uop_XOR(ir, IREG_temp3, IREG_flags_op2, IREG_flags_res);
+        uop_AND(ir, IREG_temp1, IREG_temp1, IREG_temp3);
+        uop_XOR(ir, IREG_temp1, IREG_temp1, IREG_flags_res);
+        uop_SHR_IMM(ir, IREG_temp1, IREG_temp1, width - 1);
+        if (width < 32)
+            uop_AND_IMM(ir, IREG_temp1, IREG_temp1, 1);
+    } else if (is_sub && !is_incdec)
         uop_CMP_SET(ir, IREG_temp1, IREG_flags_op1, IREG_flags_op2, UOP_CC_B);
     else if (is_shl || is_shr || is_sar) {
         /*The bit of op1 shifted out last. SHL: bit width-count of
@@ -1019,14 +1048,10 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
     uop_OR(ir, IREG_flags, IREG_flags, IREG_temp1_W);
 #endif
 
-    /*AF: ((op1 & 0xf) +/- (op2 & 0xf)) & 0x10*/
+    /*AF: carry/borrow out of bit 3 is (op1 ^ op2 ^ res) & 0x10 for ADD/ADC/SUB/SBC/INC/DEC*/
     if (is_add || is_sub) {
-        uop_AND_IMM(ir, IREG_temp1, IREG_flags_op1, 0xf);
-        uop_AND_IMM(ir, IREG_temp3, IREG_flags_op2, 0xf);
-        if (is_add)
-            uop_ADD(ir, IREG_temp1, IREG_temp1, IREG_temp3);
-        else
-            uop_SUB(ir, IREG_temp1, IREG_temp1, IREG_temp3);
+        uop_XOR(ir, IREG_temp1, IREG_flags_op1, IREG_flags_op2);
+        uop_XOR(ir, IREG_temp1, IREG_temp1, IREG_flags_res);
         uop_AND_IMM(ir, IREG_temp1, IREG_temp1, A_FLAG);
         uop_OR(ir, IREG_flags, IREG_flags, IREG_temp1_W);
     }
@@ -1099,6 +1124,8 @@ codegen_flags_rebuild_v_known(ir_data_t *ir)
         case FLAGS_ZN8:
         case FLAGS_ADD8:
         case FLAGS_SUB8:
+        case FLAGS_ADC8:
+        case FLAGS_SBC8:
         case FLAGS_INC8:
         case FLAGS_DEC8:
         case FLAGS_SHL8:
@@ -1110,6 +1137,8 @@ codegen_flags_rebuild_v_known(ir_data_t *ir)
         case FLAGS_ZN16:
         case FLAGS_ADD16:
         case FLAGS_SUB16:
+        case FLAGS_ADC16:
+        case FLAGS_SBC16:
         case FLAGS_INC16:
         case FLAGS_DEC16:
         case FLAGS_SHL16:
@@ -1121,6 +1150,8 @@ codegen_flags_rebuild_v_known(ir_data_t *ir)
         case FLAGS_ZN32:
         case FLAGS_ADD32:
         case FLAGS_SUB32:
+        case FLAGS_ADC32:
+        case FLAGS_SBC32:
         case FLAGS_INC32:
         case FLAGS_DEC32:
         case FLAGS_SHL32:
@@ -1132,8 +1163,8 @@ codegen_flags_rebuild_v_known(ir_data_t *ir)
         default:
             return 0;
     }
-    is_add  = (op == FLAGS_ADD8) || (op == FLAGS_ADD16) || (op == FLAGS_ADD32) || (op == FLAGS_INC8) || (op == FLAGS_INC16) || (op == FLAGS_INC32);
-    is_sub  = (op == FLAGS_SUB8) || (op == FLAGS_SUB16) || (op == FLAGS_SUB32) || (op == FLAGS_DEC8) || (op == FLAGS_DEC16) || (op == FLAGS_DEC32);
+    is_add  = (op == FLAGS_ADD8) || (op == FLAGS_ADD16) || (op == FLAGS_ADD32) || (op == FLAGS_ADC8) || (op == FLAGS_ADC16) || (op == FLAGS_ADC32) || (op == FLAGS_INC8) || (op == FLAGS_INC16) || (op == FLAGS_INC32);
+    is_sub  = (op == FLAGS_SUB8) || (op == FLAGS_SUB16) || (op == FLAGS_SUB32) || (op == FLAGS_SBC8) || (op == FLAGS_SBC16) || (op == FLAGS_SBC32) || (op == FLAGS_DEC8) || (op == FLAGS_DEC16) || (op == FLAGS_DEC32);
     is_shl  = (op == FLAGS_SHL8) || (op == FLAGS_SHL16) || (op == FLAGS_SHL32);
     is_shr  = (op == FLAGS_SHR8) || (op == FLAGS_SHR16) || (op == FLAGS_SHR32);
     is_zero = (op == FLAGS_ZN8) || (op == FLAGS_ZN16) || (op == FLAGS_ZN32) || (op == FLAGS_SAR8) || (op == FLAGS_SAR16) || (op == FLAGS_SAR32);

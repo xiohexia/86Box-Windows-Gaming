@@ -1480,13 +1480,13 @@ rop80(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchd
             case 0x38: /*CMP*/
                 uop_MOVZX(ir, IREG_flags_op1, IREG_8(dest_reg));
                 if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
-                    uop_SUB(ir, IREG_flags_res_B, IREG_8(dest_reg), IREG_temp0_B);
                     uop_MOVZX(ir, IREG_flags_op2, IREG_temp0_B);
+                    uop_SUB(ir, IREG_flags_res, IREG_flags_op1, IREG_flags_op2);
                 } else {
-                    uop_SUB_IMM(ir, IREG_flags_res_B, IREG_8(dest_reg), imm);
                     uop_MOV_IMM(ir, IREG_flags_op2, imm);
+                    uop_SUB_IMM(ir, IREG_flags_res, IREG_flags_op1, imm);
                 }
-                uop_MOVZX(ir, IREG_flags_res, IREG_flags_res_B);
+                uop_AND_IMM(ir, IREG_flags_res, IREG_flags_res, 0xff);
                 uop_MOV_IMM(ir, IREG_flags_op, FLAGS_SUB8);
                 break;
 
@@ -1611,15 +1611,14 @@ rop80(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchd
 
             case 0x38: /*CMP*/
                 uop_MOVZX(ir, IREG_flags_op1, IREG_temp0_B);
-                if (block->flags & CODEBLOCK_NO_IMMEDIATES)
+                if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
                     uop_MOVZX(ir, IREG_flags_op2, IREG_temp2_B);
-                else
+                    uop_SUB(ir, IREG_flags_res, IREG_flags_op1, IREG_flags_op2);
+                } else {
                     uop_MOV_IMM(ir, IREG_flags_op2, imm);
-                if (block->flags & CODEBLOCK_NO_IMMEDIATES)
-                    uop_SUB(ir, IREG_flags_res_B, IREG_temp0_B, IREG_temp2_B);
-                else
-                    uop_SUB_IMM(ir, IREG_flags_res_B, IREG_temp0_B, imm);
-                uop_MOVZX(ir, IREG_flags_res, IREG_flags_res_B);
+                    uop_SUB_IMM(ir, IREG_flags_res, IREG_flags_op1, imm);
+                }
+                uop_AND_IMM(ir, IREG_flags_res, IREG_flags_res, 0xff);
                 uop_MOV_IMM(ir, IREG_flags_op, FLAGS_SUB8);
                 break;
 
