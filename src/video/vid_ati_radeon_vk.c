@@ -341,6 +341,7 @@ typedef struct rvk_tex_entry_t {
     uint32_t       tile_mode;
     uint64_t       hash;
     uint64_t       verified_block_gen;
+    uint32_t       verified_cp_gen;
     uint64_t       last_used;
     uint64_t       last_batch_id;
     VkFormat       vk_fmt;
@@ -660,6 +661,8 @@ typedef struct radeon_vk_t {
     uint32_t            last_tex_h[6];
     uint32_t            last_tex_mips[6];
     uint32_t            last_tex_gen[6];
+    uint8_t             last_tex_is_vram[6];
+    uint32_t            last_tex_cp_gen[6];
     rvk_sampler_entry_t samplers[RVK_MAX_SAMPLERS];
     uint32_t            num_samplers;
     int                 has_last_sampler;
@@ -1825,13 +1828,42 @@ rvk_hash_tex_sample(radeon_t *dev, uint32_t mc_addr, uint32_t total_bytes)
         }
     }
 
+    uint32_t       cur_pg  = 0xffffffffu;
+    const uint8_t *cur_ptr = NULL;
     for (uint32_t i = 0; i < samples && idx < ndw; i++, idx += step_dw) {
-        uint32_t dw = radeon_mc_readl(dev, mc_addr + (idx << 2));
+        uint32_t a   = mc_addr + (idx << 2);
+        uint32_t pg  = a & ~0x0fffu;
+        uint32_t off = a & 0x0fffu;
+        uint32_t dw;
+        if (off <= 0x0ffcu) {
+            if (pg != cur_pg) {
+                cur_pg  = pg;
+                cur_ptr = radeon_mc_page_ptr(dev, pg);
+            }
+            dw = cur_ptr ? *(const uint32_t *) (cur_ptr + off) : radeon_mc_readl(dev, a);
+        } else {
+            dw = radeon_mc_readl(dev, a);
+        }
         h ^= (uint64_t) dw;
         h *= 1099511628211ull;
     }
-    h ^= (uint64_t) radeon_mc_readl(dev, mc_addr + ((ndw - 1u) << 2));
-    h *= 1099511628211ull;
+    {
+        uint32_t a   = mc_addr + ((ndw - 1u) << 2);
+        uint32_t pg  = a & ~0x0fffu;
+        uint32_t off = a & 0x0fffu;
+        uint32_t dw;
+        if (off <= 0x0ffcu) {
+            if (pg != cur_pg) {
+                cur_pg  = pg;
+                cur_ptr = radeon_mc_page_ptr(dev, pg);
+            }
+            dw = cur_ptr ? *(const uint32_t *) (cur_ptr + off) : radeon_mc_readl(dev, a);
+        } else {
+            dw = radeon_mc_readl(dev, a);
+        }
+        h ^= (uint64_t) dw;
+        h *= 1099511628211ull;
+    }
     return h;
 }
 
@@ -2517,6 +2549,7 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
     e->tile_mode          = tile_mode;
     e->hash               = hash;
     e->verified_block_gen = cur_block_gen;
+    e->verified_cp_gen    = dev->r3d.cp_drain_gen;
     e->vk_fmt             = vk_fmt;
     e->last_used          = ++vk->tex_lru_tick;
     e->last_batch_id      = vk->batch_id;
@@ -2538,19 +2571,26 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     int          is_cube = !!(txfmt & RADEON_TXFORMAT_CUBIC_MAP_ENABLE);
     *out_is_cube         = is_cube;
 
-    /* Per-unit static VRAM fast path (2D) — check BEFORE decoding dims/mips or scanning VRAM blocks */
+    /* Per-unit static VRAM / same-CP-drain AGP fast path (2D) — check BEFORE decoding dims/mips */
     if (!is_cube && vk->last_tex_valid[unit]
         && vk->last_tex_off[unit] == raw_off
         && vk->last_tex_fmt[unit] == txfmt
         && vk->last_tex_filt[unit] == txfilt
         && vk->last_tex_size[unit] == txsize
         && vk->last_tex_pitch[unit] == txpitch) {
-        if (vk->last_tex_gen[unit] == dev->r3d.tex_gen
-            || rvk_vram_blocks_gen(dev, vk->last_tex_mc[unit], vk->last_tex_span[unit]) == vk->last_tex_bgen[unit]) {
-            vk->last_tex_gen[unit] = dev->r3d.tex_gen;
-            *out_w                 = vk->last_tex_w[unit];
-            *out_h                 = vk->last_tex_h[unit];
-            *out_mips              = vk->last_tex_mips[unit];
+        if (vk->last_tex_is_vram[unit]) {
+            if (vk->last_tex_gen[unit] == dev->r3d.tex_gen
+                || rvk_vram_blocks_gen(dev, vk->last_tex_mc[unit], vk->last_tex_span[unit]) == vk->last_tex_bgen[unit]) {
+                vk->last_tex_gen[unit] = dev->r3d.tex_gen;
+                *out_w                 = vk->last_tex_w[unit];
+                *out_h                 = vk->last_tex_h[unit];
+                *out_mips              = vk->last_tex_mips[unit];
+                return vk->last_tex_view[unit];
+            }
+        } else if (vk->last_tex_cp_gen[unit] == dev->r3d.cp_drain_gen && dev->r3d.cp_drain_gen != 0u) {
+            *out_w    = vk->last_tex_w[unit];
+            *out_h    = vk->last_tex_h[unit];
+            *out_mips = vk->last_tex_mips[unit];
             return vk->last_tex_view[unit];
         }
     }
@@ -2903,24 +2943,27 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
             && e->w == w && e->h == h && e->pitch == pitch
             && e->num_mips == num_mips && e->tile_mode == tile_mode
             && (!is_cube || memcmp(e->cubic_offset, &faces[1], 5 * sizeof(uint32_t)) == 0)) {
-            if (is_vram && e->verified_block_gen == cur_block_gen) {
+            if ((is_vram && e->verified_block_gen == cur_block_gen)
+                || (!is_vram && dev->r3d.cp_drain_gen != 0u && e->verified_cp_gen == dev->r3d.cp_drain_gen)) {
                 e->last_used     = ++vk->tex_lru_tick;
                 e->last_batch_id = vk->batch_id;
                 if (!is_cube) {
-                    vk->last_tex_valid[unit] = 1;
-                    vk->last_tex_off[unit]   = raw_off;
-                    vk->last_tex_fmt[unit]   = txfmt;
-                    vk->last_tex_filt[unit]  = txfilt;
-                    vk->last_tex_size[unit]  = txsize;
-                    vk->last_tex_pitch[unit] = txpitch;
-                    vk->last_tex_mc[unit]    = mc_addr;
-                    vk->last_tex_span[unit]  = span_sz;
-                    vk->last_tex_bgen[unit]  = cur_block_gen;
-                    vk->last_tex_view[unit]  = e->view;
-                    vk->last_tex_w[unit]     = w;
-                    vk->last_tex_h[unit]     = h;
-                    vk->last_tex_mips[unit]  = num_mips;
-                    vk->last_tex_gen[unit]   = dev->r3d.tex_gen;
+                    vk->last_tex_valid[unit]   = 1;
+                    vk->last_tex_is_vram[unit] = (uint8_t) is_vram;
+                    vk->last_tex_off[unit]     = raw_off;
+                    vk->last_tex_fmt[unit]     = txfmt;
+                    vk->last_tex_filt[unit]    = txfilt;
+                    vk->last_tex_size[unit]    = txsize;
+                    vk->last_tex_pitch[unit]   = txpitch;
+                    vk->last_tex_mc[unit]      = mc_addr;
+                    vk->last_tex_span[unit]    = span_sz;
+                    vk->last_tex_bgen[unit]    = cur_block_gen;
+                    vk->last_tex_view[unit]    = e->view;
+                    vk->last_tex_w[unit]       = w;
+                    vk->last_tex_h[unit]       = h;
+                    vk->last_tex_mips[unit]    = num_mips;
+                    vk->last_tex_gen[unit]     = dev->r3d.tex_gen;
+                    vk->last_tex_cp_gen[unit]  = dev->r3d.cp_drain_gen;
                 }
                 return e->view;
             }
@@ -2935,8 +2978,27 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
             }
             if (e->hash == hash) {
                 e->verified_block_gen = cur_block_gen;
+                e->verified_cp_gen    = dev->r3d.cp_drain_gen;
                 e->last_used          = ++vk->tex_lru_tick;
                 e->last_batch_id      = vk->batch_id;
+                if (!is_cube) {
+                    vk->last_tex_valid[unit]   = 1;
+                    vk->last_tex_is_vram[unit] = (uint8_t) is_vram;
+                    vk->last_tex_off[unit]     = raw_off;
+                    vk->last_tex_fmt[unit]     = txfmt;
+                    vk->last_tex_filt[unit]    = txfilt;
+                    vk->last_tex_size[unit]    = txsize;
+                    vk->last_tex_pitch[unit]   = txpitch;
+                    vk->last_tex_mc[unit]      = mc_addr;
+                    vk->last_tex_span[unit]    = span_sz;
+                    vk->last_tex_bgen[unit]    = cur_block_gen;
+                    vk->last_tex_view[unit]    = e->view;
+                    vk->last_tex_w[unit]       = w;
+                    vk->last_tex_h[unit]       = h;
+                    vk->last_tex_mips[unit]    = num_mips;
+                    vk->last_tex_gen[unit]     = dev->r3d.tex_gen;
+                    vk->last_tex_cp_gen[unit]  = dev->r3d.cp_drain_gen;
+                }
                 return e->view;
             }
             reuse_slot = (int) slot;
@@ -3179,6 +3241,7 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     e->tile_mode          = tile_mode;
     e->hash               = hash;
     e->verified_block_gen = cur_block_gen;
+    e->verified_cp_gen    = dev->r3d.cp_drain_gen;
     e->vk_fmt             = vk_fmt;
     e->last_used          = ++vk->tex_lru_tick;
     e->last_batch_id      = vk->batch_id;

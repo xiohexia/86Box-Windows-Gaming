@@ -134,6 +134,24 @@ radeon_mc_page_ptr(radeon_t *dev, uint32_t mc_addr)
         return NULL;
     }
 
+    uint32_t cur_gen = dev->r3d.cp_drain_gen;
+    if (cur_gen != 0u) {
+        if (dev->r3d.mc_pg_cache_gen != cur_gen) {
+            memset(dev->r3d.mc_pg_cache_tag, 0xff, sizeof(dev->r3d.mc_pg_cache_tag));
+            dev->r3d.mc_pg_cache_gen = cur_gen;
+        }
+        uint32_t slot = (page >> 12) & 63u;
+        if (dev->r3d.mc_pg_cache_tag[slot] == page)
+            return dev->r3d.mc_pg_cache_ptr[slot];
+        uint32_t       phys = 0;
+        const uint8_t *ptr  = radeon_mc_resolve_host_phys(dev, page, &phys)
+            ? agpgart_bus_ptr(phys, 0x1000u)
+            : NULL;
+        dev->r3d.mc_pg_cache_tag[slot] = page;
+        dev->r3d.mc_pg_cache_ptr[slot] = ptr;
+        return ptr;
+    }
+
     uint32_t phys = 0;
     if (radeon_mc_resolve_host_phys(dev, page, &phys))
         return agpgart_bus_ptr(phys, 0x1000u);
@@ -202,6 +220,7 @@ radeon_mc_write_bytes(radeon_t *dev, uint32_t mc_addr, const uint8_t *src, uint3
             uint32_t phys     = 0;
             if (radeon_mc_resolve_host_phys(dev, mc_addr, &phys))
                 dma_bm_write(phys, (uint8_t *) (uintptr_t) src, (int) chunk, 4);
+            dev->r3d.cp_drain_gen++;
             src += chunk;
             mc_addr += chunk;
             len -= chunk;
@@ -783,14 +802,20 @@ radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
                 continue;
             }
             if (!one && st->reg >= 0x1c00u && (st->reg + take * 4u) <= 0x3300u) {
-                /* Direct 3D register burst: single cross-TU call into vid_ati_radeon_3d.c */
+                /* Direct 3D register write/burst: bypass burst wrapper on single-dword packets. */
                 uint32_t reg = st->reg;
                 st->reg      = (reg + take * 4u) & 0xfffcu;
                 st->remain  -= take;
                 if (st->remain == 0u)
                     st->state = 0;
-                radeon_3d_write_burst(dev, reg, &dws[i], take);
-                i += take;
+                if (take == 1u) {
+                    uint32_t v = dws[i++];
+                    if (!radeon_3d_write(dev, reg, v))
+                        radeon_reg_writel(dev, reg, v);
+                } else {
+                    radeon_3d_write_burst(dev, reg, &dws[i], take);
+                    i += take;
+                }
                 continue;
             }
             for (uint32_t k = 0; k < take; k++) {
@@ -856,6 +881,9 @@ radeon_cp_ring_drain(radeon_t *dev)
     dev->cp_wait_pflip = 0;
 
     dev->cp_in_ring = 1;
+    dev->r3d.cp_drain_gen++;
+    if (dev->r3d.cp_drain_gen == 0u)
+        dev->r3d.cp_drain_gen = 1u;
     dev->r3d.lfb_last_dirty_block = 0xffffffffu;
     uint64_t t_cp0   = radeon_do_log ? plat_get_ns() : 0u;
     uint32_t rb_base = dev->cp_rb_base & ~3u;
@@ -933,6 +961,9 @@ radeon_cp_vsync_resume(radeon_t *dev)
     if (dev->cp_wait_pflip) {
         dev->cp_wait_pflip = 0;
         dev->cp_in_ring    = 1;
+        dev->r3d.cp_drain_gen++;
+        if (dev->r3d.cp_drain_gen == 0u)
+            dev->r3d.cp_drain_gen = 1u;
         radeon_cp_ib_resume(dev);
         dev->cp_in_ring = 0;
         if (!dev->cp_wait_pflip)

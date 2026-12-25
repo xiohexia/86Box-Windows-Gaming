@@ -457,9 +457,13 @@ typedef struct radeon_t {
         uint32_t perf_top_rd_reg;
         uint64_t perf_unpack_us;
         uint64_t perf_cp_us;
-        uint32_t pvs_code_gen;
-        float    zb_fast_clear_z;
-        uint32_t zb_fast_clear_stencil;
+        uint32_t       pvs_code_gen;
+        float          zb_fast_clear_z;
+        uint32_t       zb_fast_clear_stencil;
+        uint32_t       cp_drain_gen;
+        uint32_t       mc_pg_cache_gen;
+        uint32_t       mc_pg_cache_tag[64];
+        const uint8_t *mc_pg_cache_ptr[64];
 
         /* Async readback & 2-slot zero-copy direct scanout state (owned by Vulkan backend) */
         int                async_rb_pending;

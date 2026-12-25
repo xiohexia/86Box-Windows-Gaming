@@ -588,7 +588,12 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
 {
 #define SET_UBO(field, v) do { if ((field) != (v)) { (field) = (v); dev->r3d.ubo_gen++; } } while (0)
     if (dev->is_r200) {
-        /* Hot paths: R200 6-TU texture registers, offsets, constants, and 16 combiner stages */
+        /* Hot paths: TCL vector index, 6-TU texture registers/offsets, constants, and 16 combiner stages */
+        if (addr == RADEON_SE_TCL_VECTOR_INDX_REG) {
+            dev->r200.tcl_vec_indx = val;
+            dev->r200.tcl_vec_comp = 0;
+            return 1;
+        }
         if (addr >= R200_PP_TXFILTER_0 && addr <= R200_PP_TXMULTI_CTL_5) {
             uint32_t off  = addr - R200_PP_TXFILTER_0;
             uint32_t unit = off >> 5;
@@ -1056,6 +1061,20 @@ radeon_3d_write_burst(radeon_t *dev, uint32_t reg, const uint32_t *dws, uint32_t
                         dev->r3d.ubo_gen++;
                     reg += 32u;
                     k   += 8u;
+                    continue;
+                }
+            }
+            /* Fast path: R200 texture offset burst (0x2d00..0x2d8c). */
+            if (reg >= R200_PP_TXOFFSET_0 && reg <= R200_PP_CUBIC_OFFSET_F5_5) {
+                uint32_t off  = reg - R200_PP_TXOFFSET_0;
+                uint32_t unit = off / 0x18u;
+                uint32_t sub  = off % 0x18u;
+                if (unit < 6u) {
+                    if (sub == 0u)
+                        dev->r200.tex[unit].offset = dws[k++];
+                    else
+                        dev->r200.tex[unit].cubic_offset[(sub >> 2) - 1u] = dws[k++];
+                    reg += 4u;
                     continue;
                 }
             }
@@ -4422,22 +4441,72 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
                 uint32_t sz      = pl[2] & 0x000fffffu;
 
                 /* General indirect register DMA (e.g. dst_reg = 0x2204 SE_TCL_VECTOR_DATA_REG,
-                   0x220c SE_TCL_SCALAR_DATA_REG, 0x22d4 VAP_PVS_UPLOAD_DATA): stream sz dwords
-                   from MC address into the target register without disturbing VF index state. */
+                   0x220c SE_TCL_SCALAR_DATA_REG): stream sz dwords from MC address into the
+                   target register with zero-copy page pointer + bulk TCL vector upload. */
                 if (dst_reg != 0x2040u && dst_reg != 0u) {
                     if (sz > 0u) {
-                        if (sz > dev->r3d.scratch_ib_cap) {
-                            uint32_t *nb = realloc(dev->r3d.scratch_ib_dw, sz * sizeof(uint32_t));
-                            if (!nb)
-                                return 1;
-                            dev->r3d.scratch_ib_dw  = nb;
-                            dev->r3d.scratch_ib_cap = sz;
+                        const uint32_t *src        = NULL;
+                        uint32_t        need_bytes = sz * 4u;
+                        if ((addr & 0x0fffu) + need_bytes <= 0x1000u) {
+                            const uint8_t *pg = radeon_mc_page_ptr(dev, addr);
+                            if (pg)
+                                src = (const uint32_t *) (pg + (addr & 0x0fffu));
                         }
-                        radeon_mc_read_bytes(dev, addr, (uint8_t *) dev->r3d.scratch_ib_dw, sz * 4u);
-                        const uint32_t *src = dev->r3d.scratch_ib_dw;
-                        for (uint32_t i = 0; i < sz; i++) {
-                            uint32_t reg = one_reg ? dst_reg : (dst_reg + i * 4u);
-                            radeon_3d_write(dev, reg, src[i]);
+                        if (!src) {
+                            if (sz > dev->r3d.scratch_ib_cap) {
+                                uint32_t *nb = realloc(dev->r3d.scratch_ib_dw, need_bytes);
+                                if (!nb)
+                                    return 1;
+                                dev->r3d.scratch_ib_dw  = nb;
+                                dev->r3d.scratch_ib_cap = sz;
+                            }
+                            radeon_mc_read_bytes(dev, addr, (uint8_t *) dev->r3d.scratch_ib_dw, need_bytes);
+                            src = dev->r3d.scratch_ib_dw;
+                        }
+                        if (one_reg && dst_reg == RADEON_SE_TCL_VECTOR_DATA_REG && dev->is_r200) {
+                            uint32_t idx    = dev->r200.tcl_vec_indx & 0x1ffu;
+                            uint32_t stride = (dev->r200.tcl_vec_indx >> 16) & 0xffu;
+                            uint32_t comp   = dev->r200.tcl_vec_comp & 3u;
+                            if (stride == 1u && comp == 0u && (sz & 3u) == 0u && (idx + (sz >> 2)) <= R200_VS_VEC_COUNT) {
+                                uint32_t end_i = idx + (sz >> 2);
+                                if (memcmp(&dev->r200.tcl_vec[idx][0], src, need_bytes) != 0) {
+                                    memcpy(&dev->r200.tcl_vec[idx][0], src, need_bytes);
+                                    dev->r3d.ubo_gen++;
+                                    if ((idx < 0xc0u && end_i > 0x80u) || (idx < 0x1c0u && end_i > 0x180u))
+                                        dev->r3d.pvs_code_gen++;
+                                }
+                                dev->r200.tcl_vec_indx = (dev->r200.tcl_vec_indx & ~0x1ffu) | (end_i & 0x1ffu);
+                            } else {
+                                int changed  = 0;
+                                int code_chg = 0;
+                                for (uint32_t i = 0; i < sz; i++) {
+                                    uint32_t u = src[i];
+                                    if (idx < R200_VS_VEC_COUNT && dev->r200.tcl_vec[idx][comp] != u) {
+                                        dev->r200.tcl_vec[idx][comp] = u;
+                                        changed                      = 1;
+                                        if ((idx >= 0x80u && idx < 0xc0u) || (idx >= 0x180u && idx < 0x1c0u))
+                                            code_chg = 1;
+                                    }
+                                    comp++;
+                                    if (comp >= 4u) {
+                                        comp = 0u;
+                                        idx  = (idx + stride) & 0x1ffu;
+                                    }
+                                }
+                                if (changed)
+                                    dev->r3d.ubo_gen++;
+                                if (code_chg)
+                                    dev->r3d.pvs_code_gen++;
+                                dev->r200.tcl_vec_comp = comp;
+                                dev->r200.tcl_vec_indx = (dev->r200.tcl_vec_indx & ~0x1ffu) | idx;
+                            }
+                        } else if (!one_reg && dst_reg >= 0x1c00u && (dst_reg + need_bytes) <= 0x3300u) {
+                            radeon_3d_write_burst(dev, dst_reg, src, sz);
+                        } else {
+                            for (uint32_t i = 0; i < sz; i++) {
+                                uint32_t reg = one_reg ? dst_reg : (dst_reg + i * 4u);
+                                radeon_3d_write(dev, reg, src[i]);
+                            }
                         }
                     }
                     return 1;

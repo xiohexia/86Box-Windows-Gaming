@@ -1634,6 +1634,8 @@ radeon_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
     dev->r3d.direct_fb[0].valid = 0;
     dev->r3d.direct_fb[1].valid = 0;
     dev->r3d.async_rb_pending   = 0;
+    dev->r3d.cp_drain_gen++;
+    dev->r3d.mc_pg_cache_gen = 0u;
     svga_recalctimings(&dev->svga);
     return 0;
 }
