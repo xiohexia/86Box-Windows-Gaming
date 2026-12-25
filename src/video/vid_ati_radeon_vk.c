@@ -485,6 +485,9 @@ typedef struct rvk_job_t {
         X(vkUpdateDescriptorSets)           \
         X(vkCreatePipelineLayout)           \
         X(vkDestroyPipelineLayout)          \
+        X(vkCreatePipelineCache)            \
+        X(vkDestroyPipelineCache)           \
+        X(vkGetPipelineCacheData)           \
         X(vkCreateGraphicsPipelines)        \
         X(vkDestroyPipeline)                \
         X(vkCmdPipelineBarrier)             \
@@ -554,6 +557,9 @@ typedef struct radeon_vk_t {
     VkDescriptorSetLayout desc_layout;
     VkDescriptorPool      desc_pools[2];
     VkPipelineLayout      pipe_layout;
+    VkPipelineCache       pipe_cache;
+    int                   pipe_cache_dirty;
+    char                  pipe_cache_path[1280];
     VkRenderPass          render_pass;
     VkFormat              depth_fmt;
 
@@ -1661,15 +1667,16 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
     pci.subpass                      = 0;
 
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (vk->vkCreateGraphicsPipelines(vk->device, VK_NULL_HANDLE, 1, &pci, NULL, &pipe) != VK_SUCCESS)
+    if (vk->vkCreateGraphicsPipelines(vk->device, vk->pipe_cache, 1, &pci, NULL, &pipe) != VK_SUCCESS)
         return VK_NULL_HANDLE;
 
     vk->pipes[vk->num_pipes].key  = *key;
     vk->pipes[vk->num_pipes].pipe = pipe;
     vk->num_pipes++;
-    vk->has_last_pipe = 1;
-    vk->last_pipe_key = *key;
-    vk->last_pipe     = pipe;
+    vk->pipe_cache_dirty = 1;
+    vk->has_last_pipe    = 1;
+    vk->last_pipe_key    = *key;
+    vk->last_pipe        = pipe;
     return pipe;
 }
 
@@ -6445,6 +6452,46 @@ radeon_vk_init(radeon_t *dev)
     rvk_init_luts();
     rvk_tex_hash_rebuild(vk);
 
+    /* Load persisted Vulkan pipeline cache from VM directory (accelerates both
+       in-session shader reuse and cross-session pipeline creation). */
+    size_t pcache_loaded = 0u;
+    void  *pcache_init   = NULL;
+    if (usr_path[0] != '\0') {
+        size_t      ulen  = strlen(usr_path);
+        const char *sep   = (ulen > 0u && (usr_path[ulen - 1u] == '/' || usr_path[ulen - 1u] == '\\')) ? "" : "/";
+        const char *fname = dev->is_r200 ? "radeon_r200_vk_pipes.bin" : "radeon_r100_vk_pipes.bin";
+        snprintf(vk->pipe_cache_path, sizeof(vk->pipe_cache_path), "%s%s%s", usr_path, sep, fname);
+        FILE *fp = plat_fopen(vk->pipe_cache_path, "rb");
+        if (fp) {
+            if (fseek(fp, 0, SEEK_END) == 0) {
+                long fsz = ftell(fp);
+                if (fsz > 0 && fsz <= 32L * 1024L * 1024L && fseek(fp, 0, SEEK_SET) == 0) {
+                    pcache_init = malloc((size_t) fsz);
+                    if (pcache_init && fread(pcache_init, 1u, (size_t) fsz, fp) == (size_t) fsz) {
+                        pcache_loaded = (size_t) fsz;
+                    } else {
+                        free(pcache_init);
+                        pcache_init = NULL;
+                    }
+                }
+            }
+            fclose(fp);
+        }
+    }
+    {
+        VkPipelineCacheCreateInfo pcci = { 0 };
+        pcci.sType                     = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        pcci.initialDataSize           = pcache_loaded;
+        pcci.pInitialData              = pcache_init;
+        if (vk->vkCreatePipelineCache(vk->device, &pcci, NULL, &vk->pipe_cache) != VK_SUCCESS) {
+            pcci.initialDataSize = 0u;
+            pcci.pInitialData    = NULL;
+            pcache_loaded        = 0u;
+            vk->vkCreatePipelineCache(vk->device, &pcci, NULL, &vk->pipe_cache);
+        }
+        free(pcache_init);
+    }
+
     vk->worker_wake_ev = thread_create_event();
     vk->worker_done_ev = thread_create_event();
     if (vk->worker_wake_ev && vk->worker_done_ev)
@@ -6453,14 +6500,15 @@ radeon_vk_init(radeon_t *dev)
     vk->batch_id   = 1u;
     vk->cur_rt_idx = -1;
     vk->ready      = 1;
-    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, bgra_vtx=%d, vram_buf=%d(rebar=%d), worker=%d, rebar=%d, cached_rb=%d, ubo_stride=%u)\n",
+    pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, bgra_vtx=%d, vram_buf=%d(rebar=%d), worker=%d, rebar=%d, cached_rb=%d, ubo_stride=%u, pcache=%uKB)\n",
           vk->phys_props.deviceName,
           VK_VERSION_MAJOR(vk->phys_props.apiVersion),
           VK_VERSION_MINOR(vk->phys_props.apiVersion),
           VK_VERSION_PATCH(vk->phys_props.apiVersion),
           vk->bc_supported, vk->aniso_supported, vk->bgra_vtx_supported,
           vk->vram_buf.buf != VK_NULL_HANDLE, vram_buf_rebar,
-          vk->worker_thread != NULL, vb_rebar, rt_cached, vk->ubo_stride);
+          vk->worker_thread != NULL, vb_rebar, rt_cached, vk->ubo_stride,
+          (unsigned) (pcache_loaded / 1024u));
     return vk;
 }
 
@@ -6556,6 +6604,37 @@ radeon_vk_close(radeon_vk_t *vk)
 
         for (uint32_t i = 0; i < vk->num_pipes; i++)
             vk->vkDestroyPipeline(vk->device, vk->pipes[i].pipe, NULL);
+        if (vk->pipe_cache) {
+            if (vk->pipe_cache_dirty && vk->pipe_cache_path[0] != '\0' && vk->vkGetPipelineCacheData) {
+                size_t csz = 0u;
+                if (vk->vkGetPipelineCacheData(vk->device, vk->pipe_cache, &csz, NULL) == VK_SUCCESS
+                    && csz > 0u && csz <= 32u * 1024u * 1024u) {
+                    void *cbuf = malloc(csz);
+                    if (cbuf) {
+                        if (vk->vkGetPipelineCacheData(vk->device, vk->pipe_cache, &csz, cbuf) == VK_SUCCESS) {
+                            char tmp_path[1300];
+                            snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", vk->pipe_cache_path);
+                            FILE *fp = plat_fopen(tmp_path, "wb");
+                            if (fp) {
+                                int ok = (fwrite(cbuf, 1u, csz, fp) == csz);
+                                fclose(fp);
+                                if (ok) {
+#    ifdef _WIN32
+                                    MoveFileExA(tmp_path, vk->pipe_cache_path, MOVEFILE_REPLACE_EXISTING);
+#    else
+                                    rename(tmp_path, vk->pipe_cache_path);
+#    endif
+                                } else {
+                                    remove(tmp_path);
+                                }
+                            }
+                        }
+                        free(cbuf);
+                    }
+                }
+            }
+            vk->vkDestroyPipelineCache(vk->device, vk->pipe_cache, NULL);
+        }
         for (uint32_t i = 0; i < vk->num_samplers; i++)
             vk->vkDestroySampler(vk->device, vk->samplers[i].sampler, NULL);
 
