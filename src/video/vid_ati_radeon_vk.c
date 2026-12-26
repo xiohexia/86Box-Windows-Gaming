@@ -32,6 +32,7 @@
 #        include <windows.h>
 #    else
 #        include <dlfcn.h>
+#        include <time.h>
 #    endif
 #    include <86box/vid_ati_radeon_spv.h>
 #    include <86box/vid_ati_radeon_r200_spv.h>
@@ -797,7 +798,9 @@ rvk_now_us(void)
     QueryPerformanceCounter(&now);
     return (uint64_t) ((now.QuadPart * 1000000LL) / (freq.QuadPart ? freq.QuadPart : 1LL));
 #    else
-    return (uint64_t) plat_get_ticks_usec();
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000ULL + (uint64_t) (ts.tv_nsec / 1000L);
 #    endif
 }
 

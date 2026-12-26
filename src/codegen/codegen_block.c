@@ -592,7 +592,9 @@ codegen_link_gen_bump(uint32_t nr)
 void
 codegen_link_block_changed(codeblock_t *block)
 {
+#    if defined(CODEGEN_BACKEND_HAS_DIRECT_CHAIN) || defined(__amd64__) || defined(_M_X64)
     const uint32_t nr = get_block_nr(block);
+#    endif
 
     if (!codegen_block_link)
         return;
