@@ -643,7 +643,13 @@ radeon_render_32bpp_ext(svga_t *svga)
 
     if ((dev->r3d.direct_fb[0].valid || dev->r3d.direct_fb[1].valid)
         && !svga->force_old_addr && !svga->remap_required) {
-        int                       count    = svga->hdisp + svga->scrollcache + 1;
+        int                       raw_count = svga->hdisp + svga->scrollcache + 1;
+        int                       count     = raw_count;
+        if (svga->monitor != NULL && svga->monitor->target_buffer != NULL && svga->x_add >= 0) {
+            int max_w = svga->monitor->target_buffer->w - svga->x_add;
+            if (count > max_w)
+                count = max_w;
+        }
         uint32_t                  mem_off  = svga->memaddr & svga->vram_display_mask;
         const radeon_direct_fb_t *dfb      = NULL;
         int                       dfb_slot = -1;
@@ -703,13 +709,13 @@ radeon_render_32bpp_ext(svga_t *svga)
                         if (svga->firstline_draw == 2000)
                             svga->firstline_draw = 0;
                         svga->lastline_draw = 0;
-                        svga->memaddr       = (svga->memaddr + (uint32_t) count * 4u) & svga->vram_display_mask;
+                        svga->memaddr       = (svga->memaddr + (uint32_t) raw_count * 4u) & svga->vram_display_mask;
                         return;
                     }
                 }
             }
 
-            if (svga->fullchange || svga->changedvram[mem_off >> 12] || svga->changedvram[(mem_off >> 12) + 1]) {
+            if (count > 0 && (svga->fullchange || svga->changedvram[mem_off >> 12] || svga->changedvram[(mem_off >> 12) + 1])) {
                 if (((y + svga->y_add) >= 0)
                     && (svga->monitor->target_buffer != NULL)
                     && (svga->monitor->target_buffer->line[y + svga->y_add] != NULL)) {
@@ -728,7 +734,7 @@ radeon_render_32bpp_ext(svga_t *svga)
                                                 dev->scan_lut_r, dev->scan_lut_g, dev->scan_lut_b);
                 }
             }
-            svga->memaddr = (svga->memaddr + (uint32_t) count * 4u) & svga->vram_display_mask;
+            svga->memaddr = (svga->memaddr + (uint32_t) raw_count * 4u) & svga->vram_display_mask;
             return;
         }
     }
@@ -748,7 +754,11 @@ radeon_render_32bpp_ext(svga_t *svga)
         && svga->monitor != NULL && svga->monitor->target_buffer != NULL
         && svga->y_add >= 0 && svga->y_add + svga->dispend <= svga->monitor->target_buffer->h
         && svga->x_add >= 0) {
-        int      count       = svga->hdisp + svga->scrollcache + 1;
+        int      raw_count   = svga->hdisp + svga->scrollcache + 1;
+        int      count       = raw_count;
+        int      max_w       = svga->monitor->target_buffer->w - svga->x_add;
+        if (count > max_w)
+            count = max_w;
         uint32_t mem_off     = svga->memaddr & svga->vram_display_mask;
         uint32_t row_bytes   = (svga->adv_flags & FLAG_NO_SHIFT3)
             ? (uint32_t) svga->rowoffset
@@ -800,7 +810,7 @@ radeon_render_32bpp_ext(svga_t *svga)
                     if (svga->firstline_draw == 2000)
                         svga->firstline_draw = 0;
                     svga->lastline_draw = 0;
-                    svga->memaddr       = (svga->memaddr + (uint32_t) count * 4u) & svga->vram_display_mask;
+                    svga->memaddr       = (svga->memaddr + (uint32_t) raw_count * 4u) & svga->vram_display_mask;
                     return;
                 }
             } else if (svga->vc == 0 && svga->dispon && !svga->line_callback
@@ -810,7 +820,7 @@ radeon_render_32bpp_ext(svga_t *svga)
                 /* Unchanged VRAM frame with no cursor/overlay: skip remaining scanlines
                    without kicking the scanout worker or marking target_buffer dirty. */
                 svga->fast_scan_skip = 1;
-                svga->memaddr        = (svga->memaddr + (uint32_t) count * 4u) & svga->vram_display_mask;
+                svga->memaddr        = (svga->memaddr + (uint32_t) raw_count * 4u) & svga->vram_display_mask;
                 return;
             }
         }
