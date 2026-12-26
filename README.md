@@ -31,7 +31,11 @@ Requirements & Notes
 --------------------
 
 * **Host OS:** Developed and tested primarily on **64-bit Windows (MSYS2 UCRT64)** with a Vulkan-capable GPU. POSIX codepaths are implemented for Vulkan and `86Box-hub`, though Linux/macOS builds have not been extensively tested yet.
-* **ROMs:** Standard 86Box ROMs are required from the [86Box ROMs repository](https://github.com/86Box/roms). Copyrighted ATI Radeon VBIOS dumps are **not** included in this repository — place your own dumps under `roms/video/ati_radeon/` (e.g., `radeon8500_AIW.VBI`).
+* **ROMs:** Standard 86Box ROMs are required from the [86Box ROMs repository](https://github.com/86Box/roms). Copyrighted ATI Radeon VBIOS dumps are **not** included in this repository — place your own dumps under `roms/video/ati_radeon/` matching the exact filenames expected by the implemented cards:
+  * **ATI Radeon 7200 PCI (R100)** (`ati_radeon_7200_pci`) / **ATI Radeon 7200 AGP (R100)** (`ati_radeon_7200_agp`):
+    * `roms/video/ati_radeon/radeon7200_155-155mhz.VBI`
+  * **ATI Radeon 8500 AGP (R200)** (`ati_radeon_8500_agp`):
+    * `roms/video/ati_radeon/radeon8500_AIW.VBI` (or `roms/video/ati_radeon/radeon8500.VBI`)
 * **Windows Performance Tip:** Granting your Windows account **Lock pages in memory** (`SeLockMemoryPrivilege` in `secpol.msc` → *Local Policies → User Rights Assignment*, then signing out and back in) enables 2 MB Large Pages for the JIT code cache and guest RAM.
 
 Building (MSYS2 UCRT64 on Windows)
