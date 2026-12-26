@@ -119,6 +119,9 @@ typedef struct netcard_conf_t {
     char     slirp_tftp_path[260];
     char     slirp_bootfile[128];
     char     nrs_hostname[128];
+    uint8_t  nrs_encrypt;
+    char     nrs_nick[32];
+    char     nrs_admin_key[64];
 } netcard_conf_t;
 
 extern netcard_conf_t net_cards_conf[NET_CONF_MAX];
@@ -155,6 +158,7 @@ extern const netdrv_t net_vde_drv;
 extern const netdrv_t net_tap_drv;
 extern const netdrv_t net_null_drv;
 extern const netdrv_t net_switch_drv;
+extern const netdrv_t net_hub_client_drv;
 
 struct _netcard_t {
     const device_t *device;

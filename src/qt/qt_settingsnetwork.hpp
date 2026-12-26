@@ -7,6 +7,8 @@
 
 #include "qt_slirpforwardingdialog.hpp"
 
+class QPushButton;
+
 namespace Ui {
 class SettingsNetwork;
 }
@@ -54,6 +56,9 @@ private:
        the configuration only when the settings are saved. */
     bool                          slirp_fwd_changed[4] = { false, false, false, false };
     std::vector<SlirpForwardingDialog::Rule> slirp_fwd_new[4];
+
+    bool    nrs_cfg_changed[4] = { false, false, false, false };
+    QPushButton *nrs_hub_btn[4] = { nullptr, nullptr, nullptr, nullptr };
 
     SettingsCompleter   *sc[4];
     SettingsCompleter   *scDevice[4];

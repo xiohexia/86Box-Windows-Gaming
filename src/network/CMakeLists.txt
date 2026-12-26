@@ -21,6 +21,8 @@ list(APPEND net_sources
     net_slirp.c
     net_slirp_dhcp.c
     net_switch.c
+    net_hub_crypto.c
+    net_hub_client.c
     net_dp8390.c
     net_lance.c
     net_de202.c
@@ -163,4 +165,18 @@ endif()
 if(ENABLE_MODEM_DEBUG)
     target_compile_definitions(net PRIVATE ENABLE_MODEM_DEBUG)
     target_compile_definitions(net PRIVATE ENABLE_SLIRP_LOG=1)
+endif()
+
+# Standalone external Layer-2 Virtual Ethernet Hub executable (zero Qt/SDL/Vulkan deps)
+add_executable(86Box-hub
+    hub_main.c
+    net_hub_core.c
+    net_hub_crypto.c
+)
+target_include_directories(86Box-hub PRIVATE ${CMAKE_SOURCE_DIR}/src/include)
+set_target_properties(86Box-hub PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/src"
+)
+if(WIN32)
+    target_link_libraries(86Box-hub PRIVATE ws2_32 iphlpapi bcrypt)
 endif()

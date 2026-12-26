@@ -1732,6 +1732,18 @@ load_network(void)
         sprintf(temp, "net_%02i_nrs_host", c + 1);
         p = ini_section_get_string(cat, temp, NULL);
         strncpy(nc->nrs_hostname, p ? p : "", sizeof(nc->nrs_hostname) - 1);
+        nc->nrs_hostname[sizeof(nc->nrs_hostname) - 1] = '\0';
+
+        sprintf(temp, "net_%02i_nrs_encrypt", c + 1);
+        nc->nrs_encrypt = (uint8_t) ini_section_get_int(cat, temp, 0);
+
+        sprintf(temp, "net_%02i_nrs_nick", c + 1);
+        p = ini_section_get_string(cat, temp, NULL);
+        snprintf(nc->nrs_nick, sizeof(nc->nrs_nick), "%s", p ? p : "");
+
+        sprintf(temp, "net_%02i_nrs_admin_key", c + 1);
+        p = ini_section_get_string(cat, temp, NULL);
+        snprintf(nc->nrs_admin_key, sizeof(nc->nrs_admin_key), "%s", p ? p : "");
 
         sprintf(temp, "net_%02i_link", c + 1);
         nc->link_state = ini_section_get_int(cat, temp,
@@ -4969,6 +4981,24 @@ save_network(void)
             ini_section_delete_var(cat, temp);
         else
             ini_section_set_string(cat, temp, net_cards_conf[c].nrs_hostname);
+
+        sprintf(temp, "net_%02i_nrs_encrypt", c + 1);
+        if (nc->nrs_encrypt == 0)
+            ini_section_delete_var(cat, temp);
+        else
+            ini_section_set_int(cat, temp, nc->nrs_encrypt);
+
+        sprintf(temp, "net_%02i_nrs_nick", c + 1);
+        if (nc->nrs_nick[0] == '\0')
+            ini_section_delete_var(cat, temp);
+        else
+            ini_section_set_string(cat, temp, nc->nrs_nick);
+
+        sprintf(temp, "net_%02i_nrs_admin_key", c + 1);
+        if (nc->nrs_admin_key[0] == '\0')
+            ini_section_delete_var(cat, temp);
+        else
+            ini_section_set_string(cat, temp, nc->nrs_admin_key);
     }
 
     ini_delete_section_if_empty(config, cat);

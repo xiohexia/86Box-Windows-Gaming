@@ -18,6 +18,7 @@
  */
 #include "qt_preferences.hpp"
 #include "qt_machinestatus.hpp"
+#include "qt_virtualhubdialog.hpp"
 
 #include <QMenu>
 #include <QDir>
@@ -764,6 +765,11 @@ MediaMenu::refresh(QMenu *parentMenu)
         netDisconnPos = menu->children().count();
         auto *action  = menu->addAction(tr("&Connected"), [this, i] { network_is_connected(i) ? nicDisconnect(i) : nicConnect(i); });
         action->setCheckable(true);
+        auto *hubAction = menu->addAction(tr("&Virtual Hub..."), [this, i] {
+            VirtualHubDialog dlg(i, true, parentWidget);
+            dlg.exec();
+        });
+        hubAction->setObjectName(QStringLiteral("actionVirtualHub"));
         netMenus[i] = menu;
         nicUpdateMenu(i);
     });
@@ -1985,6 +1991,8 @@ MediaMenu::nicUpdateMenu(int i)
     auto  childs          = menu->children();
     auto *connectedAction = dynamic_cast<QAction *>(childs[netDisconnPos]);
     connectedAction->setChecked(network_is_connected(i));
+    if (auto *hubAction = menu->findChild<QAction *>(QStringLiteral("actionVirtualHub")))
+        hubAction->setVisible(!pccard && net_cards_conf[i].net_type == NET_TYPE_NRSWITCH);
 
     menu->setIcon(submenuIcon(QStringLiteral("network"), !network_is_connected(i)));
     if (pccard) {

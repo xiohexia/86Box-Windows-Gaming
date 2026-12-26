@@ -589,8 +589,11 @@ network_attach_internal(void *card_drv, uint8_t *mac, NETRXCB rx,
             break;
 #endif
         case NET_TYPE_NLSWITCH:
-        case NET_TYPE_NRSWITCH:
             card->host_drv      = net_switch_drv;
+            card->host_drv.priv = card->host_drv.init(card, mac, &net_cards_conf[net_card_current], net_drv_error);
+            break;
+        case NET_TYPE_NRSWITCH:
+            card->host_drv      = net_hub_client_drv;
             card->host_drv.priv = card->host_drv.init(card, mac, &net_cards_conf[net_card_current], net_drv_error);
             break;
         default:

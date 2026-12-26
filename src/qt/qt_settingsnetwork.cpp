@@ -39,6 +39,7 @@ extern "C" {
 #include <QSignalBlocker>
 #include "qt_deviceconfig.hpp"
 #include "qt_slirpforwardingdialog.hpp"
+#include "qt_virtualhubdialog.hpp"
 
 #include "qt_defs.hpp"
 
@@ -115,6 +116,8 @@ SettingsNetwork::enableElements(Ui::SettingsNetwork *ui)
         // Hostname
         hostname_label->setVisible(false);
         hostname_value->setVisible(false);
+        if (nrs_hub_btn[i])
+            nrs_hub_btn[i]->setVisible(false);
 
         // Option list label and line
         option_list_label->setVisible(false);
@@ -207,6 +210,8 @@ SettingsNetwork::enableElements(Ui::SettingsNetwork *ui)
                     // Hostname
                     hostname_label->setVisible(true);
                     hostname_value->setVisible(true);
+                    if (nrs_hub_btn[i])
+                        nrs_hub_btn[i]->setVisible(true);
                     break;
 
                 case NET_TYPE_SLIRP: {
@@ -303,6 +308,30 @@ SettingsNetwork::SettingsNetwork(QWidget *parent)
         auto *boot_line = findChild<QLineEdit *>(QString("lineSlirpBoot%1").arg(i + 1));
         auto *tftp_btn  = findChild<QPushButton *>(QString("pushButtonSlirpTftp%1").arg(i + 1));
         auto *boot_btn  = findChild<QPushButton *>(QString("pushButtonSlirpBoot%1").arg(i + 1));
+        if (auto *host_edit = findChild<QLineEdit *>(QString("hostnameSwitch%1").arg(i + 1))) {
+            if (auto *grid = qobject_cast<QGridLayout *>(host_edit->parentWidget()->layout())) {
+                nrs_hub_btn[i] = new QPushButton(tr("Virtual Hub / Invite..."), host_edit->parentWidget());
+                grid->addWidget(nrs_hub_btn[i], grid->rowCount(), 1);
+                nrs_hub_btn[i]->setVisible(net_cards_conf[i].net_type == NET_TYPE_NRSWITCH);
+                connect(nrs_hub_btn[i], &QPushButton::clicked, this, [this, i] {
+                    auto *host_le   = findChild<QLineEdit *>(QString("hostnameSwitch%1").arg(i + 1));
+                    auto *secret_le = findChild<QLineEdit *>(QString("secretSwitch%1").arg(i + 1));
+                    if (host_le)
+                        snprintf(net_cards_conf[i].nrs_hostname, sizeof(net_cards_conf[i].nrs_hostname), "%s", host_le->text().trimmed().toUtf8().constData());
+                    if (secret_le)
+                        snprintf(net_cards_conf[i].secret, sizeof(net_cards_conf[i].secret), "%s", secret_le->text().trimmed().toUtf8().constData());
+                    VirtualHubDialog dlg(i, false, this);
+                    dlg.exec();
+                    if (dlg.wasApplied()) {
+                        if (host_le)
+                            host_le->setText(dlg.hostPort());
+                        if (secret_le)
+                            secret_le->setText(dlg.roomKey());
+                        nrs_cfg_changed[i] = true;
+                    }
+                });
+            }
+        }
         connect(tftp_btn, &QPushButton::clicked, this, [this, tftp_line] {
             const QString dir = QFileDialog::getExistingDirectory(this, tr("Select TFTP folder"), tftp_line->text());
             if (!dir.isEmpty())
@@ -358,6 +387,7 @@ SettingsNetwork::changed()
         has_changed                 |= (net_cards_conf[i].device_num != cbox->currentData().toInt());
         has_changed                 |= net_card_cfg_changed[i];
         has_changed                 |= slirp_fwd_changed[i];
+        has_changed                 |= nrs_cfg_changed[i];
         cbox                         = findChild<QComboBox *>(QString("comboBoxNet%1").arg(i + 1));
         has_changed                 |= (net_cards_conf[i].net_type != cbox->currentData().toInt());
         if (cbox->currentData().toInt() == NET_TYPE_SLIRP) {
@@ -585,9 +615,7 @@ SettingsNetwork::initializeHostOptions()
 #endif
 
         typeRows.add(tr("Local Switch"), NET_TYPE_NLSWITCH);
-#ifdef ENABLE_NET_NRSWITCH
-        typeRows.add(tr("Remote Switch"), NET_TYPE_NRSWITCH);
-#endif /* ENABLE_NET_NRSWITCH */
+        typeRows.add(tr("Remote Switch (Virtual Hub)"), NET_TYPE_NRSWITCH);
         typeRows.commit();
 
         cbox->setCurrentIndex(cbox->findData(net_cards_conf[i].net_type));
