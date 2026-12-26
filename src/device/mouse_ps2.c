@@ -58,6 +58,16 @@ enum {
 
 int mouse_scan = 0;
 
+static int ps2_rate_override = 0;
+
+static void
+ps2_apply_sample_rate(uint8_t guest_rate)
+{
+    double rate = (ps2_rate_override > 0) ? (double) ps2_rate_override : (double) guest_rate;
+
+    mouse_set_sample_rate(rate);
+}
+
 #ifdef ENABLE_MOUSE_PS2_LOG
 int mouse_ps2_do_log = ENABLE_MOUSE_PS2_LOG;
 
@@ -148,7 +158,7 @@ ps2_set_defaults(atkbc_dev_t *dev)
     dev->mode = MODE_STREAM;
     dev->mouse_negotiation = NEGOTIATION_IDLE;
     dev->rate = 100;
-    mouse_set_sample_rate(100.0);
+    ps2_apply_sample_rate(dev->rate);
     dev->resolution = 2;
     dev->flags &= (FLAG_3BTN | FLAG_HWHL | FLAG_EXPLORER_HWHL | FLAG_EXPLORER |
                    FLAG_5BTN | FLAG_INTELLI | FLAG_INTMODE | FLAG_CTRLDAT);
@@ -254,7 +264,7 @@ ps2_write(void *priv)
                     break;
                 }
                 dev->rate = val;
-                mouse_set_sample_rate((double) val);
+                ps2_apply_sample_rate(dev->rate);
                 if (dev->flags & FLAG_INTELLI)
                     ps2_negotiate(dev, val);
                 kbc_at_dev_queue_add(dev, 0xfa, 0); /* Command response */
@@ -430,6 +440,7 @@ mouse_ps2_init(const device_t *info)
     dev->type = info->local;
 
     dev->mode = MODE_STREAM;
+    ps2_rate_override = (info->local & MOUSE_TYPE_QPORT) ? 0 : device_get_config_int("hz");
     i         = device_get_config_int("buttons");
     if (i == 3)
         dev->flags |= FLAG_3BTN;
@@ -455,6 +466,8 @@ mouse_ps2_init(const device_t *info)
 
     if (dev->port != NULL)
         kbc_at_dev_reset(dev, 0);
+    else if (ps2_rate_override > 0)
+        ps2_apply_sample_rate(100);
 
     mouse_set_poll(ps2_poll, dev);
 
@@ -490,6 +503,23 @@ static const device_config_t ps2_config[] = {
             { .description = "Five + Wheel",    .value = 5 },
             { .description = "Five + 2 Wheels", .value = 6 },
             { .description = ""                              }
+        },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "hz",
+        .description    = "Sample rate",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "Guest default", .value =   0 },
+            { .description = "100 Hz",        .value = 100 },
+            { .description = "125 Hz",        .value = 125 },
+            { .description = "200 Hz",        .value = 200 },
+            { .description = ""                            }
         },
         .bios           = { { 0 } }
     },

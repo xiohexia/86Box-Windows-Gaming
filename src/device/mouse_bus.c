@@ -676,12 +676,14 @@ bm_init(const device_t *info)
             timer_set_delay_u64(&dev->timer, (uint64_t) (dev->period * (double) TIMER_USEC));
     }
 
-    if (dev->flags & FLAG_INPORT)
-        bm_log("MS Inport BusMouse initialized\n");
-    else
+    if (dev->flags & FLAG_INPORT) {
+        hz = (info->local & MOUSE_TYPE_ONBOARD) ? 0 : device_get_config_int("hz");
+        bm_log("MS Inport BusMouse initialized (hz=%d)\n", hz);
+        mouse_set_sample_rate((double) hz);
+    } else {
         bm_log("Standard MS/Logitech BusMouse initialized\n");
-
-    mouse_set_sample_rate(0.0);
+        mouse_set_sample_rate(0.0);
+    }
 
     mouse_set_poll(bm_poll, dev);
 
@@ -810,6 +812,24 @@ static const device_config_t ms_config[] = {
             { .description = "Two",   .value = 2 },
             { .description = "Three", .value = 3 },
             { .description = ""                  }
+        },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "hz",
+        .description    = "Poll rate",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "Non-timed (1000 Hz)", .value =   0 },
+            { .description = "60 Hz",               .value =  60 },
+            { .description = "100 Hz",              .value = 100 },
+            { .description = "125 Hz",              .value = 125 },
+            { .description = "200 Hz",              .value = 200 },
+            { .description = ""                                  }
         },
         .bios           = { { 0 } }
     },
