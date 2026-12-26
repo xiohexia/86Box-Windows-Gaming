@@ -574,9 +574,13 @@ radeon_reg_readl_inner(radeon_t *dev, uint32_t addr)
             return dev->gen_int_status;
 
         case RADEON_GPIO_VGA_DDC:
-            /* On R100 GPIO_VGA_DDC (0x0060): bit 1 = SCL (clock), bit 0 = SDA (data). */
+            /* On R100/R200 GPIO_VGA_DDC (0x0060): bit 1 = SCL (clock), bit 0 = SDA (data). */
             return radeon_ddc_sense(dev, dev->gpio_vga_ddc, RADEON_GPIO_Y_1, RADEON_GPIO_Y_0);
         case RADEON_GPIO_DVI_DDC:
+            /* On R200 AIW 8500DV (single DVI-I connector), analog CRT DDC2 shares GPIO_DVI_DDC (0x0064):
+               bit 1 = SCL, bit 0 = SDA. Only wire to EDID on R200 where VBIOS probes DVI_DDC. */
+            if (dev->is_r200)
+                return radeon_ddc_sense(dev, dev->gpio_dvi_ddc, RADEON_GPIO_Y_1, RADEON_GPIO_Y_0);
             return dev->gpio_dvi_ddc | RADEON_GPIO_Y_0 | RADEON_GPIO_Y_1;
         case RADEON_GPIO_MONID:
             return radeon_ddc_sense(dev, dev->gpio_monid, RADEON_GPIO_Y_2, RADEON_GPIO_Y_1);
@@ -811,7 +815,19 @@ radeon_reg_writel(radeon_t *dev, uint32_t addr, uint32_t val)
                              RADEON_GPIO_A_0, RADEON_GPIO_EN_0);
             return;
         case RADEON_GPIO_DVI_DDC:
-            dev->gpio_dvi_ddc = val;
+            if (radeon_do_log) {
+                static uint32_t dvi_ddc_logs = 0;
+                if (dvi_ddc_logs < 16u) {
+                    dvi_ddc_logs++;
+                    radeon_log("RADEON DDC: WR GPIO_DVI_DDC=0x%08x\n", val);
+                }
+            }
+            dev->gpio_dvi_ddc = val & ~0x0000ff00u;
+            if (dev->is_r200) {
+                radeon_ddc_drive(dev, dev->gpio_dvi_ddc,
+                                 RADEON_GPIO_A_1, RADEON_GPIO_EN_1,
+                                 RADEON_GPIO_A_0, RADEON_GPIO_EN_0);
+            }
             return;
         case RADEON_GPIO_MONID:
             dev->gpio_monid = val & ~0x0000ff00u;
