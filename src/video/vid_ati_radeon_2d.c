@@ -361,48 +361,40 @@ r100_2d_sync_3d(radeon_t *dev, int skip_fc_materialize_dst, int uses_src)
     uint32_t col_sz  = (col_p ? col_p : (rt_w ? rt_w : 1024u)) * 4u * (rt_h ? rt_h : 768u);
     uint32_t zb_sz   = (zb_p ? zb_p : (rt_w ? rt_w : 1024u)) * 4u * (rt_h ? rt_h : 768u);
 
+    int      ydir  = (dev->dp_cntl & RADEON_DST_Y_TOP_TO_BOTTOM) ? 1 : -1;
+    int      h     = (dev->dst_height > 0) ? dev->dst_height : 1;
+    int      dy_hi = (ydir > 0) ? (dev->dst_y + h) : (dev->dst_y + 1);
+    int      sy_hi = (ydir > 0) ? (dev->src_y + h) : (dev->src_y + 1);
     uint32_t d_off = dev->dst_offset;
+    uint32_t d_end = d_off + ((dy_hi > 0 && dev->dst_pitch) ? (dev->dst_pitch * (uint32_t) dy_hi) : 1u);
     uint32_t s_off = dev->src_offset;
+    uint32_t s_end = s_off + ((sy_hi > 0 && dev->src_pitch) ? (dev->src_pitch * (uint32_t) sy_hi) : 1u);
 
     if (dev->r3d.rt_fast_clear) {
         uint32_t fc_off = dev->r3d.rt_fast_clear_off;
         uint32_t fc_sz  = dev->r3d.rt_fast_clear_pitch * (uint32_t) dev->r3d.rt_fast_clear_h;
-        int      hit_d  = (!skip_fc_materialize_dst) && (d_off >= fc_off && d_off < fc_off + fc_sz);
-        int      hit_s  = uses_src && (s_off >= fc_off && s_off < fc_off + fc_sz);
+        int      hit_d  = (!skip_fc_materialize_dst) && (d_off < fc_off + fc_sz && d_end > fc_off);
+        int      hit_s  = uses_src && (s_off < fc_off + fc_sz && s_end > fc_off);
         if (hit_d || hit_s)
             radeon_2d_materialize_fast_clear(dev);
     }
 
-    if (dev->r3d.async_rb_pending) {
-        uint32_t arb_mc = radeon_mc_fb_start(dev) + dev->r3d.async_rb_vram;
-        uint32_t arb_sz = dev->r3d.async_rb_size;
-        if ((d_off >= arb_mc && d_off < arb_mc + arb_sz)
-            || (uses_src && s_off >= arb_mc && s_off < arb_mc + arb_sz))
-            radeon_3d_finish_async(dev);
-    }
-    for (int s = 0; s < 2; s++) {
-        if (dev->r3d.direct_fb[s].valid) {
-            uint32_t dfb_mc = dev->r3d.direct_fb[s].mc;
-            uint32_t dfb_sz = dev->r3d.direct_fb[s].size;
-            if ((d_off >= dfb_mc && d_off < dfb_mc + dfb_sz)
-                || (uses_src && s_off >= dfb_mc && s_off < dfb_mc + dfb_sz))
-                radeon_3d_materialize_direct_fb_slot(dev, s);
-        }
-    }
+    /* Sync ALL overlapping GPU-dirty RT slots (not just the currently bound
+       RB3D_COLOROFFSET) and any up-to-date direct_fb slots BEFORE the 2D blit
+       reads or partially overwrites VRAM, preventing stale svga.vram / old
+       direct_fb frames from leaking into textures or backbuffers. */
+    if (radeon_mc_is_vram(dev, d_off))
+        radeon_3d_sync_vram_range(dev, d_off, d_end);
+    if (uses_src && radeon_mc_is_vram(dev, s_off))
+        radeon_3d_sync_vram_range(dev, s_off, s_end);
 
-    /* Flush pending 3D draws if 2D reads or writes the active 3D color/depth RT. */
-    int touch_col = (d_off >= col_off && d_off < col_off + col_sz)
-        || (uses_src && (s_off >= col_off && s_off < col_off + col_sz));
-    int touch_zb  = (zb_off != 0u && d_off >= zb_off && d_off < zb_off + zb_sz);
+    int touch_col_dst = (d_off < col_off + col_sz && d_end > col_off);
+    int touch_zb      = (zb_off != 0u && d_off < zb_off + zb_sz && d_end > zb_off);
 
-    if (touch_col) {
-        radeon_3d_flush_target_vram(dev, col_off);
-        if (d_off >= col_off && d_off < col_off + col_sz)
-            dev->r3d.rt_dirty_from_vram = 1;
-    } else if (touch_zb) {
-        radeon_3d_flush(dev);
-    }
+    if (touch_col_dst)
+        dev->r3d.rt_dirty_from_vram = 1;
     if (touch_zb) {
+        radeon_3d_flush(dev);
         dev->r3d.zb_dirty_from_vram = 1;
         dev->r3d.zb_fast_clear      = 0;
     }
@@ -508,6 +500,11 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
     if (allow_hostdata
         && (src_op == RADEON_SRC_SOURCE_HOST_DATA || src_op == RADEON_SRC_SOURCE_HOST_DATA_ALIGN)
         && r100_rop3_uses_src(rop)) {
+        if (dev->r3d.vk && radeon_mc_is_vram(dev, dev->dst_offset) && dev->dst_pitch != 0) {
+            int y_hi = (ydir > 0) ? (dev->dst_y + h) : (dev->dst_y + 1);
+            if (y_hi > 0)
+                radeon_vk_invalidate_mc(dev, dev->dst_offset, dev->dst_offset + dev->dst_pitch * (uint32_t) y_hi);
+        }
         dev->host2d.active    = 1;
         dev->host2d.start_x   = dev->dst_x;
         dev->host2d.start_y   = dev->dst_y;

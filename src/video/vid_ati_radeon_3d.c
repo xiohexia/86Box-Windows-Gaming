@@ -237,6 +237,13 @@ radeon_3d_flush_target_vram_async(radeon_t *dev, uint32_t target_mc)
 }
 
 void
+radeon_3d_sync_vram_range(radeon_t *dev, uint32_t mc_start, uint32_t mc_end)
+{
+    if (dev->r3d.vk)
+        radeon_vk_sync_vram_range(dev, mc_start, mc_end);
+}
+
+void
 radeon_3d_finish_async(radeon_t *dev)
 {
     if (dev->r3d.vk)
@@ -3579,7 +3586,7 @@ r200_3d_submit_verts(radeon_t *dev, uint32_t op, uint32_t vf_cntl,
         int      s_en       = !!(dev->r3d.rb3d_cntl & RADEON_STENCIL_ENABLE);
         uint32_t s_func     = (dev->r3d.rb3d_zstencilcntl >> RADEON_STENCIL_TEST_SHIFT) & 7u;
         uint32_t s_zpass    = (dev->r3d.rb3d_zstencilcntl >> RADEON_STENCIL_ZPASS_SHIFT) & 7u;
-        uint32_t s_wmask    = (dev->r3d.rb3d_stencilrefmask >> 16) & 0xffu;
+        uint32_t s_wmask    = (dev->r3d.rb3d_stencilrefmask >> 24) & 0xffu;
         int      col_masked = (dev->r3d.rb3d_planemask == 0u);
         if (!col_masked && (dev->r3d.rb3d_cntl & RADEON_ALPHA_BLEND_ENABLE)) {
             uint32_t cb  = dev->r200.rb3d_cblendcntl;
