@@ -489,6 +489,38 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
         }
     }
 
+    /* Zero-copy GPU-to-GPU blit fast path: when a 32bpp VRAM->VRAM SRCCOPY copies
+       from a live GPU-resident 3D render target (e.g. Catalyst OpenGL
+       glCopyTexSubImage2D / post-process buffer copy), execute it directly via
+       vkCmdCopyImage inside the active Vulkan command buffer instead of stalling
+       the GPU for a full-screen CPU readback + memcpy. */
+    if (dev->r3d.vk && rop == 0xcc && src_op == RADEON_SRC_SOURCE_MEMORY
+        && !cmp_on && (!wmsk_on || dev->dp_write_mask == 0xffffffffu)
+        && bpp == 4 && w > 0 && h > 0 && dev->dst_pitch != 0 && dev->src_pitch != 0
+        && xdir > 0 && ydir > 0
+        && dev->src_offset != dev->dst_offset
+        && radeon_mc_is_vram(dev, dev->src_offset)
+        && radeon_mc_is_vram(dev, dev->dst_offset)) {
+        int x0 = dev->dst_x;
+        int x1 = x0 + w - 1;
+        int y0 = dev->dst_y;
+        int y1 = y0 + h - 1;
+        if (x0 < dev->sc_left) x0 = dev->sc_left;
+        if (x1 > dev->sc_right) x1 = dev->sc_right;
+        if (y0 < dev->sc_top) y0 = dev->sc_top;
+        if (y1 > dev->sc_bottom) y1 = dev->sc_bottom;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        int sx0 = dev->src_x + (x0 - dev->dst_x);
+        int sy0 = dev->src_y + (y0 - dev->dst_y);
+        int cw  = x1 - x0 + 1;
+        int ch  = y1 - y0 + 1;
+        if (cw >= 16 && ch >= 16 && x0 == 0 && y0 == 0 && sx0 >= 0 && sy0 >= 0
+            && radeon_vk_try_gpu_blit(dev, dev->src_offset, dev->src_pitch, sx0, sy0,
+                                      dev->dst_offset, dev->dst_pitch, x0, y0, cw, ch, bpp))
+            return;
+    }
+
     r100_2d_sync_3d(dev, is_solid_fill, uses_src);
 
     if (bpp == 0 || w <= 0 || h <= 0)

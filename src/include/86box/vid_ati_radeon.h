@@ -786,6 +786,9 @@ void                radeon_vk_materialize_direct_fb_slot(radeon_t *dev, int slot
 void                radeon_vk_invalidate_mc(radeon_t *dev, uint32_t mc_start, uint32_t mc_end);
 int                 radeon_vk_try_slot_fast_clear(radeon_t *dev, uint32_t dst_mc, uint32_t dst_pitch,
                                                   int bpp, int w, int h, uint32_t clr);
+int                 radeon_vk_try_gpu_blit(radeon_t *dev, uint32_t src_mc, uint32_t src_pitch,
+                                           int sx, int sy, uint32_t dst_mc, uint32_t dst_pitch,
+                                           int dx, int dy, int w, int h, int bpp);
 int                 radeon_vk_has_pending_draws(const radeon_t *dev);
 int                 radeon_vk_prepare_depth_fast_clear(radeon_t *dev);
 void                radeon_vk_perf_pflip(radeon_t *dev);
