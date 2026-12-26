@@ -3575,7 +3575,7 @@ r200_3d_submit_verts(radeon_t *dev, uint32_t op, uint32_t vf_cntl,
         && (dev->r3d.rb3d_cntl & RADEON_Z_ENABLE)
         && (dev->r3d.rb3d_zstencilcntl & RADEON_Z_WRITE_ENABLE)
         && ((dev->r3d.rb3d_zstencilcntl >> RADEON_Z_TEST_SHIFT) & 7u) == 7u
-        && !radeon_vk_has_pending_draws(dev)) {
+        && radeon_vk_prepare_depth_fast_clear(dev)) {
         int      s_en       = !!(dev->r3d.rb3d_cntl & RADEON_STENCIL_ENABLE);
         uint32_t s_func     = (dev->r3d.rb3d_zstencilcntl >> RADEON_STENCIL_TEST_SHIFT) & 7u;
         uint32_t s_zpass    = (dev->r3d.rb3d_zstencilcntl >> RADEON_STENCIL_ZPASS_SHIFT) & 7u;

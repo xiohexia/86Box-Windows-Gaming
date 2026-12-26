@@ -785,6 +785,7 @@ void                radeon_vk_invalidate_mc(radeon_t *dev, uint32_t mc_start, ui
 int                 radeon_vk_try_slot_fast_clear(radeon_t *dev, uint32_t dst_mc, uint32_t dst_pitch,
                                                   int bpp, int w, int h, uint32_t clr);
 int                 radeon_vk_has_pending_draws(const radeon_t *dev);
+int                 radeon_vk_prepare_depth_fast_clear(radeon_t *dev);
 void                radeon_vk_perf_pflip(radeon_t *dev);
 void                radeon_vk_perf_vsync(radeon_t *dev);
 
