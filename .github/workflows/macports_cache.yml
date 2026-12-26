@@ -10,20 +10,6 @@ name: MacPorts cache
 # runs set MacPorts up from scratch, so that leftovers don't accumulate.
 
 on:
-
-  push:
-    branches:
-      - master
-    paths:
-      - .ci/dependencies_macports.txt
-      - .github/actions/setup-macports/**
-      - .github/workflows/macports_cache.yml
-
-  schedule:
-    # Keep the monthly schedule in sync with the FULL condition below
-    - cron: "0 3 1 * *"
-    - cron: "0 4 * * *"
-
   workflow_dispatch:
     inputs:
       full:

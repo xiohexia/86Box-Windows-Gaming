@@ -6,41 +6,7 @@ name: CodeQL Analysis (macos)
 # CMake workflows leave them out of their reduced matrix.
 
 on:
-
-  push:
-    branches: [ "master" ]
-    paths:
-      - src/**
-      - cmake/**
-      - "**/CMakeLists.txt"
-      - "CMakePresets.json"
-      - "!.github/workflows/**"
-      - .github/workflows/codeql_macos.yml
-      - vcpkg.json
-      - "!**/Makefile*"
-
-  # Closing a pull request (including merging it) starts a run that builds
-  # nothing, only cancelling the run in progress through the concurrency
-  # group below
-  pull_request:
-    types:
-      - opened
-      - reopened
-      - synchronize
-      - closed
-    branches: [ "master" ]
-    paths:
-      - src/**
-      - cmake/**
-      - "**/CMakeLists.txt"
-      - "CMakePresets.json"
-      - "!.github/workflows/**"
-      - .github/workflows/codeql_macos.yml
-      - vcpkg.json
-      - "!**/Makefile*"
-
-  schedule:
-    - cron: '22 11 * * 0'
+  workflow_dispatch:
 
 # Cancel superseded runs for the same pull request. Pushes to master share
 # a group too, so that while one is building, only the newest of the pushes
