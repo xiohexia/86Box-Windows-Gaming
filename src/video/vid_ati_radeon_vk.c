@@ -10,6 +10,7 @@
  *          backend (runtime-loaded vulkan-1.dll / libvulkan, zero link dep).
  */
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

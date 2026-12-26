@@ -12,6 +12,7 @@
  *          unpacking, primitive assembly, and Vulkan backend dispatch.
  */
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
