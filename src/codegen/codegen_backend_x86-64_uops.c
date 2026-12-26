@@ -676,8 +676,42 @@ codegen_emit_ordered_call(codeblock_t *block, void *fn, int ordered)
   rare ops (SHL/SHR/SAR/ROL/ROR/ADC/SBC/ADD8/ADD16).*/
 _Static_assert(FLAGS_UNKNOWN == 0 && FLAGS_ZN8 == 1 && FLAGS_ZN32 == 3
                    && FLAGS_SUB32 - FLAGS_SUB8 == 2
+                   && FLAGS_ROR32 - FLAGS_ROL8 == 5
                    && FLAGS_DEC32 - FLAGS_INC8 == 5,
                "x86_flags enum range assumptions changed");
+
+static void
+codegen_emit_zf_set_inline(codeblock_t *block, int dest_reg)
+{
+    uint8_t  *j_unk;
+    uint8_t  *j_rolror;
+    uint32_t *j_done;
+
+    codegen_alloc(block, 96);
+
+    host_x86_MOV32_REG_ABS(block, REG_ESI, &cpu_state.flags_op);
+    host_x86_TEST32_REG(block, REG_ESI, REG_ESI);
+    j_unk = host_x86_JZ_short(block);
+
+    host_x86_LEA_REG_IMM(block, REG_ECX, REG_ESI, (uint32_t) (-FLAGS_ROL8));
+    host_x86_CMP32_REG_IMM(block, REG_ECX, FLAGS_ROR32 - FLAGS_ROL8);
+    j_rolror = host_x86_JBE_short(block);
+
+    /* All remaining 35 ops: ZF = !flags_res */
+    host_x86_MOV32_REG_ABS(block, REG_ECX, &cpu_state.flags_res);
+    host_x86_TEST32_REG(block, REG_ECX, REG_ECX);
+    host_x86_SETcc_REG(block, UOP_CC_Z, REG_ECX);
+    host_x86_MOVZX_REG_32_8(block, dest_reg, REG_ECX);
+    j_done = host_x86_JMP_long(block);
+
+    /* FLAGS_UNKNOWN or FLAGS_ROL8..FLAGS_ROR32: ZF = flags & Z_FLAG */
+    *j_unk    = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_unk + 1));
+    *j_rolror = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_rolror + 1));
+    host_x86_MOVZX_REG_ABS_32_16(block, dest_reg, &cpu_state.flags);
+    host_x86_AND32_REG_IMM(block, dest_reg, Z_FLAG);
+
+    *j_done = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_done + 4));
+}
 
 static void
 codegen_emit_rebuild_c_inline(codeblock_t *block, int ordered)
@@ -925,6 +959,10 @@ codegen_CALL_FUNC_RESULT_ORDERED(codeblock_t *block, uop_t *uop)
 
     if (uop->p == (void *) jit_CF_SET) {
         codegen_emit_cf_set_inline(block, dest_reg);
+        return 0;
+    }
+    if (uop->p == (void *) jit_ZF_SET) {
+        codegen_emit_zf_set_inline(block, dest_reg);
         return 0;
     }
 
