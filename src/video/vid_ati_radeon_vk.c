@@ -351,6 +351,10 @@ typedef struct rvk_tex_entry_t {
     VkImage        image;
     VkDeviceMemory mem;
     VkImageView    view;
+    uint64_t       alt_batch_id;
+    VkImage        alt_image;
+    VkDeviceMemory alt_mem;
+    VkImageView    alt_view;
 } rvk_tex_entry_t;
 
 typedef struct rvk_tex_upload_t {
@@ -2143,11 +2147,140 @@ rvk_free_tex_entry(radeon_vk_t *vk, rvk_tex_entry_t *e)
         vk->vkDestroyImage(vk->device, e->image, NULL);
     if (e->mem)
         vk->vkFreeMemory(vk->device, e->mem, NULL);
+    if (e->alt_view)
+        vk->vkDestroyImageView(vk->device, e->alt_view, NULL);
+    if (e->alt_image)
+        vk->vkDestroyImage(vk->device, e->alt_image, NULL);
+    if (e->alt_mem)
+        vk->vkFreeMemory(vk->device, e->alt_mem, NULL);
     memset(e, 0, sizeof(*e));
     memset(vk->dset_cache, 0, sizeof(vk->dset_cache));
     vk->dset_dirty[0] = 1;
     vk->dset_dirty[1] = 1;
     memset(vk->last_tex_valid, 0, sizeof(vk->last_tex_valid));
+}
+
+static int
+rvk_alloc_tex_image(radeon_vk_t *vk, uint32_t w, uint32_t h, uint32_t num_mips,
+                    int is_cube, VkFormat vk_fmt,
+                    VkImage *out_img, VkDeviceMemory *out_mem, VkImageView *out_view)
+{
+    uint32_t          num_faces = is_cube ? 6u : 1u;
+    VkImageCreateInfo ici       = { 0 };
+    ici.sType                   = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.flags                   = is_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
+    ici.imageType               = VK_IMAGE_TYPE_2D;
+    ici.format                  = vk_fmt;
+    ici.extent.width            = w;
+    ici.extent.height           = h;
+    ici.extent.depth            = 1;
+    ici.mipLevels               = num_mips;
+    ici.arrayLayers             = num_faces;
+    ici.samples                 = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling                  = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage                   = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.sharingMode             = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout           = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImage img = VK_NULL_HANDLE;
+    if (vk->vkCreateImage(vk->device, &ici, NULL, &img) != VK_SUCCESS)
+        return 0;
+
+    VkMemoryRequirements mr;
+    vk->vkGetImageMemoryRequirements(vk->device, img, &mr);
+    uint32_t mt = rvk_find_mem_type(vk, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt == UINT32_MAX)
+        mt = rvk_find_mem_type(vk, mr.memoryTypeBits, 0);
+    VkMemoryAllocateInfo mai = { 0 };
+    mai.sType                = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize       = mr.size;
+    mai.memoryTypeIndex      = mt;
+    VkDeviceMemory mem       = VK_NULL_HANDLE;
+    if (vk->vkAllocateMemory(vk->device, &mai, NULL, &mem) != VK_SUCCESS) {
+        vk->vkDestroyImage(vk->device, img, NULL);
+        return 0;
+    }
+    vk->vkBindImageMemory(vk->device, img, mem, 0);
+
+    VkImageViewCreateInfo ivci           = { 0 };
+    ivci.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image                           = img;
+    ivci.viewType                        = is_cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format                          = vk_fmt;
+    ivci.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+    ivci.subresourceRange.baseMipLevel   = 0;
+    ivci.subresourceRange.levelCount     = num_mips;
+    ivci.subresourceRange.baseArrayLayer = 0;
+    ivci.subresourceRange.layerCount     = num_faces;
+    VkImageView view                     = VK_NULL_HANDLE;
+    if (vk->vkCreateImageView(vk->device, &ivci, NULL, &view) != VK_SUCCESS) {
+        vk->vkDestroyImage(vk->device, img, NULL);
+        vk->vkFreeMemory(vk->device, mem, NULL);
+        return 0;
+    }
+
+    *out_img  = img;
+    *out_mem  = mem;
+    *out_view = view;
+    return 1;
+}
+
+static void
+rvk_swap_tex_backing(radeon_vk_t *vk, rvk_tex_entry_t *e)
+{
+    VkImage        tmp_img   = e->image;
+    VkDeviceMemory tmp_mem   = e->mem;
+    VkImageView    tmp_view  = e->view;
+    uint64_t       tmp_batch = e->last_batch_id;
+    e->image                 = e->alt_image;
+    e->mem                   = e->alt_mem;
+    e->view                  = e->alt_view;
+    e->last_batch_id         = e->alt_batch_id;
+    e->alt_image             = tmp_img;
+    e->alt_mem               = tmp_mem;
+    e->alt_view              = tmp_view;
+    e->alt_batch_id          = tmp_batch;
+    for (int u = 0; u < 6; u++) {
+        if (vk->last_tex_valid[u] && vk->last_tex_view[u] == tmp_view)
+            vk->last_tex_valid[u] = 0;
+    }
+}
+
+static void
+rvk_prepare_tex_reuse(radeon_t *dev, radeon_vk_t *vk, rvk_tex_entry_t *e)
+{
+    int cur_active    = (vk->num_draws > 0u || vk->num_tex_uploads > 0u || vk->cmd_recording);
+    int busy_inflight = (vk->inflight && e->last_batch_id == vk->inflight_batch_id);
+    int busy_current  = (cur_active && e->last_batch_id == vk->batch_id);
+    if (!busy_inflight && !busy_current)
+        return;
+
+    /* Lazily allocate a second backing image for dynamic/animated textures so
+       per-frame or mid-frame updates ping-pong without stalling the GPU pipeline. */
+    if (!e->alt_image) {
+        if (rvk_alloc_tex_image(vk, e->w, e->h, e->num_mips, e->is_cube, e->vk_fmt,
+                                &e->alt_image, &e->alt_mem, &e->alt_view)) {
+            e->alt_batch_id = 0u;
+        }
+    }
+    if (e->alt_image) {
+        int alt_inflight = (vk->inflight && e->alt_batch_id == vk->inflight_batch_id);
+        int alt_current  = (cur_active && e->alt_batch_id == vk->batch_id);
+        if (!alt_inflight && !alt_current) {
+            rvk_swap_tex_backing(vk, e);
+            return;
+        }
+        if (alt_inflight && !alt_current) {
+            rvk_finish_inflight(dev);
+            rvk_swap_tex_backing(vk, e);
+            return;
+        }
+    }
+
+    if (busy_inflight)
+        rvk_finish_inflight(dev);
+    if (busy_current)
+        radeon_vk_flush_ex(dev, 0, 1, 0);
 }
 
 static void
@@ -2471,15 +2604,11 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
             vk_fmt = VK_FORMAT_BC3_UNORM_BLOCK;
     }
 
-    rvk_tex_entry_t *e = NULL;
+    rvk_tex_entry_t *e        = NULL;
     int              new_slot = -1;
     if (reuse_slot >= 0) {
-        /* Only submit if a draw or upload in the current uncommitted/recording or inflight batch referenced this image. */
         e = &vk->tex_cache[reuse_slot];
-        if (vk->inflight)
-            rvk_finish_inflight(dev);
-        if ((vk->num_draws > 0u || vk->num_tex_uploads > 0u || vk->cmd_recording) && e->last_batch_id == vk->batch_id)
-            radeon_vk_flush_ex(dev, 0, 1, 0);
+        rvk_prepare_tex_reuse(dev, vk, e);
     } else {
         int      slot     = -1;
         uint64_t best_lru = UINT64_MAX;
@@ -2494,69 +2623,26 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
             }
         }
         if (vk->tex_cache[slot].used) {
-            if (vk->inflight)
+            rvk_tex_entry_t *ev          = &vk->tex_cache[slot];
+            int              ev_inflight = (vk->inflight
+                                            && (ev->last_batch_id == vk->inflight_batch_id
+                                                || (ev->alt_image && ev->alt_batch_id == vk->inflight_batch_id)));
+            int              ev_current  = ((vk->num_draws > 0u || vk->num_tex_uploads > 0u || vk->cmd_recording)
+                                            && (ev->last_batch_id == vk->batch_id
+                                                || (ev->alt_image && ev->alt_batch_id == vk->batch_id)));
+            if (ev_inflight)
                 rvk_finish_inflight(dev);
-            if (vk->num_draws > 0u || vk->num_tex_uploads > 0u || vk->cmd_recording)
+            if (ev_current)
                 radeon_vk_flush_ex(dev, 0, 1, 0);
             rvk_worker_wait_idle(vk);
-            rvk_free_tex_entry(vk, &vk->tex_cache[slot]);
+            rvk_free_tex_entry(vk, ev);
             rvk_tex_hash_rebuild(vk);
         }
         new_slot = slot;
 
-        VkImageCreateInfo ici = { 0 };
-        ici.sType             = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType         = VK_IMAGE_TYPE_2D;
-        ici.format            = vk_fmt;
-        ici.extent.width      = w;
-        ici.extent.height     = h;
-        ici.extent.depth      = 1;
-        ici.mipLevels         = num_mips;
-        ici.arrayLayers       = 1;
-        ici.samples           = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling            = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage             = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        ici.sharingMode       = VK_SHARING_MODE_EXCLUSIVE;
-        ici.initialLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
-
         e = &vk->tex_cache[slot];
-        if (vk->vkCreateImage(vk->device, &ici, NULL, &e->image) != VK_SUCCESS)
+        if (!rvk_alloc_tex_image(vk, w, h, num_mips, 0, vk_fmt, &e->image, &e->mem, &e->view))
             return vk->dummy_view;
-
-        VkMemoryRequirements mr;
-        vk->vkGetImageMemoryRequirements(vk->device, e->image, &mr);
-        uint32_t mt = rvk_find_mem_type(vk, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (mt == UINT32_MAX)
-            mt = rvk_find_mem_type(vk, mr.memoryTypeBits, 0);
-        VkMemoryAllocateInfo mai = { 0 };
-        mai.sType                = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        mai.allocationSize       = mr.size;
-        mai.memoryTypeIndex      = mt;
-        if (vk->vkAllocateMemory(vk->device, &mai, NULL, &e->mem) != VK_SUCCESS) {
-            vk->vkDestroyImage(vk->device, e->image, NULL);
-            memset(e, 0, sizeof(*e));
-            return vk->dummy_view;
-        }
-        vk->vkBindImageMemory(vk->device, e->image, e->mem, 0);
-
-        VkImageViewCreateInfo ivci           = { 0 };
-        ivci.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        ivci.image                           = e->image;
-        ivci.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
-        ivci.format                          = vk_fmt;
-        ivci.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-        ivci.subresourceRange.baseMipLevel   = 0;
-        ivci.subresourceRange.levelCount     = num_mips;
-        ivci.subresourceRange.baseArrayLayer = 0;
-        ivci.subresourceRange.layerCount     = 1;
-        if (vk->vkCreateImageView(vk->device, &ivci, NULL, &e->view) != VK_SUCCESS) {
-            if (e->image)
-                vk->vkDestroyImage(vk->device, e->image, NULL);
-            if (e->mem)
-                vk->vkFreeMemory(vk->device, e->mem, NULL);
-            memset(e, 0, sizeof(*e));
-            return vk->dummy_view;
-        }
     }
 
     /* Stage each mip level into tex_staging */
@@ -3234,10 +3320,7 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     int              new_slot = -1;
     if (reuse_slot >= 0) {
         e = &vk->tex_cache[reuse_slot];
-        if (vk->inflight)
-            rvk_finish_inflight(dev);
-        if ((vk->num_draws > 0u || vk->num_tex_uploads > 0u || vk->cmd_recording) && e->last_batch_id == vk->batch_id)
-            radeon_vk_flush_ex(dev, 0, 1, 0);
+        rvk_prepare_tex_reuse(dev, vk, e);
     } else {
         int      slot     = -1;
         uint64_t best_lru = UINT64_MAX;
@@ -3252,68 +3335,26 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
             }
         }
         if (vk->tex_cache[slot].used) {
-            if (vk->inflight)
+            rvk_tex_entry_t *ev          = &vk->tex_cache[slot];
+            int              ev_inflight = (vk->inflight
+                                            && (ev->last_batch_id == vk->inflight_batch_id
+                                                || (ev->alt_image && ev->alt_batch_id == vk->inflight_batch_id)));
+            int              ev_current  = ((vk->num_draws > 0u || vk->num_tex_uploads > 0u || vk->cmd_recording)
+                                            && (ev->last_batch_id == vk->batch_id
+                                                || (ev->alt_image && ev->alt_batch_id == vk->batch_id)));
+            if (ev_inflight)
                 rvk_finish_inflight(dev);
-            if (vk->num_draws > 0u || vk->num_tex_uploads > 0u || vk->cmd_recording)
+            if (ev_current)
                 radeon_vk_flush_ex(dev, 0, 1, 0);
             rvk_worker_wait_idle(vk);
-            rvk_free_tex_entry(vk, &vk->tex_cache[slot]);
+            rvk_free_tex_entry(vk, ev);
             rvk_tex_hash_rebuild(vk);
         }
         new_slot = slot;
 
-        VkImageCreateInfo ici = { 0 };
-        ici.sType             = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.flags             = is_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
-        ici.imageType         = VK_IMAGE_TYPE_2D;
-        ici.format            = vk_fmt;
-        ici.extent.width      = w;
-        ici.extent.height     = h;
-        ici.extent.depth      = 1;
-        ici.mipLevels         = num_mips;
-        ici.arrayLayers       = num_faces;
-        ici.samples           = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling            = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage             = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        ici.sharingMode       = VK_SHARING_MODE_EXCLUSIVE;
-        ici.initialLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
-
         e = &vk->tex_cache[slot];
-        if (vk->vkCreateImage(vk->device, &ici, NULL, &e->image) != VK_SUCCESS)
+        if (!rvk_alloc_tex_image(vk, w, h, num_mips, is_cube, vk_fmt, &e->image, &e->mem, &e->view))
             return is_cube ? vk->dummy_cube_view : vk->dummy_view;
-
-        VkMemoryRequirements mr;
-        vk->vkGetImageMemoryRequirements(vk->device, e->image, &mr);
-        uint32_t mt = rvk_find_mem_type(vk, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (mt == UINT32_MAX)
-            mt = rvk_find_mem_type(vk, mr.memoryTypeBits, 0);
-        VkMemoryAllocateInfo mai = { 0 };
-        mai.sType                = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        mai.allocationSize       = mr.size;
-        mai.memoryTypeIndex      = mt;
-        if (vk->vkAllocateMemory(vk->device, &mai, NULL, &e->mem) != VK_SUCCESS) {
-            vk->vkDestroyImage(vk->device, e->image, NULL);
-            memset(e, 0, sizeof(*e));
-            return is_cube ? vk->dummy_cube_view : vk->dummy_view;
-        }
-        vk->vkBindImageMemory(vk->device, e->image, e->mem, 0);
-
-        VkImageViewCreateInfo ivci           = { 0 };
-        ivci.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        ivci.image                           = e->image;
-        ivci.viewType                        = is_cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
-        ivci.format                          = vk_fmt;
-        ivci.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-        ivci.subresourceRange.baseMipLevel   = 0;
-        ivci.subresourceRange.levelCount     = num_mips;
-        ivci.subresourceRange.baseArrayLayer = 0;
-        ivci.subresourceRange.layerCount     = num_faces;
-        if (vk->vkCreateImageView(vk->device, &ivci, NULL, &e->view) != VK_SUCCESS) {
-            vk->vkDestroyImage(vk->device, e->image, NULL);
-            vk->vkFreeMemory(vk->device, e->mem, NULL);
-            memset(e, 0, sizeof(*e));
-            return is_cube ? vk->dummy_cube_view : vk->dummy_view;
-        }
     }
 
     uint64_t t_tex0 = radeon_do_log ? rvk_now_us() : 0u;
@@ -3848,20 +3889,24 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     }
 
     if (dev->is_r200) {
-        int mp_en = !!(dev->r3d.pp_cntl & R200_PP_CNTL_MULTI_PASS_ENABLE);
-        for (int u = 0; u < 6; u++) {
-            int p2_en = !!(dev->r3d.pp_cntl & (R200_PP_CNTL_TEX_0_ENABLE << u));
-            int p1_en = mp_en && !!(dev->r200.pp_cntl_x & (1u << u));
-            if (!p2_en && !p1_en)
-                continue;
-            int p2_dis = p2_en && !!(dev->r200.tex[u].format & R200_TXFORMAT_LOOKUP_DISABLE);
-            int p1_dis = p1_en && !!(dev->r200.tex[u].multi_ctl & 1u);
+        int      mp_en   = !!(dev->r3d.pp_cntl & R200_PP_CNTL_MULTI_PASS_ENABLE);
+        uint32_t p2_mask = (dev->r3d.pp_cntl >> 4) & 0x3fu;
+        uint32_t p1_mask = mp_en ? (dev->r200.pp_cntl_x & 0x3fu) : 0u;
+        uint32_t u_mask  = p2_mask | p1_mask;
+        while (u_mask) {
+            int      u      = __builtin_ctz(u_mask);
+            uint32_t ub     = 1u << u;
+            u_mask         &= u_mask - 1u;
+            int      p2_en  = !!(p2_mask & ub);
+            int      p1_en  = !!(p1_mask & ub);
+            int      p2_dis = p2_en && !!(dev->r200.tex[u].format & R200_TXFORMAT_LOOKUP_DISABLE);
+            int      p1_dis = p1_en && !!(dev->r200.tex[u].multi_ctl & 1u);
             if ((!p2_en || p2_dis) && (!p1_en || p1_dis))
                 continue;
-            uint32_t mips    = 1u;
-            int      is_cube = 0;
-            VkImageView view = rvk_get_r200_texture(dev, u, &tex_w[u], &tex_h[u], &mips, &is_cube);
-            VkSampler   samp = rvk_get_sampler_ex(vk, dev->r200.tex[u].filter, dev->r200.tex[u].format_x, mips, 1);
+            uint32_t    mips    = 1u;
+            int         is_cube = 0;
+            VkImageView view    = rvk_get_r200_texture(dev, u, &tex_w[u], &tex_h[u], &mips, &is_cube);
+            VkSampler   samp    = rvk_get_sampler_ex(vk, dev->r200.tex[u].filter, dev->r200.tex[u].format_x, mips, 1);
             if (is_cube) {
                 cube_views[u]    = view;
                 cube_samplers[u] = samp;
@@ -4191,11 +4236,13 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                         rvk_copy_wc(dst_vec + 0x60u * 16u, dev->r200.tcl_vec[0x60], 6u * 16u);
                 } else {
                     int lit     = !!(dev->r200.tcl_light_model_ctl[0] & 1u);
-                    int ucp_fog = !!(dev->r200.tcl_ucp_vert_blend_ctl & 0x3fcu);
+                    int ucp_en  = !!(dev->r200.tcl_ucp_vert_blend_ctl & 0xfcu);
+                    int fog_en  = !!(dev->r200.tcl_ucp_vert_blend_ctl & 0x300u);
                     int skin    = (((dev->r200.se_vtx_fmt_0 >> 2) & 7u) != 0u);
                     int tex_mat = !!(dev->r200.tcl_tex_proc_ctl[0] & 0x3f3fu);
-                    if (!lit && !ucp_fog && !skin && !tex_mat) {
-                        /* Unlit fixed-function TCL: only copy the active MV0, IT0, MVP0, and PROJ (0xb8) matrices (<= 256 B vs 8448 B). */
+                    if (!lit && !skin && !tex_mat) {
+                        /* Unlit fixed-function TCL: only copy the active MV0, IT0, MVP0, PROJ (0xb8),
+                           optional fog vector (0x5d), and optional UCPs (0x60..0x65) instead of 2.4-8.4 KB. */
                         uint32_t b0 = 0x80u + (dev->r200.tcl_matrix_sel[0] & 0x7fu) * 4u;
                         uint32_t b1 = 0x80u + (dev->r200.tcl_matrix_sel[1] & 0x7fu) * 4u;
                         uint32_t b2 = 0x80u + (dev->r200.tcl_matrix_sel[2] & 0x7fu) * 4u;
@@ -4209,9 +4256,13 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                             rvk_copy_wc(dst_vec + b2 * 16u, dev->r200.tcl_vec[b2], 64u);
                         if (0xb8u != b0 && 0xb8u != b1 && 0xb8u != b2)
                             rvk_copy_wc(dst_vec + 0xb8u * 16u, dev->r200.tcl_vec[0xb8], 64u);
+                        if (fog_en)
+                            rvk_copy_wc(dst_vec + 0x5du * 16u, dev->r200.tcl_vec[0x5d], 16u);
+                        if (ucp_en)
+                            rvk_copy_wc(dst_vec + 0x60u * 16u, dev->r200.tcl_vec[0x60], 6u * 16u);
                     } else {
-                        /* Lit / fog / UCP / skinning / tex-matrix FF TCL: copy active vector range [0x28 .. max_end]. */
-                        uint32_t vstart = (lit || ucp_fog) ? 0x28u : 0x80u;
+                        /* Lit / skinning / tex-matrix FF TCL: copy active vector range [0x28 .. max_end]. */
+                        uint32_t vstart = (lit || ucp_en || fog_en) ? 0x28u : 0x80u;
                         uint32_t vend   = (dev->r200.se_vtx_fmt_0 & (1u << 5)) ? R200_VS_VEC_COUNT : 0xc0u;
                         if (vend < R200_VS_VEC_COUNT) {
                             for (int mi = 0; mi < 5; mi++) {
