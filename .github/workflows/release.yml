@@ -1,4 +1,4 @@
-name: Release (Windows x64)
+name: Release (Windows x64 & Linux x86_64)
 
 on:
   push:
@@ -95,7 +95,7 @@ jobs:
 
           cp README.md COPYING build/stage/
 
-      - name: Package portable ZIP and SHA256SUMS
+      - name: Package portable ZIP
         id: package
         shell: pwsh
         run: |
@@ -110,60 +110,194 @@ jobs:
 
           if (Get-Command 7z -ErrorAction SilentlyContinue) {
             Push-Location build/stage
-            7z a -tzip -mx=9 "$zipPath" *
+            7z a -tzip -mx=5 "$zipPath" *
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Pop-Location
           } else {
             Compress-Archive -Path build/stage/* -DestinationPath "$zipPath" -CompressionLevel Optimal
           }
 
-          $hash = (Get-FileHash -Algorithm SHA256 -Path "$zipPath").Hash.ToLowerInvariant()
-          "$hash  $zipName" | Set-Content -Path (Join-Path dist "SHA256SUMS.txt") -Encoding ascii
-
-          echo "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          echo "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           echo "zip_path=dist/$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Get-ChildItem dist | Format-Table Name, Length
 
-      - name: Upload workflow artifact
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: 86Box-Windows-Gaming-${{ steps.package.outputs.version }}-win64
-          path: dist/*
+          name: release-windows-x64
+          path: ${{ steps.package.outputs.zip_path }}
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux-x86_64:
+    name: Linux x86_64 (Qt 6 AppImage + 86Box-hub)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Install dependencies
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          build-essential
+          ninja-build
+          cmake
+          pkg-config
+          libfreetype-dev
+          libgles2-mesa-dev
+          libsdl3-dev
+          libpng-dev
+          libsndfile1-dev
+          libc6-dev
+          librtmidi-dev
+          libopenal-dev
+          libslirp-dev
+          libfluidsynth-dev
+          libvdeplug-dev
+          libserialport-dev
+          libzstd-dev
+          libarchive-dev
+          libvulkan-dev
+          qt6-base-dev
+          qt6-base-private-dev
+          qt6-tools-dev
+          qt6-tools-dev-tools
+          qt6-l10n-tools
+          qt6-translations-l10n
+          libevdev-dev
+          libxkbcommon-x11-dev
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Configure CMake (regular, Qt 6 + Vulkan)
+        run: >-
+          cmake -S . -B build/regular --preset regular
+          -DQT=ON
+          -DUSE_QT6=ON
+          -DSDL2=OFF
+          -DUSE_SDL_SHADER=OFF
+
+      - name: Build 86Box and 86Box-hub
+        run: cmake --build build/regular
+
+      - name: Download linuxdeploy
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/linuxdeploy"
+          cd "$RUNNER_TEMP/linuxdeploy"
+          curl -fsSLO "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage"
+          curl -fsSLO "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-qt-x86_64.AppImage"
+          sha256sum --check <<'EOF'
+          c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d  linuxdeploy-x86_64.AppImage
+          15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724  linuxdeploy-plugin-qt-x86_64.AppImage
+          EOF
+          chmod +x *.AppImage
+          echo "$RUNNER_TEMP/linuxdeploy" >> "$GITHUB_PATH"
+
+      - name: Build AppImage and package Linux tarball
+        id: package
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          ARCH: x86_64
+          QMAKE: /usr/lib/qt6/bin/qmake
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            VERSION="$GITHUB_REF_NAME"
+          else
+            VERSION="dev-${GITHUB_SHA:0:7}"
+          fi
+
+          rm -rf AppDir dist
+          mkdir -p dist/stage
+
+          DESTDIR="$PWD/AppDir" cmake --install build/regular --prefix /usr
+          test -x AppDir/usr/bin/86Box
+          test -x AppDir/usr/bin/86Box-hub
+
+          libdir=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+          mkdir -p AppDir/usr/lib
+          cp -L "/usr/lib/$libdir/libvdeplug.so" "/usr/lib/$libdir/libpng16.so" AppDir/usr/lib/
+
+          APPIMAGE_NAME="86Box-Windows-Gaming-${VERSION}-x86_64.AppImage"
+          LDAI_OUTPUT="${APPIMAGE_NAME}" linuxdeploy-x86_64.AppImage \
+            --appdir AppDir --plugin qt --output appimage \
+            --desktop-file AppDir/usr/share/applications/net.86box.86Box.desktop \
+            --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/net.86box.86Box.png
+          mv "${APPIMAGE_NAME}" "dist/stage/${APPIMAGE_NAME}"
+
+          cp build/regular/src/86Box-hub dist/stage/86Box-hub
+          chmod +x dist/stage/86Box-hub "dist/stage/${APPIMAGE_NAME}"
+          cp README.md COPYING dist/stage/
+
+          TAR_NAME="86Box-Windows-Gaming-${VERSION}-linux-x86_64.tar.gz"
+          tar -czf "dist/${TAR_NAME}" -C dist/stage .
+          ls -lh dist/stage dist/
+
+          echo "tar_path=dist/${TAR_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-linux-x86_64
+          path: ${{ steps.package.outputs.tar_path }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Attest & Publish Release
+    needs: [build-windows-x64, build-linux-x86_64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum 86Box-Windows-Gaming-* > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
-          subject-path: ${{ steps.package.outputs.zip_path }}
+          subject-path: dist/86Box-Windows-Gaming-*
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-          ZIP_PATH: ${{ steps.package.outputs.zip_path }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $prereleaseArgs = @()
-          if ($env:TAG -match '-') {
-            $prereleaseArgs += '--prerelease'
-          }
+          set -euo pipefail
+          prerelease_args=()
+          if [[ "$TAG" == *-* ]]; then
+            prerelease_args+=(--prerelease)
+          fi
 
-          $ErrorActionPreference = 'Continue'
-          gh release view "$env:TAG" *> $null
-          $releaseExists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = 'Stop'
-
-          if ($releaseExists) {
-            gh release upload "$env:TAG" "$env:ZIP_PATH" dist/SHA256SUMS.txt --clobber
-          } else {
-            gh release create "$env:TAG" "$env:ZIP_PATH" dist/SHA256SUMS.txt `
-              --title "86Box Windows Gaming $env:TAG" `
-              --generate-notes `
-              --verify-tag `
-              @prereleaseArgs
-          }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/86Box-Windows-Gaming-* dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/86Box-Windows-Gaming-* dist/SHA256SUMS.txt \
+              --title "86Box Windows Gaming $TAG" \
+              --generate-notes \
+              --verify-tag \
+              "${prerelease_args[@]}"
+          fi
