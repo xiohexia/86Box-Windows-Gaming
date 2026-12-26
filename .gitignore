@@ -108,3 +108,6 @@ CMakeLists.txt.user
 # Python-generated caches
 __pycache__/
 *.py[cod]
+
+# Local AI agent worktrees/settings
+.claude/
