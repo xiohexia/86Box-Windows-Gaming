@@ -1,97 +1,58 @@
-(We need help in developing this emulator! See https://github.com/86Box/86Box/issues/7386 for details. Any and all help is appreciated.)
+86Box (Experimental P3 / Radeon Vulkan / Virtual Hub Fork)
+==========================================================
 
-86Box
-=====
-
-[![Build Status](https://ci.86box.net/job/86Box/badge/icon)](https://ci.86box.net/job/86Box/)
 [![License](https://img.shields.io/github/license/86Box/86Box)](COPYING)
-[![Latest release](https://img.shields.io/github/release/86Box/86Box.svg)](https://github.com/86Box/86Box/releases)
-[![Downloads](https://img.shields.io/github/downloads/86Box/86Box/total.svg)](https://github.com/86Box/86Box/releases)
-[![Translation status](https://weblate.86box.net/widget/86box/86box/language-badge.svg)](https://weblate.86box.net/engage/86box/)
 
-**86Box** is a low level x86 emulator that runs older operating systems and software designed for IBM PC systems and compatibles from 1981 through fairly recent system designs based on the PCI bus.
+This is an experimental fork of [**86Box**](https://github.com/86Box/86Box), the low-level x86 IBM PC compatible system emulator, pushing performance and late-90s/early-2000s Windows 98 3D & LAN gaming well beyond upstream's baseline.
 
-Features
---------
+> **AI Development Transparency:** Nearly all of the heavy lifting in this fork — CPU/dynarec optimizations, SSE1 codegen, ATI Radeon R100/R200 Vulkan 3D & shader emulation, snapshot/overlay tooling, performance profiling, and the external Virtual Hub networking stack — was engineered and implemented by **Gemini 4 Neon**, guided through interactive testing, bug-hunting, and real gameplay sessions.
 
-* Easy to use interface inspired by mainstream hypervisor software
-* Low level emulation of 8086-based processors up to the Mendocino-era Celeron with focus on accuracy
-* Great range of customizability of virtual machines
-* Many available systems, such as the very first IBM PC 5150 from 1981, or the more obscure IBM PS/2 line of systems based on the Micro Channel Architecture
-* Lots of supported peripherals including video adapters, sound cards, network adapters, hard disk controllers, and SCSI adapters
-* MIDI output to Windows built-in MIDI support, FluidSynth, or emulated Roland synthesizers
-* Supports running MS-DOS, older Windows versions, OS/2, many Linux distributions, or vintage systems such as BeOS or NEXTSTEP, and applications for these systems
+What This Fork Adds Over Upstream 86Box
+---------------------------------------
 
-Minimum system requirements and recommendations
------------------------------------------------
+* **Pentium III up to 1400 MHz (Katmai, Coppermine, Tualatin & Tualatin-S):**
+  * Native x86-64 **SSE1** dynamic recompiler support (`src/codegen/codegen_ops_sse.c`).
+  * Extensive x86-64 dynarec, direct block chaining, L0 TLB, and MMU optimizations capable of running a 1400 MHz Pentium III near 100% real-time on modern desktop CPUs (including two simultaneous VMs for local multiplayer testing).
+  * Realistic Pentium III `EMMS` cycle timing.
+* **ATI Radeon R100 (Radeon 7200) & R200 (Radeon 8500) AGP with Native Vulkan 3D:**
+  * Runtime-loaded **Vulkan** backend (no link-time Vulkan SDK dependency) supporting Hardware TCL, R200 **PVS 1.1** programmable vertex shaders, and multi-stage ATI fragment shaders.
+  * Zero-copy persistent VRAM vertex buffer binding, ReBAR AGP vertex fast paths, ATI Smoothvision FSAA resolve, persistent per-VM `VkPipelineCache`, and async zero-readback `direct_fb` scanout.
+  * Tested heavily in Direct3D 8 and OpenGL titles (e.g., *Return to Castle Wolfenstein*, *Need for Speed: Hot Pursuit 2*, *Quake II*).
+* **Virtual Layer-2 Ethernet Hub (`86Box-hub`) & Remote Switch (`NRSWITCH`):**
+  * Standalone external **`86Box-hub`** executable (~91 KB on Windows, system DLLs only) that survives guest BSODs, VM reboots, and snapshot loads.
+  * Learning Layer-2 Ethernet switch (up to 8 peers) carrying raw Ethernet frames — **IPX/SPX, ARP, NetBIOS, DirectPlay, and UDP LAN broadcast discovery** work identically to a physical LAN switch over Tailscale, NetBird, WireGuard, or direct UDP.
+  * Built-in isolated private-LAN **Virtual DHCP** (`192.168.86.10`–`.50/24`, **no default gateway / no DNS**, DHCP Option 26 **MTU = 1200** for clean Tailscale framing).
+  * **Security:** SHA3-256 challenge-response handshake, 64-bit sliding-window anti-replay, optional **ChaCha20-Poly1305 AEAD** payload encryption, duplicate-MAC conflict detection, and one-click keyed invites (`86hub://v1:...`).
+  * Live **Virtual Hub** dialog right inside 86Box (NIC status-bar right-click menu & Settings → Network) with local hub launcher, Copy/Paste Invite, live peer table + RTT, Lock Room, Kick, and Stop Hub.
+* **VM Snapshots, CoW Overlays & Performance Telemetry:**
+  * Full VM snapshot save/load (`--snapshot-load`, `--snapshot-save-at`, `--run-ms`), RAM-backed copy-on-write disk overlays (`--snapshot-overlay`) for safe testing/cloning, CPU/host sampling (`CPUPROF`/`CPUSAMP`), and per-frame wall-clock delta-time / VSync-gap telemetry (`dt=avg/p95/max ms(vg,h)`) when `RADEON_LOG=1`.
 
-* 64-bit Intel Core 2, AMD Athlon 64 or ARMv8 processor or newer
-* 4 GB of RAM or higher
-* **Windows version:** Windows 7 Service Pack 1 or newer on Intel/AMD systems; Windows 11 or newer on ARM systems
-* **Linux version:** Ubuntu 16.04, Debian 9.0 or other distributions from 2016 onwards
-* **macOS version:** macOS 10.14 Mojave or newer
+Requirements & Notes
+--------------------
 
-Performance may vary depending on host and guest configuration. Most emulation logic is executed in a single thread. Therefore, systems with greater IPC (instructions per clock) capacity should be able to emulate higher clock speeds.
+* **Host OS:** Developed and tested primarily on **64-bit Windows (MSYS2 UCRT64)** with a Vulkan-capable GPU. POSIX codepaths are implemented for Vulkan and `86Box-hub`, though Linux/macOS builds have not been extensively tested yet.
+* **ROMs:** Standard 86Box ROMs are required from the [86Box ROMs repository](https://github.com/86Box/roms). Copyrighted ATI Radeon VBIOS dumps are **not** included in this repository — place your own dumps under `roms/video/ati_radeon/` (e.g., `radeon8500_AIW.VBI`).
+* **Windows Performance Tip:** Granting your Windows account **Lock pages in memory** (`SeLockMemoryPrivilege` in `secpol.msc` → *Local Policies → User Rights Assignment*, then signing out and back in) enables 2 MB Large Pages for the JIT code cache and guest RAM.
 
-While 86Box already includes a manager for easy handling of multiple machines, some third-party ones exist as well:
+Building (MSYS2 UCRT64 on Windows)
+----------------------------------
 
-* [Avalonia 86](https://github.com/notBald/Avalonia86) by [notBald](https://github.com/notBald) (Windows and Linux)
-* [86Box Manager](https://github.com/86Box/86BoxManager) by [Overdoze](https://github.com/daviunic) (Windows only)
-* [86Box Manager X](https://github.com/RetBox/86BoxManagerX) by [xafero](https://github.com/xafero) (Cross platform Port of 86Box Manager using Avalonia)
-* [sl86](https://github.com/DDXofficial/sl86) by [DDX](https://github.com/DDXofficial) (Command-line 86Box machine manager written in Python)
-* [Linbox-qt5](https://github.com/Dungeonseeker/linbox-qt5) by [Dungeonseeker](https://github.com/Dungeonseeker/) (Linux focused, should work on Windows though untested)
-* [MacBox for 86Box](https://github.com/Moonif/MacBox) by [Moonif](https://github.com/Moonif) (MacOS only)
+```bash
+pacman -S mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,freetype,sdl3,zlib,zstd,libpng,rtmidi,fluidsynth,libslirp,libsndfile,openal,qt5-static,qt5-translations,vulkan-headers}
 
-To manually use 86Box with multiple machines without a manager, use the `--vmpath`/`-P` command line option.
+cmake --preset regular
+cmake --build build/regular -j$(nproc)
+```
 
-Getting started
----------------
+Outputs:
+* `build/regular/src/86Box.exe` — Main emulator
+* `build/regular/src/86Box-hub.exe` — Standalone Virtual Layer-2 Ethernet Hub
 
-See [our documentation](https://86box.readthedocs.io/en/latest/index.html) for an overview of the emulator's features and user interface.
+Upstream 86Box & Licensing
+--------------------------
 
-Community
----------
+This project is a fork of [86Box](https://github.com/86Box/86Box) and inherits all upstream features, hardware emulation, documentation, and licensing.
 
-We operate an IRC channel and a Discord server for discussing 86Box, its development, and anything related to retro computing. We look forward to hearing from you!
+86Box is released under the [GNU General Public License, version 2](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html) or later. See [COPYING](COPYING) for full license terms.
 
-[![Visit our IRC channel](https://kiwiirc.com/buttons/irc.ringoflightning.net/86Box.png)](https://kiwiirc.com/client/irc.ringoflightning.net/?nick=86box|?#86Box)
-
-[![Visit our Discord server](https://discordapp.com/api/guilds/262614059009048590/embed.png)](https://discord.gg/QXK9XTv)
-
-[Forum: SoftHistory](https://forum.softhistory.org/)
-
-[Wiki: SoftHistory](https://wiki.softhistory.org/)
-
-[Twitter: @86BoxEmulator](https://twitter.com/86BoxEmulator)
-
-[YouTube: 86Box](https://youtube.com/c/86Box)
-
-Contributions
--------------
-
-We welcome all contributions to the project, as long as the [contribution guidelines](CONTRIBUTING.md) are followed.
-
-Building
----------
-For instructions on how to build 86Box from source, see the [build guide](https://86box.readthedocs.io/en/latest/dev/buildguide.html).
-
-Licensing
----------
-
-86Box is released under the [GNU General Public License, version 2](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html) or later. For more information, see the `COPYING` file in the root of the repository.
-
-The emulator can also optionally make use of [munt](https://github.com/munt/munt), [FluidSynth](https://www.fluidsynth.org/) and [Ghostscript](https://www.ghostscript.com/), which are distributed under their respective licenses.
-
-Donations
----------
-
-We do not charge you for the emulator but donations are still welcome:
-<https://paypal.me/86Box>.
-You can also support the project on Patreon:
-<https://www.patreon.com/86box>.
-
-Acknowledgments
----------------
-
-### Powered by
-[![JetBrains logo.](https://resources.jetbrains.com/storage/products/company/brand/logos/jetbrains.svg)](https://jb.gg/OpenSource)
+For upstream documentation, community links, and official releases, visit the upstream [86Box repository](https://github.com/86Box/86Box) and [86Box documentation](https://86box.readthedocs.io/en/latest/index.html).
