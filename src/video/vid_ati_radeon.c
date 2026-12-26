@@ -169,6 +169,68 @@ radeon_lfb_sync_rt_slow(radeon_t *dev, uint32_t off, int is_write)
     }
 }
 
+/* Slow path for CPU LFB reads: serve reads from zero-copy direct_fb[s]
+   staging memory directly without materializing the entire framebuffer into
+   svga.vram (ATI's OpenGL ICD performs a 4-byte frontbuffer read at offset 0
+   every frame to flush PCI/AGP write-combining). */
+static __attribute__((noinline)) const uint8_t *
+radeon_lfb_read_sync_slow(radeon_t *dev, uint32_t off, uint32_t len)
+{
+    if (dev->r3d.async_rb_pending
+        && off >= dev->r3d.async_rb_vram
+        && off < dev->r3d.async_rb_vram + dev->r3d.async_rb_size) {
+        radeon_3d_finish_async(dev);
+    }
+    int in_fc  = dev->r3d.rt_fast_clear
+        && ((off - dev->r3d.fc_vram_start) < dev->r3d.fc_vram_size);
+    int in_col = (off >= dev->r3d.col_vram_start && off < dev->r3d.col_vram_end);
+    if (!in_fc && !in_col) {
+        for (int s = 0; s < 2; s++) {
+            const radeon_direct_fb_t *dfb = &dev->r3d.direct_fb[s];
+            if (dfb->valid && dfb->ptr != NULL
+                && off >= dfb->vram && off + len <= dfb->vram + dfb->size) {
+                uint32_t rel       = off - dfb->vram;
+                uint32_t row_bytes = dfb->w * 4u;
+                if (dfb->stride == row_bytes)
+                    return ((const uint8_t *) dfb->ptr) + rel;
+                if (dfb->stride > 0u) {
+                    uint32_t y = rel / dfb->stride;
+                    uint32_t x = rel - y * dfb->stride;
+                    if (y < dfb->h && x + len <= row_bytes)
+                        return ((const uint8_t *) dfb->ptr) + y * row_bytes + x;
+                }
+            }
+        }
+    }
+    for (int s = 0; s < 2; s++) {
+        if (dev->r3d.direct_fb[s].valid
+            && off >= dev->r3d.direct_fb[s].vram
+            && off < dev->r3d.direct_fb[s].vram + dev->r3d.direct_fb[s].size) {
+            radeon_3d_materialize_direct_fb_slot(dev, s);
+        }
+    }
+    if (in_fc)
+        radeon_2d_materialize_fast_clear(dev);
+    if (in_col)
+        radeon_3d_flush_target_vram(dev, dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK);
+    return &dev->svga.vram[off];
+}
+
+static inline const uint8_t *
+radeon_lfb_read_ptr(radeon_t *dev, uint32_t off, uint32_t len)
+{
+    if (__builtin_expect(
+            ((off - dev->r3d.col_vram_start) < (dev->r3d.col_vram_end - dev->r3d.col_vram_start))
+            || (dev->r3d.direct_fb[0].valid && ((off - dev->r3d.direct_fb[0].vram) < dev->r3d.direct_fb[0].size))
+            || (dev->r3d.direct_fb[1].valid && ((off - dev->r3d.direct_fb[1].vram) < dev->r3d.direct_fb[1].size))
+            || (dev->r3d.async_rb_pending && ((off - dev->r3d.async_rb_vram) < dev->r3d.async_rb_size))
+            || (dev->r3d.rt_fast_clear && ((off - dev->r3d.fc_vram_start) < dev->r3d.fc_vram_size)),
+            0)) {
+        return radeon_lfb_read_sync_slow(dev, off, len);
+    }
+    return &dev->svga.vram[off];
+}
+
 static inline void
 radeon_lfb_sync_rt(radeon_t *dev, uint32_t off, int is_write)
 {
@@ -247,8 +309,7 @@ radeon_lfb_readb(uint32_t addr, void *priv)
 
     if (off >= dev->vram_size)
         return 0xff;
-    radeon_lfb_sync_rt(dev, off, 0);
-    return dev->svga.vram[off];
+    return *radeon_lfb_read_ptr(dev, off, 1u);
 }
 
 static uint16_t
@@ -259,8 +320,9 @@ radeon_lfb_readw(uint32_t addr, void *priv)
 
     if (off + 1 >= dev->vram_size)
         return 0xffff;
-    radeon_lfb_sync_rt(dev, off, 0);
-    return *(uint16_t *) &dev->svga.vram[off];
+    uint16_t v;
+    memcpy(&v, radeon_lfb_read_ptr(dev, off, 2u), 2u);
+    return v;
 }
 
 static uint32_t
@@ -271,8 +333,9 @@ radeon_lfb_readl(uint32_t addr, void *priv)
 
     if (off + 3 >= dev->vram_size)
         return 0xffffffffu;
-    radeon_lfb_sync_rt(dev, off, 0);
-    return *(uint32_t *) &dev->svga.vram[off];
+    uint32_t v;
+    memcpy(&v, radeon_lfb_read_ptr(dev, off, 4u), 4u);
+    return v;
 }
 
 static void

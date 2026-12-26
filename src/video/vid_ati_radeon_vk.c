@@ -179,7 +179,7 @@ rvk_copy_wc(void *dst, const void *src, size_t bytes)
 #    define RVK_DSET_HASH_SIZE    2048u
 #    define RVK_MAX_RT_W          2048u
 #    define RVK_MAX_RT_H          2048u
-#    define RVK_MAX_RT_SLOTS      12u
+#    define RVK_MAX_RT_SLOTS      32u
 #    define RVK_MAX_GPU_CUBES     4u
 #    define RVK_DRAW_BUFS         16u
 #    define RVK_JOB_RING_SIZE     32u

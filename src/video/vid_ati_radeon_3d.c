@@ -3563,11 +3563,14 @@ r200_3d_submit_verts(radeon_t *dev, uint32_t op, uint32_t vf_cntl,
             return;
     }
 
-    /* Fast-path intercept for Catalyst 6.2 D3D8 3D_DRAW_IMMD full-RT Z/stencil clear quads
+    /* Fast-path intercept for D3D8 & OpenGL 3D_DRAW_IMMD full-RT Z/stencil clear quads
        at the start of a pass: converts into native Vulkan vkCmdClearDepthStencilImage so
-       swapping double-buffered color RTs sharing a Z-buffer skips 5 MB VRAM depth uploads. */
-    if (!tcl_en && prim_type == RADEON_VF_PRIM_TYPE_RECTANGLE_LIST && out_verts == 4u
-        && (dev->r200.se_vte_cntl & 0x3fu) == 0u
+       swapping double-buffered color RTs sharing a Z-buffer skips 12 MB VRAM depth uploads. */
+    if (!tcl_en && out_verts == 4u
+        && (prim_type == RADEON_VF_PRIM_TYPE_RECTANGLE_LIST
+            || prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_STRIP
+            || prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_FAN
+            || prim_type == RADEON_VF_PRIM_TYPE_QUAD_LIST)
         && (dev->r200.se_vte_cntl & (R200_VTX_XY_FMT | R200_VTX_Z_FMT)) == (R200_VTX_XY_FMT | R200_VTX_Z_FMT)
         && (dev->r3d.rb3d_cntl & RADEON_Z_ENABLE)
         && (dev->r3d.rb3d_zstencilcntl & RADEON_Z_WRITE_ENABLE)
@@ -3576,6 +3579,7 @@ r200_3d_submit_verts(radeon_t *dev, uint32_t op, uint32_t vf_cntl,
         int      s_en       = !!(dev->r3d.rb3d_cntl & RADEON_STENCIL_ENABLE);
         uint32_t s_func     = (dev->r3d.rb3d_zstencilcntl >> RADEON_STENCIL_TEST_SHIFT) & 7u;
         uint32_t s_zpass    = (dev->r3d.rb3d_zstencilcntl >> RADEON_STENCIL_ZPASS_SHIFT) & 7u;
+        uint32_t s_wmask    = (dev->r3d.rb3d_stencilrefmask >> 16) & 0xffu;
         int      col_masked = (dev->r3d.rb3d_planemask == 0u);
         if (!col_masked && (dev->r3d.rb3d_cntl & RADEON_ALPHA_BLEND_ENABLE)) {
             uint32_t cb  = dev->r200.rb3d_cblendcntl;
@@ -3585,7 +3589,7 @@ r200_3d_submit_verts(radeon_t *dev, uint32_t op, uint32_t vf_cntl,
             if ((bop == 0u || bop == 1u) && (sf == 0u || sf == 1u || sf == 32u) && (df == 2u || df == 33u))
                 col_masked = 1;
         }
-        if (col_masked && (!s_en || (s_func == 7u && s_zpass == 2u))) {
+        if (col_masked && (!s_en || (s_func == 7u && s_zpass == 2u && s_wmask == 0xffu))) {
             uint32_t rt_w = 0u, rt_h = 0u;
             radeon_3d_rt_dims(dev, &rt_w, &rt_h);
             int sc_ok = !(dev->r3d.pp_cntl & RADEON_SCISSOR_ENABLE);
@@ -3599,20 +3603,53 @@ r200_3d_submit_verts(radeon_t *dev, uint32_t op, uint32_t vf_cntl,
                                 && (sy1 + 1u >= rt_h || (rt_h == 2048u && sy1 + 1u >= 2044u)));
             }
             if (sc_ok && rt_w >= 64u && rt_h >= 64u) {
-                float min_x = verts[0].attr[0][0], max_x = verts[0].attr[0][0];
-                float min_y = verts[0].attr[0][1], max_y = verts[0].attr[0][1];
-                float z0    = verts[0].attr[0][2];
-                int   z_eq  = (z0 >= 0.0f && z0 <= 1.0f);
+                uint32_t vte  = dev->r200.se_vte_cntl;
+                float    vxs  = r100_u32_to_f32(dev->r3d.se_vport_xscale);
+                float    vxo  = r100_u32_to_f32(dev->r3d.se_vport_xoffset);
+                float    vys  = r100_u32_to_f32(dev->r3d.se_vport_yscale);
+                float    vyo  = r100_u32_to_f32(dev->r3d.se_vport_yoffset);
+                float    vzs  = r100_u32_to_f32(dev->r3d.se_vport_zscale);
+                float    vzo  = r100_u32_to_f32(dev->r3d.se_vport_zoffset);
+                float    px[4], py[4], pz[4];
+                for (uint32_t k = 0; k < 4u; k++) {
+                    float sx = verts[k].attr[0][0];
+                    float sy = verts[k].attr[0][1];
+                    float sz = verts[k].attr[0][2];
+                    if (vte & 1u) sx *= vxs;
+                    if (vte & 2u) sx += vxo;
+                    if (vte & 4u) sy *= vys;
+                    if (vte & 8u) sy += vyo;
+                    if (vte & 16u) sz *= vzs;
+                    if (vte & 32u) sz += vzo;
+                    px[k] = sx;
+                    py[k] = sy;
+                    pz[k] = sz;
+                }
+                float min_x = px[0], max_x = px[0], min_y = py[0], max_y = py[0];
+                float z0   = pz[0];
+                int   z_eq = (z0 >= 0.0f && z0 <= 1.0f);
                 for (uint32_t k = 1; k < 4u; k++) {
-                    if (verts[k].attr[0][0] < min_x) min_x = verts[k].attr[0][0];
-                    if (verts[k].attr[0][0] > max_x) max_x = verts[k].attr[0][0];
-                    if (verts[k].attr[0][1] < min_y) min_y = verts[k].attr[0][1];
-                    if (verts[k].attr[0][1] > max_y) max_y = verts[k].attr[0][1];
-                    if (fabsf(verts[k].attr[0][2] - z0) > 1e-5f) z_eq = 0;
+                    if (px[k] < min_x) min_x = px[k];
+                    if (px[k] > max_x) max_x = px[k];
+                    if (py[k] < min_y) min_y = py[k];
+                    if (py[k] > max_y) max_y = py[k];
+                    if (fabsf(pz[k] - z0) > 1e-5f) z_eq = 0;
                 }
                 float req_x = (rt_w == 2048u) ? 2043.5f : ((float) rt_w - 0.5f);
                 float req_y = (rt_h == 2048u) ? 2043.5f : ((float) rt_h - 0.5f);
-                if (z_eq && min_x <= 0.5f && min_y <= 0.5f
+                int   c00 = 0, c10 = 0, c01 = 0, c11 = 0;
+                for (uint32_t k = 0; k < 4u; k++) {
+                    int lo_x = (px[k] <= min_x + 0.5f);
+                    int hi_x = (px[k] >= max_x - 0.5f);
+                    int lo_y = (py[k] <= min_y + 0.5f);
+                    int hi_y = (py[k] >= max_y - 0.5f);
+                    if (lo_x && lo_y) c00 = 1;
+                    if (hi_x && lo_y) c10 = 1;
+                    if (lo_x && hi_y) c01 = 1;
+                    if (hi_x && hi_y) c11 = 1;
+                }
+                if (z_eq && c00 && c10 && c01 && c11
+                    && min_x <= 0.5f && min_y <= 0.5f
                     && max_x >= req_x && max_y >= req_y) {
                     dev->r3d.zb_fast_clear         = 3;
                     dev->r3d.zb_fast_clear_off     = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
@@ -4287,7 +4324,7 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
 
                 uint8_t *v_dst_base  = NULL;
                 int      using_wc_vb = 0;
-                if (!swap_bgra && r2_vtx_mode != 1 && fast_1arr) {
+                if (!swap_bgra && (fast_1arr || r2_vtx_mode == 1 || r2_vtx_mode == 2)) {
                     v_dst_base = (uint8_t *) radeon_vk_try_reserve_vb(dev, eff_n, out_sbytes, eff_n);
                     if (v_dst_base)
                         using_wc_vb = 1;
@@ -4299,6 +4336,120 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                 const uint8_t *p_ptr = NULL;
                 uint32_t       cdw   = (r2_vtx_mode == 6 || r2_vtx_mode == 10) ? 7u : 3u;
 
+                /* Fast specialized multi-array fetch for OpenGL VBPNTR (3+1+2 or 3+1+2+2
+                   separate pos/color/uv0[/uv1] arrays, e.g. Quake 3 / Jedi Academy). */
+                int fast_312x = (!use_gen_vb && !fast_1arr && !swap_bgra
+                                 && ((dev->r3d.num_vb_arrays == 3u && max_dw == 6u
+                                      && (out_dw == 6u || out_dw == 8u)
+                                      && dev->r3d.vb_arrays[0].asize == 3u
+                                      && dev->r3d.vb_arrays[1].asize == 1u
+                                      && dev->r3d.vb_arrays[2].asize == 2u)
+                                     || (dev->r3d.num_vb_arrays == 4u && max_dw == 8u && out_dw == 8u
+                                         && dev->r3d.vb_arrays[0].asize == 3u
+                                         && dev->r3d.vb_arrays[1].asize == 1u
+                                         && dev->r3d.vb_arrays[2].asize == 2u
+                                         && dev->r3d.vb_arrays[3].asize == 2u)));
+
+                if (fast_312x) {
+                    const int      has_a3 = (dev->r3d.num_vb_arrays == 4u);
+                    const int      pad_a3 = (!has_a3 && out_dw == 8u);
+                    const uint32_t b0     = dev->r3d.vb_arrays[0].addr;
+                    const uint32_t s0     = dev->r3d.vb_arrays[0].stride * 4u;
+                    const uint32_t b1     = dev->r3d.vb_arrays[1].addr;
+                    const uint32_t s1     = dev->r3d.vb_arrays[1].stride * 4u;
+                    const uint32_t b2     = dev->r3d.vb_arrays[2].addr;
+                    const uint32_t s2     = dev->r3d.vb_arrays[2].stride * 4u;
+                    const uint32_t b3     = has_a3 ? dev->r3d.vb_arrays[3].addr : 0u;
+                    const uint32_t s3     = has_a3 ? (dev->r3d.vb_arrays[3].stride * 4u) : 0u;
+                    uint32_t       pg0 = 0xffffffffu, pg1 = 0xffffffffu, pg2 = 0xffffffffu, pg3 = 0xffffffffu;
+                    const uint8_t *pt0 = NULL, *pt1 = NULL, *pt2 = NULL, *pt3 = NULL;
+
+                    for (uint32_t i = 0; i < eff_n; i++) {
+                        uint32_t vi = (uint32_t) ibp[i];
+                        uint32_t e  = r2_remap[vi];
+                        if ((e & 0xffff0000u) != gen_hi) {
+                            uint32_t rv  = unpacked++;
+                            uint8_t *d8  = v_dst_base + rv * out_sbytes;
+                            r2_remap[vi] = gen_hi | rv;
+
+                            /* Array 0: pos3 (12 bytes) */
+                            uint32_t a0 = b0 + vi * s0;
+                            uint32_t o0 = a0 & 0x0fffu;
+                            if (__builtin_expect(o0 <= 0x1000u - 12u, 1)) {
+                                uint32_t pg = a0 & ~0x0fffu;
+                                if (__builtin_expect(pg != pg0, 0)) {
+                                    pg0 = pg;
+                                    pt0 = radeon_mc_page_ptr(dev, pg);
+                                }
+                                if (__builtin_expect(pt0 != NULL, 1))
+                                    memcpy(d8 + 0, pt0 + o0, 12);
+                                else
+                                    radeon_mc_read_bytes(dev, a0, d8 + 0, 12);
+                            } else {
+                                radeon_mc_read_bytes(dev, a0, d8 + 0, 12);
+                            }
+
+                            /* Array 1: color1 (4 bytes) */
+                            uint32_t a1 = b1 + vi * s1;
+                            uint32_t o1 = a1 & 0x0fffu;
+                            if (__builtin_expect(o1 <= 0x1000u - 4u, 1)) {
+                                uint32_t pg = a1 & ~0x0fffu;
+                                if (__builtin_expect(pg != pg1, 0)) {
+                                    pg1 = pg;
+                                    pt1 = radeon_mc_page_ptr(dev, pg);
+                                }
+                                if (__builtin_expect(pt1 != NULL, 1))
+                                    memcpy(d8 + 12, pt1 + o1, 4);
+                                else
+                                    radeon_mc_read_bytes(dev, a1, d8 + 12, 4);
+                            } else {
+                                radeon_mc_read_bytes(dev, a1, d8 + 12, 4);
+                            }
+
+                            /* Array 2: uv0 (8 bytes) */
+                            uint32_t a2 = b2 + vi * s2;
+                            uint32_t o2 = a2 & 0x0fffu;
+                            if (__builtin_expect(o2 <= 0x1000u - 8u, 1)) {
+                                uint32_t pg = a2 & ~0x0fffu;
+                                if (__builtin_expect(pg != pg2, 0)) {
+                                    pg2 = pg;
+                                    pt2 = radeon_mc_page_ptr(dev, pg);
+                                }
+                                if (__builtin_expect(pt2 != NULL, 1))
+                                    memcpy(d8 + 16, pt2 + o2, 8);
+                                else
+                                    radeon_mc_read_bytes(dev, a2, d8 + 16, 8);
+                            } else {
+                                radeon_mc_read_bytes(dev, a2, d8 + 16, 8);
+                            }
+
+                            if (has_a3) {
+                                /* Array 3: uv1 (8 bytes) */
+                                uint32_t a3 = b3 + vi * s3;
+                                uint32_t o3 = a3 & 0x0fffu;
+                                if (__builtin_expect(o3 <= 0x1000u - 8u, 1)) {
+                                    uint32_t pg = a3 & ~0x0fffu;
+                                    if (__builtin_expect(pg != pg3, 0)) {
+                                        pg3 = pg;
+                                        pt3 = radeon_mc_page_ptr(dev, pg);
+                                    }
+                                    if (__builtin_expect(pt3 != NULL, 1))
+                                        memcpy(d8 + 24, pt3 + o3, 8);
+                                    else
+                                        radeon_mc_read_bytes(dev, a3, d8 + 24, 8);
+                                } else {
+                                    radeon_mc_read_bytes(dev, a3, d8 + 24, 8);
+                                }
+                            } else if (pad_a3) {
+                                uint64_t z64 = 0u;
+                                memcpy(d8 + 24, &z64, 8);
+                            }
+                            inds[i] = (uint16_t) rv;
+                        } else {
+                            inds[i] = (uint16_t) e;
+                        }
+                    }
+                } else {
                 for (uint32_t i = 0; i < eff_n; i++) {
                     uint32_t vi = (uint32_t) ibp[i];
                     uint32_t e  = r2_remap[vi];
@@ -4345,6 +4496,7 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                     } else {
                         inds[i] = (uint16_t) e;
                     }
+                }
                 }
 
                 dev->r3d.draw_count++;
