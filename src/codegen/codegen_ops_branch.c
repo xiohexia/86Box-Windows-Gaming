@@ -845,6 +845,7 @@ ropJL_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t nex
         codegen_flags_known_use(ir, 0);
     switch (codegen_flags_changed ? cpu_state.flags_op : FLAGS_UNKNOWN) {
         case FLAGS_ZN8:
+        case FLAGS_SAR8:
             /*V flag is always clear. Condition is true if N is set*/
             if (do_unroll)
                 jump_uop = uop_TEST_JS_DEST(ir, IREG_flags_res_B);
@@ -852,16 +853,53 @@ ropJL_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t nex
                 jump_uop = uop_TEST_JNS_DEST(ir, IREG_flags_res_B);
             break;
         case FLAGS_ZN16:
+        case FLAGS_SAR16:
             if (do_unroll)
                 jump_uop = uop_TEST_JS_DEST(ir, IREG_flags_res_W);
             else
                 jump_uop = uop_TEST_JNS_DEST(ir, IREG_flags_res_W);
             break;
         case FLAGS_ZN32:
+        case FLAGS_SAR32:
             if (do_unroll)
                 jump_uop = uop_TEST_JS_DEST(ir, IREG_flags_res);
             else
                 jump_uop = uop_TEST_JNS_DEST(ir, IREG_flags_res);
+            break;
+
+        case FLAGS_ADD8:
+        case FLAGS_INC8:
+            /*SF ^ OF in sign bit = ((op1 ^ res) & (op2 ^ res)) ^ res*/
+            uop_XOR(ir, IREG_temp0, IREG_flags_op1, IREG_flags_res);
+            uop_XOR(ir, IREG_temp1, IREG_flags_op2, IREG_flags_res);
+            uop_AND(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+            uop_XOR(ir, IREG_temp0, IREG_temp0, IREG_flags_res);
+            if (do_unroll)
+                jump_uop = uop_TEST_JS_DEST(ir, IREG_temp0_B);
+            else
+                jump_uop = uop_TEST_JNS_DEST(ir, IREG_temp0_B);
+            break;
+        case FLAGS_ADD16:
+        case FLAGS_INC16:
+            uop_XOR(ir, IREG_temp0, IREG_flags_op1, IREG_flags_res);
+            uop_XOR(ir, IREG_temp1, IREG_flags_op2, IREG_flags_res);
+            uop_AND(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+            uop_XOR(ir, IREG_temp0, IREG_temp0, IREG_flags_res);
+            if (do_unroll)
+                jump_uop = uop_TEST_JS_DEST(ir, IREG_temp0_W);
+            else
+                jump_uop = uop_TEST_JNS_DEST(ir, IREG_temp0_W);
+            break;
+        case FLAGS_ADD32:
+        case FLAGS_INC32:
+            uop_XOR(ir, IREG_temp0, IREG_flags_op1, IREG_flags_res);
+            uop_XOR(ir, IREG_temp1, IREG_flags_op2, IREG_flags_res);
+            uop_AND(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+            uop_XOR(ir, IREG_temp0, IREG_temp0, IREG_flags_res);
+            if (do_unroll)
+                jump_uop = uop_TEST_JS_DEST(ir, IREG_temp0);
+            else
+                jump_uop = uop_TEST_JNS_DEST(ir, IREG_temp0);
             break;
 
         case FLAGS_SUB8:
@@ -913,23 +951,60 @@ ropJNL_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t ne
         codegen_flags_known_use(ir, 0);
     switch (codegen_flags_changed ? cpu_state.flags_op : FLAGS_UNKNOWN) {
         case FLAGS_ZN8:
-            /*V flag is always clear. Condition is true if N is set*/
+        case FLAGS_SAR8:
+            /*V flag is always clear. Condition is true if N is clear*/
             if (do_unroll)
                 jump_uop = uop_TEST_JNS_DEST(ir, IREG_flags_res_B);
             else
                 jump_uop = uop_TEST_JS_DEST(ir, IREG_flags_res_B);
             break;
         case FLAGS_ZN16:
+        case FLAGS_SAR16:
             if (do_unroll)
                 jump_uop = uop_TEST_JNS_DEST(ir, IREG_flags_res_W);
             else
                 jump_uop = uop_TEST_JS_DEST(ir, IREG_flags_res_W);
             break;
         case FLAGS_ZN32:
+        case FLAGS_SAR32:
             if (do_unroll)
                 jump_uop = uop_TEST_JNS_DEST(ir, IREG_flags_res);
             else
                 jump_uop = uop_TEST_JS_DEST(ir, IREG_flags_res);
+            break;
+
+        case FLAGS_ADD8:
+        case FLAGS_INC8:
+            uop_XOR(ir, IREG_temp0, IREG_flags_op1, IREG_flags_res);
+            uop_XOR(ir, IREG_temp1, IREG_flags_op2, IREG_flags_res);
+            uop_AND(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+            uop_XOR(ir, IREG_temp0, IREG_temp0, IREG_flags_res);
+            if (do_unroll)
+                jump_uop = uop_TEST_JNS_DEST(ir, IREG_temp0_B);
+            else
+                jump_uop = uop_TEST_JS_DEST(ir, IREG_temp0_B);
+            break;
+        case FLAGS_ADD16:
+        case FLAGS_INC16:
+            uop_XOR(ir, IREG_temp0, IREG_flags_op1, IREG_flags_res);
+            uop_XOR(ir, IREG_temp1, IREG_flags_op2, IREG_flags_res);
+            uop_AND(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+            uop_XOR(ir, IREG_temp0, IREG_temp0, IREG_flags_res);
+            if (do_unroll)
+                jump_uop = uop_TEST_JNS_DEST(ir, IREG_temp0_W);
+            else
+                jump_uop = uop_TEST_JS_DEST(ir, IREG_temp0_W);
+            break;
+        case FLAGS_ADD32:
+        case FLAGS_INC32:
+            uop_XOR(ir, IREG_temp0, IREG_flags_op1, IREG_flags_res);
+            uop_XOR(ir, IREG_temp1, IREG_flags_op2, IREG_flags_res);
+            uop_AND(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+            uop_XOR(ir, IREG_temp0, IREG_temp0, IREG_flags_res);
+            if (do_unroll)
+                jump_uop = uop_TEST_JNS_DEST(ir, IREG_temp0);
+            else
+                jump_uop = uop_TEST_JS_DEST(ir, IREG_temp0);
             break;
 
         case FLAGS_SUB8:
@@ -983,6 +1058,7 @@ ropJLE_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t ne
         codegen_flags_known_use(ir, 0);
     switch (codegen_flags_changed ? cpu_state.flags_op : FLAGS_UNKNOWN) {
         case FLAGS_ZN8:
+        case FLAGS_SAR8:
             /*V flag is always clear: JLE iff (int8_t)res <= 0*/
             uop_MOV_IMM(ir, IREG_temp0, 0);
             if (do_unroll)
@@ -991,6 +1067,7 @@ ropJLE_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t ne
                 jump_uop = uop_CMP_JNLE_DEST(ir, IREG_flags_res_B, IREG_temp0_B);
             break;
         case FLAGS_ZN16:
+        case FLAGS_SAR16:
             uop_MOV_IMM(ir, IREG_temp0, 0);
             if (do_unroll)
                 jump_uop = uop_CMP_JLE_DEST(ir, IREG_flags_res_W, IREG_temp0_W);
@@ -998,11 +1075,72 @@ ropJLE_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t ne
                 jump_uop = uop_CMP_JNLE_DEST(ir, IREG_flags_res_W, IREG_temp0_W);
             break;
         case FLAGS_ZN32:
+        case FLAGS_SAR32:
             uop_MOV_IMM(ir, IREG_temp0, 0);
             if (do_unroll)
                 jump_uop = uop_CMP_JLE_DEST(ir, IREG_flags_res, IREG_temp0);
             else
                 jump_uop = uop_CMP_JNLE_DEST(ir, IREG_flags_res, IREG_temp0);
+            break;
+
+        case FLAGS_INC8:
+            /*For op1 + 1, ZF || (SF != OF) holds iff (int8_t)op1 < 0*/
+            if (do_unroll)
+                jump_uop = uop_TEST_JS_DEST(ir, IREG_flags_op1_B);
+            else
+                jump_uop = uop_TEST_JNS_DEST(ir, IREG_flags_op1_B);
+            break;
+        case FLAGS_INC16:
+            if (do_unroll)
+                jump_uop = uop_TEST_JS_DEST(ir, IREG_flags_op1_W);
+            else
+                jump_uop = uop_TEST_JNS_DEST(ir, IREG_flags_op1_W);
+            break;
+        case FLAGS_INC32:
+            if (do_unroll)
+                jump_uop = uop_TEST_JS_DEST(ir, IREG_flags_op1);
+            else
+                jump_uop = uop_TEST_JNS_DEST(ir, IREG_flags_op1);
+            break;
+
+        case FLAGS_ADD8:
+            uop_XOR(ir, IREG_temp0, IREG_flags_op1, IREG_flags_res);
+            uop_XOR(ir, IREG_temp1, IREG_flags_op2, IREG_flags_res);
+            uop_AND(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+            uop_XOR(ir, IREG_temp0, IREG_temp0, IREG_flags_res);
+            if (do_unroll) {
+                jump_uop  = uop_CMP_IMM_JZ_DEST(ir, IREG_flags_res, 0);
+                jump_uop2 = uop_TEST_JS_DEST(ir, IREG_temp0_B);
+            } else {
+                jump_uop2 = uop_CMP_IMM_JZ_DEST(ir, IREG_flags_res, 0);
+                jump_uop  = uop_TEST_JNS_DEST(ir, IREG_temp0_B);
+            }
+            break;
+        case FLAGS_ADD16:
+            uop_XOR(ir, IREG_temp0, IREG_flags_op1, IREG_flags_res);
+            uop_XOR(ir, IREG_temp1, IREG_flags_op2, IREG_flags_res);
+            uop_AND(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+            uop_XOR(ir, IREG_temp0, IREG_temp0, IREG_flags_res);
+            if (do_unroll) {
+                jump_uop  = uop_CMP_IMM_JZ_DEST(ir, IREG_flags_res, 0);
+                jump_uop2 = uop_TEST_JS_DEST(ir, IREG_temp0_W);
+            } else {
+                jump_uop2 = uop_CMP_IMM_JZ_DEST(ir, IREG_flags_res, 0);
+                jump_uop  = uop_TEST_JNS_DEST(ir, IREG_temp0_W);
+            }
+            break;
+        case FLAGS_ADD32:
+            uop_XOR(ir, IREG_temp0, IREG_flags_op1, IREG_flags_res);
+            uop_XOR(ir, IREG_temp1, IREG_flags_op2, IREG_flags_res);
+            uop_AND(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+            uop_XOR(ir, IREG_temp0, IREG_temp0, IREG_flags_res);
+            if (do_unroll) {
+                jump_uop  = uop_CMP_IMM_JZ_DEST(ir, IREG_flags_res, 0);
+                jump_uop2 = uop_TEST_JS_DEST(ir, IREG_temp0);
+            } else {
+                jump_uop2 = uop_CMP_IMM_JZ_DEST(ir, IREG_flags_res, 0);
+                jump_uop  = uop_TEST_JNS_DEST(ir, IREG_temp0);
+            }
             break;
 
         case FLAGS_SUB8:
@@ -1062,6 +1200,7 @@ ropJNLE_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t n
         codegen_flags_known_use(ir, 0);
     switch (codegen_flags_changed ? cpu_state.flags_op : FLAGS_UNKNOWN) {
         case FLAGS_ZN8:
+        case FLAGS_SAR8:
             /*V flag is always clear: JNLE iff (int8_t)res > 0*/
             uop_MOV_IMM(ir, IREG_temp0, 0);
             if (do_unroll)
@@ -1070,6 +1209,7 @@ ropJNLE_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t n
                 jump_uop = uop_CMP_JLE_DEST(ir, IREG_flags_res_B, IREG_temp0_B);
             break;
         case FLAGS_ZN16:
+        case FLAGS_SAR16:
             uop_MOV_IMM(ir, IREG_temp0, 0);
             if (do_unroll)
                 jump_uop = uop_CMP_JNLE_DEST(ir, IREG_flags_res_W, IREG_temp0_W);
@@ -1077,11 +1217,72 @@ ropJNLE_common(codeblock_t *block, ir_data_t *ir, uint32_t dest_addr, uint32_t n
                 jump_uop = uop_CMP_JLE_DEST(ir, IREG_flags_res_W, IREG_temp0_W);
             break;
         case FLAGS_ZN32:
+        case FLAGS_SAR32:
             uop_MOV_IMM(ir, IREG_temp0, 0);
             if (do_unroll)
                 jump_uop = uop_CMP_JNLE_DEST(ir, IREG_flags_res, IREG_temp0);
             else
                 jump_uop = uop_CMP_JLE_DEST(ir, IREG_flags_res, IREG_temp0);
+            break;
+
+        case FLAGS_INC8:
+            /*For op1 + 1, !ZF && (SF == OF) holds iff (int8_t)op1 >= 0*/
+            if (do_unroll)
+                jump_uop = uop_TEST_JNS_DEST(ir, IREG_flags_op1_B);
+            else
+                jump_uop = uop_TEST_JS_DEST(ir, IREG_flags_op1_B);
+            break;
+        case FLAGS_INC16:
+            if (do_unroll)
+                jump_uop = uop_TEST_JNS_DEST(ir, IREG_flags_op1_W);
+            else
+                jump_uop = uop_TEST_JS_DEST(ir, IREG_flags_op1_W);
+            break;
+        case FLAGS_INC32:
+            if (do_unroll)
+                jump_uop = uop_TEST_JNS_DEST(ir, IREG_flags_op1);
+            else
+                jump_uop = uop_TEST_JS_DEST(ir, IREG_flags_op1);
+            break;
+
+        case FLAGS_ADD8:
+            uop_XOR(ir, IREG_temp0, IREG_flags_op1, IREG_flags_res);
+            uop_XOR(ir, IREG_temp1, IREG_flags_op2, IREG_flags_res);
+            uop_AND(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+            uop_XOR(ir, IREG_temp0, IREG_temp0, IREG_flags_res);
+            if (do_unroll) {
+                jump_uop2 = uop_CMP_IMM_JZ_DEST(ir, IREG_flags_res, 0);
+                jump_uop  = uop_TEST_JNS_DEST(ir, IREG_temp0_B);
+            } else {
+                jump_uop  = uop_CMP_IMM_JZ_DEST(ir, IREG_flags_res, 0);
+                jump_uop2 = uop_TEST_JS_DEST(ir, IREG_temp0_B);
+            }
+            break;
+        case FLAGS_ADD16:
+            uop_XOR(ir, IREG_temp0, IREG_flags_op1, IREG_flags_res);
+            uop_XOR(ir, IREG_temp1, IREG_flags_op2, IREG_flags_res);
+            uop_AND(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+            uop_XOR(ir, IREG_temp0, IREG_temp0, IREG_flags_res);
+            if (do_unroll) {
+                jump_uop2 = uop_CMP_IMM_JZ_DEST(ir, IREG_flags_res, 0);
+                jump_uop  = uop_TEST_JNS_DEST(ir, IREG_temp0_W);
+            } else {
+                jump_uop  = uop_CMP_IMM_JZ_DEST(ir, IREG_flags_res, 0);
+                jump_uop2 = uop_TEST_JS_DEST(ir, IREG_temp0_W);
+            }
+            break;
+        case FLAGS_ADD32:
+            uop_XOR(ir, IREG_temp0, IREG_flags_op1, IREG_flags_res);
+            uop_XOR(ir, IREG_temp1, IREG_flags_op2, IREG_flags_res);
+            uop_AND(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+            uop_XOR(ir, IREG_temp0, IREG_temp0, IREG_flags_res);
+            if (do_unroll) {
+                jump_uop2 = uop_CMP_IMM_JZ_DEST(ir, IREG_flags_res, 0);
+                jump_uop  = uop_TEST_JNS_DEST(ir, IREG_temp0);
+            } else {
+                jump_uop  = uop_CMP_IMM_JZ_DEST(ir, IREG_flags_res, 0);
+                jump_uop2 = uop_TEST_JS_DEST(ir, IREG_temp0);
+            }
             break;
 
         case FLAGS_SUB8:
@@ -1537,14 +1738,41 @@ setcc_value(ir_data_t *ir, int cc)
         case UOP_CC_L:
             switch (flags_op) {
                 case FLAGS_ZN8:
+                case FLAGS_SAR8:
                     /*V is always clear, so the condition is N*/
                     uop_TEST_SET(ir, IREG_temp0, IREG_flags_res_B, UOP_CC_S ^ neg);
                     return;
                 case FLAGS_ZN16:
+                case FLAGS_SAR16:
                     uop_TEST_SET(ir, IREG_temp0, IREG_flags_res_W, UOP_CC_S ^ neg);
                     return;
                 case FLAGS_ZN32:
+                case FLAGS_SAR32:
                     uop_TEST_SET(ir, IREG_temp0, IREG_flags_res, UOP_CC_S ^ neg);
+                    return;
+                case FLAGS_ADD8:
+                case FLAGS_INC8:
+                    uop_XOR(ir, IREG_temp1, IREG_flags_op1, IREG_flags_res);
+                    uop_XOR(ir, IREG_temp2, IREG_flags_op2, IREG_flags_res);
+                    uop_AND(ir, IREG_temp1, IREG_temp1, IREG_temp2);
+                    uop_XOR(ir, IREG_temp1, IREG_temp1, IREG_flags_res);
+                    uop_TEST_SET(ir, IREG_temp0, IREG_temp1_B, UOP_CC_S ^ neg);
+                    return;
+                case FLAGS_ADD16:
+                case FLAGS_INC16:
+                    uop_XOR(ir, IREG_temp1, IREG_flags_op1, IREG_flags_res);
+                    uop_XOR(ir, IREG_temp2, IREG_flags_op2, IREG_flags_res);
+                    uop_AND(ir, IREG_temp1, IREG_temp1, IREG_temp2);
+                    uop_XOR(ir, IREG_temp1, IREG_temp1, IREG_flags_res);
+                    uop_TEST_SET(ir, IREG_temp0, IREG_temp1_W, UOP_CC_S ^ neg);
+                    return;
+                case FLAGS_ADD32:
+                case FLAGS_INC32:
+                    uop_XOR(ir, IREG_temp1, IREG_flags_op1, IREG_flags_res);
+                    uop_XOR(ir, IREG_temp2, IREG_flags_op2, IREG_flags_res);
+                    uop_AND(ir, IREG_temp1, IREG_temp1, IREG_temp2);
+                    uop_XOR(ir, IREG_temp1, IREG_temp1, IREG_flags_res);
+                    uop_TEST_SET(ir, IREG_temp0, IREG_temp1, UOP_CC_S ^ neg);
                     return;
                 case FLAGS_SUB8:
                 case FLAGS_DEC8:
@@ -1568,16 +1796,28 @@ setcc_value(ir_data_t *ir, int cc)
         default:
             switch (flags_op) {
                 case FLAGS_ZN8:
+                case FLAGS_SAR8:
                     uop_MOV_IMM(ir, IREG_temp1, 0);
                     uop_CMP_SET(ir, IREG_temp0, IREG_flags_res_B, IREG_temp1_B, UOP_CC_LE ^ neg);
                     return;
                 case FLAGS_ZN16:
+                case FLAGS_SAR16:
                     uop_MOV_IMM(ir, IREG_temp1, 0);
                     uop_CMP_SET(ir, IREG_temp0, IREG_flags_res_W, IREG_temp1_W, UOP_CC_LE ^ neg);
                     return;
                 case FLAGS_ZN32:
+                case FLAGS_SAR32:
                     uop_MOV_IMM(ir, IREG_temp1, 0);
                     uop_CMP_SET(ir, IREG_temp0, IREG_flags_res, IREG_temp1, UOP_CC_LE ^ neg);
+                    return;
+                case FLAGS_INC8:
+                    uop_TEST_SET(ir, IREG_temp0, IREG_flags_op1_B, UOP_CC_S ^ neg);
+                    return;
+                case FLAGS_INC16:
+                    uop_TEST_SET(ir, IREG_temp0, IREG_flags_op1_W, UOP_CC_S ^ neg);
+                    return;
+                case FLAGS_INC32:
+                    uop_TEST_SET(ir, IREG_temp0, IREG_flags_op1, UOP_CC_S ^ neg);
                     return;
                 case FLAGS_SUB8:
                 case FLAGS_DEC8:

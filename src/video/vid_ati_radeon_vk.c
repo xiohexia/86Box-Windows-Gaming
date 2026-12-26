@@ -172,14 +172,14 @@ rvk_copy_wc(void *dst, const void *src, size_t bytes)
 #    define RVK_MAX_DRAWS         4096u
 #    define RVK_MAX_TEX_UPLOADS   256u
 #    define RVK_MAX_TEX_CACHE     1024u
-#    define RVK_TEX_HASH_SIZE     2048u
+#    define RVK_TEX_HASH_SIZE     4096u
 #    define RVK_MAX_SAMPLERS      64u
 #    define RVK_MAX_PIPELINES     256u
-#    define RVK_MAX_DESC_SETS     8192u
-#    define RVK_DSET_HASH_SIZE    2048u
+#    define RVK_MAX_DESC_SETS     16384u
+#    define RVK_DSET_HASH_SIZE    8192u
 #    define RVK_MAX_RT_W          2048u
 #    define RVK_MAX_RT_H          2048u
-#    define RVK_MAX_RT_SLOTS      96u
+#    define RVK_MAX_RT_SLOTS      128u
 #    define RVK_MAX_GPU_CUBES     4u
 #    define RVK_DRAW_BUFS         16u
 #    define RVK_JOB_RING_SIZE     32u
@@ -570,6 +570,7 @@ typedef struct radeon_vk_t {
     /* Current Render Target (active view into rt_slots[cur_rt_idx]) */
     rvk_rt_slot_t  rt_slots[RVK_MAX_RT_SLOTS];
     rvk_gpu_cube_t gpu_cubes[RVK_MAX_GPU_CUBES];
+    uint64_t       rt_exact_bloom;
     uint32_t       rt_slots_hi;
     int            cur_rt_idx;
     uint64_t       rt_lru_tick;
@@ -686,6 +687,7 @@ typedef struct radeon_vk_t {
     int                 last_samp_r200;
     rvk_tex_entry_t     tex_cache[RVK_MAX_TEX_CACHE];
     int16_t             tex_hash[RVK_TEX_HASH_SIZE];
+    uint32_t            tex_hash_mc[RVK_TEX_HASH_SIZE];
     uint64_t            tex_lru_tick;
     uint64_t            batch_id;
     uint64_t            total_flushes;
@@ -1047,6 +1049,7 @@ rvk_destroy_rt(radeon_vk_t *vk)
     rvk_save_cur_rt(vk);
     for (uint32_t i = 0; i < RVK_MAX_RT_SLOTS; i++)
         rvk_destroy_rt_slot(vk, &vk->rt_slots[i]);
+    vk->rt_exact_bloom     = 0u;
     vk->rt_slots_hi        = 0u;
     vk->cur_rt_idx         = -1;
     vk->rt_w               = 0;
@@ -1154,15 +1157,27 @@ rvk_ensure_rt(radeon_t *dev, radeon_vk_t *vk, uint32_t w, uint32_t h, uint32_t c
         return 1;
     }
 
-    /* Pick free slot or oldest LRU slot */
+    /* Pick free slot or oldest LRU slot (prefer evicting small offscreen RTs
+       before evicting a full-screen >=1024px backbuffer). */
     int slot = free_slot;
     if (slot < 0) {
-        slot              = 0;
         uint64_t best_lru = UINT64_MAX;
-        for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
-            if (vk->rt_slots[i].last_used < best_lru) {
-                best_lru = vk->rt_slots[i].last_used;
-                slot     = i;
+        if (w < 1024u) {
+            for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
+                if (vk->rt_slots[i].w < 1024u && vk->rt_slots[i].last_used < best_lru) {
+                    best_lru = vk->rt_slots[i].last_used;
+                    slot     = i;
+                }
+            }
+        }
+        if (slot < 0) {
+            slot     = 0;
+            best_lru = UINT64_MAX;
+            for (int i = 0; i < (int) RVK_MAX_RT_SLOTS; i++) {
+                if (vk->rt_slots[i].last_used < best_lru) {
+                    best_lru = vk->rt_slots[i].last_used;
+                    slot     = i;
+                }
             }
         }
     }
@@ -2095,7 +2110,8 @@ rvk_tex_hash_insert(radeon_vk_t *vk, int slot, uint32_t mc_addr)
     for (uint32_t p = 0; p < RVK_TEX_HASH_SIZE; p++) {
         uint32_t idx = (h + p) & (RVK_TEX_HASH_SIZE - 1u);
         if (vk->tex_hash[idx] < 0) {
-            vk->tex_hash[idx] = (int16_t) slot;
+            vk->tex_hash[idx]    = (int16_t) slot;
+            vk->tex_hash_mc[idx] = mc_addr;
             return;
         }
     }
@@ -2104,8 +2120,10 @@ rvk_tex_hash_insert(radeon_vk_t *vk, int slot, uint32_t mc_addr)
 static void
 rvk_tex_hash_rebuild(radeon_vk_t *vk)
 {
-    for (uint32_t i = 0; i < RVK_TEX_HASH_SIZE; i++)
-        vk->tex_hash[i] = -1;
+    for (uint32_t i = 0; i < RVK_TEX_HASH_SIZE; i++) {
+        vk->tex_hash[i]    = -1;
+        vk->tex_hash_mc[i] = 0u;
+    }
     for (uint32_t i = 0; i < RVK_MAX_TEX_CACHE; i++) {
         if (vk->tex_cache[i].used)
             rvk_tex_hash_insert(vk, (int) i, vk->tex_cache[i].mc_addr);
@@ -2270,25 +2288,27 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
     }
     rvk_save_cur_rt(vk);
     uint32_t rtt_hi = vk->rt_slots_hi;
-    for (uint32_t i = 0; i < rtt_hi; i++) {
-        rvk_rt_slot_t *s = &vk->rt_slots[i];
-        if (!s->gpu_color_valid || !s->gpu_color_off || s->color_view == VK_NULL_HANDLE)
-            continue;
-        if (s->gpu_color_off == mc_addr && num_mips == 1u
-            && ((s->w == w && s->h == h)
-                || (npot && s->w >= w && s->h >= h
-                    && ((s->w - w) <= 8u || (s->w == s->gpu_color_pitch && (s->w - w) <= 64u))
-                    && (s->h - h) <= 8u
-                    && (pitch == 0u || pitch == s->gpu_color_pitch * rvk_color_cpp(s->gpu_color_fmt))))
-            && (int) i != vk->cur_rt_idx
-            && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)
-                || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_RGB565 && fmt == RADEON_TXFORMAT_RGB565)
-                || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB1555 && fmt == RADEON_TXFORMAT_ARGB1555)
-                || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB4444 && fmt == RADEON_TXFORMAT_ARGB4444))) {
-            s->last_used = ++vk->rt_lru_tick;
-            *out_w       = s->w;
-            *out_h       = s->h;
-            return s->color_view;
+    if ((vk->rt_exact_bloom & (1ull << ((mc_addr >> 12) & 63u))) != 0u) {
+        for (uint32_t i = 0; i < rtt_hi; i++) {
+            rvk_rt_slot_t *s = &vk->rt_slots[i];
+            if (!s->gpu_color_valid || !s->gpu_color_off || s->color_view == VK_NULL_HANDLE)
+                continue;
+            if (s->gpu_color_off == mc_addr && num_mips == 1u
+                && ((s->w == w && s->h == h)
+                    || (npot && s->w >= w && s->h >= h
+                        && ((s->w - w) <= 8u || (s->w == s->gpu_color_pitch && (s->w - w) <= 64u))
+                        && (s->h - h) <= 8u
+                        && (pitch == 0u || pitch == s->gpu_color_pitch * rvk_color_cpp(s->gpu_color_fmt))))
+                && (int) i != vk->cur_rt_idx
+                && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)
+                    || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_RGB565 && fmt == RADEON_TXFORMAT_RGB565)
+                    || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB1555 && fmt == RADEON_TXFORMAT_ARGB1555)
+                    || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB4444 && fmt == RADEON_TXFORMAT_ARGB4444))) {
+                s->last_used = ++vk->rt_lru_tick;
+                *out_w       = s->w;
+                *out_h       = s->h;
+                return s->color_view;
+            }
         }
     }
     if (vk->inflight && vk->inflight_has_rb) {
@@ -2353,9 +2373,12 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
     int      reuse_slot = -1;
     uint32_t bucket     = ((mc_addr >> 5) * 2654435761u) & (RVK_TEX_HASH_SIZE - 1u);
     for (uint32_t p = 0; p < RVK_TEX_HASH_SIZE; p++) {
-        int16_t slot = vk->tex_hash[(bucket + p) & (RVK_TEX_HASH_SIZE - 1u)];
+        uint32_t hidx = (bucket + p) & (RVK_TEX_HASH_SIZE - 1u);
+        int16_t  slot = vk->tex_hash[hidx];
         if (slot < 0)
             break;
+        if (vk->tex_hash_mc[hidx] != mc_addr)
+            continue;
         rvk_tex_entry_t *e = &vk->tex_cache[slot];
         if (e->used && e->mc_addr == mc_addr && e->fmt == fmt
             && e->w == w && e->h == h && e->pitch == pitch
@@ -2928,50 +2951,52 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     }
 
     uint32_t rtt_hi = vk->rt_slots_hi;
-    for (uint32_t i = 0; i < rtt_hi; i++) {
-        rvk_rt_slot_t *s = &vk->rt_slots[i];
-        if (!s->gpu_color_valid || !s->gpu_color_off || s->color_view == VK_NULL_HANDLE)
-            continue;
-        int is_abgr8888 = (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == R200_TXFORMAT_ABGR8888);
-        if (!is_cube && !s->pending_fc && s->gpu_color_off == mc_addr && num_mips == 1u
-            && ((s->w == w && s->h == h)
-                || (npot && s->w >= w && s->h >= h
-                    && ((s->w - w) <= 8u || (s->w == s->gpu_color_pitch && (s->w - w) <= 64u))
-                    && (s->h - h) <= 8u
-                    && (pitch == 0u || pitch == s->gpu_color_pitch * rvk_color_cpp(s->gpu_color_fmt))))
-            && (int) i != vk->cur_rt_idx
-            && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)
-                || is_abgr8888
-                || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_RGB565 && fmt == RADEON_TXFORMAT_RGB565)
-                || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB1555 && fmt == RADEON_TXFORMAT_ARGB1555)
-                || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB4444 && fmt == RADEON_TXFORMAT_ARGB4444))) {
-            VkImageView rtt_view = s->color_view;
-            if (is_abgr8888) {
-                if (s->color_view_abgr == VK_NULL_HANDLE) {
-                    VkImageViewCreateInfo ivci           = { 0 };
-                    ivci.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-                    ivci.image                           = s->color_img;
-                    ivci.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
-                    ivci.format                          = VK_FORMAT_B8G8R8A8_UNORM;
-                    ivci.components.r                    = VK_COMPONENT_SWIZZLE_B;
-                    ivci.components.g                    = VK_COMPONENT_SWIZZLE_G;
-                    ivci.components.b                    = VK_COMPONENT_SWIZZLE_R;
-                    ivci.components.a                    = VK_COMPONENT_SWIZZLE_A;
-                    ivci.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-                    ivci.subresourceRange.baseMipLevel   = 0;
-                    ivci.subresourceRange.levelCount     = 1;
-                    ivci.subresourceRange.baseArrayLayer = 0;
-                    ivci.subresourceRange.layerCount     = 1;
-                    if (vk->vkCreateImageView(vk->device, &ivci, NULL, &s->color_view_abgr) != VK_SUCCESS)
-                        s->color_view_abgr = VK_NULL_HANDLE;
+    if (!is_cube && (vk->rt_exact_bloom & (1ull << ((mc_addr >> 12) & 63u))) != 0u) {
+        for (uint32_t i = 0; i < rtt_hi; i++) {
+            rvk_rt_slot_t *s = &vk->rt_slots[i];
+            if (!s->gpu_color_valid || !s->gpu_color_off || s->color_view == VK_NULL_HANDLE)
+                continue;
+            int is_abgr8888 = (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == R200_TXFORMAT_ABGR8888);
+            if (!s->pending_fc && s->gpu_color_off == mc_addr && num_mips == 1u
+                && ((s->w == w && s->h == h)
+                    || (npot && s->w >= w && s->h >= h
+                        && ((s->w - w) <= 8u || (s->w == s->gpu_color_pitch && (s->w - w) <= 64u))
+                        && (s->h - h) <= 8u
+                        && (pitch == 0u || pitch == s->gpu_color_pitch * rvk_color_cpp(s->gpu_color_fmt))))
+                && (int) i != vk->cur_rt_idx
+                && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)
+                    || is_abgr8888
+                    || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_RGB565 && fmt == RADEON_TXFORMAT_RGB565)
+                    || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB1555 && fmt == RADEON_TXFORMAT_ARGB1555)
+                    || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB4444 && fmt == RADEON_TXFORMAT_ARGB4444))) {
+                VkImageView rtt_view = s->color_view;
+                if (is_abgr8888) {
+                    if (s->color_view_abgr == VK_NULL_HANDLE) {
+                        VkImageViewCreateInfo ivci           = { 0 };
+                        ivci.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                        ivci.image                           = s->color_img;
+                        ivci.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
+                        ivci.format                          = VK_FORMAT_B8G8R8A8_UNORM;
+                        ivci.components.r                    = VK_COMPONENT_SWIZZLE_B;
+                        ivci.components.g                    = VK_COMPONENT_SWIZZLE_G;
+                        ivci.components.b                    = VK_COMPONENT_SWIZZLE_R;
+                        ivci.components.a                    = VK_COMPONENT_SWIZZLE_A;
+                        ivci.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
+                        ivci.subresourceRange.baseMipLevel   = 0;
+                        ivci.subresourceRange.levelCount     = 1;
+                        ivci.subresourceRange.baseArrayLayer = 0;
+                        ivci.subresourceRange.layerCount     = 1;
+                        if (vk->vkCreateImageView(vk->device, &ivci, NULL, &s->color_view_abgr) != VK_SUCCESS)
+                            s->color_view_abgr = VK_NULL_HANDLE;
+                    }
+                    rtt_view = s->color_view_abgr;
                 }
-                rtt_view = s->color_view_abgr;
-            }
-            if (rtt_view != VK_NULL_HANDLE) {
-                s->last_used = ++vk->rt_lru_tick;
-                *out_w       = s->w;
-                *out_h       = s->h;
-                return rtt_view;
+                if (rtt_view != VK_NULL_HANDLE) {
+                    s->last_used = ++vk->rt_lru_tick;
+                    *out_w       = s->w;
+                    *out_h       = s->h;
+                    return rtt_view;
+                }
             }
         }
     }
@@ -3047,9 +3072,12 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     int      reuse_slot = -1;
     uint32_t bucket     = ((mc_addr >> 5) * 2654435761u) & (RVK_TEX_HASH_SIZE - 1u);
     for (uint32_t p = 0; p < RVK_TEX_HASH_SIZE; p++) {
-        int16_t slot = vk->tex_hash[(bucket + p) & (RVK_TEX_HASH_SIZE - 1u)];
+        uint32_t hidx = (bucket + p) & (RVK_TEX_HASH_SIZE - 1u);
+        int16_t  slot = vk->tex_hash[hidx];
         if (slot < 0)
             break;
+        if (vk->tex_hash_mc[hidx] != mc_addr)
+            continue;
         rvk_tex_entry_t *e = &vk->tex_cache[slot];
         if (e->used && e->is_cube == is_cube && e->mc_addr == mc_addr && e->fmt == fmt
             && e->w == w && e->h == h && e->pitch == pitch
@@ -4560,7 +4588,7 @@ rvk_worker_submit(radeon_vk_t *vk, uint32_t slot)
 
     vk->last_submit_result[slot] = sr;
     vk->w_cmd_recording[slot]    = 0;
-    if (vk->desc_sets_used[slot] >= RVK_MAX_DESC_SETS - 256u)
+    if (vk->desc_sets_used[slot] >= (RVK_MAX_DESC_SETS * 3u) / 4u)
         vk->dset_dirty[slot] = 1;
 }
 
@@ -4929,14 +4957,12 @@ rvk_worker_record_pass(radeon_vk_t *vk, const rvk_job_t *job)
 
                 vk->vkUpdateDescriptorSets(vk->device, is_r200 ? 3u : 2u, writes, 0, NULL);
 
-                if (dset_cache[dslot].dset == VK_NULL_HANDLE) {
-                    dset_cache[dslot].dset = dset;
-                    for (int u = 0; u < ntu; u++) {
-                        dset_cache[dslot].views[u]         = dc->tex_view[u];
-                        dset_cache[dslot].samplers[u]      = dc->tex_sampler[u];
-                        dset_cache[dslot].cube_views[u]    = dc->cube_view[u];
-                        dset_cache[dslot].cube_samplers[u] = dc->cube_sampler[u];
-                    }
+                dset_cache[dslot].dset = dset;
+                for (int u = 0; u < ntu; u++) {
+                    dset_cache[dslot].views[u]         = dc->tex_view[u];
+                    dset_cache[dslot].samplers[u]      = dc->tex_sampler[u];
+                    dset_cache[dslot].cube_views[u]    = dc->cube_view[u];
+                    dset_cache[dslot].cube_samplers[u] = dc->cube_sampler[u];
                 }
             }
             int ntu = is_r200 ? 6 : 3;
@@ -5749,6 +5775,7 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
     vk->gpu_color_off   = save_c_off;
     vk->gpu_color_pitch = save_c_ptch;
     vk->gpu_color_fmt   = save_c_fmt;
+    vk->rt_exact_bloom |= (1ull << ((save_c_off >> 12) & 63u));
     if (vk->batch_uses_depth) {
         vk->gpu_depth_valid = 1;
         vk->gpu_depth_off   = vk->batch_depth_offset;

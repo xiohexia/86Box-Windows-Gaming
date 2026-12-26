@@ -1871,22 +1871,12 @@ mem_cr3_clear_pidx_direct(uint32_t pidx, int clear_r, int clear_w, int *held_loc
         *held_locked = 1;
     }
     if (clear_r) {
-        for (uint32_t j = 0; j < 1024u; j++) {
-            const uint32_t pg = base | j;
-            if (readlookup2[pg] != (uintptr_t) LOOKUP_INV) {
-                readlookup2[pg]      = LOOKUP_INV;
-                readlookup_flags[pg] = 0;
-            }
-        }
+        memset(&readlookup2[base], 0xff, 1024u * sizeof(readlookup2[0]));
+        memset(&readlookup_flags[base], 0, 1024u * sizeof(readlookup_flags[0]));
     }
     if (clear_w) {
-        for (uint32_t j = 0; j < 1024u; j++) {
-            const uint32_t pg = base | j;
-            if ((writelookup2[pg] != (uintptr_t) LOOKUP_INV) || (page_lookup[pg] != NULL)) {
-                writelookup2[pg] = LOOKUP_INV;
-                page_lookup[pg]  = NULL;
-            }
-        }
+        memset(&writelookup2[base], 0xff, 1024u * sizeof(writelookup2[0]));
+        memset(&page_lookup[base], 0, 1024u * sizeof(page_lookup[0]));
     }
 }
 
