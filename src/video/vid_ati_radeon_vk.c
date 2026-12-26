@@ -364,9 +364,12 @@ typedef struct rvk_tex_upload_t {
     uint32_t h;
     int32_t  src_x;
     int32_t  src_y;
+    int32_t  dst_x;
+    int32_t  dst_y;
     uint32_t mip_level;
     uint32_t array_layer;
     uint32_t staging_offset;
+    uint8_t  preserve_dst;
 } rvk_tex_upload_t;
 
 typedef struct rvk_draw_cmd_t {
@@ -2740,9 +2743,12 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
         up->h                = mh;
         up->src_x            = 0;
         up->src_y            = 0;
+        up->dst_x            = 0;
+        up->dst_y            = 0;
         up->mip_level        = m;
         up->array_layer      = 0u;
         up->staging_offset   = stg_off;
+        up->preserve_dst     = 0u;
     }
 
     if (radeon_do_log)
@@ -3003,9 +3009,12 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
                             up->h                = h;
                             up->src_x            = 0;
                             up->src_y            = 0;
+                            up->dst_x            = 0;
+                            up->dst_y            = 0;
                             up->mip_level        = 0u;
                             up->array_layer      = (uint32_t) f;
                             up->staging_offset   = 0u;
+                            up->preserve_dst     = 0u;
                             c->face_inited[f]    = 1;
                             c->face_mc[f]        = faces[f];
                             c->face_gen[f]       = s->render_gen;
@@ -3053,9 +3062,12 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
                             up->h                = h;
                             up->src_x            = 0;
                             up->src_y            = 0;
+                            up->dst_x            = 0;
+                            up->dst_y            = 0;
                             up->mip_level        = 0u;
                             up->array_layer      = (uint32_t) f;
                             up->staging_offset   = stg_off;
+                            up->preserve_dst     = 0u;
                             c->face_inited[f]    = 1;
                             c->face_mc[f]        = faces[f];
                             c->face_gen[f]       = 0u;
@@ -3457,9 +3469,12 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
             up->h                = mh;
             up->src_x            = 0;
             up->src_y            = 0;
+            up->dst_x            = 0;
+            up->dst_y            = 0;
             up->mip_level        = m;
             up->array_layer      = f;
             up->staging_offset   = stg_off;
+            up->preserve_dst     = 0u;
         }
     }
 
@@ -4727,7 +4742,7 @@ rvk_worker_record_tex_uploads(radeon_vk_t *vk, VkCommandBuffer cmd,
         const rvk_tex_upload_t *up          = &pb->tex_uploads[i];
         VkImageMemoryBarrier    bar         = { 0 };
         bar.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        bar.oldLayout                       = VK_IMAGE_LAYOUT_UNDEFINED;
+        bar.oldLayout                       = up->preserve_dst ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
         bar.newLayout                       = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         bar.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
         bar.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
@@ -4737,9 +4752,11 @@ rvk_worker_record_tex_uploads(radeon_vk_t *vk, VkCommandBuffer cmd,
         bar.subresourceRange.levelCount     = 1;
         bar.subresourceRange.baseArrayLayer = up->array_layer;
         bar.subresourceRange.layerCount     = 1;
-        bar.srcAccessMask                   = 0;
+        bar.srcAccessMask                   = up->preserve_dst ? (VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT) : 0;
         bar.dstAccessMask                   = VK_ACCESS_TRANSFER_WRITE_BIT;
-        vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        vk->vkCmdPipelineBarrier(cmd,
+                                 up->preserve_dst ? (VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+                                                  : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
 
         if (up->src_img != VK_NULL_HANDLE) {
@@ -4759,6 +4776,8 @@ rvk_worker_record_tex_uploads(radeon_vk_t *vk, VkCommandBuffer cmd,
             ic.dstSubresource.mipLevel       = up->mip_level;
             ic.dstSubresource.baseArrayLayer = up->array_layer;
             ic.dstSubresource.layerCount     = 1;
+            ic.dstOffset.x                   = up->dst_x;
+            ic.dstOffset.y                   = up->dst_y;
             ic.extent.width                  = up->w;
             ic.extent.height                 = up->h;
             ic.extent.depth                  = 1;
@@ -6282,8 +6301,8 @@ radeon_vk_try_gpu_blit(radeon_t *dev, uint32_t src_mc, uint32_t src_pitch,
                        int dx, int dy, int w, int h, int bpp)
 {
     radeon_vk_t *vk = dev->r3d.vk;
-    if (!vk || !vk->ready || bpp != 4 || dx != 0 || dy != 0 || sx < 0 || sy < 0
-        || w < 16 || h < 16 || (uint32_t) w > RVK_MAX_RT_W || (uint32_t) h > RVK_MAX_RT_H
+    if (!vk || !vk->ready || bpp != 4 || dx < 0 || dy < 0 || sx < 0 || sy < 0
+        || w < 16 || h < 16 || (uint32_t) (dx + w) > RVK_MAX_RT_W || (uint32_t) (dy + h) > RVK_MAX_RT_H
         || (src_pitch & 3u) != 0u || (dst_pitch & 3u) != 0u
         || src_mc == 0u || dst_mc == 0u || src_mc == dst_mc)
         return 0;
@@ -6333,31 +6352,73 @@ radeon_vk_try_gpu_blit(radeon_t *dev, uint32_t src_mc, uint32_t src_pitch,
     /* Ensure the source image is not evicted while acquiring a destination RT slot. */
     vk->rt_slots[src_idx].last_used = ++vk->rt_lru_tick;
 
-    int dst_idx = -1;
-    for (uint32_t i = 0; i < vk->rt_slots_hi; i++) {
-        rvk_rt_slot_t *s = &vk->rt_slots[i];
-        if ((int) i != src_idx && s->fb != VK_NULL_HANDLE
-            && s->gpu_color_off == dst_mc && s->gpu_color_pitch == dst_pp
-            && s->w == (uint32_t) w && s->h == (uint32_t) h) {
-            dst_idx = (int) i;
-            break;
-        }
-    }
+    int     dst_idx      = -1;
+    uint8_t preserve_dst = 0u;
+    int     saved_rt     = vk->cur_rt_idx;
 
-    int saved_rt = vk->cur_rt_idx;
-    if (dst_idx < 0) {
-        if (!rvk_ensure_rt(dev, vk, (uint32_t) w, (uint32_t) h, dst_mc, dst_pp))
+    if (dx > 0 || dy > 0) {
+        /* Sub-rect update into an already-valid GPU RT slot (preserving outside pixels). */
+        for (uint32_t i = 0; i < vk->rt_slots_hi; i++) {
+            rvk_rt_slot_t *s = &vk->rt_slots[i];
+            if ((int) i != src_idx && s->fb != VK_NULL_HANDLE && s->gpu_color_valid && !s->pending_fc
+                && s->gpu_color_off == dst_mc && s->gpu_color_pitch == dst_pp
+                && s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888
+                && (uint32_t) (dx + w) <= s->w && (uint32_t) (dy + h) <= s->h) {
+                dst_idx      = (int) i;
+                preserve_dst = 1u;
+                break;
+            }
+        }
+        if (dst_idx < 0)
             return 0;
-        dst_idx = vk->cur_rt_idx;
-        if (dst_idx < 0 || dst_idx == src_idx) {
-            if (saved_rt >= 0 && saved_rt != vk->cur_rt_idx)
-                rvk_load_cur_rt(vk, saved_rt);
-            return 0;
+    } else {
+        /* Full-origin blit: acquire an EXACT w x h RT slot so texture sampling
+           matches s->w == w && s->h == h cleanly (never reuse a taller 2048x1536
+           slot for a 2048x1024 texture, which would fall back to CPU readback). */
+        for (uint32_t i = 0; i < vk->rt_slots_hi; i++) {
+            rvk_rt_slot_t *s = &vk->rt_slots[i];
+            if ((int) i != src_idx && s->fb != VK_NULL_HANDLE
+                && s->gpu_color_off == dst_mc && s->gpu_color_pitch == dst_pp
+                && s->w == (uint32_t) w && s->h == (uint32_t) h) {
+                dst_idx = (int) i;
+                break;
+            }
+        }
+
+        if (dst_idx < 0) {
+            /* Invalidate any mismatched-dimension slot at dst_mc first so rvk_ensure_rt()
+               Fast Path 1 never returns a larger slot with wrong height/width. */
+            for (uint32_t i = 0; i < vk->rt_slots_hi; i++) {
+                rvk_rt_slot_t *s = &vk->rt_slots[i];
+                if ((int) i != src_idx && s->fb != VK_NULL_HANDLE && s->gpu_color_valid
+                    && s->gpu_color_off == dst_mc
+                    && (s->w != (uint32_t) w || s->h != (uint32_t) h)) {
+                    s->gpu_color_valid = 0;
+                    s->vram_dirty      = 0;
+                    s->pending_fc      = 0;
+                    if ((int) i == vk->cur_rt_idx) {
+                        vk->gpu_color_valid = 0;
+                        vk->vram_dirty      = 0;
+                    }
+                    if ((int) i == saved_rt)
+                        saved_rt = -1;
+                }
+            }
+            if (!rvk_ensure_rt(dev, vk, (uint32_t) w, (uint32_t) h, dst_mc, dst_pp))
+                return 0;
+            dst_idx = vk->cur_rt_idx;
+            if (dst_idx < 0 || dst_idx == src_idx
+                || vk->rt_slots[dst_idx].w != (uint32_t) w
+                || vk->rt_slots[dst_idx].h != (uint32_t) h) {
+                if (saved_rt >= 0 && saved_rt != vk->cur_rt_idx)
+                    rvk_load_cur_rt(vk, saved_rt);
+                return 0;
+            }
         }
     }
 
     /* Invalidate any other RT slots or direct_fb entries overlapping dst_mc. */
-    uint32_t dst_end = dst_mc + dst_pitch * (uint32_t) h;
+    uint32_t dst_end = dst_mc + dst_pitch * (uint32_t) (dy + h);
     for (uint32_t i = 0; i < vk->rt_slots_hi; i++) {
         if ((int) i == dst_idx || (int) i == src_idx)
             continue;
@@ -6395,7 +6456,8 @@ radeon_vk_try_gpu_blit(radeon_t *dev, uint32_t src_mc, uint32_t src_pitch,
     s_dst->gpu_color_off   = dst_mc;
     s_dst->gpu_color_pitch = dst_pp;
     s_dst->gpu_color_fmt   = RADEON_COLOR_FORMAT_ARGB8888;
-    s_dst->gpu_depth_valid = 0;
+    if (!preserve_dst)
+        s_dst->gpu_depth_valid = 0;
     s_dst->last_used       = ++vk->rt_lru_tick;
     s_dst->render_gen      = ++vk->rt_render_gen_tick;
     vk->rt_exact_bloom    |= (1ull << ((dst_mc >> 12) & 63u));
@@ -6423,9 +6485,12 @@ radeon_vk_try_gpu_blit(radeon_t *dev, uint32_t src_mc, uint32_t src_pitch,
     up->h                = (uint32_t) h;
     up->src_x            = sx;
     up->src_y            = sy;
+    up->dst_x            = dx;
+    up->dst_y            = dy;
     up->mip_level        = 0u;
     up->array_layer      = 0u;
     up->staging_offset   = 0u;
+    up->preserve_dst     = preserve_dst;
     return 1;
 }
 

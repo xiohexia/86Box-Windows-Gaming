@@ -515,7 +515,7 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
         int sy0 = dev->src_y + (y0 - dev->dst_y);
         int cw  = x1 - x0 + 1;
         int ch  = y1 - y0 + 1;
-        if (cw >= 16 && ch >= 16 && x0 == 0 && y0 == 0 && sx0 >= 0 && sy0 >= 0
+        if (cw >= 16 && ch >= 16 && x0 >= 0 && y0 >= 0 && sx0 >= 0 && sy0 >= 0
             && radeon_vk_try_gpu_blit(dev, dev->src_offset, dev->src_pitch, sx0, sy0,
                                       dev->dst_offset, dev->dst_pitch, x0, y0, cw, ch, bpp))
             return;
