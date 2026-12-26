@@ -370,12 +370,12 @@ void main()
             float fz = radial ? ((fp.z >= 0.0) ? -length(eye_pos.xyz) : length(eye_pos.xyz)) : eye_pos.z;
             fog_out  = clamp(fz * fp.z + fp.y, 0.0, 1.0);
         } else {
+            /* EXP stores fp.z = +/-density; EXP2 pre-squares fp.z = -density^2. */
             float fz = radial ? length(eye_pos.xyz) : abs(eye_pos.z);
-            float t  = abs(fz * fp.z);
             if (fog_mode == 1u)
-                fog_out = clamp(exp(-t), 0.0, 1.0);
+                fog_out = clamp(exp(-abs(fp.z) * fz), 0.0, 1.0);
             else if (fog_mode == 2u)
-                fog_out = clamp(exp(-(t * t)), 0.0, 1.0);
+                fog_out = clamp(exp(-abs(fp.z) * fz * fz), 0.0, 1.0);
         }
     }
 
