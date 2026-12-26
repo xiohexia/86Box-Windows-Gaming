@@ -647,14 +647,247 @@ codegen_exit_Jcc(codeblock_t *block, uop_t *uop, void *route, uint32_t *(*branch
     return codegen_exit_Jcc_add(block, uop->imm_data2, route, branch, inverse);
 }
 
+static void
+codegen_emit_ordered_call(codeblock_t *block, void *fn, int ordered)
+{
+    if (ordered) {
+        host_x86_PUSH(block, REG_RAX);
+        host_x86_PUSH(block, REG_RDX);
+        host_x86_PUSH(block, REG_R10);
+        host_x86_PUSH(block, REG_R11);
+#    if _WIN64
+        host_x86_SUB64_REG_IMM(block, REG_RSP, 0x20);
+#    endif
+    }
+    host_x86_CALL(block, fn);
+    if (ordered) {
+#    if _WIN64
+        host_x86_ADD64_REG_IMM(block, REG_RSP, 0x20);
+#    endif
+        host_x86_POP(block, REG_R11);
+        host_x86_POP(block, REG_R10);
+        host_x86_POP(block, REG_RDX);
+        host_x86_POP(block, REG_RAX);
+    }
+}
+
+/*Inline fast paths for the hottest block-entry lazy-flag C helpers using only
+  unallocated scratch registers (ESI/EDI/ECX), falling back to the C helper for
+  rare ops (SHL/SHR/SAR/ROL/ROR/ADC/SBC/ADD8/ADD16).*/
+_Static_assert(FLAGS_UNKNOWN == 0 && FLAGS_ZN8 == 1 && FLAGS_ZN32 == 3
+                   && FLAGS_SUB32 - FLAGS_SUB8 == 2
+                   && FLAGS_DEC32 - FLAGS_INC8 == 5,
+               "x86_flags enum range assumptions changed");
+
+static void
+codegen_emit_rebuild_c_inline(codeblock_t *block, int ordered)
+{
+    uint32_t *j_done_unk;
+    uint32_t *j_done_zn;
+    uint32_t *j_done_incdec;
+    uint32_t *j_done_sub;
+    uint32_t *j_done_add;
+    uint8_t  *j_not_zn;
+    uint8_t  *j_not_sub;
+    uint8_t  *j_not_add;
+
+    codegen_alloc(block, 256);
+
+    host_x86_MOV32_REG_ABS(block, REG_ESI, &cpu_state.flags_op);
+    host_x86_TEST32_REG(block, REG_ESI, REG_ESI);
+    j_done_unk = host_x86_JZ_long(block); /* FLAGS_UNKNOWN -> CF already in flags */
+
+    /* FLAGS_ZN8..FLAGS_ZN32 (1..3): clear C_FLAG */
+    host_x86_CMP32_REG_IMM(block, REG_ESI, FLAGS_ZN32);
+    j_not_zn = host_x86_JNBE_short(block);
+    host_x86_MOVZX_REG_ABS_32_16(block, REG_EDI, &cpu_state.flags);
+    host_x86_AND32_REG_IMM(block, REG_EDI, ~C_FLAG);
+    host_x86_MOV16_ABS_REG(block, &cpu_state.flags, REG_EDI);
+    j_done_zn = host_x86_JMP_long(block);
+    *j_not_zn = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_not_zn + 1));
+
+    /* FLAGS_INC8..FLAGS_DEC32: CF already in flags */
+    host_x86_LEA_REG_IMM(block, REG_ECX, REG_ESI, (uint32_t) (-FLAGS_INC8));
+    host_x86_CMP32_REG_IMM(block, REG_ECX, FLAGS_DEC32 - FLAGS_INC8);
+    j_done_incdec = host_x86_JBE_long(block);
+
+    /* FLAGS_SUB8..FLAGS_SUB32: CF = (flags_op1 < flags_op2) */
+    host_x86_LEA_REG_IMM(block, REG_ECX, REG_ESI, (uint32_t) (-FLAGS_SUB8));
+    host_x86_CMP32_REG_IMM(block, REG_ECX, FLAGS_SUB32 - FLAGS_SUB8);
+    j_not_sub = host_x86_JNBE_short(block);
+    host_x86_MOV32_REG_ABS(block, REG_ECX, &cpu_state.flags_op1);
+    host_x86_CMP32_REG_ABS(block, REG_ECX, &cpu_state.flags_op2);
+    host_x86_SETcc_REG(block, UOP_CC_B, REG_ECX);
+    host_x86_MOVZX_REG_32_8(block, REG_ECX, REG_ECX);
+    host_x86_MOVZX_REG_ABS_32_16(block, REG_EDI, &cpu_state.flags);
+    host_x86_AND32_REG_IMM(block, REG_EDI, ~C_FLAG);
+    host_x86_OR32_REG_REG(block, REG_EDI, REG_ECX);
+    host_x86_MOV16_ABS_REG(block, &cpu_state.flags, REG_EDI);
+    j_done_sub = host_x86_JMP_long(block);
+    *j_not_sub = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_not_sub + 1));
+
+    /* FLAGS_ADD32: CF = (flags_res < flags_op1) */
+    host_x86_CMP32_REG_IMM(block, REG_ESI, FLAGS_ADD32);
+    j_not_add = host_x86_JNZ_short(block);
+    host_x86_MOV32_REG_ABS(block, REG_ECX, &cpu_state.flags_res);
+    host_x86_CMP32_REG_ABS(block, REG_ECX, &cpu_state.flags_op1);
+    host_x86_SETcc_REG(block, UOP_CC_B, REG_ECX);
+    host_x86_MOVZX_REG_32_8(block, REG_ECX, REG_ECX);
+    host_x86_MOVZX_REG_ABS_32_16(block, REG_EDI, &cpu_state.flags);
+    host_x86_AND32_REG_IMM(block, REG_EDI, ~C_FLAG);
+    host_x86_OR32_REG_REG(block, REG_EDI, REG_ECX);
+    host_x86_MOV16_ABS_REG(block, &cpu_state.flags, REG_EDI);
+    j_done_add = host_x86_JMP_long(block);
+    *j_not_add = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_not_add + 1));
+
+    codegen_emit_ordered_call(block, (void *) jit_flags_rebuild_c, ordered);
+
+    *j_done_unk    = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_done_unk + 4));
+    *j_done_zn     = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_done_zn + 4));
+    *j_done_incdec = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_done_incdec + 4));
+    *j_done_sub    = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_done_sub + 4));
+    *j_done_add    = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_done_add + 4));
+}
+
+static void
+codegen_emit_flags_rebuild_inline(codeblock_t *block, int ordered)
+{
+    uint32_t *j_done_unk;
+    uint32_t *j_done_zn32;
+    uint32_t *j_not_zn32;
+
+    codegen_alloc(block, 224);
+
+    host_x86_MOV32_REG_ABS(block, REG_ESI, &cpu_state.flags_op);
+    host_x86_TEST32_REG(block, REG_ESI, REG_ESI);
+    j_done_unk = host_x86_JZ_long(block); /* FLAGS_UNKNOWN -> already materialized */
+
+    /* FLAGS_ZN32: CF=AF=VF=0; ZF/NF/PF directly from host TEST flags_res, flags_res */
+    host_x86_CMP32_REG_IMM(block, REG_ESI, FLAGS_ZN32);
+    j_not_zn32 = host_x86_JNZ_long(block);
+    host_x86_XOR32_REG_REG(block, REG_ESI, REG_ESI);
+    host_x86_XOR32_REG_REG(block, REG_EDI, REG_EDI);
+    host_x86_MOV32_REG_ABS(block, REG_ECX, &cpu_state.flags_res);
+    host_x86_TEST32_REG(block, REG_ECX, REG_ECX);
+    host_x86_SETcc_REG(block, UOP_CC_Z, REG_ESI);
+    host_x86_SETcc_REG(block, UOP_CC_P, REG_EDI);
+    host_x86_SETcc_REG(block, UOP_CC_S, REG_ECX);
+    host_x86_MOVZX_REG_32_8(block, REG_ECX, REG_ECX);
+    host_x86_SHL32_IMM(block, REG_ESI, 6);
+    host_x86_SHL32_IMM(block, REG_EDI, 2);
+    host_x86_SHL32_IMM(block, REG_ECX, 7);
+    host_x86_OR32_REG_REG(block, REG_ESI, REG_EDI);
+    host_x86_OR32_REG_REG(block, REG_ESI, REG_ECX);
+    host_x86_MOVZX_REG_ABS_32_16(block, REG_EDI, &cpu_state.flags);
+    host_x86_AND32_REG_IMM(block, REG_EDI, ~0x8d5);
+    host_x86_OR32_REG_REG(block, REG_EDI, REG_ESI);
+    host_x86_MOV16_ABS_REG(block, &cpu_state.flags, REG_EDI);
+    host_x86_MOV32_ABS_IMM(block, &cpu_state.flags_op, FLAGS_UNKNOWN);
+    j_done_zn32 = host_x86_JMP_long(block);
+
+    *j_not_zn32 = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_not_zn32 + 4));
+    codegen_emit_ordered_call(block, (void *) jit_flags_rebuild, ordered);
+
+    *j_done_unk  = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_done_unk + 4));
+    *j_done_zn32 = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_done_zn32 + 4));
+}
+
+static void
+codegen_emit_cf_set_inline(codeblock_t *block, int dest_reg)
+{
+    uint32_t *j_done_kept;
+    uint32_t *j_done_zn;
+    uint32_t *j_done_sub;
+    uint32_t *j_done_add;
+    uint32_t *j_is_unk;
+    uint8_t  *j_not_incdec;
+    uint8_t  *j_not_zn;
+    uint8_t  *j_not_sub;
+    uint8_t  *j_not_add;
+
+    codegen_alloc(block, 256);
+
+    host_x86_MOV32_REG_ABS(block, REG_ESI, &cpu_state.flags_op);
+    host_x86_TEST32_REG(block, REG_ESI, REG_ESI);
+    j_is_unk = host_x86_JZ_long(block);
+
+    /* FLAGS_ZN8..FLAGS_ZN32 (1..3): CF = 0 */
+    host_x86_CMP32_REG_IMM(block, REG_ESI, FLAGS_ZN32);
+    j_not_zn = host_x86_JNBE_short(block);
+    host_x86_XOR32_REG_REG(block, dest_reg, dest_reg);
+    j_done_zn = host_x86_JMP_long(block);
+    *j_not_zn = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_not_zn + 1));
+
+    /* FLAGS_SUB8..FLAGS_SUB32: CF = (flags_op1 < flags_op2) */
+    host_x86_LEA_REG_IMM(block, REG_ECX, REG_ESI, (uint32_t) (-FLAGS_SUB8));
+    host_x86_CMP32_REG_IMM(block, REG_ECX, FLAGS_SUB32 - FLAGS_SUB8);
+    j_not_sub = host_x86_JNBE_short(block);
+    host_x86_MOV32_REG_ABS(block, REG_ECX, &cpu_state.flags_op1);
+    host_x86_CMP32_REG_ABS(block, REG_ECX, &cpu_state.flags_op2);
+    host_x86_SETcc_REG(block, UOP_CC_B, REG_ECX);
+    host_x86_MOVZX_REG_32_8(block, dest_reg, REG_ECX);
+    j_done_sub = host_x86_JMP_long(block);
+    *j_not_sub = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_not_sub + 1));
+
+    /* FLAGS_ADD32: CF = (flags_res < flags_op1) */
+    host_x86_CMP32_REG_IMM(block, REG_ESI, FLAGS_ADD32);
+    j_not_add = host_x86_JNZ_short(block);
+    host_x86_MOV32_REG_ABS(block, REG_ECX, &cpu_state.flags_res);
+    host_x86_CMP32_REG_ABS(block, REG_ECX, &cpu_state.flags_op1);
+    host_x86_SETcc_REG(block, UOP_CC_B, REG_ECX);
+    host_x86_MOVZX_REG_32_8(block, dest_reg, REG_ECX);
+    j_done_add = host_x86_JMP_long(block);
+    *j_not_add = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_not_add + 1));
+
+    /* FLAGS_INC8..FLAGS_DEC32 (plus FLAGS_UNKNOWN jump target): CF = flags & C_FLAG */
+    host_x86_LEA_REG_IMM(block, REG_ECX, REG_ESI, (uint32_t) (-FLAGS_INC8));
+    host_x86_CMP32_REG_IMM(block, REG_ECX, FLAGS_DEC32 - FLAGS_INC8);
+    j_not_incdec = host_x86_JNBE_short(block);
+    *j_is_unk    = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_is_unk + 4));
+    host_x86_MOVZX_REG_ABS_32_16(block, dest_reg, &cpu_state.flags);
+    host_x86_AND32_REG_IMM(block, dest_reg, C_FLAG);
+    j_done_kept   = host_x86_JMP_long(block);
+    *j_not_incdec = (uint8_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_not_incdec + 1));
+
+    /* Cold path: call jit_CF_SET() */
+    host_x86_PUSH(block, REG_RAX);
+    host_x86_PUSH(block, REG_RDX);
+    host_x86_PUSH(block, REG_R10);
+    host_x86_PUSH(block, REG_R11);
+#    if _WIN64
+    host_x86_SUB64_REG_IMM(block, REG_RSP, 0x20);
+#    endif
+    host_x86_CALL(block, (void *) jit_CF_SET);
+#    if _WIN64
+    host_x86_ADD64_REG_IMM(block, REG_RSP, 0x20);
+#    endif
+    host_x86_MOV32_REG_REG(block, REG_ESI, REG_EAX);
+    host_x86_POP(block, REG_R11);
+    host_x86_POP(block, REG_R10);
+    host_x86_POP(block, REG_RDX);
+    host_x86_POP(block, REG_RAX);
+    host_x86_MOV32_REG_REG(block, dest_reg, REG_ESI);
+
+    *j_done_kept = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_done_kept + 4));
+    *j_done_zn   = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_done_zn + 4));
+    *j_done_sub  = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_done_sub + 4));
+    *j_done_add  = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) j_done_add + 4));
+}
+
 static int
 codegen_CALL_FUNC(codeblock_t *block, uop_t *uop)
 {
+    if (codegen_flags_is_rebuild_c(uop->p)) {
+        codegen_emit_rebuild_c_inline(block, 0);
+        return 0;
+    }
+    if (uop->p == (void *) jit_flags_rebuild) {
+        codegen_emit_flags_rebuild_inline(block, 0);
+        return 0;
+    }
     host_x86_CALL(block, uop->p);
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    if (!codegen_flags_is_rebuild_c(uop->p)
-        && (uop->p != (const void *) jit_flags_rebuild)
-        && (uop->p != (const void *) fpu_postamble))
+    if (uop->p != (const void *) fpu_postamble)
         host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
 #    endif
 
@@ -668,21 +901,15 @@ codegen_CALL_FUNC(codeblock_t *block, uop_t *uop)
 static int
 codegen_CALL_FUNC_ORDERED(codeblock_t *block, uop_t *uop)
 {
-    host_x86_PUSH(block, REG_RAX);
-    host_x86_PUSH(block, REG_RDX);
-    host_x86_PUSH(block, REG_R10);
-    host_x86_PUSH(block, REG_R11);
-#    if _WIN64
-    host_x86_SUB64_REG_IMM(block, REG_RSP, 0x20);
-#    endif
-    host_x86_CALL(block, uop->p);
-#    if _WIN64
-    host_x86_ADD64_REG_IMM(block, REG_RSP, 0x20);
-#    endif
-    host_x86_POP(block, REG_R11);
-    host_x86_POP(block, REG_R10);
-    host_x86_POP(block, REG_RDX);
-    host_x86_POP(block, REG_RAX);
+    if (codegen_flags_is_rebuild_c(uop->p)) {
+        codegen_emit_rebuild_c_inline(block, 1);
+        return 0;
+    }
+    if (uop->p == (void *) jit_flags_rebuild) {
+        codegen_emit_flags_rebuild_inline(block, 1);
+        return 0;
+    }
+    codegen_emit_ordered_call(block, uop->p, 1);
 
     return 0;
 }
@@ -695,6 +922,11 @@ static int
 codegen_CALL_FUNC_RESULT_ORDERED(codeblock_t *block, uop_t *uop)
 {
     int dest_reg = HOST_REG_GET(uop->dest_reg_a_real);
+
+    if (uop->p == (void *) jit_CF_SET) {
+        codegen_emit_cf_set_inline(block, dest_reg);
+        return 0;
+    }
 
     host_x86_PUSH(block, REG_RAX);
     host_x86_PUSH(block, REG_RDX);
