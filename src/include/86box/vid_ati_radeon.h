@@ -780,7 +780,25 @@ void                radeon_vk_flush(radeon_t *dev);
 void                radeon_vk_flush_vram(radeon_t *dev);
 void                radeon_vk_flush_target_vram(radeon_t *dev, uint32_t target_mc);
 void                radeon_vk_flush_target_vram_async(radeon_t *dev, uint32_t target_mc);
+extern uint64_t     radeon_vk_live_rt_2mb_mask;
+extern uint64_t     radeon_vk_dirty_rt_2mb_mask;
+
+static inline uint64_t
+radeon_vram_2mb_range_mask(uint32_t vram_off, uint32_t vram_end)
+{
+    if (vram_end <= vram_off)
+        return 0u;
+    uint32_t b0 = vram_off >> 21;
+    uint32_t b1 = (vram_end - 1u) >> 21;
+    if (b0 >= 64u)
+        return 0u;
+    if (b1 >= 63u)
+        return (~0ull) << b0;
+    return (2ull << b1) - (1ull << b0);
+}
+
 void                radeon_vk_sync_vram_range(radeon_t *dev, uint32_t mc_start, uint32_t mc_end);
+void                radeon_vk_sync_and_invalidate_vram_range(radeon_t *dev, uint32_t mc_start, uint32_t mc_end);
 void                radeon_vk_finish_async(radeon_t *dev);
 void                radeon_vk_materialize_direct_fb(radeon_t *dev);
 void                radeon_vk_materialize_direct_fb_slot(radeon_t *dev, int slot);

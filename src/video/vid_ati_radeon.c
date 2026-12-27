@@ -167,6 +167,13 @@ radeon_lfb_sync_rt_slow(radeon_t *dev, uint32_t off, int is_write)
             radeon_3d_materialize_direct_fb_slot(dev, s);
         }
     }
+    if (dev->r3d.vk) {
+        uint32_t fb_start = radeon_mc_fb_start(dev);
+        if (is_write && (radeon_vk_live_rt_2mb_mask & (1ull << ((off >> 21) & 63u))) != 0u)
+            radeon_vk_sync_and_invalidate_vram_range(dev, fb_start + off, fb_start + off + 4u);
+        else if (!is_write && (radeon_vk_dirty_rt_2mb_mask & (1ull << ((off >> 21) & 63u))) != 0u)
+            radeon_vk_sync_vram_range(dev, fb_start + off, fb_start + off + 4u);
+    }
 }
 
 /* Slow path for CPU LFB reads: serve reads from zero-copy direct_fb[s]
@@ -213,6 +220,10 @@ radeon_lfb_read_sync_slow(radeon_t *dev, uint32_t off, uint32_t len)
             radeon_3d_materialize_direct_fb_slot(dev, s);
         }
     }
+    if (dev->r3d.vk && (radeon_vk_dirty_rt_2mb_mask & radeon_vram_2mb_range_mask(off, off + len)) != 0u) {
+        uint32_t fb_start = radeon_mc_fb_start(dev);
+        radeon_vk_sync_vram_range(dev, fb_start + off, fb_start + off + len);
+    }
     return &dev->svga.vram[off];
 }
 
@@ -224,7 +235,8 @@ radeon_lfb_read_ptr(radeon_t *dev, uint32_t off, uint32_t len)
             || (dev->r3d.direct_fb[0].valid && ((off - dev->r3d.direct_fb[0].vram) < dev->r3d.direct_fb[0].size))
             || (dev->r3d.direct_fb[1].valid && ((off - dev->r3d.direct_fb[1].vram) < dev->r3d.direct_fb[1].size))
             || (dev->r3d.async_rb_pending && ((off - dev->r3d.async_rb_vram) < dev->r3d.async_rb_size))
-            || (dev->r3d.rt_fast_clear && ((off - dev->r3d.fc_vram_start) < dev->r3d.fc_vram_size)),
+            || (dev->r3d.rt_fast_clear && ((off - dev->r3d.fc_vram_start) < dev->r3d.fc_vram_size))
+            || ((radeon_vk_dirty_rt_2mb_mask & (1ull << ((off >> 21) & 63u))) != 0u),
             0)) {
         return radeon_lfb_read_sync_slow(dev, off, len);
     }
@@ -243,13 +255,15 @@ radeon_lfb_sync_rt(radeon_t *dev, uint32_t off, int is_write)
         }
     }
     /* Fast guard: unsigned (off - start) < len halves comparisons per check. */
+    const uint64_t rt_mask = is_write ? radeon_vk_live_rt_2mb_mask : radeon_vk_dirty_rt_2mb_mask;
     if (__builtin_expect(
             ((off - dev->r3d.col_vram_start) < (dev->r3d.col_vram_end - dev->r3d.col_vram_start))
             || (is_write && ((off - dev->r3d.zb_vram_start) < (dev->r3d.zb_vram_end - dev->r3d.zb_vram_start)))
             || (dev->r3d.direct_fb[0].valid && ((off - dev->r3d.direct_fb[0].vram) < dev->r3d.direct_fb[0].size))
             || (dev->r3d.direct_fb[1].valid && ((off - dev->r3d.direct_fb[1].vram) < dev->r3d.direct_fb[1].size))
             || (dev->r3d.async_rb_pending && ((off - dev->r3d.async_rb_vram) < dev->r3d.async_rb_size))
-            || (dev->r3d.rt_fast_clear && ((off - dev->r3d.fc_vram_start) < dev->r3d.fc_vram_size)),
+            || (dev->r3d.rt_fast_clear && ((off - dev->r3d.fc_vram_start) < dev->r3d.fc_vram_size))
+            || ((rt_mask & (1ull << ((off >> 21) & 63u))) != 0u),
             0)) {
         radeon_lfb_sync_rt_slow(dev, off, is_write);
     }
@@ -280,11 +294,20 @@ radeon_lfb_sync_rt_range_slow(radeon_t *dev, uint32_t off, uint32_t end, int is_
             && end > dev->r3d.direct_fb[s].vram)
             radeon_3d_materialize_direct_fb_slot(dev, s);
     }
+    if (dev->r3d.vk) {
+        uint64_t rmask    = radeon_vram_2mb_range_mask(off, end);
+        uint32_t fb_start = radeon_mc_fb_start(dev);
+        if (is_write && (radeon_vk_live_rt_2mb_mask & rmask) != 0u)
+            radeon_vk_sync_and_invalidate_vram_range(dev, fb_start + off, fb_start + end);
+        else if (!is_write && (radeon_vk_dirty_rt_2mb_mask & rmask) != 0u)
+            radeon_vk_sync_vram_range(dev, fb_start + off, fb_start + end);
+    }
 }
 
 static inline void
 radeon_lfb_sync_rt_range(radeon_t *dev, uint32_t off, uint32_t end, int is_write)
 {
+    const uint64_t rt_mask = is_write ? radeon_vk_live_rt_2mb_mask : radeon_vk_dirty_rt_2mb_mask;
     if (__builtin_expect(
             (off < dev->r3d.col_vram_end && end > dev->r3d.col_vram_start)
             || (is_write && off < dev->r3d.zb_vram_end && end > dev->r3d.zb_vram_start)
@@ -295,7 +318,8 @@ radeon_lfb_sync_rt_range(radeon_t *dev, uint32_t off, uint32_t end, int is_write
             || (dev->r3d.async_rb_pending && off < dev->r3d.async_rb_vram + dev->r3d.async_rb_size
                 && end > dev->r3d.async_rb_vram)
             || (dev->r3d.rt_fast_clear && off < dev->r3d.fc_vram_start + dev->r3d.fc_vram_size
-                && end > dev->r3d.fc_vram_start),
+                && end > dev->r3d.fc_vram_start)
+            || ((rt_mask & radeon_vram_2mb_range_mask(off, end)) != 0u),
             0)) {
         radeon_lfb_sync_rt_range_slow(dev, off, end, is_write);
     }

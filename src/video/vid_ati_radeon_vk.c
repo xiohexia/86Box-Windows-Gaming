@@ -25,6 +25,9 @@
 #include <86box/vid_svga.h>
 #include <86box/vid_ati_radeon.h>
 
+uint64_t radeon_vk_live_rt_2mb_mask  = 0u;
+uint64_t radeon_vk_dirty_rt_2mb_mask = 0u;
+
 #ifdef RADEON_HAVE_VULKAN
 
 #    define VK_NO_PROTOTYPES
@@ -966,36 +969,77 @@ rvk_img_barrier(radeon_vk_t *vk, VkCommandBuffer cmd, VkImage img,
     vk->vkCmdPipelineBarrier(cmd, src_stg, dst_stg, 0, 0, NULL, 0, NULL, 1, &bar);
 }
 
+static uint32_t rvk_color_cpp(uint32_t fmt);
+
+static inline uint64_t
+rvk_slot_2mb_mask(radeon_t *dev, const rvk_rt_slot_t *s)
+{
+    if (!dev || !s->gpu_color_off || !radeon_mc_is_vram(dev, s->gpu_color_off))
+        return 0u;
+    uint32_t v0   = radeon_mc_to_vram(dev, s->gpu_color_off);
+    uint32_t ccpp = rvk_color_cpp(s->gpu_color_fmt);
+    uint32_t span = (s->gpu_color_pitch >= s->w ? s->gpu_color_pitch : s->w) * ccpp * s->h;
+    uint32_t v1   = (span > dev->vram_size - v0) ? dev->vram_size : (v0 + span);
+    return radeon_vram_2mb_range_mask(v0, v1);
+}
+
+static void
+rvk_rebuild_rt_dirty_2mb_mask(radeon_vk_t *vk)
+{
+    uint64_t dmask = 0u;
+    for (int w = 0; w < 2; w++) {
+        uint64_t m = vk->rt_dirty_mask[w];
+        while (m) {
+            uint32_t bit = (uint32_t) __builtin_ctzll(m);
+            m &= m - 1u;
+            const rvk_rt_slot_t *s = &vk->rt_slots[(uint32_t) (w * 64) + bit];
+            if (s->gpu_color_valid && s->gpu_color_off && s->vram_dirty)
+                dmask |= rvk_slot_2mb_mask(vk->dev, s);
+            else
+                vk->rt_dirty_mask[w] &= ~(1ull << bit);
+        }
+    }
+    radeon_vk_dirty_rt_2mb_mask = dmask;
+}
+
 static inline void
 rvk_mark_rt_dirty_bit(radeon_vk_t *vk, int idx, int dirty)
 {
     if (idx < 0 || idx >= (int) RVK_MAX_RT_SLOTS)
         return;
-    uint32_t w = (uint32_t) idx >> 6;
-    uint64_t b = 1ull << ((uint32_t) idx & 63u);
-    if (dirty)
+    uint32_t w   = (uint32_t) idx >> 6;
+    uint64_t b   = 1ull << ((uint32_t) idx & 63u);
+    int      was = (vk->rt_dirty_mask[w] & b) != 0u;
+    if (dirty) {
         vk->rt_dirty_mask[w] |= b;
-    else
+        radeon_vk_dirty_rt_2mb_mask |= rvk_slot_2mb_mask(vk->dev, &vk->rt_slots[idx]);
+    } else if (was) {
         vk->rt_dirty_mask[w] &= ~b;
+        rvk_rebuild_rt_dirty_2mb_mask(vk);
+    }
 }
 
 static void
 rvk_rebuild_rt_bloom(radeon_vk_t *vk)
 {
     uint64_t bloom = 0u;
+    uint64_t lmask = 0u;
     for (int w = 0; w < 2; w++) {
         uint64_t m = vk->rt_live_mask[w];
         while (m) {
             uint32_t bit = (uint32_t) __builtin_ctzll(m);
             m &= m - 1u;
             const rvk_rt_slot_t *s = &vk->rt_slots[(uint32_t) (w * 64) + bit];
-            if (s->gpu_color_valid && s->gpu_color_off && s->color_view != VK_NULL_HANDLE)
+            if (s->gpu_color_valid && s->gpu_color_off && s->color_view != VK_NULL_HANDLE) {
                 bloom |= (1ull << ((s->gpu_color_off >> 12) & 63u));
-            else
+                lmask |= rvk_slot_2mb_mask(vk->dev, s);
+            } else {
                 vk->rt_live_mask[w] &= ~(1ull << bit);
+            }
         }
     }
-    vk->rt_exact_bloom = bloom;
+    vk->rt_exact_bloom         = bloom;
+    radeon_vk_live_rt_2mb_mask = lmask;
 }
 
 static inline void
@@ -1009,6 +1053,7 @@ rvk_mark_rt_live_bit(radeon_vk_t *vk, int idx, int live)
     if (live) {
         vk->rt_live_mask[w] |= b;
         vk->rt_exact_bloom |= (1ull << ((vk->rt_slots[idx].gpu_color_off >> 12) & 63u));
+        radeon_vk_live_rt_2mb_mask |= rvk_slot_2mb_mask(vk->dev, &vk->rt_slots[idx]);
     } else if (was) {
         vk->rt_live_mask[w] &= ~b;
         rvk_rebuild_rt_bloom(vk);
@@ -1020,29 +1065,36 @@ rvk_save_cur_rt(radeon_vk_t *vk)
 {
     if (vk->cur_rt_idx < 0 || vk->cur_rt_idx >= (int) RVK_MAX_RT_SLOTS)
         return;
-    rvk_rt_slot_t *s        = &vk->rt_slots[vk->cur_rt_idx];
-    uint32_t       old_off  = s->gpu_color_off;
-    int            old_live = s->gpu_color_valid && s->gpu_color_off && s->color_view != VK_NULL_HANDLE;
-    s->w                    = vk->rt_w;
-    s->h                    = vk->rt_h;
-    s->color_img            = vk->color_img;
-    s->color_mem            = vk->color_mem;
-    s->color_view           = vk->color_view;
-    s->depth_img            = vk->depth_img;
-    s->depth_mem            = vk->depth_mem;
-    s->depth_view           = vk->depth_view;
-    s->fb                   = vk->fb;
-    s->gpu_color_valid      = vk->gpu_color_valid;
-    s->vram_dirty           = vk->vram_dirty;
-    s->gpu_color_off        = vk->gpu_color_off;
-    s->gpu_color_pitch      = vk->gpu_color_pitch;
-    s->gpu_color_fmt        = vk->gpu_color_fmt;
-    s->gpu_depth_valid      = vk->gpu_depth_valid;
-    s->depth_layout_ready   = vk->depth_layout_ready;
-    s->gpu_depth_off        = vk->gpu_depth_off;
-    s->gpu_depth_pitch      = vk->gpu_depth_pitch;
-    s->gpu_depth_fmt        = vk->gpu_depth_fmt;
-    rvk_mark_rt_dirty_bit(vk, vk->cur_rt_idx, s->gpu_color_valid && s->gpu_color_off && s->vram_dirty);
+    rvk_rt_slot_t *s         = &vk->rt_slots[vk->cur_rt_idx];
+    uint32_t       old_off   = s->gpu_color_off;
+    int            old_live  = s->gpu_color_valid && s->gpu_color_off && s->color_view != VK_NULL_HANDLE;
+    int            old_dirty = s->gpu_color_valid && s->gpu_color_off && s->vram_dirty;
+    s->w                     = vk->rt_w;
+    s->h                     = vk->rt_h;
+    s->color_img             = vk->color_img;
+    s->color_mem             = vk->color_mem;
+    s->color_view            = vk->color_view;
+    s->depth_img             = vk->depth_img;
+    s->depth_mem             = vk->depth_mem;
+    s->depth_view            = vk->depth_view;
+    s->fb                    = vk->fb;
+    s->gpu_color_valid       = vk->gpu_color_valid;
+    s->vram_dirty            = vk->vram_dirty;
+    s->gpu_color_off         = vk->gpu_color_off;
+    s->gpu_color_pitch       = vk->gpu_color_pitch;
+    s->gpu_color_fmt         = vk->gpu_color_fmt;
+    s->gpu_depth_valid       = vk->gpu_depth_valid;
+    s->depth_layout_ready    = vk->depth_layout_ready;
+    s->gpu_depth_off         = vk->gpu_depth_off;
+    s->gpu_depth_pitch       = vk->gpu_depth_pitch;
+    s->gpu_depth_fmt         = vk->gpu_depth_fmt;
+    int new_dirty = s->gpu_color_valid && s->gpu_color_off && s->vram_dirty;
+    if (new_dirty && old_dirty && old_off != s->gpu_color_off) {
+        rvk_mark_rt_dirty_bit(vk, vk->cur_rt_idx, 1);
+        rvk_rebuild_rt_dirty_2mb_mask(vk);
+    } else {
+        rvk_mark_rt_dirty_bit(vk, vk->cur_rt_idx, new_dirty);
+    }
     int new_live = s->gpu_color_valid && s->gpu_color_off && s->color_view != VK_NULL_HANDLE;
     if (new_live && old_live && old_off != s->gpu_color_off) {
         rvk_mark_rt_live_bit(vk, vk->cur_rt_idx, 1);
@@ -1126,12 +1178,14 @@ rvk_destroy_rt(radeon_vk_t *vk)
     rvk_save_cur_rt(vk);
     for (uint32_t i = 0; i < RVK_MAX_RT_SLOTS; i++)
         rvk_destroy_rt_slot(vk, &vk->rt_slots[i]);
-    vk->rt_exact_bloom     = 0u;
-    vk->rt_dirty_mask[0]   = 0u;
-    vk->rt_dirty_mask[1]   = 0u;
-    vk->rt_live_mask[0]    = 0u;
-    vk->rt_live_mask[1]    = 0u;
-    vk->rt_slots_hi        = 0u;
+    vk->rt_exact_bloom          = 0u;
+    vk->rt_dirty_mask[0]        = 0u;
+    vk->rt_dirty_mask[1]        = 0u;
+    vk->rt_live_mask[0]         = 0u;
+    vk->rt_live_mask[1]         = 0u;
+    radeon_vk_live_rt_2mb_mask  = 0u;
+    radeon_vk_dirty_rt_2mb_mask = 0u;
+    vk->rt_slots_hi             = 0u;
     vk->cur_rt_idx         = -1;
     vk->rt_w               = 0;
     vk->rt_h               = 0;
@@ -6349,6 +6403,17 @@ radeon_vk_sync_vram_range(radeon_t *dev, uint32_t mc_start, uint32_t mc_end)
 }
 
 void
+radeon_vk_sync_and_invalidate_vram_range(radeon_t *dev, uint32_t mc_start, uint32_t mc_end)
+{
+    radeon_vk_t *vk = dev->r3d.vk;
+    if (!vk || !vk->ready || mc_end <= mc_start)
+        return;
+
+    radeon_vk_sync_vram_range(dev, mc_start, mc_end);
+    radeon_vk_invalidate_mc(dev, mc_start, mc_end);
+}
+
+void
 radeon_vk_finish_async(radeon_t *dev)
 {
     rvk_finish_inflight(dev);
@@ -6619,8 +6684,10 @@ radeon_vk_try_gpu_blit(radeon_t *dev, uint32_t src_mc, uint32_t src_pitch,
     s_dst->render_gen = ++vk->rt_render_gen_tick;
     rvk_mark_rt_dirty_bit(vk, dst_idx, 1);
     rvk_mark_rt_live_bit(vk, dst_idx, s_dst->color_view != VK_NULL_HANDLE);
-    if (was_live && old_off != dst_mc)
+    if (was_live && old_off != dst_mc) {
         rvk_rebuild_rt_bloom(vk);
+        rvk_rebuild_rt_dirty_2mb_mask(vk);
+    }
 
     if (saved_rt >= 0 && saved_rt != dst_idx)
         rvk_load_cur_rt(vk, saved_rt);
@@ -7479,11 +7546,13 @@ radeon_vk_reset(radeon_vk_t *vk)
     vk->gpu_depth_valid    = 0;
     vk->depth_layout_ready = 0;
     rvk_save_cur_rt(vk);
-    vk->rt_dirty_mask[0] = 0u;
-    vk->rt_dirty_mask[1] = 0u;
-    vk->rt_live_mask[0]  = 0u;
-    vk->rt_live_mask[1]  = 0u;
-    vk->rt_exact_bloom   = 0u;
+    vk->rt_dirty_mask[0]        = 0u;
+    vk->rt_dirty_mask[1]        = 0u;
+    vk->rt_live_mask[0]         = 0u;
+    vk->rt_live_mask[1]         = 0u;
+    vk->rt_exact_bloom          = 0u;
+    radeon_vk_live_rt_2mb_mask  = 0u;
+    radeon_vk_dirty_rt_2mb_mask = 0u;
     for (uint32_t i = 0; i < RVK_MAX_RT_SLOTS; i++) {
         vk->rt_slots[i].gpu_color_valid    = 0;
         vk->rt_slots[i].vram_dirty         = 0;
@@ -7509,6 +7578,8 @@ radeon_vk_close(radeon_vk_t *vk)
     if (!vk)
         return;
 
+    radeon_vk_live_rt_2mb_mask  = 0u;
+    radeon_vk_dirty_rt_2mb_mask = 0u;
     rvk_worker_destroy(vk);
 
     if (vk->dev) {
@@ -7689,6 +7760,11 @@ radeon_vk_flush_target_vram_async(UNUSED(radeon_t *dev), UNUSED(uint32_t target_
 
 void
 radeon_vk_sync_vram_range(UNUSED(radeon_t *dev), UNUSED(uint32_t mc_start), UNUSED(uint32_t mc_end))
+{
+}
+
+void
+radeon_vk_sync_and_invalidate_vram_range(UNUSED(radeon_t *dev), UNUSED(uint32_t mc_start), UNUSED(uint32_t mc_end))
 {
 }
 

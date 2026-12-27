@@ -108,6 +108,8 @@ radeon_mc_writel(radeon_t *dev, uint32_t mc_addr, uint32_t val)
     if (mc_addr >= fb_start && mc_addr <= fb_end) {
         uint32_t off = (mc_addr - fb_start) & dev->vram_mask;
         if (off + 3u < dev->vram_size) {
+            if (dev->r3d.vk && (radeon_vk_live_rt_2mb_mask & (1ull << ((off >> 21) & 63u))) != 0u)
+                radeon_vk_sync_and_invalidate_vram_range(dev, mc_addr, mc_addr + 4u);
             *(uint32_t *) &dev->svga.vram[off] = val;
             dev->svga.changedvram[off >> 12]   = dev->svga.monitor->mon_changeframecount;
             dev->r3d.vram_block_gen[(off >> 16) & RADEON_VRAM_BLOCK_MASK]++;
@@ -205,6 +207,8 @@ radeon_mc_write_bytes(radeon_t *dev, uint32_t mc_addr, const uint8_t *src, uint3
             uint32_t off   = (mc_addr - fb_start) & dev->vram_mask;
             uint32_t avail = dev->vram_size - off;
             uint32_t chunk = (len < avail) ? len : avail;
+            if (dev->r3d.vk && (radeon_vk_live_rt_2mb_mask & radeon_vram_2mb_range_mask(off, off + chunk)) != 0u)
+                radeon_vk_sync_and_invalidate_vram_range(dev, mc_addr, mc_addr + chunk);
             memcpy(&dev->svga.vram[off], src, chunk);
             uint32_t end_pg = (off + chunk - 1u) >> 12;
             for (uint32_t pg = off >> 12; pg <= end_pg; pg++)

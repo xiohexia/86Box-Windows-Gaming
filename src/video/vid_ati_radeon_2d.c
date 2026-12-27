@@ -1671,6 +1671,16 @@ r100_2d_color_rect(radeon_t *dev, int x, int y, int w, int h,
     int      dst_vram  = radeon_mc_is_vram(dev, dev->dst_offset);
     uint32_t dst_base  = radeon_mc_to_vram(dev, dev->dst_offset);
     uint32_t dst_pitch = dev->dst_pitch;
+    if (dev->r3d.vk && dst_vram) {
+        int y0 = (y < dev->sc_top) ? dev->sc_top : y;
+        int y1 = (y + h - 1 > dev->sc_bottom) ? dev->sc_bottom : (y + h - 1);
+        if (y0 < 0)
+            y0 = 0;
+        if (y0 <= y1)
+            radeon_vk_invalidate_mc(dev,
+                                    dev->dst_offset + (uint32_t) y0 * dst_pitch,
+                                    dev->dst_offset + (uint32_t) (y1 + 1) * dst_pitch);
+    }
     uint32_t row_bytes = (uint32_t) w * (uint32_t) bpp;
     uint8_t  rop       = r100_rop3(dev);
     int      wmsk_on   = !(dev->dp_gui_master_cntl & RADEON_GMC_WR_MSK_DIS);
