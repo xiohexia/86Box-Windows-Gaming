@@ -499,7 +499,7 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
         && bpp == 4 && w > 0 && h > 0 && dev->dst_pitch != 0 && dev->src_pitch != 0
         && xdir > 0 && ydir > 0
         && dev->src_offset != dev->dst_offset
-        && radeon_mc_is_vram(dev, dev->src_offset)
+        && dev->src_offset != 0u
         && radeon_mc_is_vram(dev, dev->dst_offset)) {
         int x0 = dev->dst_x;
         int x1 = x0 + w - 1;
