@@ -469,7 +469,10 @@ void main()
         exec_stage(ubo.stage[s], r, cur, diff, v_spec, wrote_r0);
     }
 
-    vec4 res = (any_blend && wrote_r0) ? r[0] : (any_blend ? cur : diff);
+    /* When no combiner ALU stage is enabled (e.g. direct copy with PP_CNTL =
+       TEX_0_ENABLE only), R200 outputs r[0] (which holds the sampled TU0 color
+       if TEX_0_ENABLE is set, or diff otherwise). */
+    vec4 res = (any_blend && !wrote_r0) ? cur : r[0];
 
     /* Specular add */
     if ((pp_cntl & (1u << 21u)) != 0u)

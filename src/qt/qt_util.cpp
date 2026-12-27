@@ -391,12 +391,18 @@ copyImageToClipboard(const QImage &image)
        so hand over a copy the caller cannot invalidate. */
     const QImage img = image.copy();
 
+#ifdef _WIN32
+    /* On Windows, setImage() publishes native CF_DIB/CF_DIBV5 directly in a
+       few milliseconds without blocking the UI thread on synchronous PNG
+       encoding of a high-resolution 3D frame. */
+    QApplication::clipboard()->setImage(img, QClipboard::Clipboard);
+#else
     QByteArray png;
     QBuffer    buf(&png);
     buf.open(QIODevice::WriteOnly);
     QImageWriter writer(&buf, "png");
-    writer.setCompression(100); /* Qt 6 maps 0-100 onto zlib levels 0-9 */
-    writer.setQuality(0);       /* Qt 5 uses quality as the compression lever */
+    writer.setCompression(15); /* Fast zlib level ~1-2 so UI does not stall */
+    writer.setQuality(85);     /* Qt 5 inverse quality -> fast compression */
     writer.write(img);
     buf.close();
 
@@ -404,15 +410,14 @@ copyImageToClipboard(const QImage &image)
        write, and encodes on demand. The first format offered is whichever
        one was named first, and application/x-qt-image - which Qt's Wayland
        backend serialises as an uncompressed BMP - otherwise leads the list.
-       Applications that take the first format on offer then receive a bitmap
-       several times the size of a PNG of the same screen. Naming image/png
-       before the image data puts it at the head of the list instead, while
-       still offering the image itself for the platforms and applications
-       that want it. */
+       Naming image/png before the image data puts it at the head of the list
+       instead, while still offering the image itself for the platforms and
+       applications that want it. */
     auto *mime = new QMimeData;
     mime->setData(QStringLiteral("image/png"), png);
     mime->setImageData(img);
     QApplication::clipboard()->setMimeData(mime, QClipboard::Clipboard);
+#endif
 }
 
 }
