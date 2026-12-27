@@ -801,6 +801,18 @@ radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
                     st->state = 0;
                 continue;
             }
+            if ((one && st->reg >= RADEON_HOST_DATA0 && st->reg <= RADEON_HOST_DATA7)
+                || (!one && st->reg >= RADEON_HOST_DATA0 && (st->reg + (take - 1u) * 4u) <= RADEON_HOST_DATA_LAST)) {
+                int ends_last = (!one && (st->reg + (take - 1u) * 4u) == RADEON_HOST_DATA_LAST);
+                if (!one)
+                    st->reg = (st->reg + take * 4u) & 0xfffcu;
+                st->remain -= take;
+                if (st->remain == 0u)
+                    st->state = 0;
+                radeon_2d_hostdata_bulk(dev, &dws[i], take, ends_last);
+                i += take;
+                continue;
+            }
             if (!one && st->reg >= 0x1c00u && (st->reg + take * 4u) <= 0x3300u) {
                 /* Direct 3D register write/burst: bypass burst wrapper on single-dword packets. */
                 uint32_t reg = st->reg;

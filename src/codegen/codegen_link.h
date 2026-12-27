@@ -44,6 +44,18 @@
 extern uint32_t codegen_block_hot[BLOCK_SIZE];
 extern void     codegen_link_gen_bump(uint32_t nr);
 
+static inline uint16_t
+codegen_npxc_class(uint16_t npxc)
+{
+    /* Collapse x87 PC/RC to the 4 equivalence classes the dynarec compiles for:
+       bit 8  (0x0100) = (npxc & 0x0300) != 0  (!CPU_STATUS_FPU_PC24: 53/64-bit)
+       bit 10 (0x0400) = (npxc & 0x0c00) != 0  (CPU_STATUS_FPU_RC_NZ: non-nearest)
+       Treats 53-bit (0x0200, e.g. atioglxx/MSVC) and 64-bit (0x0300, x87
+       default/Win98) identically so switching between them never thrashes RAS,
+       IBTC, or link_rout. */
+    return (uint16_t) ((npxc | (npxc >> 1)) & 0x0500u);
+}
+
 /* 64-byte single-cache-line slot on x86-64:
    - block_nr (16-bit) indexes 256 KB L2-resident codegen_block_hot[]
    - dirty_bit indexes 8 KB L1-resident mem_page_dirty_bitmap[] (0 -> slow *dirty_mask)

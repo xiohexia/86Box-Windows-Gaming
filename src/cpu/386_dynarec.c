@@ -791,7 +791,7 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
 
     memcpy(&slot_key, &slot->exit_pc, sizeof(slot_key));
     if (slot->entry && (slot_key == cur_key)
-        && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
+        && (slot->status == cpu_cur_status) && (slot->npxc == codegen_npxc_class(cpu_state.npxc))
         && (slot->cr0_top2 == (uint8_t) (cr0 >> 30)) && (slot->mem_exec_gen == mem_exec_gen)
         && (slot->flags == 0) && !(slot->top_spec & LINK_SLOT_TOP_CHECKED) && (slot->xlat_val == xval)
         && !((cpu_state.TOP ^ slot->top_spec) & ((slot->top_spec >> 4) & 7u))) {
@@ -804,7 +804,7 @@ exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *prima
             const uint8_t              runs_left   = (uint8_t) (hot >> CODEGEN_HOT_RUNS_SHIFT);
             const int                  need_direct = (primary != NULL) && (runs_left <= 1) && (primary->direct_need & 1u);
             const codegen_ras_entry_t *ras_top     = (primary != NULL) ? codegen_ras_top() : NULL;
-            const int                  need_ras    = (ras_top != NULL) && UNLIKELY(ras_top->entry == NULL)
+            const int                  need_ras    = (ras_top != NULL) && UNLIKELY(codegen_ras_needs_bind(ras_top))
                                                      && (ras_top->key == (((uint64_t) cs << 32) | (uint64_t) cpu_state.pc));
 
             if (LIKELY(!need_direct && !need_ras)) {
@@ -983,6 +983,9 @@ exec386_dynarec_dyn(const int dbg)
         | ((cpu_state.mxcsr & 0xe000u) ? CPU_STATUS_SSE_RC_FTZ : 0);
     if ((cpu_cur_status & (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ | CPU_STATUS_SSE_NONDEF | CPU_STATUS_SSE_RC_FTZ)) != fpu_status)
         cpu_cur_status = (cpu_cur_status & ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ | CPU_STATUS_SSE_NONDEF | CPU_STATUS_SSE_RC_FTZ)) | fpu_status;
+#    if defined(CODEGEN_BACKEND_HAS_DIRECT_CHAIN) && (defined(__amd64__) || defined(_M_X64))
+    codegen_prepare_chain_state();
+#    endif
 
 #    if defined(CODEGEN_BACKEND_HAS_BLOCK_LINK) && defined(CODEGEN_BACKEND_HAS_DIRECT_CHAIN) && (defined(__amd64__) || defined(_M_X64))
     uintptr_t pre_xval = 0;
@@ -1275,7 +1278,7 @@ exec386_dynarec_dyn(const int dbg)
         codegen_block_set_used(block, 1); /* run: the eviction sweep passes it over once */
         codegen_block_set_runs_left(block, codegen_block_get_runs_left(block) >> 1); /* reached via block->data */
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-        if (link && UNLIKELY(codegen_ras_top()->entry == NULL))
+        if (link && UNLIKELY(codegen_ras_needs_bind(codegen_ras_top())))
             codegen_ras_try_bind(block, get_block_nr(block));
 #    endif
         CPUPROF_COUNT(blocks_executed, 1);

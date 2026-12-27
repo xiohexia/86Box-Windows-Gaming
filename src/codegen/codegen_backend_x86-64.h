@@ -132,12 +132,14 @@ void codegen_ras_call_set(uint32_t ret_pc);
 void codegen_ras_ret_set(void);
 void codegen_ras_exit_ok(int call_ok, int ret_ok);
 void codegen_ras_flush(void);
+void codegen_ras_flush_vpage(uint32_t vpage);
 void codegen_ibtc_insert(const codeblock_t *block, uint32_t nr, uint16_t dirty_bit);
 void codegen_ibtc_insert_nr(uint32_t nr, uint16_t dirty_bit);
 #    define CODEGEN_RAS_SIZE      64
 #    define CODEGEN_RAS_MASK      (CODEGEN_RAS_SIZE - 1)
 #    define CODEGEN_RAS_STEP      32u
 #    define CODEGEN_RAS_BYTE_MASK ((CODEGEN_RAS_SIZE - 1u) * CODEGEN_RAS_STEP)
+#    define CODEGEN_RAS_SKIP      ((uint8_t *) (uintptr_t) 1)
 typedef struct codegen_ras_entry_t {
     uint64_t key;     /* 0..7:   (cs_base << 32) | ret_pc */
     uint8_t *entry;   /* 8..15:  codegen_direct_entry[ret_nr], NULL, or CODEGEN_RAS_SKIP */
@@ -164,13 +166,18 @@ codegen_ras_top(void)
 {
     return (codegen_ras_entry_t *) ((uint8_t *) codegen_ras_state.entries + codegen_ras_state.tos);
 }
-void codegen_ras_flush(void);
+static inline int
+codegen_ras_needs_bind(const codegen_ras_entry_t *ras)
+{
+    return (ras->entry == NULL)
+           || ((ras->entry > CODEGEN_RAS_SKIP) && (ras->status != codegen_ras_state.link_status));
+}
 void codegen_ras_try_bind(codeblock_t *block, uint32_t nr);
 static inline void
 codegen_prepare_chain_state(void)
 {
     codegen_ras_state.link_status = ((uint32_t) cpu_cur_status & ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ))
-                                    | ((uint32_t) (cpu_state.npxc & 0x0f00u) << 16)
+                                    | ((uint32_t) ((cpu_state.npxc | (cpu_state.npxc >> 1)) & 0x0500u) << 16)
                                     | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
 }
 /* 0: blocks end with the plain return and the loop never links them. */

@@ -1095,6 +1095,7 @@ extern void codegen_direct_unlink_xpage(void);
 extern void codegen_direct_unlink_xpage_vpage(uint32_t vpage);
 extern void codegen_direct_revalidate_xpage(const uint32_t *const *pde_pt, const uint8_t *pde_fl);
 extern void codegen_ras_flush(void);
+extern void codegen_ras_flush_vpage(uint32_t vpage);
 extern uint64_t codegen_xpage_pidx_mask[16];
 extern int      codegen_xpage_new_since_cr3;
 #endif
@@ -1291,7 +1292,7 @@ flushmmucache_page(uint32_t addr)
         get_phys_phys = 0xffffffff;
 #    if (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
     codegen_direct_unlink_xpage_vpage(vpage);
-    codegen_ras_flush();
+    codegen_ras_flush_vpage(vpage);
 #    endif
 #endif
     mem_ap_clear();

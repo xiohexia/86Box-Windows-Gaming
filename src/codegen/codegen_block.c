@@ -551,7 +551,7 @@ codegen_exec_cache_fill(codeblock_t *block, uint32_t phys)
     slot->set          = 0;
     slot->gen          = codegen_block_hot[nr] & CODEGEN_HOT_GEN_MASK;
     slot->status       = cpu_cur_status;
-    slot->npxc         = cpu_state.npxc & 0x0f00;
+    slot->npxc         = codegen_npxc_class(cpu_state.npxc);
     slot->mem_exec_gen = mem_exec_gen;
     slot->xlat_val     = xval;
     slot->dirty_mask   = block->dirty_mask;
@@ -671,7 +671,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
           and slot->mem_exec_gen == mem_exec_gen already guarantees _mem_exec != NULL.*/
         if (prev_valid && (prev_nr == nr) && (prev_gen == gen)
             && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
-            && (slot->status == cpu_cur_status) && (slot->npxc == (cpu_state.npxc & 0x0f00))
+            && (slot->status == cpu_cur_status) && (slot->npxc == codegen_npxc_class(cpu_state.npxc))
             && (slot->cr0_top2 == cr0_top2) && (slot->xlat_val == xval)
             && (slot->mem_exec_gen == mem_exec_gen) && (slot->flags == sflags)
             && (slot->top_spec == top_spec)) {
@@ -702,7 +702,7 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
         slot->block_nr     = nr;
         slot->gen          = gen;
         slot->status       = cpu_cur_status;
-        slot->npxc         = cpu_state.npxc & 0x0f00;
+        slot->npxc         = codegen_npxc_class(cpu_state.npxc);
         slot->mem_exec_gen = mem_exec_gen;
         slot->xlat_val     = xval;
         slot->dirty_mask   = block->dirty_mask;

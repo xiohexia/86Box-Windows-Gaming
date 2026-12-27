@@ -854,6 +854,111 @@ r100_2d_hostdata_dword(radeon_t *dev, uint32_t dw, int is_last)
     }
 }
 
+void
+radeon_2d_hostdata_bulk(radeon_t *dev, const uint32_t *dws, uint32_t count, int ends_with_last)
+{
+    radeon_2d_host_t *hd = &dev->host2d;
+
+    if (!hd->active || count == 0u)
+        return;
+
+    uint32_t dst_pitch = dev->dst_pitch;
+    if (dst_pitch == 0u) {
+        hd->active = 0;
+        return;
+    }
+
+    uint8_t rop     = r100_rop3(dev);
+    int     wmsk_on = !(dev->dp_gui_master_cntl & RADEON_GMC_WR_MSK_DIS);
+    int     cmp_on  = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 7u);
+    if (hd->src_dt != RADEON_SRC_DATATYPE_MONO_FG_BG && hd->src_dt != RADEON_SRC_DATATYPE_MONO_FG_LA
+        && rop == 0xcc && !cmp_on && (!wmsk_on || dev->dp_write_mask == 0xffffffffu)
+        && hd->xdir > 0 && hd->byte_cnt == 0 && hd->cur_y < hd->height
+        && (hd->bpp == 4 || hd->bpp == 2 || hd->bpp == 1)
+        && radeon_mc_is_vram(dev, dev->dst_offset)) {
+        int y0 = (hd->ydir > 0) ? (hd->start_y + hd->cur_y) : (hd->start_y - (hd->height - 1));
+        int y1 = (hd->ydir > 0) ? (hd->start_y + hd->height - 1) : (hd->start_y - hd->cur_y);
+        if (hd->start_x >= 0 && hd->start_x >= dev->sc_left
+            && (hd->start_x + hd->width - 1) <= dev->sc_right
+            && y0 >= 0 && y0 >= dev->sc_top && y1 <= dev->sc_bottom) {
+            uint32_t       dst_base = radeon_mc_to_vram(dev, dev->dst_offset);
+            const uint8_t *src      = (const uint8_t *) dws;
+            uint32_t       avail    = count * 4u;
+            uint32_t       bpp      = (uint32_t) hd->bpp;
+            uint32_t       min_off  = 0xffffffffu;
+            uint32_t       max_off  = 0u;
+            uint32_t       copied   = 0u;
+
+            while (avail >= bpp && hd->cur_y < hd->height) {
+                uint32_t row_rem_bytes = (uint32_t) (hd->width - hd->cur_x) * bpp;
+                uint32_t take_bytes    = (avail < row_rem_bytes) ? avail : row_rem_bytes;
+                if (bpp > 1u)
+                    take_bytes &= ~(bpp - 1u);
+                if (take_bytes == 0u)
+                    break;
+                int      dx  = hd->start_x + hd->cur_x;
+                int      dy  = hd->start_y + hd->cur_y * hd->ydir;
+                uint32_t off = (dst_base + (uint32_t) dy * dst_pitch + (uint32_t) dx * bpp) & dev->vram_mask;
+                if (off + take_bytes > dev->vram_size)
+                    break;
+                memcpy(&dev->svga.vram[off], src, take_bytes);
+                if (off < min_off)
+                    min_off = off;
+                if (off + take_bytes > max_off)
+                    max_off = off + take_bytes;
+                src += take_bytes;
+                avail -= take_bytes;
+                copied += take_bytes;
+                hd->cur_x += (int) (take_bytes / bpp);
+                if (hd->cur_x >= hd->width) {
+                    hd->cur_x = 0;
+                    hd->cur_y++;
+                }
+            }
+
+            if (min_off < max_off) {
+                uint32_t p0 = min_off >> 12;
+                uint32_t p1 = (max_off - 1u) >> 12;
+                uint32_t fc = dev->svga.monitor->mon_changeframecount;
+                for (uint32_t p = p0; p <= p1; p++)
+                    dev->svga.changedvram[p] = fc;
+                radeon_mark_vram_dirty_blocks(dev, min_off, max_off - min_off);
+            }
+
+            dev->r3d.perf_hostdata_bytes += copied;
+            if (avail > 0u && hd->cur_y < hd->height) {
+                dev->r3d.perf_hostdata_bytes += avail;
+                for (uint32_t b = 0; b < avail && hd->cur_y < hd->height; b++) {
+                    hd->byte_buf[hd->byte_cnt++] = src[b];
+                    if (hd->byte_cnt == hd->bpp) {
+                        uint32_t px = 0;
+                        for (int k = 0; k < hd->bpp; k++)
+                            px |= (uint32_t) hd->byte_buf[k] << (k * 8);
+                        hd->byte_cnt = 0;
+                        int dx       = hd->start_x + hd->cur_x;
+                        int dy       = hd->start_y + hd->cur_y * hd->ydir;
+                        r100_plot_pixel(dev, dx, dy, px, hd->bpp, dst_base, dst_pitch);
+                        hd->cur_x++;
+                        if (hd->cur_x >= hd->width) {
+                            hd->cur_x = 0;
+                            hd->cur_y++;
+                        }
+                    }
+                }
+            }
+
+            if (ends_with_last || hd->cur_y >= hd->height) {
+                hd->active = 0;
+                dev->r3d.tex_gen++;
+            }
+            return;
+        }
+    }
+
+    for (uint32_t k = 0; k < count && hd->active; k++)
+        r100_2d_hostdata_dword(dev, dws[k], ends_with_last && (k + 1u == count));
+}
+
 static void
 r100_2d_line(radeon_t *dev)
 {

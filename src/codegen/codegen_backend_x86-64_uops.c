@@ -2113,7 +2113,10 @@ codegen_FP_CONTROL_SET(codeblock_t *block, uop_t *uop)
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
         host_x86_MOVZX_REG_32_16(block, REG_ECX, src_reg);
         host_x86_SHR32_IMM(block, REG_ECX, 8);
-        host_x86_AND32_REG_IMM(block, REG_ECX, 0x0f);
+        host_x86_MOV32_REG_REG(block, REG_ESI, REG_ECX);
+        host_x86_SHR32_IMM(block, REG_ESI, 1);
+        host_x86_OR32_REG_REG(block, REG_ECX, REG_ESI);
+        host_x86_AND32_REG_IMM(block, REG_ECX, 0x05);
         host_x86_MOV8_ABS_REG(block, (uint8_t *) &codegen_ras_state.link_status + 3, REG_ECX);
 #    endif
         host_x86_MOV32_ABS_IMM(block, &fpu_ferr, 0);

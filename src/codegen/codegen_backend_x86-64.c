@@ -104,7 +104,6 @@ static void *codegen_link_miss_dest;
 static int link_site;
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
 #            define CODEGEN_DIRECT_NONE 0xffffffffu
-#            define CODEGEN_RAS_SKIP    ((uint8_t *) (uintptr_t) 1)
 
 typedef struct codegen_ras_call_link_t {
     uint8_t *entry_imm;  /* 8-byte imm64 inside CALL block's MOV RAX, imm64 */
@@ -112,6 +111,7 @@ typedef struct codegen_ras_call_link_t {
     uint32_t target_nr;
     uint32_t prev_in;
     uint32_t next_in;
+    uint32_t rebind_cnt;
 } codegen_ras_call_link_t;
 
 _Static_assert(sizeof(codegen_ras_entry_t) == 32
@@ -228,7 +228,9 @@ _Static_assert(sizeof(codegen_ibtc_entry_t) == 32
                    && (offsetof(codegen_ras_state_t, link_status) & 7u) == 0u,
                "codegen_ibtc_entry_t / codegen_ras_state_t layout mismatch for JIT IBTC stub");
 static codegen_ibtc_entry_t    codegen_ibtc[CODEGEN_IBTC_SIZE] __attribute__((aligned(64)));
+static uint64_t                codegen_code_vpage_bloom[512];
 static void                   *codegen_ibtc_link_rout;
+static void                   *codegen_ibtc_from_ras;
 static void                   *codegen_link_from_ibtc;
 static void                   *codegen_ras_ret_rout;
 static int                     direct_exit_valid;
@@ -3505,7 +3507,10 @@ build_link_routine(codeblock_t *block)
     lx_abs(block, 0, 0, 0x0fb7, REG_RCX, &cpu_cur_status);
     rx_alu_ri(block, 0, 4, REG_RCX, 0xffff & ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ));
     rx_rm(block, 0, 0, 0x0fb7, REG_RDX, REG_RBP, rx_state(&cpu_state.npxc));
-    rx_alu_ri(block, 0, 4, REG_RDX, 0x0f00);
+    rx_rr(block, 0, 0, 0x89, REG_RDX, REG_R9);
+    rx_shift_ri(block, 5, REG_R9, 1);
+    rx_rr(block, 0, 0, 0x09, REG_R9, REG_RDX);
+    rx_alu_ri(block, 0, 4, REG_RDX, 0x0500);
     rx_rm(block, 0, 0, 0x0fb6, REG_R9, REG_RBP, rx_state(&cpu_state.seg_cs.access));
     rx_alu_ri(block, 0, 4, REG_R9, 0x60);
     rx_rr(block, 0, 0, 0x09, REG_R9, REG_RDX);
@@ -3893,10 +3898,13 @@ build_ibtc_routine(codeblock_t *block)
     rx_patch(rx_jcc(block, LX_CC_LE), codegen_link_rout);
 
     /*2-way set-associative cache-line-packed IBTC:
-      set = (pc ^ (pc >> 10)) & 0x3ff; RDI = &codegen_ibtc[set * 2] (64B aligned).
+      set = (pc ^ (pc >> 12)) & 0xfff; RDI = &codegen_ibtc[set * 2] (64B aligned).
       Way 0 = [RDI+0..31], Way 1 = [RDI+32..63] in the same L1d cache line.*/
     rx_rm(block, 0, 0, 0x8b, REG_RCX, REG_RBP, rx_state(&cpu_state.pc));
     rx_rm(block, 0, 0, 0x8b, REG_RSI, REG_RBP, rx_state(&cpu_state.seg_cs.base));
+    /*Secondary entry jumped to from codegen_ras_ret_rout where _cycles > chain_stop
+      is already checked and ECX = pc, ESI = seg_cs.base are already loaded.*/
+    codegen_ibtc_from_ras = rx_here();
     rx_rr(block, 0, 0, 0x89, REG_RCX, REG_RDX);
     rx_shift_ri(block, 5, REG_RDX, CODEGEN_IBTC_SET_BITS);
     rx_rr(block, 0, 0, 0x31, REG_RCX, REG_RDX);
@@ -3976,10 +3984,12 @@ build_ras_routines(codeblock_t *block)
     rx_alu_ri(block, 1, 7, REG_R15, 1); /*CMP R15, 1*/
     entry_slow = rx_jcc(block, RX_CC_BE);
 
-    /*Verify packed link_status (same cache line as tos via R10).*/
+    /*Verify packed link_status (same cache line as tos via R10). On mismatch
+      (e.g. Win98 boot npxc -> 3D game npxc shift), exit once to C so
+      codegen_ras_try_bind() pops tos and re-patches cl->status_imm in place.*/
     rx_rm(block, 0, 0, 0x8b, REG_R9, REG_R10, (int32_t) offsetof(codegen_ras_state_t, link_status));
     rx_rm(block, 0, 0, 0x3b, REG_R9, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, status));
-    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_ibtc_link_rout);
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_miss_dest);
 
     /*HIT: pop tos = (tos - 32) & CODEGEN_RAS_BYTE_MASK and jump straight into direct_entry*/
     rx_alu_ri(block, 0, 5, REG_R8, CODEGEN_RAS_STEP);
@@ -3995,17 +4005,22 @@ build_ras_routines(codeblock_t *block)
     rx_alu_ri(block, 0, 4, REG_R8, CODEGEN_RAS_BYTE_MASK);
     rx_bytes(block, lea_rdi_r10_r8, 4);
     rx_rm(block, 0, 0, 0x3b, REG_RCX, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, key));
-    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_ibtc_link_rout);
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_ibtc_from_ras);
     rx_rm(block, 0, 0, 0x3b, REG_RSI, REG_RDI, (int32_t) (offsetof(codegen_ras_entry_t, key) + 4));
-    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_ibtc_link_rout);
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_ibtc_from_ras);
     rx_rm(block, 0, 0, 0x89, REG_R8, REG_R10, (int32_t) offsetof(codegen_ras_state_t, tos));
     rx_rm(block, 0, 1, 0x8b, REG_R15, REG_RDI, (int32_t) offsetof(codegen_ras_entry_t, entry));
     rx_patch(rx_jmp(block), key_hit);
 
-    /*Cold entry <= 1 split: ZF=1 -> SKIP (ibtc_link), ZF=0 -> unbound (C bind)*/
+    /*Cold entry <= 1 split: ZF=0 -> unbound (C bind), ZF=1 -> SKIP (pop tos + ibtc).
+      Popping tos on SKIP keeps the RAS aligned with outer callers after
+      codegen_ras_flush() or permanently skipped CALL sites.*/
     rx_patch(entry_slow, rx_here());
-    rx_patch(rx_jcc(block, RX_CC_Z), codegen_ibtc_link_rout);
-    rx_patch(rx_jmp(block), codegen_link_miss_dest);
+    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_link_miss_dest);
+    rx_alu_ri(block, 0, 5, REG_R8, CODEGEN_RAS_STEP);
+    rx_alu_ri(block, 0, 4, REG_R8, CODEGEN_RAS_BYTE_MASK);
+    rx_rm(block, 0, 0, 0x89, REG_R8, REG_R10, (int32_t) offsetof(codegen_ras_state_t, tos));
+    rx_patch(rx_jmp(block), codegen_ibtc_from_ras);
 }
 #        endif
 #    endif
@@ -4467,6 +4482,16 @@ codegen_ras_flush(void)
 }
 
 void
+codegen_ras_flush_vpage(uint32_t vpage)
+{
+    const uint32_t b = vpage & 32767u;
+
+    if (LIKELY(!(codegen_code_vpage_bloom[b >> 6] & (1ull << (b & 63u)))))
+        return;
+    codegen_ras_flush();
+}
+
+void
 codegen_ibtc_insert_nr(uint32_t nr, uint16_t dirty_bit)
 {
     /* Only cache 32-bit paged protected-mode blocks (PG=1, CD=0, PM=1, USE32=1,
@@ -4490,7 +4515,7 @@ codegen_ibtc_insert_nr(uint32_t nr, uint16_t dirty_bit)
     codegen_ibtc_entry_t *e1      = e0 + 1;
     const uint32_t        cur_gen = codegen_ibtc_gen;
     const uint32_t        st      = ((uint32_t) cpu_cur_status & ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ))
-                                    | ((uint32_t) (cpu_state.npxc & 0x0f00u) << 16)
+                                    | ((uint32_t) codegen_npxc_class(cpu_state.npxc) << 16)
                                     | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
 
     /* Fast-return on already-cached (key, gen, status) in either way of the
@@ -4597,17 +4622,21 @@ codegen_ras_unlink_target(uint32_t dst_nr)
 void
 codegen_ras_try_bind(codeblock_t *block, uint32_t nr)
 {
-    const uint32_t       tos = codegen_ras_tos;
-    codegen_ras_entry_t *ras = codegen_ras_top();
+    const uint32_t       tos       = codegen_ras_tos;
+    codegen_ras_entry_t *ras       = codegen_ras_top();
+    uint8_t             *old_entry = ras->entry;
+    const uint32_t       cur_st    = codegen_ras_state.link_status;
 
-    if (LIKELY(ras->entry != NULL))
+    if (LIKELY((old_entry != NULL)
+               && ((old_entry <= CODEGEN_RAS_SKIP) || (ras->status == cur_st))))
         return;
 
     const uint64_t key = ((uint64_t) cs << 32) | (uint64_t) cpu_state.pc;
     if (ras->key != key)
         return;
 
-    const uint32_t call_nr = ras->call_nr;
+    const uint32_t call_nr   = ras->call_nr;
+    const int      is_rebind = (old_entry > CODEGEN_RAS_SKIP);
 
     /* Pop tos so the RAS stays aligned with the guest call stack even during
        warm-up runs (runs_left > 0) or for permanently ineligible return targets. */
@@ -4625,6 +4654,16 @@ codegen_ras_try_bind(codeblock_t *block, uint32_t nr)
 
     if ((cl->entry_imm == NULL) || (cl->status_imm == NULL))
         return;
+    if (is_rebind && (++cl->rebind_cnt > 8u)) {
+        /* Call site genuinely oscillates npxc/status (e.g. FLDCW wrapper):
+           demote to CODEGEN_RAS_SKIP so future RETs pop tos in ras_ret and
+           use IBTC directly without bouncing to C. */
+        const uint64_t skip = (uint64_t) (uintptr_t) CODEGEN_RAS_SKIP;
+
+        codegen_ras_unlink_caller(call_nr);
+        memcpy(cl->entry_imm, &skip, sizeof(skip));
+        return;
+    }
     if (!caller->valid || (caller->flags & CODEBLOCK_NO_IMMEDIATES)
         || block->page_mask2
         || (block->flags & (CODEBLOCK_NO_IMMEDIATES | CODEBLOCK_CHECKED))
@@ -4640,9 +4679,7 @@ codegen_ras_try_bind(codeblock_t *block, uint32_t nr)
         return;
     }
 
-    const uint32_t st = ((uint32_t) cpu_cur_status & ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ))
-                        | ((uint32_t) (cpu_state.npxc & 0x0f00u) << 16)
-                        | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
+    const uint32_t st = cur_st;
     const uint64_t ep = (uint64_t) (uintptr_t) entry;
 
     if (cl->target_nr != nr) {
@@ -4711,6 +4748,7 @@ codegen_direct_init(void)
     memset(codegen_direct_full, 0, sizeof(codegen_direct_full));
     memset(codegen_direct_tail_jmp, 0, sizeof(codegen_direct_tail_jmp));
     memset(codegen_ibtc, 0, sizeof(codegen_ibtc));
+    memset(codegen_code_vpage_bloom, 0, sizeof(codegen_code_vpage_bloom));
     codegen_ibtc_gen = 1u;
     codegen_ras_tos  = 0;
     for (uint32_t i = 0; i < CODEGEN_RAS_SIZE; i++) {
@@ -4753,6 +4791,7 @@ codegen_direct_init(void)
         codegen_ras_call_links[c].entry_imm  = NULL;
         codegen_ras_call_links[c].status_imm = NULL;
         codegen_ras_call_links[c].target_nr  = CODEGEN_DIRECT_NONE;
+        codegen_ras_call_links[c].rebind_cnt = 0;
         codegen_ras_call_links[c].prev_in    = CODEGEN_DIRECT_NONE;
         codegen_ras_call_links[c].next_in    = CODEGEN_DIRECT_NONE;
     }
@@ -5262,6 +5301,7 @@ codegen_direct_clear_block(uint32_t src_nr)
     codegen_ras_unlink_caller(src_nr);
     codegen_ras_call_links[src_nr].entry_imm  = NULL;
     codegen_ras_call_links[src_nr].status_imm = NULL;
+    codegen_ras_call_links[src_nr].rebind_cnt = 0;
     codegen_direct_entry[src_nr]              = NULL;
     for (uint32_t c = 0; c < CODEGEN_LINK_SLOTS; c++) {
         const uint32_t site = src_nr * CODEGEN_LINK_SLOTS + c;
@@ -5564,6 +5604,10 @@ codegen_direct_emit_entry(codeblock_t *block)
     if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
         codegen_direct_entry[nr] = NULL;
         return;
+    }
+    {
+        const uint32_t vp = (block->pc >> 12) & 32767u;
+        codegen_code_vpage_bloom[vp >> 6] |= (1ull << (vp & 63u));
     }
     if (!(block->flags & CODEBLOCK_STATIC_TOP)) {
         codegen_direct_entry[nr] = link_entry;

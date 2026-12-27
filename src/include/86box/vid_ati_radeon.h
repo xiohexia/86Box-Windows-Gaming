@@ -741,6 +741,7 @@ void     radeon_2d_soft_reset(radeon_t *dev);
 void     radeon_2d_materialize_fast_clear(radeon_t *dev);
 uint32_t radeon_2d_read(radeon_t *dev, uint32_t addr, int *handled);
 int      radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val);
+void     radeon_2d_hostdata_bulk(radeon_t *dev, const uint32_t *dws, uint32_t count, int ends_with_last);
 int      radeon_2d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count);
 
 /* 3D / TCL engine module (vid_ati_radeon_3d.c) */
