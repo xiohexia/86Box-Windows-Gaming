@@ -293,9 +293,10 @@ snapshot_register_ram(void)
 static int
 snapshot_save_now(const char *path)
 {
-    /* Protect the real .vhd images from any writes after this snapshot. */
-    if (!hdd_overlay_is_enabled())
-        hdd_overlay_set_enabled(1);
+    /* Do NOT silently enable hdd_overlay here: saving a snapshot during live
+       gameplay must keep disk writes persistent to the real .vhd images so
+       subsequent guest saves are never lost on exit. Only loading a snapshot
+       (or explicit --snapshot-overlay) enforces the RAM-backed CoW overlay. */
 
     for (int i = 0; i < snap_num_quiesce; i++) {
         if (snap_quiesce[i].pre_save)

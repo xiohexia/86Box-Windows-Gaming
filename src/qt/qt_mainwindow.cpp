@@ -85,6 +85,7 @@ extern void nmi_raise(void);
 extern int  cpu_turbo_button_available(void);
 extern int  cpu_turbo_button_get(void);
 extern void cpu_turbo_button_set(int turbo);
+extern int  hdd_overlay_is_enabled(void);
 
 extern bool cpu_thread_running;
 };
@@ -610,10 +611,15 @@ MainWindow::MainWindow(QWidget *parent)
     connect(this, &MainWindow::showMessageForNonQtThread, this, &MainWindow::showMessage_, Qt::QueuedConnection);
 
     connect(this, &MainWindow::setTitle, this, [this](const QString &title) {
+        const bool ovl = (hdd_overlay_is_enabled() != 0);
+        if (ovl) {
+            const QString tag = tr(" [RAM Overlay - disk writes not saved]");
+            if (!windowTitle().endsWith(tag))
+                setWindowTitle(windowTitle() + tag);
+        }
         if (hide_tool_bar)
             return;
-        else
-            toolbar_text = title;
+        toolbar_text = ovl ? (tr("[RAM Overlay - disk writes not saved] ") + title) : title;
         toolbar_label->setText(toolbar_label->fontMetrics().elidedText(toolbar_text, Qt::ElideRight, toolbar_label->width()));
     });
 
