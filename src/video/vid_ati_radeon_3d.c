@@ -3905,6 +3905,336 @@ r200_ensure_scratch_verts(radeon_t *dev, uint32_t need_bytes)
     return dev->r3d.scratch_verts;
 }
 
+/* Dedicated out-of-line multi-array vertex gather for Catalyst 6.2 OpenGL VBPNTR
+   (3+1+2 or 3+1+2+2 separate pos3/color/uv0[/uv1] arrays, e.g. Quake 3 / Jedi Academy).
+   Kept out of r200_3d_draw() so GCC keeps hot loop state in registers without stack
+   spills, and packs attributes in 64-bit scalar registers before linear WC stores to
+   avoid partial-store -> 16B-load forwarding stalls. */
+static inline void
+r200_store_vtx_q4(uint8_t *dst, uint64_t q0, uint64_t q1, uint64_t q2, uint64_t q3, int out_dw)
+{
+    memcpy(dst + 0, &q0, 8);
+    memcpy(dst + 8, &q1, 8);
+    memcpy(dst + 16, &q2, 8);
+    if (out_dw == 8)
+        memcpy(dst + 24, &q3, 8);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static uint32_t
+r200_fetch_fast_312x(radeon_t *dev, const uint16_t *ibp, uint32_t eff_n,
+                     uint16_t *inds, uint32_t *r2_remap, uint32_t gen_hi,
+                     uint8_t *v_dst_base, uint32_t out_dw, int has_a3)
+{
+    const uint32_t b0       = dev->r3d.vb_arrays[0].addr;
+    const uint32_t s0       = dev->r3d.vb_arrays[0].stride * 4u;
+    const uint32_t b1       = dev->r3d.vb_arrays[1].addr;
+    const uint32_t s1       = dev->r3d.vb_arrays[1].stride * 4u;
+    const uint32_t b2       = dev->r3d.vb_arrays[2].addr;
+    const uint32_t s2       = dev->r3d.vb_arrays[2].stride * 4u;
+    const uint32_t b3       = has_a3 ? dev->r3d.vb_arrays[3].addr : 0u;
+    const uint32_t s3       = has_a3 ? (dev->r3d.vb_arrays[3].stride * 4u) : 0u;
+    uint32_t       unpacked = 0u;
+
+    int all_vram = (radeon_mc_is_vram(dev, b0) && radeon_mc_is_vram(dev, b1)
+                    && radeon_mc_is_vram(dev, b2)
+                    && (!has_a3 || radeon_mc_is_vram(dev, b3)));
+    if (all_vram) {
+        uint32_t min_vi, max_vi;
+        r100_ib16_minmax(ibp, eff_n, &min_vi, &max_vi);
+        uint32_t vb0 = radeon_mc_to_vram(dev, b0);
+        uint32_t vb1 = radeon_mc_to_vram(dev, b1);
+        uint32_t vb2 = radeon_mc_to_vram(dev, b2);
+        uint32_t vb3 = has_a3 ? radeon_mc_to_vram(dev, b3) : 0u;
+        if ((uint64_t) vb0 + (uint64_t) max_vi * s0 + 12u <= (uint64_t) dev->vram_size
+            && (uint64_t) vb1 + (uint64_t) max_vi * s1 + 4u <= (uint64_t) dev->vram_size
+            && (uint64_t) vb2 + (uint64_t) max_vi * s2 + 8u <= (uint64_t) dev->vram_size
+            && (!has_a3 || (uint64_t) vb3 + (uint64_t) max_vi * s3 + 8u <= (uint64_t) dev->vram_size)) {
+            const uint8_t *p0 = &dev->svga.vram[vb0];
+            const uint8_t *p1 = &dev->svga.vram[vb1];
+            const uint8_t *p2 = &dev->svga.vram[vb2];
+            const uint8_t *p3 = has_a3 ? &dev->svga.vram[vb3] : NULL;
+            const uint32_t sb = out_dw * 4u;
+            for (uint32_t i = 0; i < eff_n; i++) {
+                uint32_t vi = (uint32_t) ibp[i];
+                uint32_t e  = r2_remap[vi];
+                if ((e & 0xffff0000u) != gen_hi) {
+                    uint32_t rv = unpacked++;
+                    uint64_t q0, q2, q3 = 0u;
+                    uint32_t zf, cf;
+                    r2_remap[vi] = gen_hi | rv;
+                    memcpy(&q0, p0 + vi * s0, 8);
+                    memcpy(&zf, p0 + vi * s0 + 8, 4);
+                    memcpy(&cf, p1 + vi * s1, 4);
+                    memcpy(&q2, p2 + vi * s2, 8);
+                    if (has_a3)
+                        memcpy(&q3, p3 + vi * s3, 8);
+                    r200_store_vtx_q4(v_dst_base + rv * sb, q0, (uint64_t) zf | ((uint64_t) cf << 32), q2, q3, (int) out_dw);
+                    inds[i] = (uint16_t) rv;
+                } else {
+                    inds[i] = (uint16_t) e;
+                }
+            }
+            return unpacked;
+        }
+    }
+
+    uint32_t       pg0 = 0xffffffffu, pg1 = 0xffffffffu, pg2 = 0xffffffffu, pg3 = 0xffffffffu;
+    const uint8_t *pt0 = NULL, *pt1 = NULL, *pt2 = NULL, *pt3 = NULL;
+    int            a123_aligned = ((b1 & 3u) == 0u && (s1 & 3u) == 0u
+                                   && (b2 & 7u) == 0u && (s2 & 7u) == 0u
+                                   && (!has_a3 || ((b3 & 7u) == 0u && (s3 & 7u) == 0u)));
+
+    if (a123_aligned && out_dw == 8u && !has_a3) {
+        /* Hot Catalyst 6.2 OpenGL 3-array path (pos3 + color + uv0 -> 32B vtx, stride 12/4/8):
+           a1 (4B) and a2 (8B) are naturally aligned and never straddle a 4 KB page boundary. */
+        for (uint32_t i = 0; i < eff_n; i++) {
+            uint32_t vi = (uint32_t) ibp[i];
+            uint32_t e  = r2_remap[vi];
+            if ((e & 0xffff0000u) != gen_hi) {
+                uint32_t rv = unpacked++;
+                uint64_t q0, q2;
+                uint32_t zf, cf;
+                r2_remap[vi] = gen_hi | rv;
+
+                uint32_t a0 = b0 + vi * s0;
+                uint32_t o0 = a0 & 0x0fffu;
+                if (__builtin_expect(o0 <= 0x1000u - 12u, 1)) {
+                    uint32_t p0 = a0 & ~0x0fffu;
+                    if (__builtin_expect(p0 != pg0, 0)) {
+                        pg0 = p0;
+                        pt0 = radeon_mc_page_ptr(dev, p0);
+                    }
+                    if (__builtin_expect(pt0 != NULL, 1)) {
+                        memcpy(&q0, pt0 + o0, 8);
+                        memcpy(&zf, pt0 + o0 + 8, 4);
+                    } else {
+                        uint32_t tmp3[3];
+                        radeon_mc_read_bytes(dev, a0, (uint8_t *) tmp3, 12);
+                        q0 = (uint64_t) tmp3[0] | ((uint64_t) tmp3[1] << 32);
+                        zf = tmp3[2];
+                    }
+                } else {
+                    uint32_t tmp3[3];
+                    radeon_mc_read_bytes(dev, a0, (uint8_t *) tmp3, 12);
+                    q0 = (uint64_t) tmp3[0] | ((uint64_t) tmp3[1] << 32);
+                    zf = tmp3[2];
+                }
+
+                uint32_t a1 = b1 + vi * s1;
+                uint32_t p1 = a1 & ~0x0fffu;
+                if (__builtin_expect(p1 != pg1, 0)) {
+                    pg1 = p1;
+                    pt1 = radeon_mc_page_ptr(dev, p1);
+                }
+                if (__builtin_expect(pt1 != NULL, 1))
+                    memcpy(&cf, pt1 + (a1 & 0x0fffu), 4);
+                else
+                    radeon_mc_read_bytes(dev, a1, (uint8_t *) &cf, 4);
+
+                uint32_t a2 = b2 + vi * s2;
+                uint32_t p2 = a2 & ~0x0fffu;
+                if (__builtin_expect(p2 != pg2, 0)) {
+                    pg2 = p2;
+                    pt2 = radeon_mc_page_ptr(dev, p2);
+                }
+                if (__builtin_expect(pt2 != NULL, 1))
+                    memcpy(&q2, pt2 + (a2 & 0x0fffu), 8);
+                else
+                    radeon_mc_read_bytes(dev, a2, (uint8_t *) &q2, 8);
+
+                uint8_t *d8 = v_dst_base + (rv << 5);
+                uint64_t q1 = (uint64_t) zf | ((uint64_t) cf << 32);
+                uint64_t q3 = 0u;
+                memcpy(d8 + 0, &q0, 8);
+                memcpy(d8 + 8, &q1, 8);
+                memcpy(d8 + 16, &q2, 8);
+                memcpy(d8 + 24, &q3, 8);
+                inds[i] = (uint16_t) rv;
+            } else {
+                inds[i] = (uint16_t) e;
+            }
+        }
+        return unpacked;
+    }
+
+    if (a123_aligned && out_dw == 8u && has_a3) {
+        /* Hot Catalyst 6.2 OpenGL 4-array lightmap path (pos3 + color + uv0 + uv1 -> 32B vtx):
+           a1 (4B), a2 (8B), a3 (8B) are naturally aligned and never straddle a 4 KB page. */
+        for (uint32_t i = 0; i < eff_n; i++) {
+            uint32_t vi = (uint32_t) ibp[i];
+            uint32_t e  = r2_remap[vi];
+            if ((e & 0xffff0000u) != gen_hi) {
+                uint32_t rv = unpacked++;
+                uint64_t q0, q2, q3;
+                uint32_t zf, cf;
+                r2_remap[vi] = gen_hi | rv;
+
+                uint32_t a0 = b0 + vi * s0;
+                uint32_t o0 = a0 & 0x0fffu;
+                if (__builtin_expect(o0 <= 0x1000u - 12u, 1)) {
+                    uint32_t p0 = a0 & ~0x0fffu;
+                    if (__builtin_expect(p0 != pg0, 0)) {
+                        pg0 = p0;
+                        pt0 = radeon_mc_page_ptr(dev, p0);
+                    }
+                    if (__builtin_expect(pt0 != NULL, 1)) {
+                        memcpy(&q0, pt0 + o0, 8);
+                        memcpy(&zf, pt0 + o0 + 8, 4);
+                    } else {
+                        uint32_t tmp3[3];
+                        radeon_mc_read_bytes(dev, a0, (uint8_t *) tmp3, 12);
+                        q0 = (uint64_t) tmp3[0] | ((uint64_t) tmp3[1] << 32);
+                        zf = tmp3[2];
+                    }
+                } else {
+                    uint32_t tmp3[3];
+                    radeon_mc_read_bytes(dev, a0, (uint8_t *) tmp3, 12);
+                    q0 = (uint64_t) tmp3[0] | ((uint64_t) tmp3[1] << 32);
+                    zf = tmp3[2];
+                }
+
+                uint32_t a1 = b1 + vi * s1;
+                uint32_t p1 = a1 & ~0x0fffu;
+                if (__builtin_expect(p1 != pg1, 0)) {
+                    pg1 = p1;
+                    pt1 = radeon_mc_page_ptr(dev, p1);
+                }
+                if (__builtin_expect(pt1 != NULL, 1))
+                    memcpy(&cf, pt1 + (a1 & 0x0fffu), 4);
+                else
+                    radeon_mc_read_bytes(dev, a1, (uint8_t *) &cf, 4);
+
+                uint32_t a2 = b2 + vi * s2;
+                uint32_t p2 = a2 & ~0x0fffu;
+                if (__builtin_expect(p2 != pg2, 0)) {
+                    pg2 = p2;
+                    pt2 = radeon_mc_page_ptr(dev, p2);
+                }
+                if (__builtin_expect(pt2 != NULL, 1))
+                    memcpy(&q2, pt2 + (a2 & 0x0fffu), 8);
+                else
+                    radeon_mc_read_bytes(dev, a2, (uint8_t *) &q2, 8);
+
+                uint32_t a3 = b3 + vi * s3;
+                uint32_t p3 = a3 & ~0x0fffu;
+                if (__builtin_expect(p3 != pg3, 0)) {
+                    pg3 = p3;
+                    pt3 = radeon_mc_page_ptr(dev, p3);
+                }
+                if (__builtin_expect(pt3 != NULL, 1))
+                    memcpy(&q3, pt3 + (a3 & 0x0fffu), 8);
+                else
+                    radeon_mc_read_bytes(dev, a3, (uint8_t *) &q3, 8);
+
+                uint8_t *d8 = v_dst_base + (rv << 5);
+                uint64_t q1 = (uint64_t) zf | ((uint64_t) cf << 32);
+                memcpy(d8 + 0, &q0, 8);
+                memcpy(d8 + 8, &q1, 8);
+                memcpy(d8 + 16, &q2, 8);
+                memcpy(d8 + 24, &q3, 8);
+                inds[i] = (uint16_t) rv;
+            } else {
+                inds[i] = (uint16_t) e;
+            }
+        }
+        return unpacked;
+    }
+
+    const uint32_t sb = out_dw * 4u;
+    for (uint32_t i = 0; i < eff_n; i++) {
+        uint32_t vi = (uint32_t) ibp[i];
+        uint32_t e  = r2_remap[vi];
+        if ((e & 0xffff0000u) != gen_hi) {
+            uint32_t rv = unpacked++;
+            uint64_t q0, q2, q3 = 0u;
+            uint32_t zf, cf;
+            r2_remap[vi] = gen_hi | rv;
+
+            uint32_t a0 = b0 + vi * s0;
+            uint32_t o0 = a0 & 0x0fffu;
+            if (__builtin_expect(o0 <= 0x1000u - 12u, 1)) {
+                uint32_t pg = a0 & ~0x0fffu;
+                if (__builtin_expect(pg != pg0, 0)) {
+                    pg0 = pg;
+                    pt0 = radeon_mc_page_ptr(dev, pg);
+                }
+                if (__builtin_expect(pt0 != NULL, 1)) {
+                    memcpy(&q0, pt0 + o0, 8);
+                    memcpy(&zf, pt0 + o0 + 8, 4);
+                } else {
+                    uint32_t tmp3[3];
+                    radeon_mc_read_bytes(dev, a0, (uint8_t *) tmp3, 12);
+                    q0 = (uint64_t) tmp3[0] | ((uint64_t) tmp3[1] << 32);
+                    zf = tmp3[2];
+                }
+            } else {
+                uint32_t tmp3[3];
+                radeon_mc_read_bytes(dev, a0, (uint8_t *) tmp3, 12);
+                q0 = (uint64_t) tmp3[0] | ((uint64_t) tmp3[1] << 32);
+                zf = tmp3[2];
+            }
+
+            uint32_t a1 = b1 + vi * s1;
+            uint32_t o1 = a1 & 0x0fffu;
+            if (__builtin_expect(o1 <= 0x1000u - 4u, 1)) {
+                uint32_t pg = a1 & ~0x0fffu;
+                if (__builtin_expect(pg != pg1, 0)) {
+                    pg1 = pg;
+                    pt1 = radeon_mc_page_ptr(dev, pg);
+                }
+                if (__builtin_expect(pt1 != NULL, 1))
+                    memcpy(&cf, pt1 + o1, 4);
+                else
+                    radeon_mc_read_bytes(dev, a1, (uint8_t *) &cf, 4);
+            } else {
+                radeon_mc_read_bytes(dev, a1, (uint8_t *) &cf, 4);
+            }
+
+            uint32_t a2 = b2 + vi * s2;
+            uint32_t o2 = a2 & 0x0fffu;
+            if (__builtin_expect(o2 <= 0x1000u - 8u, 1)) {
+                uint32_t pg = a2 & ~0x0fffu;
+                if (__builtin_expect(pg != pg2, 0)) {
+                    pg2 = pg;
+                    pt2 = radeon_mc_page_ptr(dev, pg);
+                }
+                if (__builtin_expect(pt2 != NULL, 1))
+                    memcpy(&q2, pt2 + o2, 8);
+                else
+                    radeon_mc_read_bytes(dev, a2, (uint8_t *) &q2, 8);
+            } else {
+                radeon_mc_read_bytes(dev, a2, (uint8_t *) &q2, 8);
+            }
+
+            if (has_a3) {
+                uint32_t a3 = b3 + vi * s3;
+                uint32_t o3 = a3 & 0x0fffu;
+                if (__builtin_expect(o3 <= 0x1000u - 8u, 1)) {
+                    uint32_t pg = a3 & ~0x0fffu;
+                    if (__builtin_expect(pg != pg3, 0)) {
+                        pg3 = pg;
+                        pt3 = radeon_mc_page_ptr(dev, pg);
+                    }
+                    if (__builtin_expect(pt3 != NULL, 1))
+                        memcpy(&q3, pt3 + o3, 8);
+                    else
+                        radeon_mc_read_bytes(dev, a3, (uint8_t *) &q3, 8);
+                } else {
+                    radeon_mc_read_bytes(dev, a3, (uint8_t *) &q3, 8);
+                }
+            }
+            r200_store_vtx_q4(v_dst_base + rv * sb, q0, (uint64_t) zf | ((uint64_t) cf << 32), q2, q3, (int) out_dw);
+            inds[i] = (uint16_t) rv;
+        } else {
+            inds[i] = (uint16_t) e;
+        }
+    }
+    return unpacked;
+}
+
 static void
 r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t vf_cntl,
              const uint32_t *inline_dw, uint32_t inline_cnt, int use_gen_vb, uint32_t gen_vb_addr)
@@ -4384,226 +4714,8 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                                          && dev->r3d.vb_arrays[3].asize == 2u)));
 
                 if (fast_312x) {
-                    const int      has_a3 = (dev->r3d.num_vb_arrays == 4u);
-                    const int      pad_a3 = (!has_a3 && out_dw == 8u);
-                    const uint32_t b0     = dev->r3d.vb_arrays[0].addr;
-                    const uint32_t s0     = dev->r3d.vb_arrays[0].stride * 4u;
-                    const uint32_t b1     = dev->r3d.vb_arrays[1].addr;
-                    const uint32_t s1     = dev->r3d.vb_arrays[1].stride * 4u;
-                    const uint32_t b2     = dev->r3d.vb_arrays[2].addr;
-                    const uint32_t s2     = dev->r3d.vb_arrays[2].stride * 4u;
-                    const uint32_t b3     = has_a3 ? dev->r3d.vb_arrays[3].addr : 0u;
-                    const uint32_t s3     = has_a3 ? (dev->r3d.vb_arrays[3].stride * 4u) : 0u;
-
-                    int all_vram = (radeon_mc_is_vram(dev, b0) && radeon_mc_is_vram(dev, b1)
-                                    && radeon_mc_is_vram(dev, b2)
-                                    && (!has_a3 || radeon_mc_is_vram(dev, b3)));
-                    if (all_vram) {
-                        uint32_t min_vi, max_vi;
-                        r100_ib16_minmax(ibp, eff_n, &min_vi, &max_vi);
-                        uint32_t vb0 = radeon_mc_to_vram(dev, b0);
-                        uint32_t vb1 = radeon_mc_to_vram(dev, b1);
-                        uint32_t vb2 = radeon_mc_to_vram(dev, b2);
-                        uint32_t vb3 = has_a3 ? radeon_mc_to_vram(dev, b3) : 0u;
-                        if ((uint64_t) vb0 + (uint64_t) max_vi * s0 + 12u > (uint64_t) dev->vram_size
-                            || (uint64_t) vb1 + (uint64_t) max_vi * s1 + 4u > (uint64_t) dev->vram_size
-                            || (uint64_t) vb2 + (uint64_t) max_vi * s2 + 8u > (uint64_t) dev->vram_size
-                            || (has_a3 && (uint64_t) vb3 + (uint64_t) max_vi * s3 + 8u > (uint64_t) dev->vram_size)) {
-                            all_vram = 0;
-                        } else {
-                            const uint8_t *p0 = &dev->svga.vram[vb0];
-                            const uint8_t *p1 = &dev->svga.vram[vb1];
-                            const uint8_t *p2 = &dev->svga.vram[vb2];
-                            const uint8_t *p3 = has_a3 ? &dev->svga.vram[vb3] : NULL;
-                            for (uint32_t i = 0; i < eff_n; i++) {
-                                uint32_t vi = (uint32_t) ibp[i];
-                                uint32_t e  = r2_remap[vi];
-                                if ((e & 0xffff0000u) != gen_hi) {
-                                    uint32_t rv = unpacked++;
-                                    uint32_t vtmp[8];
-                                    r2_remap[vi] = gen_hi | rv;
-                                    memcpy(&vtmp[0], p0 + vi * s0, 12);
-                                    memcpy(&vtmp[3], p1 + vi * s1, 4);
-                                    memcpy(&vtmp[4], p2 + vi * s2, 8);
-                                    if (has_a3)
-                                        memcpy(&vtmp[6], p3 + vi * s3, 8);
-                                    else if (pad_a3) {
-                                        vtmp[6] = 0u;
-                                        vtmp[7] = 0u;
-                                    }
-                                    if (out_dw == 8u)
-                                        memcpy(v_dst_base + (rv << 5), vtmp, 32u);
-                                    else
-                                        memcpy(v_dst_base + rv * 24u, vtmp, 24u);
-                                    inds[i] = (uint16_t) rv;
-                                } else {
-                                    inds[i] = (uint16_t) e;
-                                }
-                            }
-                        }
-                    }
-
-                    if (!all_vram) {
-                        uint32_t       pg0 = 0xffffffffu, pg1 = 0xffffffffu, pg2 = 0xffffffffu, pg3 = 0xffffffffu;
-                        const uint8_t *pt0 = NULL, *pt1 = NULL, *pt2 = NULL, *pt3 = NULL;
-                        int aligned_all = ((b0 & 15u) == 0u && (s0 & 15u) == 0u
-                                           && (b1 & 3u) == 0u && (s1 & 3u) == 0u
-                                           && (b2 & 7u) == 0u && (s2 & 7u) == 0u
-                                           && (!has_a3 || ((b3 & 7u) == 0u && (s3 & 7u) == 0u)));
-                        if (aligned_all) {
-                            for (uint32_t i = 0; i < eff_n; i++) {
-                                uint32_t vi = (uint32_t) ibp[i];
-                                uint32_t e  = r2_remap[vi];
-                                if ((e & 0xffff0000u) != gen_hi) {
-                                    uint32_t rv = unpacked++;
-                                    uint32_t vtmp[8];
-                                    r2_remap[vi] = gen_hi | rv;
-
-                                    uint32_t a0 = b0 + vi * s0;
-                                    uint32_t p0 = a0 & ~0x0fffu;
-                                    if (__builtin_expect(p0 != pg0, 0)) {
-                                        pg0 = p0;
-                                        pt0 = radeon_mc_page_ptr(dev, p0);
-                                    }
-                                    if (__builtin_expect(pt0 != NULL, 1))
-                                        memcpy(&vtmp[0], pt0 + (a0 & 0x0fffu), 12);
-                                    else
-                                        radeon_mc_read_bytes(dev, a0, (uint8_t *) &vtmp[0], 12);
-
-                                    uint32_t a1 = b1 + vi * s1;
-                                    uint32_t p1 = a1 & ~0x0fffu;
-                                    if (__builtin_expect(p1 != pg1, 0)) {
-                                        pg1 = p1;
-                                        pt1 = radeon_mc_page_ptr(dev, p1);
-                                    }
-                                    if (__builtin_expect(pt1 != NULL, 1))
-                                        memcpy(&vtmp[3], pt1 + (a1 & 0x0fffu), 4);
-                                    else
-                                        radeon_mc_read_bytes(dev, a1, (uint8_t *) &vtmp[3], 4);
-
-                                    uint32_t a2 = b2 + vi * s2;
-                                    uint32_t p2 = a2 & ~0x0fffu;
-                                    if (__builtin_expect(p2 != pg2, 0)) {
-                                        pg2 = p2;
-                                        pt2 = radeon_mc_page_ptr(dev, p2);
-                                    }
-                                    if (__builtin_expect(pt2 != NULL, 1))
-                                        memcpy(&vtmp[4], pt2 + (a2 & 0x0fffu), 8);
-                                    else
-                                        radeon_mc_read_bytes(dev, a2, (uint8_t *) &vtmp[4], 8);
-
-                                    if (has_a3) {
-                                        uint32_t a3 = b3 + vi * s3;
-                                        uint32_t p3 = a3 & ~0x0fffu;
-                                        if (__builtin_expect(p3 != pg3, 0)) {
-                                            pg3 = p3;
-                                            pt3 = radeon_mc_page_ptr(dev, p3);
-                                        }
-                                        if (__builtin_expect(pt3 != NULL, 1))
-                                            memcpy(&vtmp[6], pt3 + (a3 & 0x0fffu), 8);
-                                        else
-                                            radeon_mc_read_bytes(dev, a3, (uint8_t *) &vtmp[6], 8);
-                                    } else if (pad_a3) {
-                                        vtmp[6] = 0u;
-                                        vtmp[7] = 0u;
-                                    }
-                                    if (out_dw == 8u)
-                                        memcpy(v_dst_base + (rv << 5), vtmp, 32u);
-                                    else
-                                        memcpy(v_dst_base + rv * 24u, vtmp, 24u);
-                                    inds[i] = (uint16_t) rv;
-                                } else {
-                                    inds[i] = (uint16_t) e;
-                                }
-                            }
-                        } else {
-                            for (uint32_t i = 0; i < eff_n; i++) {
-                                uint32_t vi = (uint32_t) ibp[i];
-                                uint32_t e  = r2_remap[vi];
-                                if ((e & 0xffff0000u) != gen_hi) {
-                                    uint32_t rv = unpacked++;
-                                    uint32_t vtmp[8];
-                                    r2_remap[vi] = gen_hi | rv;
-
-                                    uint32_t a0 = b0 + vi * s0;
-                                    uint32_t o0 = a0 & 0x0fffu;
-                                    if (__builtin_expect(o0 <= 0x1000u - 12u, 1)) {
-                                        uint32_t pg = a0 & ~0x0fffu;
-                                        if (__builtin_expect(pg != pg0, 0)) {
-                                            pg0 = pg;
-                                            pt0 = radeon_mc_page_ptr(dev, pg);
-                                        }
-                                        if (__builtin_expect(pt0 != NULL, 1))
-                                            memcpy(&vtmp[0], pt0 + o0, 12);
-                                        else
-                                            radeon_mc_read_bytes(dev, a0, (uint8_t *) &vtmp[0], 12);
-                                    } else {
-                                        radeon_mc_read_bytes(dev, a0, (uint8_t *) &vtmp[0], 12);
-                                    }
-
-                                    uint32_t a1 = b1 + vi * s1;
-                                    uint32_t o1 = a1 & 0x0fffu;
-                                    if (__builtin_expect(o1 <= 0x1000u - 4u, 1)) {
-                                        uint32_t pg = a1 & ~0x0fffu;
-                                        if (__builtin_expect(pg != pg1, 0)) {
-                                            pg1 = pg;
-                                            pt1 = radeon_mc_page_ptr(dev, pg);
-                                        }
-                                        if (__builtin_expect(pt1 != NULL, 1))
-                                            memcpy(&vtmp[3], pt1 + o1, 4);
-                                        else
-                                            radeon_mc_read_bytes(dev, a1, (uint8_t *) &vtmp[3], 4);
-                                    } else {
-                                        radeon_mc_read_bytes(dev, a1, (uint8_t *) &vtmp[3], 4);
-                                    }
-
-                                    uint32_t a2 = b2 + vi * s2;
-                                    uint32_t o2 = a2 & 0x0fffu;
-                                    if (__builtin_expect(o2 <= 0x1000u - 8u, 1)) {
-                                        uint32_t pg = a2 & ~0x0fffu;
-                                        if (__builtin_expect(pg != pg2, 0)) {
-                                            pg2 = pg;
-                                            pt2 = radeon_mc_page_ptr(dev, pg);
-                                        }
-                                        if (__builtin_expect(pt2 != NULL, 1))
-                                            memcpy(&vtmp[4], pt2 + o2, 8);
-                                        else
-                                            radeon_mc_read_bytes(dev, a2, (uint8_t *) &vtmp[4], 8);
-                                    } else {
-                                        radeon_mc_read_bytes(dev, a2, (uint8_t *) &vtmp[4], 8);
-                                    }
-
-                                    if (has_a3) {
-                                        uint32_t a3 = b3 + vi * s3;
-                                        uint32_t o3 = a3 & 0x0fffu;
-                                        if (__builtin_expect(o3 <= 0x1000u - 8u, 1)) {
-                                            uint32_t pg = a3 & ~0x0fffu;
-                                            if (__builtin_expect(pg != pg3, 0)) {
-                                                pg3 = pg;
-                                                pt3 = radeon_mc_page_ptr(dev, pg);
-                                            }
-                                            if (__builtin_expect(pt3 != NULL, 1))
-                                                memcpy(&vtmp[6], pt3 + o3, 8);
-                                            else
-                                                radeon_mc_read_bytes(dev, a3, (uint8_t *) &vtmp[6], 8);
-                                        } else {
-                                            radeon_mc_read_bytes(dev, a3, (uint8_t *) &vtmp[6], 8);
-                                        }
-                                    } else if (pad_a3) {
-                                        vtmp[6] = 0u;
-                                        vtmp[7] = 0u;
-                                    }
-                                    if (out_dw == 8u)
-                                        memcpy(v_dst_base + (rv << 5), vtmp, 32u);
-                                    else
-                                        memcpy(v_dst_base + rv * 24u, vtmp, 24u);
-                                    inds[i] = (uint16_t) rv;
-                                } else {
-                                    inds[i] = (uint16_t) e;
-                                }
-                            }
-                        }
-                    }
+                    unpacked = r200_fetch_fast_312x(dev, ibp, eff_n, inds, r2_remap, gen_hi,
+                                                    v_dst_base, out_dw, dev->r3d.num_vb_arrays == 4u);
                 } else {
                 if (!fast_1arr)
                     memset(vc.valid, 0, sizeof(vc.valid));
