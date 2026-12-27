@@ -3920,6 +3920,32 @@ r200_store_vtx_q4(uint8_t *dst, uint64_t q0, uint64_t q1, uint64_t q2, uint64_t 
         memcpy(dst + 24, &q3, 8);
 }
 
+static inline const uint8_t *
+r200_mc_contig_ptr(radeon_t *dev, uint32_t mc_addr, uint64_t span)
+{
+    if (__builtin_expect(span == 0u || span > 0x1000000ull || (uint64_t) mc_addr + span > 0x100000000ull, 0))
+        return NULL;
+    if (radeon_mc_is_vram(dev, mc_addr)) {
+        uint32_t vb = radeon_mc_to_vram(dev, mc_addr);
+        if ((uint64_t) vb + span <= (uint64_t) dev->vram_size)
+            return &dev->svga.vram[vb];
+        return NULL;
+    }
+    uint32_t       p_lo = mc_addr & ~0x0fffu;
+    const uint8_t *base = radeon_mc_page_ptr(dev, p_lo);
+    if (__builtin_expect(base == NULL, 0))
+        return NULL;
+    uint32_t last = mc_addr + (uint32_t) span - 1u;
+    if (__builtin_expect((mc_addr ^ last) < 4096u, 1))
+        return base + (mc_addr & 0x0fffu);
+    uint32_t p_hi = last & ~0x0fffu;
+    for (uint32_t pg = p_lo + 4096u; pg <= p_hi; pg += 4096u) {
+        if (__builtin_expect(radeon_mc_page_ptr(dev, pg) != base + (pg - p_lo), 0))
+            return NULL;
+    }
+    return base + (mc_addr & 0x0fffu);
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
@@ -3938,40 +3964,37 @@ r200_fetch_fast_312x(radeon_t *dev, const uint16_t *ibp, uint32_t eff_n,
     const uint32_t s3       = has_a3 ? (dev->r3d.vb_arrays[3].stride * 4u) : 0u;
     uint32_t       unpacked = 0u;
 
-    int all_vram = (radeon_mc_is_vram(dev, b0) && radeon_mc_is_vram(dev, b1)
-                    && radeon_mc_is_vram(dev, b2)
-                    && (!has_a3 || radeon_mc_is_vram(dev, b3)));
-    if (all_vram) {
-        uint32_t min_vi, max_vi;
-        r100_ib16_minmax(ibp, eff_n, &min_vi, &max_vi);
-        uint32_t vb0 = radeon_mc_to_vram(dev, b0);
-        uint32_t vb1 = radeon_mc_to_vram(dev, b1);
-        uint32_t vb2 = radeon_mc_to_vram(dev, b2);
-        uint32_t vb3 = has_a3 ? radeon_mc_to_vram(dev, b3) : 0u;
-        if ((uint64_t) vb0 + (uint64_t) max_vi * s0 + 12u <= (uint64_t) dev->vram_size
-            && (uint64_t) vb1 + (uint64_t) max_vi * s1 + 4u <= (uint64_t) dev->vram_size
-            && (uint64_t) vb2 + (uint64_t) max_vi * s2 + 8u <= (uint64_t) dev->vram_size
-            && (!has_a3 || (uint64_t) vb3 + (uint64_t) max_vi * s3 + 8u <= (uint64_t) dev->vram_size)) {
-            const uint8_t *p0 = &dev->svga.vram[vb0];
-            const uint8_t *p1 = &dev->svga.vram[vb1];
-            const uint8_t *p2 = &dev->svga.vram[vb2];
-            const uint8_t *p3 = has_a3 ? &dev->svga.vram[vb3] : NULL;
-            const uint32_t sb = out_dw * 4u;
+    /* Unified direct host-pointer fast path for both VRAM and single-page /
+       physically contiguous AGP GART arrays (100% of Catalyst 6.2 OpenGL draws). */
+    uint32_t min_vi, max_vi;
+    r100_ib16_minmax(ibp, eff_n, &min_vi, &max_vi);
+    const uint8_t *p0 = r200_mc_contig_ptr(dev, b0, (uint64_t) max_vi * s0 + 12u);
+    const uint8_t *p1 = p0 ? r200_mc_contig_ptr(dev, b1, (uint64_t) max_vi * s1 + 4u) : NULL;
+    const uint8_t *p2 = p1 ? r200_mc_contig_ptr(dev, b2, (uint64_t) max_vi * s2 + 8u) : NULL;
+    const uint8_t *p3 = (p2 && has_a3) ? r200_mc_contig_ptr(dev, b3, (uint64_t) max_vi * s3 + 8u) : NULL;
+
+    if (__builtin_expect(p2 != NULL && (!has_a3 || p3 != NULL), 1)) {
+        if (out_dw == 8u && !has_a3 && s0 == 12u && s1 == 4u && s2 == 8u) {
             for (uint32_t i = 0; i < eff_n; i++) {
                 uint32_t vi = (uint32_t) ibp[i];
                 uint32_t e  = r2_remap[vi];
                 if ((e & 0xffff0000u) != gen_hi) {
-                    uint32_t rv = unpacked++;
-                    uint64_t q0, q2, q3 = 0u;
-                    uint32_t zf, cf;
-                    r2_remap[vi] = gen_hi | rv;
-                    memcpy(&q0, p0 + vi * s0, 8);
-                    memcpy(&zf, p0 + vi * s0 + 8, 4);
-                    memcpy(&cf, p1 + vi * s1, 4);
-                    memcpy(&q2, p2 + vi * s2, 8);
-                    if (has_a3)
-                        memcpy(&q3, p3 + vi * s3, 8);
-                    r200_store_vtx_q4(v_dst_base + rv * sb, q0, (uint64_t) zf | ((uint64_t) cf << 32), q2, q3, (int) out_dw);
+                    uint32_t       rv = unpacked++;
+                    uint64_t       q0, q2;
+                    uint32_t       zf, cf;
+                    const uint8_t *sp0 = p0 + vi * 12u;
+                    r2_remap[vi]       = gen_hi | rv;
+                    memcpy(&q0, sp0, 8);
+                    memcpy(&zf, sp0 + 8, 4);
+                    memcpy(&cf, p1 + vi * 4u, 4);
+                    memcpy(&q2, p2 + vi * 8u, 8);
+                    uint8_t *d8 = v_dst_base + (rv << 5);
+                    uint64_t q1 = (uint64_t) zf | ((uint64_t) cf << 32);
+                    uint64_t q3 = 0u;
+                    memcpy(d8 + 0, &q0, 8);
+                    memcpy(d8 + 8, &q1, 8);
+                    memcpy(d8 + 16, &q2, 8);
+                    memcpy(d8 + 24, &q3, 8);
                     inds[i] = (uint16_t) rv;
                 } else {
                     inds[i] = (uint16_t) e;
@@ -3979,6 +4002,56 @@ r200_fetch_fast_312x(radeon_t *dev, const uint16_t *ibp, uint32_t eff_n,
             }
             return unpacked;
         }
+        if (out_dw == 8u && has_a3 && s0 == 12u && s1 == 4u && s2 == 8u && s3 == 8u) {
+            for (uint32_t i = 0; i < eff_n; i++) {
+                uint32_t vi = (uint32_t) ibp[i];
+                uint32_t e  = r2_remap[vi];
+                if ((e & 0xffff0000u) != gen_hi) {
+                    uint32_t       rv = unpacked++;
+                    uint64_t       q0, q2, q3;
+                    uint32_t       zf, cf;
+                    const uint8_t *sp0 = p0 + vi * 12u;
+                    r2_remap[vi]       = gen_hi | rv;
+                    memcpy(&q0, sp0, 8);
+                    memcpy(&zf, sp0 + 8, 4);
+                    memcpy(&cf, p1 + vi * 4u, 4);
+                    memcpy(&q2, p2 + vi * 8u, 8);
+                    memcpy(&q3, p3 + vi * 8u, 8);
+                    uint8_t *d8 = v_dst_base + (rv << 5);
+                    uint64_t q1 = (uint64_t) zf | ((uint64_t) cf << 32);
+                    memcpy(d8 + 0, &q0, 8);
+                    memcpy(d8 + 8, &q1, 8);
+                    memcpy(d8 + 16, &q2, 8);
+                    memcpy(d8 + 24, &q3, 8);
+                    inds[i] = (uint16_t) rv;
+                } else {
+                    inds[i] = (uint16_t) e;
+                }
+            }
+            return unpacked;
+        }
+        const uint32_t sb = out_dw * 4u;
+        for (uint32_t i = 0; i < eff_n; i++) {
+            uint32_t vi = (uint32_t) ibp[i];
+            uint32_t e  = r2_remap[vi];
+            if ((e & 0xffff0000u) != gen_hi) {
+                uint32_t rv = unpacked++;
+                uint64_t q0, q2, q3 = 0u;
+                uint32_t zf, cf;
+                r2_remap[vi] = gen_hi | rv;
+                memcpy(&q0, p0 + vi * s0, 8);
+                memcpy(&zf, p0 + vi * s0 + 8, 4);
+                memcpy(&cf, p1 + vi * s1, 4);
+                memcpy(&q2, p2 + vi * s2, 8);
+                if (has_a3)
+                    memcpy(&q3, p3 + vi * s3, 8);
+                r200_store_vtx_q4(v_dst_base + rv * sb, q0, (uint64_t) zf | ((uint64_t) cf << 32), q2, q3, (int) out_dw);
+                inds[i] = (uint16_t) rv;
+            } else {
+                inds[i] = (uint16_t) e;
+            }
+        }
+        return unpacked;
     }
 
     uint32_t       pg0 = 0xffffffffu, pg1 = 0xffffffffu, pg2 = 0xffffffffu, pg3 = 0xffffffffu;
