@@ -17,7 +17,6 @@ What This Fork Adds Over Upstream 86Box
 * **ATI Radeon R100 (Radeon 7200) & R200 (Radeon 8500) AGP with Native Vulkan 3D:**
   * Runtime-loaded **Vulkan** backend (no link-time Vulkan SDK dependency) supporting Hardware TCL, R200 **PVS 1.1** programmable vertex shaders, and multi-stage ATI fragment shaders.
   * Zero-copy persistent VRAM vertex buffer binding, ReBAR AGP vertex fast paths, ATI Smoothvision FSAA resolve, persistent per-VM `VkPipelineCache`, and async zero-readback `direct_fb` scanout.
-  * Tested heavily in Direct3D 8 and OpenGL titles (e.g., *Star Wars Jedi Knight: Jedi Academy* — full playthrough at 2048×1536 / 60 FPS — *Return to Castle Wolfenstein*, *Need for Speed: Hot Pursuit 2*, *Quake II*).
 * **Virtual Layer-2 Ethernet Hub (`86Box-hub`) & Remote Switch (`NRSWITCH`):**
   * Standalone external **`86Box-hub`** executable (~91 KB on Windows, system DLLs only) that survives guest BSODs, VM reboots, and snapshot loads.
   * Learning Layer-2 Ethernet switch (up to 8 peers) carrying raw Ethernet frames — **IPX/SPX, ARP, NetBIOS, DirectPlay, and UDP LAN broadcast discovery** work identically to a physical LAN switch over Tailscale, NetBird, WireGuard, or direct UDP.
@@ -28,6 +27,16 @@ What This Fork Adds Over Upstream 86Box
   * Full VM snapshot save/load (`--snapshot-load`, `--snapshot-save-at`, `--run-ms`) and RAM-backed copy-on-write disk overlays (`--snapshot-overlay`). Saving a snapshot keeps normal `.vhd` disk writes persistent, while loading a snapshot or launching with `--snapshot-overlay` protects disk images in RAM (indicated in the window title bar).
   * Configurable **PS/2 mouse 200 Hz** polling rate for smooth FPS aiming without bus-mouse IRQ overhead, plus instant native clipboard screenshots on Windows.
   * CPU/host sampling (`CPUPROF`/`CPUSAMP`) and per-frame wall-clock delta-time / VSync-gap telemetry (`dt=avg/p95/max ms(vg,h)`) when `RADEON_LOG=1`.
+
+Tested Games (Windows 98 SE, Pentium III 1400 MHz + Radeon 8500 AGP)
+--------------------------------------------------------------------
+
+| Game | API | Resolution | Status & Notes |
+| --- | --- | --- | --- |
+| *Star Wars Jedi Knight: Jedi Academy* | OpenGL | 2048×1536 | Full playthrough completed; ~60 FPS locked with refractive cloak shaders & 100% median CPU rate |
+| *Return to Castle Wolfenstein* | OpenGL | 1600×1200 / 2048×1536 | Playable near full speed; multiplayer verified over `86Box-hub` LAN |
+| *Need for Speed: Hot Pursuit 2* | Direct3D 8 | 1280×960 / 1600×1200 | Smooth gameplay with cubemap reflections, multi-RT passes, and persistent VRAM vertex buffers |
+| *Quake II* | OpenGL | 1600×1200 | Full speed; LAN multiplayer verified over `86Box-hub` |
 
 Requirements & Notes
 --------------------
