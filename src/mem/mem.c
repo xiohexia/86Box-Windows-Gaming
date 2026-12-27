@@ -1593,7 +1593,7 @@ static int             mem_cr3_cache_ready;
    entry readlookup/writelookup PTE loops and preserve Radeon LFB MMIO caches.
    ABA-free: every TLB/MMIO insertion checks that the new mapping satisfies
    the shadow PTE, invalidating the shadow slot if not. */
-#define MEM_CR3_SHADOW_SLOTS 256u
+#define MEM_CR3_SHADOW_SLOTS 512u
 #define MEM_CR3_SHADOW_MASK  (MEM_CR3_SHADOW_SLOTS - 1u)
 static uint32_t mem_cr3_shadow_pt[MEM_CR3_SHADOW_SLOTS][1024] __attribute__((aligned(64)));
 static uint32_t mem_cr3_shadow_pde[MEM_CR3_SHADOW_SLOTS];
@@ -1605,6 +1605,20 @@ static int      mem_cr3_shadow_wp;
 static uint32_t mem_cr3_shadow_guard;
 static int      mem_cr3_shadow_ready;
 static uint64_t mem_cr3_np_pidx_mask[16];
+static uint32_t mem_cr3_shadow_epoch = 1u;
+static struct {
+    uint32_t pfn;
+    uint32_t epoch;
+} mem_pt_active_cache[64];
+
+static inline void
+mem_cr3_shadow_epoch_bump(void)
+{
+    if (UNLIKELY(++mem_cr3_shadow_epoch == 0u)) {
+        memset(mem_pt_active_cache, 0, sizeof(mem_pt_active_cache));
+        mem_cr3_shadow_epoch = 1u;
+    }
+}
 
 static __inline void
 mem_cr3_shadow_note_insert(uint32_t pg, uint32_t phys, uint32_t need)
@@ -1634,10 +1648,13 @@ mem_cr3_shadow_note_insert(uint32_t pg, uint32_t phys, uint32_t need)
 
                     if ((((cur_pte ^ phys) & ~0xfffu) | (~cur_pte & need)) == 0u)
                         mem_cr3_shadow_pt[s][pg & 0x3ffu] = cur_pte;
-                    else
+                    else {
                         mem_cr3_shadow_pde[s] = 0xffffffffu;
+                        mem_cr3_shadow_epoch_bump();
+                    }
                 } else {
                     mem_cr3_shadow_pde[s] = 0xffffffffu;
+                    mem_cr3_shadow_epoch_bump();
                 }
             }
         }
@@ -2083,7 +2100,17 @@ flushmmucache_cr3_revalidate(void)
                         if (mem_cr3_shadow_used < MEM_CR3_SHADOW_SLOTS) {
                             s = mem_cr3_shadow_used++;
                         } else {
-                            s = (pidx ^ (pidx >> 8)) & MEM_CR3_SHADOW_MASK;
+                            /* Reclaim any dead/stale slot first before evicting a live PDE. */
+                            uint32_t found = 0xffffffffu;
+                            for (uint32_t i = 0; i < MEM_CR3_SHADOW_SLOTS; i++) {
+                                const uint32_t spde = mem_cr3_shadow_pde[i];
+                                if ((spde == 0u) || (spde == 0xffffffffu)
+                                    || (mem_cr3_prev_pd[mem_cr3_slot_pidx[i]] != spde)) {
+                                    found = i;
+                                    break;
+                                }
+                            }
+                            s = (found != 0xffffffffu) ? found : ((pidx ^ (pidx >> 8)) & MEM_CR3_SHADOW_MASK);
                             mem_cr3_pidx_to_slot[mem_cr3_slot_pidx[s]] = 0xffffu;
                         }
                         mem_cr3_pidx_to_slot[pidx] = (uint16_t) s;
@@ -2292,6 +2319,7 @@ flushmmucache_cr3_revalidate(void)
 
     if (UNLIKELY(arm_cnt > 0u))
         mem_pt_watch_arm_batch(arm_pfns, arm_cnt);
+    mem_cr3_shadow_epoch_bump();
 
     if (cr3_read_inval)
         codegen_ras_flush();
@@ -6504,12 +6532,31 @@ mem_pt_is_actively_shadowed(uint32_t pfn)
     return 0;
 }
 
+static inline int
+mem_pt_is_actively_shadowed_fast(uint32_t pfn)
+{
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
+    const uint32_t idx = pfn & 63u;
+    if (LIKELY((mem_pt_active_cache[idx].pfn == pfn)
+               && (mem_pt_active_cache[idx].epoch == mem_cr3_shadow_epoch)))
+        return 1;
+    if (mem_pt_is_actively_shadowed(pfn)) {
+        mem_pt_active_cache[idx].pfn   = pfn;
+        mem_pt_active_cache[idx].epoch = mem_cr3_shadow_epoch;
+        return 1;
+    }
+    return 0;
+#else
+    return mem_pt_is_actively_shadowed(pfn);
+#endif
+}
+
 static void
 mem_write_pt_ramb_page(uint32_t addr, uint8_t val, page_t *page)
 {
     const uint32_t pfn = (uint32_t) (page - pages);
 
-    if (UNLIKELY(!mem_pt_is_actively_shadowed(pfn)))
+    if (UNLIKELY(!mem_pt_is_actively_shadowed_fast(pfn)))
         mem_pt_watch_disarm_one(pfn);
     else
         mem_pt_on_write(pfn);
@@ -6521,7 +6568,7 @@ mem_write_pt_ramw_page(uint32_t addr, uint16_t val, page_t *page)
 {
     const uint32_t pfn = (uint32_t) (page - pages);
 
-    if (UNLIKELY(!mem_pt_is_actively_shadowed(pfn)))
+    if (UNLIKELY(!mem_pt_is_actively_shadowed_fast(pfn)))
         mem_pt_watch_disarm_one(pfn);
     else
         mem_pt_on_write(pfn);
@@ -6533,7 +6580,7 @@ mem_write_pt_raml_page(uint32_t addr, uint32_t val, page_t *page)
 {
     const uint32_t pfn = (uint32_t) (page - pages);
 
-    if (UNLIKELY(!mem_pt_is_actively_shadowed(pfn)))
+    if (UNLIKELY(!mem_pt_is_actively_shadowed_fast(pfn)))
         mem_pt_watch_disarm_one(pfn);
     else
         mem_pt_on_write(pfn);
