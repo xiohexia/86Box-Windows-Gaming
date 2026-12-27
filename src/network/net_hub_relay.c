@@ -381,6 +381,7 @@ rly_handle_msg(net_hub_relay_t *rly, const rly_ep_t *from, const uint8_t *buf, s
                 break;
             }
         }
+        int is_new_sess = 0;
         if (!sess) {
             uint64_t oldest_ms = UINT64_MAX;
             int      oldest    = 0;
@@ -402,6 +403,7 @@ rly_handle_msg(net_hub_relay_t *rly, const rly_ep_t *from, const uint8_t *buf, s
             if (sess->session_id == 0u)
                 sess->session_id = ++rly->next_sess_id;
             memcpy(sess->room_id, rid, HUB_ROOM_ID_LEN);
+            is_new_sess = 1;
         }
 
         memcpy(sess->client_nonce, cnonce, 8u);
@@ -411,6 +413,16 @@ rly_handle_msg(net_hub_relay_t *rly, const rly_ep_t *from, const uint8_t *buf, s
         sess->client_lan_ip   = lan_i;
         sess->client_lan_port = lan_p;
         sess->last_ms         = now_ms;
+
+        if (!rly->cfg.quiet && is_new_sess) {
+            char rhex[HUB_ROOM_ID_LEN * 2 + 1];
+            net_hub_room_id_to_hex(rid, rhex);
+            printf("[relay] Peer joined room %s (sess=0x%08x, %s, pub=%u.%u.%u.%u:%u)\n",
+                   rhex, sess->session_id, from->is_ws ? "WS" : "UDP",
+                   (pub_i >> 24) & 0xffu, (pub_i >> 16) & 0xffu,
+                   (pub_i >> 8) & 0xffu, pub_i & 0xffu, (unsigned) pub_p);
+            fflush(stdout);
+        }
 
         /* Send HUB_RLY_PEER_INFO (28B) to BOTH Host (role=0) and Client (role=1) */
         uint8_t to_host[28];
@@ -687,7 +699,11 @@ net_hub_relay_create(const hub_relay_cfg_t *cfg, char *errbuf, size_t errbuf_sz)
             return NULL;
         }
         int opt = 1;
+#ifdef _WIN32
+        setsockopt(rly->udp_sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *) &opt, sizeof(opt));
+#else
         setsockopt(rly->udp_sock, SOL_SOCKET, SO_REUSEADDR, (const char *) &opt, sizeof(opt));
+#endif
         int buf_sz = 1024 * 1024;
         setsockopt(rly->udp_sock, SOL_SOCKET, SO_RCVBUF, (const char *) &buf_sz, sizeof(buf_sz));
         setsockopt(rly->udp_sock, SOL_SOCKET, SO_SNDBUF, (const char *) &buf_sz, sizeof(buf_sz));

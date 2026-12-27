@@ -119,6 +119,23 @@ detect_default_advertise_ip(char *out, size_t out_sz)
 }
 
 static void
+write_status_error(const char *path, const char *err)
+{
+    if (!path || path[0] == '\0' || !err)
+        return;
+
+    char tmp_path[512];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp)
+        return;
+    fprintf(fp, "error=%s\n", err);
+    fclose(fp);
+    remove(path);
+    rename(tmp_path, path);
+}
+
+static void
 write_status_file(const char *path, const net_hub_server_t *srv, const hub_server_cfg_t *cfg,
                   const char *advertise_host, uint16_t advertise_port, const char *invite_str)
 {
@@ -331,6 +348,7 @@ main(int argc, char **argv)
     net_hub_server_t *srv         = net_hub_server_create(&cfg, errbuf, sizeof(errbuf));
     if (!srv) {
         fprintf(stderr, "[hub] Failed to start: %s\n", errbuf);
+        write_status_error(status_file, errbuf[0] ? errbuf : "Could not bind UDP port");
         return 1;
     }
 
@@ -346,9 +364,24 @@ main(int argc, char **argv)
     uint16_t adv_port = net_hub_server_port(srv);
     if (advertise[0] == '\0') {
         uint32_t pub_ip = net_hub_server_public_ip(srv);
-        if ((cfg.auto_nat || cfg.relay_url[0] != '\0') && pub_ip != 0u) {
-            fmt_ipv4(pub_ip, advertise, sizeof(advertise));
-            adv_port = net_hub_server_public_port(srv);
+        if (cfg.relay_url[0] != '\0') {
+            /* In On-Demand relay mode, ONLY embed a real discovered WAN IP — never fall
+               back to a host-only Tailscale/LAN IP that breaks non-Tailscale clients! */
+            if (pub_ip != 0u) {
+                fmt_ipv4(pub_ip, advertise, sizeof(advertise));
+                adv_port = net_hub_server_public_port(srv);
+            }
+        } else if (cfg.auto_nat) {
+            if (pub_ip != 0u) {
+                fmt_ipv4(pub_ip, advertise, sizeof(advertise));
+                adv_port = net_hub_server_public_port(srv);
+            } else {
+                const hub_nat_state_t *nat = net_hub_server_nat(srv);
+                if (nat && nat->lan_ip != 0u)
+                    fmt_ipv4(nat->lan_ip, advertise, sizeof(advertise));
+                else
+                    detect_default_advertise_ip(advertise, sizeof(advertise));
+            }
         } else {
             detect_default_advertise_ip(advertise, sizeof(advertise));
         }

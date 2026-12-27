@@ -1134,7 +1134,13 @@ net_hub_server_create(const hub_server_cfg_t *cfg, char *errbuf, size_t errbuf_s
     }
 
     int opt = 1;
+#ifdef _WIN32
+    /* On Windows, SO_REUSEADDR lets multiple processes bind the same UDP port and
+       silently steal STUN/peer packets from one another. Enforce exclusive bind. */
+    setsockopt(srv->sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *) &opt, sizeof(opt));
+#else
     setsockopt(srv->sock, SOL_SOCKET, SO_REUSEADDR, (const char *) &opt, sizeof(opt));
+#endif
 
     int buf_sz = 1024 * 1024;
     setsockopt(srv->sock, SOL_SOCKET, SO_RCVBUF, (const char *) &buf_sz, sizeof(buf_sz));

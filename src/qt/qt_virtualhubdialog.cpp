@@ -39,6 +39,7 @@
 #include <QSpinBox>
 #include <QTableWidget>
 #include <QTextStream>
+#include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -472,16 +473,38 @@ VirtualHubDialog::onGenerateKey()
 void
 VirtualHubDialog::onCopyInvite()
 {
-    if (!lastGeneratedInvite.isEmpty() && comboHostMode->currentIndex() != HOST_MODE_LAN_TS) {
-        if (auto *cb = QApplication::clipboard())
-            cb->setText(lastGeneratedInvite);
-        setFeedback(tr("Copied active invite string to clipboard."));
+    const int mode = comboHostMode->currentIndex();
+    if (mode != HOST_MODE_LAN_TS) {
+        /* If dialog was reopened while hub is still running, recover active invite from status file */
+        if (lastGeneratedInvite.isEmpty()) {
+            const QString sfPath = QDir::temp().filePath(
+                QStringLiteral("86box_hub_status_%1.txt").arg(spinPort->value()));
+            QFile f(sfPath);
+            if (f.exists() && f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                QTextStream in(&f);
+                while (!in.atEnd()) {
+                    const QString line = in.readLine();
+                    if (line.startsWith(QLatin1String("invite="))) {
+                        lastGeneratedInvite = line.mid(7).trimmed();
+                        break;
+                    }
+                }
+                f.close();
+            }
+        }
+        if (!lastGeneratedInvite.isEmpty()) {
+            if (auto *cb = QApplication::clipboard())
+                cb->setText(lastGeneratedInvite);
+            setFeedback(tr("Copied active invite string to clipboard."));
+            return;
+        }
+        setFeedback(tr("Click Launch Hub & Connect first so NAT/STUN discovery can build the internet invite."), true);
         return;
     }
 
     QString adv = comboAdvIp->currentText().trimmed();
     QString key = editKey->text().trimmed();
-    if (comboHostMode->currentIndex() == HOST_MODE_LAN_TS && adv.isEmpty()) {
+    if (adv.isEmpty()) {
         setFeedback(tr("Enter an Advertise IP or hostname first."), true);
         return;
     }
@@ -492,30 +515,11 @@ VirtualHubDialog::onCopyInvite()
 
     hub_invite_t inv;
     memset(&inv, 0, sizeof(inv));
-    if (!adv.isEmpty())
-        snprintf(inv.host, sizeof(inv.host), "%s", adv.toUtf8().constData());
+    snprintf(inv.host, sizeof(inv.host), "%s", adv.toUtf8().constData());
     inv.port  = static_cast<uint16_t>(spinPort->value());
     inv.flags = static_cast<uint8_t>((chkEncrypt->isChecked() ? HUB_FLAG_ENCRYPT : 0u)
                                      | (chkDhcp->isChecked() ? HUB_FLAG_DHCP : 0u));
     snprintf(inv.key, sizeof(inv.key), "%s", key.toUtf8().constData());
-
-    if (comboHostMode->currentIndex() == HOST_MODE_ONDEMAND) {
-        QString rurl = editRelayUrl->text().trimmed();
-        if (rurl.isEmpty()) {
-            setFeedback(tr("Enter a Relay Server URL first (or switch to Auto Direct / LAN mode)."), true);
-            return;
-        }
-        if (curRoomIdHex.length() < static_cast<int>(HUB_ROOM_ID_LEN * 2)) {
-            uint8_t rid[HUB_ROOM_ID_LEN];
-            char    rhex[HUB_ROOM_ID_LEN * 2 + 1];
-            net_hub_random_bytes(rid, sizeof(rid));
-            net_hub_room_id_to_hex(rid, rhex);
-            curRoomIdHex = QString::fromLatin1(rhex);
-        }
-        net_hub_hex_to_room_id(curRoomIdHex.toLatin1().constData(), inv.room_id);
-        snprintf(inv.relay, sizeof(inv.relay), "%s", rurl.toUtf8().constData());
-        inv.flags |= HUB_FLAG_ENCRYPT | HUB_FLAG_RELAY;
-    }
 
     char out[640] = "";
     if (!net_hub_invite_encode(&inv, out, sizeof(out))) {
@@ -535,6 +539,16 @@ VirtualHubDialog::onStartLocalHub()
     if (mode == HOST_MODE_ONDEMAND && editRelayUrl->text().trimmed().isEmpty()) {
         setFeedback(tr("Please enter a Relay Server URL (e.g. wss://your-relay.ts.net or udp://host:8087)."), true);
         return;
+    }
+
+    /* If we are already connected as Admin to an existing local hub, shut it down cleanly
+       first so it releases the UDP port (and router UPnP/NAT-PMP mapping) before relaunch! */
+    if (liveMode) {
+        hub_client_status_t st;
+        if (net_hub_client_get_status(cardNum, &st) && st.state == HUB_STATE_CONNECTED && st.is_admin != 0) {
+            net_hub_client_send_admin(cardNum, HUB_ADMIN_SHUTDOWN, 0);
+            QThread::msleep(250);
+        }
     }
 
     QString key = editKey->text().trimmed();
@@ -654,6 +668,7 @@ VirtualHubDialog::pollHubStatusFile()
         return;
     }
 
+    QString errStr;
     QString invite;
     QString natStr;
     QString rlyStr;
@@ -667,7 +682,9 @@ VirtualHubDialog::pollHubStatusFile()
             continue;
         const QString k = line.left(eq).trimmed();
         const QString v = line.mid(eq + 1).trimmed();
-        if (k == QLatin1String("invite"))
+        if (k == QLatin1String("error"))
+            errStr = v;
+        else if (k == QLatin1String("invite"))
             invite = v;
         else if (k == QLatin1String("nat"))
             natStr = v;
@@ -677,6 +694,15 @@ VirtualHubDialog::pollHubStatusFile()
             rlyReady = (v == QLatin1String("1"));
     }
     f.close();
+
+    if (!errStr.isEmpty()) {
+        hubFileTimer->stop();
+        setFeedback(tr("Hub failed to start: %1 (stop any running 86Box-hub on port %2 or choose another port).")
+                        .arg(errStr)
+                        .arg(spinPort->value()),
+                    true);
+        return;
+    }
 
     if (invite.isEmpty())
         return;
