@@ -111,3 +111,7 @@ __pycache__/
 
 # Local AI agent worktrees/settings
 .claude/
+
+# Local environment secrets (e.g., docker/86box-hub-relay/.env)
+.env
+

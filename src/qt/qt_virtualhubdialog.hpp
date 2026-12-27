@@ -24,10 +24,13 @@ public:
     QString roomKey() const;
     QString adminKey() const;
     QString nickname() const;
+    QString relayUrl() const;
+    QString roomIdHex() const;
     bool    encryptEnabled() const;
     bool    wasApplied() const { return applied; }
 
 private slots:
+    void onHostModeChanged(int idx);
     void onPasteInvite();
     void onGenerateKey();
     void onCopyInvite();
@@ -36,6 +39,7 @@ private slots:
     void onToggleLock();
     void onKickSelected();
     void onStopHub();
+    void pollHubStatusFile();
     void refreshStatus();
 
 private:
@@ -57,10 +61,15 @@ private:
     QPushButton *btnApply      = nullptr;
 
     /* Local External Hub (86Box-hub) controls */
+    QComboBox   *comboHostMode = nullptr;
     QSpinBox    *spinPort      = nullptr;
     QSpinBox    *spinMaxPeers  = nullptr;
     QCheckBox   *chkDhcp       = nullptr;
+    QLabel      *lblAdvIp      = nullptr;
     QComboBox   *comboAdvIp    = nullptr;
+    QLabel      *lblRelayUrl   = nullptr;
+    QLineEdit   *editRelayUrl  = nullptr;
+    QLabel      *lblNatInfo    = nullptr;
     QPushButton *btnStartHub   = nullptr;
     QPushButton *btnCopyInv    = nullptr;
     QPushButton *btnLockRoom   = nullptr;
@@ -72,8 +81,13 @@ private:
     QLabel       *lblFeedback  = nullptr;
     QTableWidget *peerTable    = nullptr;
     QTimer       *statusTimer  = nullptr;
+    QTimer       *hubFileTimer = nullptr;
 
     QString curAdminKey;
+    QString curRoomIdHex;
+    QString pendingStatusFile;
+    QString lastGeneratedInvite;
+    int     statusPollAttempts = 0;
 };
 
 #endif // QT_VIRTUALHUBDIALOG_HPP

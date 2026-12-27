@@ -665,7 +665,7 @@ net_hub_replay_accept(hub_replay_t *r, uint64_t seq)
 }
 
 /* ------------------------------------------------------------------ */
-/* Keyed Invite Codec: 86hub://v1:<base64url>                          */
+/* Keyed Invite Codec: 86hub://v1:... and 86hub://v2:...               */
 /* ------------------------------------------------------------------ */
 int
 net_hub_invite_encode(const hub_invite_t *inv, char *out, size_t out_sz)
@@ -674,25 +674,59 @@ net_hub_invite_encode(const hub_invite_t *inv, char *out, size_t out_sz)
         return 0;
     size_t hlen = strlen(inv->host);
     size_t klen = strlen(inv->key);
-    if (hlen == 0u || hlen >= HUB_HOST_MAX || klen == 0u || klen >= HUB_KEY_MAX)
+    size_t rlen = strlen(inv->relay);
+    if (klen == 0u || klen >= HUB_KEY_MAX || hlen >= HUB_HOST_MAX || rlen >= HUB_HOST_MAX)
         return 0;
 
-    uint8_t raw[6 + HUB_KEY_MAX + HUB_HOST_MAX];
-    raw[0] = (uint8_t) HUB_PROTO_VERSION;
-    raw[1] = inv->flags;
+    if (rlen == 0u) {
+        if (hlen == 0u)
+            return 0;
+        uint8_t raw[6 + HUB_KEY_MAX + HUB_HOST_MAX];
+        raw[0] = (uint8_t) HUB_PROTO_VERSION;
+        raw[1] = inv->flags;
+        raw[2] = (uint8_t) (inv->port >> 8);
+        raw[3] = (uint8_t) (inv->port & 0xffu);
+        raw[4] = (uint8_t) klen;
+        raw[5] = (uint8_t) hlen;
+        memcpy(raw + 6, inv->key, klen);
+        memcpy(raw + 6 + klen, inv->host, hlen);
+
+        const char *prefix = "86hub://v1:";
+        size_t      plen   = strlen(prefix);
+        if (out_sz <= plen + 8u)
+            return 0;
+        memcpy(out, prefix, plen);
+        size_t enc_len = b64u_encode(raw, 6u + klen + hlen, out + plen, out_sz - plen);
+        return enc_len > 0u;
+    }
+
+    /* v2 invite: [ver=2, flags, port_hi, port_lo, klen, hlen, rlen, res, room_id(8), key, host, relay] */
+    uint8_t raw[8 + HUB_ROOM_ID_LEN + HUB_KEY_MAX + HUB_HOST_MAX + HUB_HOST_MAX];
+    raw[0] = (uint8_t) HUB_INVITE_V2;
+    raw[1] = (uint8_t) (inv->flags | HUB_FLAG_RELAY);
     raw[2] = (uint8_t) (inv->port >> 8);
     raw[3] = (uint8_t) (inv->port & 0xffu);
     raw[4] = (uint8_t) klen;
     raw[5] = (uint8_t) hlen;
-    memcpy(raw + 6, inv->key, klen);
-    memcpy(raw + 6 + klen, inv->host, hlen);
+    raw[6] = (uint8_t) rlen;
+    raw[7] = 0u;
+    memcpy(raw + 8, inv->room_id, HUB_ROOM_ID_LEN);
+    size_t pos = 8u + HUB_ROOM_ID_LEN;
+    memcpy(raw + pos, inv->key, klen);
+    pos += klen;
+    if (hlen > 0u) {
+        memcpy(raw + pos, inv->host, hlen);
+        pos += hlen;
+    }
+    memcpy(raw + pos, inv->relay, rlen);
+    pos += rlen;
 
-    const char *prefix = "86hub://v1:";
+    const char *prefix = "86hub://v2:";
     size_t      plen   = strlen(prefix);
-    if (out_sz <= plen + 8u)
+    if (out_sz <= plen + 16u)
         return 0;
     memcpy(out, prefix, plen);
-    size_t enc_len = b64u_encode(raw, 6u + klen + hlen, out + plen, out_sz - plen);
+    size_t enc_len = b64u_encode(raw, pos, out + plen, out_sz - plen);
     return enc_len > 0u;
 }
 
@@ -703,33 +737,209 @@ net_hub_invite_decode(const char *str, hub_invite_t *inv)
         return 0;
     while (*str == ' ' || *str == '\t' || *str == '\r' || *str == '\n')
         str++;
-    const char *prefix = "86hub://v1:";
-    size_t      plen   = strlen(prefix);
-    if (strncmp(str, prefix, plen) != 0)
+
+    int         expect_ver = 0;
+    const char *payload    = NULL;
+    if (strncmp(str, "86hub://v1:", 11) == 0) {
+        expect_ver = (int) HUB_PROTO_VERSION;
+        payload    = str + 11;
+    } else if (strncmp(str, "86hub://v2:", 11) == 0) {
+        expect_ver = (int) HUB_INVITE_V2;
+        payload    = str + 11;
+    } else {
+        return 0;
+    }
+
+    uint8_t raw[8 + HUB_ROOM_ID_LEN + HUB_KEY_MAX + HUB_HOST_MAX + HUB_HOST_MAX];
+    size_t  raw_len = 0;
+    if (!b64u_decode(payload, raw, sizeof(raw), &raw_len) || raw_len < 6u)
         return 0;
 
-    uint8_t raw[6 + HUB_KEY_MAX + HUB_HOST_MAX];
-    size_t  raw_len = 0;
-    if (!b64u_decode(str + plen, raw, sizeof(raw), &raw_len) || raw_len < 6u)
-        return 0;
-    if (raw[0] != (uint8_t) HUB_PROTO_VERSION)
+    if (expect_ver == (int) HUB_PROTO_VERSION) {
+        if (raw[0] != (uint8_t) HUB_PROTO_VERSION)
+            return 0;
+        uint16_t port = (uint16_t) (((uint16_t) raw[2] << 8) | (uint16_t) raw[3]);
+        size_t   klen = raw[4];
+        size_t   hlen = raw[5];
+        if (klen == 0u || klen >= HUB_KEY_MAX || hlen == 0u || hlen >= HUB_HOST_MAX)
+            return 0;
+        if (raw_len != 6u + klen + hlen)
+            return 0;
+
+        memset(inv, 0, sizeof(*inv));
+        inv->version = (uint8_t) HUB_PROTO_VERSION;
+        inv->flags   = raw[1];
+        inv->port    = port ? port : (uint16_t) HUB_DEFAULT_PORT;
+        memcpy(inv->key, raw + 6, klen);
+        inv->key[klen] = '\0';
+        memcpy(inv->host, raw + 6 + klen, hlen);
+        inv->host[hlen] = '\0';
+        return 1;
+    }
+
+    if (raw_len < 8u + HUB_ROOM_ID_LEN || raw[0] != (uint8_t) HUB_INVITE_V2)
         return 0;
     uint16_t port = (uint16_t) (((uint16_t) raw[2] << 8) | (uint16_t) raw[3]);
     size_t   klen = raw[4];
     size_t   hlen = raw[5];
-    if (klen == 0u || klen >= HUB_KEY_MAX || hlen == 0u || hlen >= HUB_HOST_MAX)
+    size_t   rlen = raw[6];
+    if (klen == 0u || klen >= HUB_KEY_MAX || hlen >= HUB_HOST_MAX || rlen == 0u || rlen >= HUB_HOST_MAX)
         return 0;
-    if (raw_len != 6u + klen + hlen)
+    if (raw_len != 8u + HUB_ROOM_ID_LEN + klen + hlen + rlen)
         return 0;
 
     memset(inv, 0, sizeof(*inv));
-    inv->flags = raw[1];
-    inv->port  = port ? port : (uint16_t) HUB_DEFAULT_PORT;
-    memcpy(inv->key, raw + 6, klen);
+    inv->version = (uint8_t) HUB_INVITE_V2;
+    inv->flags   = (uint8_t) (raw[1] | HUB_FLAG_RELAY);
+    inv->port    = port ? port : (uint16_t) HUB_DEFAULT_PORT;
+    memcpy(inv->room_id, raw + 8, HUB_ROOM_ID_LEN);
+    size_t pos = 8u + HUB_ROOM_ID_LEN;
+    memcpy(inv->key, raw + pos, klen);
     inv->key[klen] = '\0';
-    memcpy(inv->host, raw + 6 + klen, hlen);
-    inv->host[hlen] = '\0';
+    pos += klen;
+    if (hlen > 0u) {
+        memcpy(inv->host, raw + pos, hlen);
+        inv->host[hlen] = '\0';
+        pos += hlen;
+    }
+    memcpy(inv->relay, raw + pos, rlen);
+    inv->relay[rlen] = '\0';
     return 1;
+}
+
+void
+net_hub_room_id_to_hex(const uint8_t room_id[HUB_ROOM_ID_LEN], char out[HUB_ROOM_ID_LEN * 2 + 1])
+{
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < HUB_ROOM_ID_LEN; i++) {
+        out[i * 2]     = hex[(room_id[i] >> 4) & 0x0fu];
+        out[i * 2 + 1] = hex[room_id[i] & 0x0fu];
+    }
+    out[HUB_ROOM_ID_LEN * 2] = '\0';
+}
+
+int
+net_hub_hex_to_room_id(const char *hex, uint8_t room_id[HUB_ROOM_ID_LEN])
+{
+    if (!hex || !room_id)
+        return 0;
+    while (*hex == ' ' || *hex == '\t')
+        hex++;
+    if (strlen(hex) < HUB_ROOM_ID_LEN * 2u)
+        return 0;
+    for (size_t i = 0; i < HUB_ROOM_ID_LEN; i++) {
+        int hi = -1, lo = -1;
+        char c0 = hex[i * 2], c1 = hex[i * 2 + 1];
+        if (c0 >= '0' && c0 <= '9') hi = c0 - '0';
+        else if (c0 >= 'a' && c0 <= 'f') hi = c0 - 'a' + 10;
+        else if (c0 >= 'A' && c0 <= 'F') hi = c0 - 'A' + 10;
+        if (c1 >= '0' && c1 <= '9') lo = c1 - '0';
+        else if (c1 >= 'a' && c1 <= 'f') lo = c1 - 'a' + 10;
+        else if (c1 >= 'A' && c1 <= 'F') lo = c1 - 'A' + 10;
+        if (hi < 0 || lo < 0)
+            return 0;
+        room_id[i] = (uint8_t) ((hi << 4) | lo);
+    }
+    return 1;
+}
+
+/* Standard Base64 with '=' padding (RFC 4648 section 4 — for WebSocket headers) */
+size_t
+net_hub_b64_std_encode(const uint8_t *in, size_t in_len, char *out, size_t out_sz)
+{
+    static const char tbl[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t            i = 0, o = 0;
+    while (i < in_len) {
+        if (o + 5u > out_sz)
+            return 0;
+        uint32_t v = (uint32_t) in[i++] << 16;
+        int      n = 1;
+        if (i < in_len) {
+            v |= (uint32_t) in[i++] << 8;
+            n = 2;
+        }
+        if (i < in_len) {
+            v |= (uint32_t) in[i++];
+            n = 3;
+        }
+        out[o++] = tbl[(v >> 18) & 63u];
+        out[o++] = tbl[(v >> 12) & 63u];
+        out[o++] = (n >= 2) ? tbl[(v >> 6) & 63u] : '=';
+        out[o++] = (n >= 3) ? tbl[v & 63u] : '=';
+    }
+    if (o < out_sz)
+        out[o] = '\0';
+    return o;
+}
+
+/* Compact RFC 3174 SHA-1 (exclusively for RFC 6455 Sec-WebSocket-Accept handshake) */
+void
+net_hub_sha1(const uint8_t *data, size_t len, uint8_t out[20])
+{
+    uint32_t h0 = 0x67452301u, h1 = 0xefcdab89u, h2 = 0x98badcfeu, h3 = 0x10325476u, h4 = 0xc3d2e1f0u;
+    uint64_t bit_len = (uint64_t) len * 8ULL;
+    size_t   total   = ((len + 9u + 63u) / 64u) * 64u;
+    uint8_t  stack_buf[256];
+    uint8_t *msg = (total <= sizeof(stack_buf)) ? stack_buf : (uint8_t *) malloc(total);
+    if (!msg)
+        return;
+
+    memcpy(msg, data, len);
+    memset(msg + len, 0, total - len);
+    msg[len] = 0x80u;
+    for (int i = 0; i < 8; i++)
+        msg[total - 8 + (size_t) i] = (uint8_t) ((bit_len >> (56 - i * 8)) & 0xffu);
+
+    for (size_t blk = 0; blk < total; blk += 64u) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++) {
+            const uint8_t *p = msg + blk + (size_t) i * 4u;
+            w[i]             = ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16)
+                | ((uint32_t) p[2] << 8) | (uint32_t) p[3];
+        }
+        for (int i = 16; i < 80; i++)
+            w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+
+        uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20) {
+                f = (b & c) | ((~b) & d);
+                k = 0x5a827999u;
+            } else if (i < 40) {
+                f = b ^ c ^ d;
+                k = 0x6ed9eba1u;
+            } else if (i < 60) {
+                f = (b & c) | (b & d) | (c & d);
+                k = 0x8f1bbcdcu;
+            } else {
+                f = b ^ c ^ d;
+                k = 0xca62c1d6u;
+            }
+            uint32_t tmp = rotl32(a, 5) + f + e + k + w[i];
+            e            = d;
+            d            = c;
+            c            = rotl32(b, 30);
+            b            = a;
+            a            = tmp;
+        }
+        h0 += a;
+        h1 += b;
+        h2 += c;
+        h3 += d;
+        h4 += e;
+    }
+
+    uint32_t hs[5] = { h0, h1, h2, h3, h4 };
+    for (int i = 0; i < 5; i++) {
+        out[i * 4 + 0] = (uint8_t) (hs[i] >> 24);
+        out[i * 4 + 1] = (uint8_t) ((hs[i] >> 16) & 0xffu);
+        out[i * 4 + 2] = (uint8_t) ((hs[i] >> 8) & 0xffu);
+        out[i * 4 + 3] = (uint8_t) (hs[i] & 0xffu);
+    }
+
+    if (msg != stack_buf)
+        free(msg);
 }
 
 void

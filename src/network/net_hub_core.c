@@ -42,9 +42,12 @@ typedef int hub_sock_t;
 #include <86box/net_hub.h>
 
 #define HUB_PENDING_MAX      16u
+#define HUB_PUNCH_MAX        16u
 #define HUB_PENDING_TTL_MS   5000ULL
 #define HUB_PEER_TIMEOUT_MS  15000ULL
 #define HUB_STATUS_PERIOD_MS 1000ULL
+#define HUB_RELAY_REG_MS     15000ULL
+#define HUB_NAT_RENEW_MS     1200000ULL /* 20 minutes */
 #define HUB_LEASE_POOL_START 10u
 #define HUB_LEASE_POOL_COUNT 41u /* 192.168.86.10 .. 192.168.86.50 */
 #define HUB_SUBNET_PREFIX    0xc0a85600u /* 192.168.86.0 */
@@ -52,32 +55,50 @@ typedef int hub_sock_t;
 
 static const uint8_t hub_server_mac[6] = { 0x02, 0x86, 0x48, 0x55, 0x42, 0x01 };
 
-typedef struct hub_pending_t {
-    int                used;
+typedef struct hub_ep_t {
+    int                via_relay;
+    uint32_t           relay_session_id;
     struct sockaddr_in addr;
-    uint8_t            cnonce[HUB_NONCE_LEN];
-    uint8_t            hnonce[HUB_NONCE_LEN];
-    uint8_t            guest_mac[6];
-    char               nick[HUB_NICK_MAX];
-    uint64_t           created_ms;
+} hub_ep_t;
+
+typedef struct hub_punch_t {
+    int      active;
+    uint32_t session_id;
+    uint32_t pub_ip;
+    uint16_t pub_port;
+    uint32_t lan_ip;
+    uint16_t lan_port;
+    int      remaining;
+    uint64_t next_ms;
+} hub_punch_t;
+
+typedef struct hub_pending_t {
+    int      used;
+    hub_ep_t ep;
+    uint8_t  cnonce[HUB_NONCE_LEN];
+    uint8_t  hnonce[HUB_NONCE_LEN];
+    uint8_t  guest_mac[6];
+    char     nick[HUB_NICK_MAX];
+    uint64_t created_ms;
 } hub_pending_t;
 
 typedef struct hub_peer_t {
-    int                active;
-    uint8_t            peer_id; /* 1..HUB_MAX_PEERS */
-    uint8_t            is_admin;
-    struct sockaddr_in addr;
-    uint8_t            k_c2h[32];
-    uint8_t            k_h2c[32];
-    hub_replay_t       rx_replay;
-    uint64_t           tx_seq;
-    uint8_t            mac[6];
-    uint8_t            extra_macs[4][6];
-    uint8_t            extra_mac_cnt;
-    uint32_t           dhcp_ip;
-    uint16_t           rtt_ms;
-    char               nick[HUB_NICK_MAX];
-    uint64_t           last_seen_ms;
+    int          active;
+    uint8_t      peer_id; /* 1..HUB_MAX_PEERS */
+    uint8_t      is_admin;
+    uint8_t      punched;
+    hub_ep_t     ep;
+    uint8_t      k_c2h[32];
+    uint8_t      k_h2c[32];
+    hub_replay_t rx_replay;
+    uint64_t     tx_seq;
+    uint8_t      mac[6];
+    uint8_t      extra_macs[4][6];
+    uint8_t      extra_mac_cnt;
+    uint32_t     dhcp_ip;
+    uint16_t     rtt_ms;
+    char         nick[HUB_NICK_MAX];
+    uint64_t     last_seen_ms;
 } hub_peer_t;
 
 typedef struct hub_lease_t {
@@ -88,15 +109,25 @@ typedef struct hub_lease_t {
 } hub_lease_t;
 
 struct net_hub_server_t {
-    hub_sock_t       sock;
-    hub_server_cfg_t cfg;
-    uint16_t         bound_port;
-    uint8_t          locked;
-    int              stop_requested;
-    hub_pending_t    pending[HUB_PENDING_MAX];
-    hub_peer_t       peers[HUB_MAX_PEERS];
-    hub_lease_t      leases[HUB_LEASE_POOL_COUNT];
-    uint64_t         last_status_ms;
+    hub_sock_t        sock;
+    hub_server_cfg_t  cfg;
+    uint16_t          bound_port;
+    uint8_t           locked;
+    int               stop_requested;
+    hub_nat_state_t   nat;
+    uint64_t          last_nat_renew_ms;
+    hub_relay_link_t *relay;
+    uint8_t           room_id[HUB_ROOM_ID_LEN];
+    uint8_t           host_token[HUB_HOST_TOKEN_LEN];
+    int               relay_registered;
+    uint32_t          relay_mapped_ip;
+    uint16_t          relay_mapped_port;
+    uint64_t          last_relay_reg_ms;
+    hub_punch_t       punches[HUB_PUNCH_MAX];
+    hub_pending_t     pending[HUB_PENDING_MAX];
+    hub_peer_t        peers[HUB_MAX_PEERS];
+    hub_lease_t       leases[HUB_LEASE_POOL_COUNT];
+    uint64_t          last_status_ms;
 };
 
 /* ------------------------------------------------------------------ */
@@ -176,9 +207,14 @@ mac_is_zero(const uint8_t mac[6])
 }
 
 static int
-sockaddr_eq(const struct sockaddr_in *a, const struct sockaddr_in *b)
+hub_ep_eq(const hub_ep_t *a, const hub_ep_t *b)
 {
-    return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
+    if (a->via_relay != b->via_relay)
+        return 0;
+    if (a->via_relay)
+        return a->relay_session_id == b->relay_session_id;
+    return a->addr.sin_addr.s_addr == b->addr.sin_addr.s_addr
+        && a->addr.sin_port == b->addr.sin_port;
 }
 
 static uint8_t
@@ -191,18 +227,34 @@ hub_current_flags(const net_hub_server_t *srv)
         f |= HUB_FLAG_DHCP;
     if (srv->locked)
         f |= HUB_FLAG_LOCKED;
+    if (srv->relay != NULL)
+        f |= HUB_FLAG_RELAY;
     return f;
 }
 
 static void
-hub_send_raw(net_hub_server_t *srv, const struct sockaddr_in *dst, const uint8_t *buf, size_t len)
+hub_send_raw(net_hub_server_t *srv, const hub_ep_t *dst, const uint8_t *buf, size_t len)
 {
+    if (dst->via_relay) {
+        if (!srv->relay || len > HUB_MAX_PACKET)
+            return;
+        uint8_t wrap[HUB_MAX_RELAY_PACKET];
+        wrap[0] = (uint8_t) HUB_RLY_DATA;
+        wrap[1] = 1u; /* host -> client */
+        wrap[2] = 0u;
+        wrap[3] = 0u;
+        memcpy(wrap + 4, srv->room_id, HUB_ROOM_ID_LEN);
+        wr32_be(wrap + 12, dst->relay_session_id);
+        memcpy(wrap + HUB_RLY_DATA_HDR_LEN, buf, len);
+        net_hub_relay_link_send(srv->relay, wrap, HUB_RLY_DATA_HDR_LEN + len);
+        return;
+    }
     sendto(srv->sock, (const char *) buf, (int) len, 0,
-           (const struct sockaddr *) dst, (socklen_t) sizeof(*dst));
+           (const struct sockaddr *) &dst->addr, (socklen_t) sizeof(dst->addr));
 }
 
 static void
-hub_send_reject(net_hub_server_t *srv, const struct sockaddr_in *dst, uint8_t reason)
+hub_send_reject(net_hub_server_t *srv, const hub_ep_t *dst, uint8_t reason)
 {
     uint8_t pkt[4] = { (uint8_t) HUB_MSG_REJECT, reason, 0, 0 };
     hub_send_raw(srv, dst, pkt, sizeof(pkt));
@@ -212,13 +264,13 @@ static void
 hub_send_sealed(net_hub_server_t *srv, hub_peer_t *peer, uint8_t msg_type,
                 const uint8_t *payload, size_t payload_len)
 {
-    uint8_t out[HUB_MAX_PACKET];
+    uint8_t  out[HUB_MAX_PACKET];
     uint64_t seq = ++peer->tx_seq;
     int      n   = net_hub_seal_packet(peer->k_h2c, msg_type, peer->peer_id,
                                        hub_current_flags(srv), seq, srv->cfg.encrypt,
                                        payload, payload_len, out, sizeof(out));
     if (n > 0)
-        hub_send_raw(srv, &peer->addr, out, (size_t) n);
+        hub_send_raw(srv, &peer->ep, out, (size_t) n);
 }
 
 static void
@@ -259,7 +311,9 @@ hub_broadcast_status(net_hub_server_t *srv)
         memset(e, 0, 40u);
         e[0] = p->peer_id;
         e[1] = (uint8_t) ((p->is_admin ? HUB_PEER_ADMIN : 0u)
-                          | (conflict[r] ? HUB_PEER_MAC_CONFLICT : 0u));
+                          | (conflict[r] ? HUB_PEER_MAC_CONFLICT : 0u)
+                          | (p->ep.via_relay ? HUB_PEER_RELAYED : 0u)
+                          | ((!p->ep.via_relay && p->punched) ? HUB_PEER_P2P_PUNCHED : 0u));
         wr16_le(e + 2, p->rtt_ms);
         memcpy(e + 4, p->mac, 6);
         wr32_le(e + 12, p->dhcp_ip);
@@ -582,7 +636,7 @@ hub_forward_frame(net_hub_server_t *srv, hub_peer_t *sender,
 /* Handshake & Control Message Handlers                                */
 /* ------------------------------------------------------------------ */
 static void
-hub_handle_hello(net_hub_server_t *srv, const struct sockaddr_in *from,
+hub_handle_hello(net_hub_server_t *srv, const hub_ep_t *from,
                  const uint8_t *buf, size_t len, uint64_t now_ms)
 {
     /* [type(1), ver(1), flags(1), res(1), cnonce(16), mac(6), nick(24)] = 50 bytes */
@@ -596,7 +650,7 @@ hub_handle_hello(net_hub_server_t *srv, const struct sockaddr_in *from,
     /* Check if this endpoint is already connected (reconnect allowed even if locked/full) */
     int existing_slot = -1;
     for (uint8_t i = 0; i < srv->cfg.max_peers; i++) {
-        if (srv->peers[i].active && sockaddr_eq(&srv->peers[i].addr, from)) {
+        if (srv->peers[i].active && hub_ep_eq(&srv->peers[i].ep, from)) {
             existing_slot = (int) i;
             break;
         }
@@ -621,11 +675,11 @@ hub_handle_hello(net_hub_server_t *srv, const struct sockaddr_in *from,
     }
 
     /* Allocate or reuse pending slot */
-    int slot = -1;
+    int      slot      = -1;
     uint64_t oldest_ms = UINT64_MAX;
     int      oldest    = 0;
     for (uint32_t i = 0; i < HUB_PENDING_MAX; i++) {
-        if (srv->pending[i].used && sockaddr_eq(&srv->pending[i].addr, from)) {
+        if (srv->pending[i].used && hub_ep_eq(&srv->pending[i].ep, from)) {
             slot = (int) i;
             break;
         }
@@ -642,7 +696,7 @@ hub_handle_hello(net_hub_server_t *srv, const struct sockaddr_in *from,
     hub_pending_t *pend = &srv->pending[slot];
     memset(pend, 0, sizeof(*pend));
     pend->used       = 1;
-    pend->addr       = *from;
+    pend->ep         = *from;
     pend->created_ms = now_ms;
     memcpy(pend->cnonce, buf + 4, HUB_NONCE_LEN);
     net_hub_random_bytes(pend->hnonce, HUB_NONCE_LEN);
@@ -664,7 +718,7 @@ hub_handle_hello(net_hub_server_t *srv, const struct sockaddr_in *from,
 }
 
 static void
-hub_handle_auth(net_hub_server_t *srv, const struct sockaddr_in *from,
+hub_handle_auth(net_hub_server_t *srv, const hub_ep_t *from,
                 const uint8_t *buf, size_t len, uint64_t now_ms)
 {
     /* [type(1), flags(1), res(2), cnonce(16), proof(32), admin_proof(32)] = 84 bytes */
@@ -674,7 +728,7 @@ hub_handle_auth(net_hub_server_t *srv, const struct sockaddr_in *from,
     hub_pending_t *pend = NULL;
     for (uint32_t i = 0; i < HUB_PENDING_MAX; i++) {
         if (srv->pending[i].used
-            && sockaddr_eq(&srv->pending[i].addr, from)
+            && hub_ep_eq(&srv->pending[i].ep, from)
             && memcmp(srv->pending[i].cnonce, buf + 4, HUB_NONCE_LEN) == 0
             && (now_ms - srv->pending[i].created_ms) <= HUB_PENDING_TTL_MS) {
             pend = &srv->pending[i];
@@ -708,7 +762,7 @@ hub_handle_auth(net_hub_server_t *srv, const struct sockaddr_in *from,
     /* Find existing slot for this endpoint or allocate a free slot */
     int slot = -1;
     for (uint8_t i = 0; i < srv->cfg.max_peers; i++) {
-        if (srv->peers[i].active && sockaddr_eq(&srv->peers[i].addr, from)) {
+        if (srv->peers[i].active && hub_ep_eq(&srv->peers[i].ep, from)) {
             slot = (int) i;
             break;
         }
@@ -737,7 +791,7 @@ hub_handle_auth(net_hub_server_t *srv, const struct sockaddr_in *from,
     peer->active       = 1;
     peer->peer_id      = (uint8_t) (slot + 1);
     peer->is_admin     = is_admin;
-    peer->addr         = *from;
+    peer->ep           = *from;
     peer->last_seen_ms = now_ms;
     memcpy(peer->mac, pend->guest_mac, 6);
     memcpy(peer->nick, pend->nick, sizeof(peer->nick));
@@ -766,13 +820,21 @@ hub_handle_auth(net_hub_server_t *srv, const struct sockaddr_in *from,
     hub_send_raw(srv, from, w, sizeof(w));
 
     if (!srv->cfg.quiet) {
-        char ipstr[INET_ADDRSTRLEN] = "";
-        inet_ntop(AF_INET, &from->sin_addr, ipstr, sizeof(ipstr));
-        printf("[hub] Peer #%u '%s' joined from %s:%u (MAC %02X:%02X:%02X:%02X:%02X:%02X%s)\n",
-               peer->peer_id, peer->nick, ipstr, ntohs(from->sin_port),
-               peer->mac[0], peer->mac[1], peer->mac[2],
-               peer->mac[3], peer->mac[4], peer->mac[5],
-               peer->is_admin ? ", ADMIN" : "");
+        if (from->via_relay) {
+            printf("[hub] Peer #%u '%s' joined via RELAY (sess=%u, MAC %02X:%02X:%02X:%02X:%02X:%02X%s)\n",
+                   peer->peer_id, peer->nick, (unsigned) from->relay_session_id,
+                   peer->mac[0], peer->mac[1], peer->mac[2],
+                   peer->mac[3], peer->mac[4], peer->mac[5],
+                   peer->is_admin ? ", ADMIN" : "");
+        } else {
+            char ipstr[INET_ADDRSTRLEN] = "";
+            inet_ntop(AF_INET, &from->addr.sin_addr, ipstr, sizeof(ipstr));
+            printf("[hub] Peer #%u '%s' joined from %s:%u (MAC %02X:%02X:%02X:%02X:%02X:%02X%s)\n",
+                   peer->peer_id, peer->nick, ipstr, ntohs(from->addr.sin_port),
+                   peer->mac[0], peer->mac[1], peer->mac[2],
+                   peer->mac[3], peer->mac[4], peer->mac[5],
+                   peer->is_admin ? ", ADMIN" : "");
+        }
         fflush(stdout);
     }
 
@@ -817,7 +879,7 @@ hub_handle_admin(net_hub_server_t *srv, hub_peer_t *sender, const uint8_t *paylo
                                tp->peer_id, tp->nick, sender->peer_id, sender->nick);
                         fflush(stdout);
                     }
-                    hub_send_reject(srv, &tp->addr, HUB_REJECT_KICKED);
+                    hub_send_reject(srv, &tp->ep, HUB_REJECT_KICKED);
                     tp->active = 0;
                     hub_broadcast_status(srv);
                 }
@@ -838,7 +900,7 @@ hub_handle_admin(net_hub_server_t *srv, hub_peer_t *sender, const uint8_t *paylo
 }
 
 static void
-hub_handle_authenticated(net_hub_server_t *srv, const struct sockaddr_in *from,
+hub_handle_authenticated(net_hub_server_t *srv, const hub_ep_t *from,
                          const uint8_t *buf, size_t len, uint64_t now_ms)
 {
     if (len < HUB_HDR_LEN + HUB_TAG_LEN)
@@ -864,9 +926,24 @@ hub_handle_authenticated(net_hub_server_t *srv, const struct sockaddr_in *from,
         return;
     net_hub_replay_accept(&peer->rx_replay, seq);
 
-    /* Allow seamless peer roaming (e.g. NAT port change) once packet is authenticated */
-    peer->addr         = *from;
+    /* Allow seamless peer roaming & Relay <-> Direct P2P upgrade once authenticated */
+    int path_changed = (peer->ep.via_relay != from->via_relay);
+    if (peer->ep.via_relay && !from->via_relay) {
+        peer->punched = 1;
+        if (!srv->cfg.quiet) {
+            char ipstr[INET_ADDRSTRLEN] = "";
+            inet_ntop(AF_INET, &from->addr.sin_addr, ipstr, sizeof(ipstr));
+            printf("[hub] Peer #%u '%s' upgraded RELAY -> DIRECT P2P (%s:%u)\n",
+                   peer->peer_id, peer->nick, ipstr, ntohs(from->addr.sin_port));
+            fflush(stdout);
+        }
+    } else if (!peer->ep.via_relay && from->via_relay) {
+        peer->punched = 0;
+    }
+    peer->ep           = *from;
     peer->last_seen_ms = now_ms;
+    if (path_changed)
+        hub_broadcast_status(srv);
 
     switch (mtype) {
         case HUB_MSG_FRAME:
@@ -898,6 +975,134 @@ hub_handle_authenticated(net_hub_server_t *srv, const struct sockaddr_in *from,
 
         default:
             break;
+    }
+}
+
+static void
+hub_dispatch_inner(net_hub_server_t *srv, const hub_ep_t *from,
+                   const uint8_t *buf, size_t len, uint64_t now_ms)
+{
+    if (len < 2u)
+        return;
+    switch (buf[0]) {
+        case HUB_MSG_HELLO:
+            hub_handle_hello(srv, from, buf, len, now_ms);
+            break;
+        case HUB_MSG_AUTH:
+            hub_handle_auth(srv, from, buf, len, now_ms);
+            break;
+        case HUB_MSG_FRAME:
+        case HUB_MSG_PING:
+        case HUB_MSG_ADMIN:
+        case HUB_MSG_LEAVE:
+            hub_handle_authenticated(srv, from, buf, len, now_ms);
+            break;
+        default:
+            break;
+    }
+}
+
+static void
+hub_send_punch_to(net_hub_server_t *srv, uint32_t ip_host, uint16_t port_host,
+                  uint8_t msg_type, uint32_t session_id)
+{
+    if (ip_host == 0u || port_host == 0u)
+        return;
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family      = AF_INET;
+    dst.sin_addr.s_addr = htonl(ip_host);
+    dst.sin_port        = htons(port_host);
+
+    uint8_t pkt[16];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = msg_type;
+    pkt[1] = 0u; /* from host */
+    memcpy(pkt + 4, srv->room_id, HUB_ROOM_ID_LEN);
+    wr32_be(pkt + 12, session_id);
+    sendto(srv->sock, (const char *) pkt, (int) sizeof(pkt), 0,
+           (const struct sockaddr *) &dst, (socklen_t) sizeof(dst));
+}
+
+static void
+hub_send_relay_register(net_hub_server_t *srv, uint64_t now_ms)
+{
+    if (!srv->relay || !net_hub_relay_link_is_ready(srv->relay))
+        return;
+
+    uint8_t reg[40];
+    memset(reg, 0, sizeof(reg));
+    reg[0] = (uint8_t) HUB_RLY_REGISTER;
+    reg[1] = (uint8_t) HUB_PROTO_VERSION;
+    reg[2] = hub_current_flags(srv);
+    memcpy(reg + 4, srv->room_id, HUB_ROOM_ID_LEN);
+    memcpy(reg + 12, srv->host_token, HUB_HOST_TOKEN_LEN);
+    wr32_be(reg + 28, srv->nat.pub_ip);
+    wr16_be(reg + 32, srv->nat.pub_port ? srv->nat.pub_port : srv->bound_port);
+    wr32_be(reg + 34, srv->nat.lan_ip);
+    wr16_be(reg + 38, srv->bound_port);
+
+    net_hub_relay_link_send(srv->relay, reg, sizeof(reg));
+    srv->last_relay_reg_ms = now_ms;
+}
+
+static void
+hub_handle_relay_msg(net_hub_server_t *srv, const uint8_t *buf, size_t len, uint64_t now_ms)
+{
+    if (len < 12u)
+        return;
+    uint8_t mtype = buf[0];
+    if (memcmp(buf + 4, srv->room_id, HUB_ROOM_ID_LEN) != 0)
+        return;
+
+    if (mtype == HUB_RLY_REGISTERED && len >= 18u) {
+        srv->relay_registered  = 1;
+        srv->relay_mapped_ip   = rd32_be(buf + 12);
+        srv->relay_mapped_port = rd16_be(buf + 16);
+        if (srv->nat.pub_ip == 0u && srv->relay_mapped_ip != 0u) {
+            srv->nat.pub_ip   = srv->relay_mapped_ip;
+            srv->nat.pub_port = srv->relay_mapped_port;
+        }
+        return;
+    }
+
+    if (mtype == HUB_RLY_PEER_INFO && len >= 28u && buf[1] == 0u) {
+        uint32_t sid   = rd32_be(buf + 12);
+        uint32_t pub_i = rd32_be(buf + 16);
+        uint16_t pub_p = rd16_be(buf + 20);
+        uint32_t lan_i = rd32_be(buf + 22);
+        uint16_t lan_p = rd16_be(buf + 26);
+
+        int slot = -1;
+        for (uint32_t i = 0; i < HUB_PUNCH_MAX; i++) {
+            if (srv->punches[i].active && srv->punches[i].session_id == sid) {
+                slot = (int) i;
+                break;
+            }
+            if (!srv->punches[i].active && slot < 0)
+                slot = (int) i;
+        }
+        if (slot < 0)
+            slot = 0;
+
+        hub_punch_t *p = &srv->punches[slot];
+        p->active      = 1;
+        p->session_id  = sid;
+        p->pub_ip      = pub_i;
+        p->pub_port    = pub_p;
+        p->lan_ip      = lan_i;
+        p->lan_port    = lan_p;
+        p->remaining   = 12;
+        p->next_ms     = now_ms;
+        return;
+    }
+
+    if (mtype == HUB_RLY_DATA && len > HUB_RLY_DATA_HDR_LEN && buf[1] == 0u) {
+        hub_ep_t ep;
+        memset(&ep, 0, sizeof(ep));
+        ep.via_relay        = 1;
+        ep.relay_session_id = rd32_be(buf + 12);
+        hub_dispatch_inner(srv, &ep, buf + HUB_RLY_DATA_HDR_LEN, len - HUB_RLY_DATA_HDR_LEN, now_ms);
     }
 }
 
@@ -961,7 +1166,32 @@ net_hub_server_create(const hub_server_cfg_t *cfg, char *errbuf, size_t errbuf_s
     else
         srv->bound_port = srv->cfg.port;
 
-    srv->last_status_ms = hub_now_ms();
+    if (srv->cfg.has_room_id)
+        memcpy(srv->room_id, srv->cfg.room_id, HUB_ROOM_ID_LEN);
+    else
+        net_hub_random_bytes(srv->room_id, HUB_ROOM_ID_LEN);
+    net_hub_random_bytes(srv->host_token, HUB_HOST_TOKEN_LEN);
+
+    uint64_t now_ms        = hub_now_ms();
+    srv->last_status_ms    = now_ms;
+    srv->last_nat_renew_ms = now_ms;
+
+    if (srv->cfg.auto_nat || srv->cfg.relay_url[0] != '\0') {
+        net_hub_nat_discover((intptr_t) srv->sock, srv->bound_port,
+                             srv->cfg.auto_nat ? 1 : 0, srv->cfg.skip_stun ? 1 : 0,
+                             &srv->nat);
+        if (!srv->cfg.quiet) {
+            printf("[hub] NAT discovery: %s\n", srv->nat.summary);
+            fflush(stdout);
+        }
+    }
+
+    if (srv->cfg.relay_url[0] != '\0') {
+        srv->relay = net_hub_relay_link_create(srv->cfg.relay_url, (intptr_t) srv->sock);
+        if (srv->relay && net_hub_relay_link_is_ready(srv->relay))
+            hub_send_relay_register(srv, now_ms);
+    }
+
     return srv;
 }
 
@@ -970,6 +1200,9 @@ net_hub_server_destroy(net_hub_server_t *srv)
 {
     if (!srv)
         return;
+    if (srv->relay)
+        net_hub_relay_link_destroy(srv->relay);
+    net_hub_nat_unmap(&srv->nat);
     if (srv->sock != HUB_INVALID_SOCK)
         hub_close_sock(srv->sock);
     free(srv);
@@ -994,26 +1227,73 @@ net_hub_server_port(const net_hub_server_t *srv)
     return srv ? srv->bound_port : 0u;
 }
 
+const hub_nat_state_t *
+net_hub_server_nat(const net_hub_server_t *srv)
+{
+    return srv ? &srv->nat : NULL;
+}
+
+void
+net_hub_server_room_id(const net_hub_server_t *srv, uint8_t out[HUB_ROOM_ID_LEN])
+{
+    if (srv && out)
+        memcpy(out, srv->room_id, HUB_ROOM_ID_LEN);
+}
+
+int
+net_hub_server_relay_registered(const net_hub_server_t *srv)
+{
+    return srv ? srv->relay_registered : 0;
+}
+
+uint32_t
+net_hub_server_public_ip(const net_hub_server_t *srv)
+{
+    if (!srv)
+        return 0u;
+    if (srv->nat.pub_ip != 0u)
+        return srv->nat.pub_ip;
+    return srv->relay_mapped_ip;
+}
+
+uint16_t
+net_hub_server_public_port(const net_hub_server_t *srv)
+{
+    if (!srv)
+        return 0u;
+    if (srv->nat.pub_port != 0u)
+        return srv->nat.pub_port;
+    if (srv->relay_mapped_port != 0u)
+        return srv->relay_mapped_port;
+    return srv->bound_port;
+}
+
 int
 net_hub_server_poll(net_hub_server_t *srv, int timeout_ms)
 {
     if (!srv || srv->stop_requested)
         return -1;
 
+    /* Clamp poll timeout when WS/WSS relay or active punches need prompt servicing */
+    int eff_timeout = timeout_ms;
+    if (srv->relay && net_hub_relay_link_scheme(srv->relay) != HUB_RLY_SCHEME_UDP
+        && (eff_timeout < 0 || eff_timeout > 10))
+        eff_timeout = 10;
+
 #ifdef _WIN32
     fd_set rfds;
     FD_ZERO(&rfds);
     FD_SET(srv->sock, &rfds);
     struct timeval tv;
-    tv.tv_sec  = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    int ready  = select(0, &rfds, NULL, NULL, (timeout_ms >= 0) ? &tv : NULL);
+    tv.tv_sec  = eff_timeout / 1000;
+    tv.tv_usec = (eff_timeout % 1000) * 1000;
+    int ready  = select(0, &rfds, NULL, NULL, (eff_timeout >= 0) ? &tv : NULL);
 #else
     struct pollfd pfd;
     pfd.fd      = srv->sock;
     pfd.events  = POLLIN;
     pfd.revents = 0;
-    int ready   = poll(&pfd, 1, timeout_ms);
+    int ready   = poll(&pfd, 1, eff_timeout);
 #endif
 
     uint64_t now_ms = hub_now_ms();
@@ -1021,7 +1301,7 @@ net_hub_server_poll(net_hub_server_t *srv, int timeout_ms)
     if (ready > 0) {
         /* Drain up to 64 waiting datagrams in a burst */
         for (int burst = 0; burst < 64; burst++) {
-            uint8_t            buf[HUB_MAX_PACKET];
+            uint8_t            buf[HUB_MAX_RELAY_PACKET];
             struct sockaddr_in from;
             socklen_t          flen = sizeof(from);
             int                n    = (int) recvfrom(srv->sock, (char *) buf, (int) sizeof(buf), 0,
@@ -1029,21 +1309,26 @@ net_hub_server_poll(net_hub_server_t *srv, int timeout_ms)
             if (n <= 0)
                 break;
 
-            switch (buf[0]) {
-                case HUB_MSG_HELLO:
-                    hub_handle_hello(srv, &from, buf, (size_t) n, now_ms);
-                    break;
-                case HUB_MSG_AUTH:
-                    hub_handle_auth(srv, &from, buf, (size_t) n, now_ms);
-                    break;
-                case HUB_MSG_FRAME:
-                case HUB_MSG_PING:
-                case HUB_MSG_ADMIN:
-                case HUB_MSG_LEAVE:
-                    hub_handle_authenticated(srv, &from, buf, (size_t) n, now_ms);
-                    break;
-                default:
-                    break;
+            if (buf[0] == HUB_RLY_PUNCH && n >= 16) {
+                /* Direct NAT hole-punch from a joining client -> reply PUNCH_ACK immediately! */
+                if (memcmp(buf + 4, srv->room_id, HUB_ROOM_ID_LEN) == 0) {
+                    uint32_t sid = rd32_be(buf + 12);
+                    hub_send_punch_to(srv, ntohl(from.sin_addr.s_addr), ntohs(from.sin_port),
+                                      (uint8_t) HUB_RLY_PUNCH_ACK, sid);
+                }
+            } else if (buf[0] == HUB_RLY_PUNCH_ACK) {
+                /* Direct bidirectional hole confirmed! */
+            } else if (buf[0] >= 0x80u && srv->relay
+                       && net_hub_relay_link_matches_udp(srv->relay,
+                                                         ntohl(from.sin_addr.s_addr),
+                                                         ntohs(from.sin_port))) {
+                hub_handle_relay_msg(srv, buf, (size_t) n, now_ms);
+            } else {
+                hub_ep_t ep;
+                memset(&ep, 0, sizeof(ep));
+                ep.via_relay = 0;
+                ep.addr      = from;
+                hub_dispatch_inner(srv, &ep, buf, (size_t) n, now_ms);
             }
 
             /* Non-blocking peek for next datagram in burst */
@@ -1060,6 +1345,51 @@ net_hub_server_poll(net_hub_server_t *srv, int timeout_ms)
                 break;
 #endif
         }
+    }
+
+    /* Drain incoming WS/WSS relay messages and keep room registration fresh */
+    if (srv->relay) {
+        net_hub_relay_link_poll_connect(srv->relay, now_ms);
+        uint8_t rbuf[HUB_MAX_RELAY_PACKET];
+        for (int burst = 0; burst < 64; burst++) {
+            int rn = net_hub_relay_link_recv(srv->relay, rbuf, sizeof(rbuf));
+            if (rn <= 0)
+                break;
+            hub_handle_relay_msg(srv, rbuf, (size_t) rn, now_ms);
+        }
+        if (net_hub_relay_link_is_ready(srv->relay)) {
+            uint64_t interval = srv->relay_registered ? HUB_RELAY_REG_MS : 1000ULL;
+            if ((now_ms - srv->last_relay_reg_ms) >= interval)
+                hub_send_relay_register(srv, now_ms);
+        } else {
+            srv->relay_registered = 0;
+        }
+    }
+
+    /* Service outgoing UDP hole-punch bursts */
+    for (uint32_t i = 0; i < HUB_PUNCH_MAX; i++) {
+        hub_punch_t *p = &srv->punches[i];
+        if (!p->active)
+            continue;
+        if (now_ms >= p->next_ms) {
+            if (p->pub_ip != 0u && p->pub_port != 0u)
+                hub_send_punch_to(srv, p->pub_ip, p->pub_port, (uint8_t) HUB_RLY_PUNCH, p->session_id);
+            if (p->lan_ip != 0u && p->lan_port != 0u
+                && (p->lan_ip != p->pub_ip || p->lan_port != p->pub_port))
+                hub_send_punch_to(srv, p->lan_ip, p->lan_port, (uint8_t) HUB_RLY_PUNCH, p->session_id);
+            p->remaining--;
+            if (p->remaining <= 0)
+                p->active = 0;
+            else
+                p->next_ms = now_ms + 100ULL;
+        }
+    }
+
+    /* Renew UPnP / NAT-PMP lease periodically */
+    if ((srv->nat.upnp_mapped || srv->nat.natpmp_mapped)
+        && (now_ms - srv->last_nat_renew_ms) >= HUB_NAT_RENEW_MS) {
+        net_hub_nat_renew(&srv->nat);
+        srv->last_nat_renew_ms = now_ms;
     }
 
     /* Expire stale peers and broadcast periodic status */

@@ -47,10 +47,12 @@ typedef int hub_cli_sock_t;
 #include <86box/net_event.h>
 #include <86box/net_hub.h>
 
-#define HUB_CLI_TX_BATCH     NET_QUEUE_LEN
-#define HUB_CLI_HELLO_MS     1500ULL
-#define HUB_CLI_PING_MS      2000ULL
-#define HUB_CLI_TIMEOUT_MS   12000ULL
+#define HUB_CLI_TX_BATCH       NET_QUEUE_LEN
+#define HUB_CLI_HELLO_MS       1500ULL
+#define HUB_CLI_PING_MS        2000ULL
+#define HUB_CLI_TIMEOUT_MS     12000ULL
+#define HUB_CLI_RLY_FALLBACK_MS 450ULL
+#define HUB_CLI_DIR_DROP_MS    4500ULL
 
 enum {
     CLI_EVT_STOP = 0,
@@ -86,13 +88,35 @@ typedef struct net_hub_client_t {
     char            secret[256];
     char            admin_key[64];
     char            nick[HUB_NICK_MAX];
+    char            relay_url[HUB_HOST_MAX];
+    char            room_id_hex[HUB_ROOM_ID_LEN * 2 + 1];
     uint8_t         want_encrypt;
     int             reconfig_pending;
     hub_admin_req_t admin_req;
 
-    /* Connection & crypto state (owned by poll thread; status snapshot copied under lock) */
+    /* Connection, NAT hole-punching, relay & crypto state (owned by poll thread) */
     int                have_remote;
     struct sockaddr_in remote_addr;
+    hub_relay_link_t  *relay;
+    int                have_room_id;
+    uint8_t            room_id[HUB_ROOM_ID_LEN];
+    uint8_t            relay_cnonce[8];
+    uint32_t           relay_session_id;
+    uint64_t           last_rly_join_ms;
+    uint32_t           self_lan_ip;
+    uint16_t           self_lan_port;
+    uint32_t           self_pub_ip;
+    uint16_t           self_pub_port;
+    uint32_t           host_pub_ip;
+    uint16_t           host_pub_port;
+    uint32_t           host_lan_ip;
+    uint16_t           host_lan_port;
+    int                punch_remaining;
+    uint64_t           punch_next_ms;
+    int                via_relay;
+    uint8_t            transport_mode;
+    uint64_t           connect_start_ms;
+    uint64_t           last_direct_rx_ms;
     int                state;
     uint8_t            reject_reason;
     uint8_t            peer_id;
@@ -190,6 +214,35 @@ cli_wr16_le(uint8_t *p, uint16_t v)
     p[1] = (uint8_t) (v >> 8);
 }
 
+static inline uint16_t
+cli_rd16_be(const uint8_t *p)
+{
+    return (uint16_t) (((uint16_t) p[0] << 8) | (uint16_t) p[1]);
+}
+
+static inline uint32_t
+cli_rd32_be(const uint8_t *p)
+{
+    return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16)
+        | ((uint32_t) p[2] << 8) | (uint32_t) p[3];
+}
+
+static inline void
+cli_wr16_be(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t) (v >> 8);
+    p[1] = (uint8_t) (v & 0xffu);
+}
+
+static inline void
+cli_wr32_be(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t) (v >> 24);
+    p[1] = (uint8_t) ((v >> 16) & 0xffu);
+    p[2] = (uint8_t) ((v >> 8) & 0xffu);
+    p[3] = (uint8_t) (v & 0xffu);
+}
+
 static inline void
 cli_wr64_le(uint8_t *p, uint64_t v)
 {
@@ -201,19 +254,22 @@ static void
 cli_sync_status(net_hub_client_t *c, int clear_peers)
 {
     thread_wait_mutex(c->lock);
-    c->status.active        = 1;
-    c->status.state         = c->state;
-    c->status.reject_reason = c->reject_reason;
-    c->status.self_peer_id  = c->peer_id;
-    c->status.is_admin      = c->is_admin;
-    c->status.hub_flags     = c->hub_flags;
-    c->status.max_peers     = c->max_peers;
-    c->status.self_rtt_ms   = c->rtt_ms;
-    c->status.self_dhcp_ip  = c->dhcp_ip;
-    c->status.tx_frames     = c->tx_frames;
-    c->status.rx_frames     = c->rx_frames;
+    c->status.active          = 1;
+    c->status.state           = c->state;
+    c->status.reject_reason   = c->reject_reason;
+    c->status.self_peer_id    = c->peer_id;
+    c->status.is_admin        = c->is_admin;
+    c->status.hub_flags       = c->hub_flags;
+    c->status.max_peers       = c->max_peers;
+    c->status.transport_mode  = c->transport_mode;
+    c->status.relay_connected = (uint8_t) (c->relay && net_hub_relay_link_is_ready(c->relay));
+    c->status.self_rtt_ms     = c->rtt_ms;
+    c->status.self_dhcp_ip    = c->dhcp_ip;
+    c->status.tx_frames       = c->tx_frames;
+    c->status.rx_frames       = c->rx_frames;
     memcpy(c->status.self_mac, c->mac_addr, 6);
     snprintf(c->status.remote_host, sizeof(c->status.remote_host), "%s", c->hostport);
+    snprintf(c->status.relay_url, sizeof(c->status.relay_url), "%s", c->relay_url);
     if (clear_peers)
         c->status.peer_count = 0;
     thread_release_mutex(c->lock);
@@ -252,8 +308,113 @@ cli_resolve_remote(net_hub_client_t *c)
 }
 
 static void
+cli_setup_relay(net_hub_client_t *c, uint64_t now_ms)
+{
+    if (c->relay) {
+        net_hub_relay_link_destroy(c->relay);
+        c->relay = NULL;
+    }
+    c->have_room_id     = 0;
+    c->relay_session_id = 0u;
+    c->via_relay        = 0;
+    c->transport_mode   = HUB_XPORT_DIRECT;
+    c->punch_remaining  = 0;
+    c->host_pub_ip      = 0u;
+    c->host_pub_port    = 0u;
+    c->host_lan_ip      = 0u;
+    c->host_lan_port    = 0u;
+    c->connect_start_ms = now_ms;
+
+    char rurl[HUB_HOST_MAX];
+    char rhex[HUB_ROOM_ID_LEN * 2 + 1];
+    thread_wait_mutex(c->lock);
+    snprintf(rurl, sizeof(rurl), "%s", c->relay_url);
+    snprintf(rhex, sizeof(rhex), "%s", c->room_id_hex);
+    thread_release_mutex(c->lock);
+
+    if (rurl[0] == '\0' || !net_hub_hex_to_room_id(rhex, c->room_id))
+        return;
+
+    c->have_room_id = 1;
+    net_hub_random_bytes(c->relay_cnonce, sizeof(c->relay_cnonce));
+
+    /* Discover local LAN IP and STUN public UDP endpoint for hole-punching */
+    c->self_lan_ip = net_hub_detect_lan_ip();
+    struct sockaddr_in lsa;
+    socklen_t          llen = sizeof(lsa);
+    if (getsockname(c->sock, (struct sockaddr *) &lsa, &llen) == 0)
+        c->self_lan_port = ntohs(lsa.sin_port);
+
+    c->self_pub_ip   = 0u;
+    c->self_pub_port = 0u;
+    if (!net_hub_stun_probe((intptr_t) c->sock, "stun.cloudflare.com", 3478u, 500,
+                            &c->self_pub_ip, &c->self_pub_port)) {
+        net_hub_stun_probe((intptr_t) c->sock, "stun.l.google.com", 19302u, 500,
+                           &c->self_pub_ip, &c->self_pub_port);
+    }
+
+    c->relay            = net_hub_relay_link_create(rurl, (intptr_t) c->sock);
+    c->last_rly_join_ms = 0ULL;
+}
+
+static void
+cli_send_relay_join(net_hub_client_t *c, uint64_t now_ms)
+{
+    if (!c->relay || !c->have_room_id || !net_hub_relay_link_is_ready(c->relay))
+        return;
+
+    uint8_t j[32];
+    memset(j, 0, sizeof(j));
+    j[0] = (uint8_t) HUB_RLY_JOIN;
+    j[1] = (uint8_t) HUB_PROTO_VERSION;
+    memcpy(j + 4, c->room_id, HUB_ROOM_ID_LEN);
+    memcpy(j + 12, c->relay_cnonce, 8u);
+    cli_wr32_be(j + 20, c->self_pub_ip);
+    cli_wr16_be(j + 24, c->self_pub_port);
+    cli_wr32_be(j + 26, c->self_lan_ip);
+    cli_wr16_be(j + 30, c->self_lan_port);
+    net_hub_relay_link_send(c->relay, j, sizeof(j));
+    c->last_rly_join_ms = now_ms;
+}
+
+static void
+cli_send_punch_to(net_hub_client_t *c, uint32_t ip_host, uint16_t port_host, uint8_t mtype)
+{
+    if (ip_host == 0u || port_host == 0u || !c->have_room_id || c->relay_session_id == 0u)
+        return;
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family      = AF_INET;
+    dst.sin_addr.s_addr = htonl(ip_host);
+    dst.sin_port        = htons(port_host);
+
+    uint8_t pkt[16];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = mtype;
+    pkt[1] = 1u; /* from client */
+    memcpy(pkt + 4, c->room_id, HUB_ROOM_ID_LEN);
+    cli_wr32_be(pkt + 12, c->relay_session_id);
+    sendto(c->sock, (const char *) pkt, (int) sizeof(pkt), 0,
+           (const struct sockaddr *) &dst, (socklen_t) sizeof(dst));
+}
+
+static void
 cli_send_raw(net_hub_client_t *c, const uint8_t *buf, size_t len)
 {
+    if (c->via_relay) {
+        if (!c->relay || !c->have_room_id || c->relay_session_id == 0u || len > HUB_MAX_PACKET)
+            return;
+        uint8_t wrap[HUB_MAX_RELAY_PACKET];
+        wrap[0] = (uint8_t) HUB_RLY_DATA;
+        wrap[1] = 0u; /* client -> host */
+        wrap[2] = 0u;
+        wrap[3] = 0u;
+        memcpy(wrap + 4, c->room_id, HUB_ROOM_ID_LEN);
+        cli_wr32_be(wrap + 12, c->relay_session_id);
+        memcpy(wrap + HUB_RLY_DATA_HDR_LEN, buf, len);
+        net_hub_relay_link_send(c->relay, wrap, HUB_RLY_DATA_HDR_LEN + len);
+        return;
+    }
     if (!c->have_remote)
         return;
     sendto(c->sock, (const char *) buf, (int) len, 0,
@@ -263,7 +424,9 @@ cli_send_raw(net_hub_client_t *c, const uint8_t *buf, size_t len)
 static void
 cli_send_sealed(net_hub_client_t *c, uint8_t msg_type, const uint8_t *payload, size_t plen)
 {
-    if (c->state != HUB_STATE_CONNECTED || !c->have_remote)
+    if (c->state != HUB_STATE_CONNECTED)
+        return;
+    if (!c->via_relay && !c->have_remote)
         return;
     uint8_t  out[HUB_MAX_PACKET];
     uint64_t seq = ++c->tx_seq;
@@ -277,9 +440,13 @@ cli_send_sealed(net_hub_client_t *c, uint8_t msg_type, const uint8_t *payload, s
 static void
 cli_send_hello(net_hub_client_t *c, uint64_t now_ms)
 {
-    if (!c->have_remote) {
-        if (!cli_resolve_remote(c))
-            return;
+    if (!c->via_relay && !c->have_remote) {
+        if (!cli_resolve_remote(c)) {
+            if (!(c->relay && c->relay_session_id != 0u))
+                return;
+            c->via_relay      = 1;
+            c->transport_mode = HUB_XPORT_RELAYED;
+        }
     }
 
     net_hub_random_bytes(c->cnonce, HUB_NONCE_LEN);
@@ -426,10 +593,12 @@ cli_handle_status(net_hub_client_t *c, const uint8_t *pl, size_t plen)
 }
 
 static void
-cli_handle_rx_packet(net_hub_client_t *c, const uint8_t *buf, size_t len, uint64_t now_ms)
+cli_handle_rx_packet(net_hub_client_t *c, const uint8_t *buf, size_t len, int from_relay, uint64_t now_ms)
 {
     if (len < 2u)
         return;
+    if (!from_relay)
+        c->last_direct_rx_ms = now_ms;
 
     switch (buf[0]) {
         case HUB_MSG_CHALLENGE:
@@ -501,6 +670,53 @@ cli_handle_rx_packet(net_hub_client_t *c, const uint8_t *buf, size_t len, uint64
 }
 
 static void
+cli_handle_relay_msg(net_hub_client_t *c, const uint8_t *buf, size_t len, uint64_t now_ms)
+{
+    if (!c->have_room_id || len < 12u)
+        return;
+    if (memcmp(buf + 4, c->room_id, HUB_ROOM_ID_LEN) != 0)
+        return;
+
+    uint8_t mtype = buf[0];
+    if (mtype == HUB_RLY_PEER_INFO && len >= 28u && buf[1] == 1u) {
+        c->relay_session_id = cli_rd32_be(buf + 12);
+        c->host_pub_ip      = cli_rd32_be(buf + 16);
+        c->host_pub_port    = cli_rd16_be(buf + 20);
+        c->host_lan_ip      = cli_rd32_be(buf + 22);
+        c->host_lan_port    = cli_rd16_be(buf + 26);
+        c->punch_remaining  = 15;
+        c->punch_next_ms    = now_ms;
+        return;
+    }
+
+    if (mtype == HUB_RLY_DATA && len > HUB_RLY_DATA_HDR_LEN && buf[1] == 1u) {
+        uint32_t sid = cli_rd32_be(buf + 12);
+        if (c->relay_session_id != 0u && sid != c->relay_session_id)
+            return;
+        cli_handle_rx_packet(c, buf + HUB_RLY_DATA_HDR_LEN, len - HUB_RLY_DATA_HDR_LEN, 1, now_ms);
+    }
+}
+
+static void
+cli_upgrade_direct(net_hub_client_t *c, const struct sockaddr_in *from, uint64_t now_ms)
+{
+    int was_relayed      = c->via_relay;
+    c->remote_addr       = *from;
+    c->have_remote       = 1;
+    c->via_relay         = 0;
+    c->transport_mode    = HUB_XPORT_P2P_PUNCHED;
+    c->last_direct_rx_ms = now_ms;
+    c->punch_remaining   = 0;
+    if (c->state == HUB_STATE_CONNECTED) {
+        if (was_relayed)
+            cli_send_ping(c, now_ms);
+        cli_sync_status(c, 0);
+    } else {
+        cli_send_hello(c, now_ms);
+    }
+}
+
+static void
 net_hub_client_in_available(void *priv)
 {
     net_hub_client_t *c = (net_hub_client_t *) priv;
@@ -531,8 +747,10 @@ net_hub_client_thread(void *priv)
     pfd[CLI_EVT_RX].events   = POLLIN | POLLPRI;
 #endif
 
+    uint64_t init_ms = cli_now_ms();
+    cli_setup_relay(c, init_ms);
     if (cli_resolve_remote(c))
-        cli_send_hello(c, cli_now_ms());
+        cli_send_hello(c, init_ms);
     else
         cli_sync_status(c, 1);
 
@@ -542,8 +760,14 @@ net_hub_client_thread(void *priv)
         int do_ctrl = 0;
         int do_rx   = 0;
 
+        int wait_ms = 250;
+        if (c->punch_remaining > 0)
+            wait_ms = 20;
+        if (c->relay && net_hub_relay_link_scheme(c->relay) != HUB_RLY_SCHEME_UDP)
+            wait_ms = (c->via_relay && c->state == HUB_STATE_CONNECTED) ? 5 : 20;
+
 #ifdef _WIN32
-        DWORD ret = WaitForMultipleObjects(CLI_EVT_MAX, events, FALSE, 250);
+        DWORD ret = WaitForMultipleObjects(CLI_EVT_MAX, events, FALSE, (DWORD) wait_ms);
         if (ret == WAIT_OBJECT_0 + CLI_EVT_STOP) {
             net_event_clear(&c->stop_event);
             run = 0;
@@ -559,7 +783,7 @@ net_hub_client_thread(void *priv)
             do_rx = 1;
         }
 #else
-        int pret = poll(pfd, CLI_EVT_MAX, 250);
+        int pret = poll(pfd, CLI_EVT_MAX, wait_ms);
         if (pret > 0) {
             if (pfd[CLI_EVT_STOP].revents & POLLIN) {
                 net_event_clear(&c->stop_event);
@@ -587,9 +811,9 @@ net_hub_client_thread(void *priv)
             int             reconf = 0;
             hub_admin_req_t areq   = { 0, 0, 0 };
             thread_wait_mutex(c->lock);
-            reconf              = c->reconfig_pending;
-            c->reconfig_pending = 0;
-            areq                = c->admin_req;
+            reconf               = c->reconfig_pending;
+            c->reconfig_pending  = 0;
+            areq                 = c->admin_req;
             c->admin_req.pending = 0;
             thread_release_mutex(c->lock);
 
@@ -602,6 +826,7 @@ net_hub_client_thread(void *priv)
                 c->is_admin      = 0;
                 c->dhcp_ip       = 0;
                 c->rtt_ms        = 0;
+                cli_setup_relay(c, now_ms);
                 if (cli_resolve_remote(c))
                     cli_send_hello(c, now_ms);
                 else
@@ -619,7 +844,7 @@ net_hub_client_thread(void *priv)
             if (!(net_cards_conf[c->card->card_num].link_state & NET_LINK_DOWN)
                 && c->state == HUB_STATE_CONNECTED) {
                 for (int i = 0; i < packets; i++) {
-                    if (c->pkt_tx_v[i].len >= 14 && c->pkt_tx_v[i].len <= HUB_MAX_ETH_FRAME) {
+                    if (c->pkt_tx_v[i].len >= 14 && c->pkt_tx_v[i].len <= (int) HUB_MAX_ETH_FRAME) {
                         cli_send_sealed(c, HUB_MSG_FRAME,
                                         c->pkt_tx_v[i].data, (size_t) c->pkt_tx_v[i].len);
                         c->tx_frames++;
@@ -642,14 +867,32 @@ net_hub_client_thread(void *priv)
 
         if (do_rx) {
             for (int burst = 0; burst < 64; burst++) {
-                uint8_t            buf[HUB_MAX_PACKET];
+                uint8_t            buf[HUB_MAX_RELAY_PACKET];
                 struct sockaddr_in from;
                 socklen_t          flen = sizeof(from);
                 int                n    = (int) recvfrom(c->sock, (char *) buf, (int) sizeof(buf), 0,
                                                          (struct sockaddr *) &from, &flen);
                 if (n <= 0)
                     break;
-                cli_handle_rx_packet(c, buf, (size_t) n, now_ms);
+
+                if (buf[0] == HUB_RLY_PUNCH && n >= 16 && c->have_room_id
+                    && memcmp(buf + 4, c->room_id, HUB_ROOM_ID_LEN) == 0) {
+                    /* Host punched directly through our NAT! Reply ACK and upgrade immediately! */
+                    cli_send_punch_to(c, ntohl(from.sin_addr.s_addr), ntohs(from.sin_port),
+                                      (uint8_t) HUB_RLY_PUNCH_ACK);
+                    cli_upgrade_direct(c, &from, now_ms);
+                } else if (buf[0] == HUB_RLY_PUNCH_ACK && n >= 16 && c->have_room_id
+                           && memcmp(buf + 4, c->room_id, HUB_ROOM_ID_LEN) == 0) {
+                    /* Bidirectional direct P2P confirmed! */
+                    cli_upgrade_direct(c, &from, now_ms);
+                } else if (buf[0] >= 0x80u && c->relay
+                           && net_hub_relay_link_matches_udp(c->relay,
+                                                             ntohl(from.sin_addr.s_addr),
+                                                             ntohs(from.sin_port))) {
+                    cli_handle_relay_msg(c, buf, (size_t) n, now_ms);
+                } else {
+                    cli_handle_rx_packet(c, buf, (size_t) n, 0, now_ms);
+                }
 
 #ifdef _WIN32
                 fd_set pr;
@@ -666,9 +909,53 @@ net_hub_client_thread(void *priv)
             }
         }
 
-        /* Periodic keepalive / reconnect */
+        /* Service relay connection (WS/WSS RX + periodic JOIN / hole-punching / fallback) */
+        if (c->relay) {
+            net_hub_relay_link_poll_connect(c->relay, now_ms);
+            uint8_t rbuf[HUB_MAX_RELAY_PACKET];
+            for (int burst = 0; burst < 64; burst++) {
+                int rn = net_hub_relay_link_recv(c->relay, rbuf, sizeof(rbuf));
+                if (rn <= 0)
+                    break;
+                cli_handle_relay_msg(c, rbuf, (size_t) rn, now_ms);
+            }
+            if (net_hub_relay_link_is_ready(c->relay)) {
+                uint64_t jint = (c->relay_session_id == 0u) ? 1000ULL : 20000ULL;
+                if (c->last_rly_join_ms == 0ULL || (now_ms - c->last_rly_join_ms) >= jint)
+                    cli_send_relay_join(c, now_ms);
+            }
+        }
+
+        /* Service outgoing UDP hole-punch bursts toward Host's pub & LAN endpoints */
+        if (c->punch_remaining > 0 && now_ms >= c->punch_next_ms) {
+            if (c->host_pub_ip != 0u && c->host_pub_port != 0u)
+                cli_send_punch_to(c, c->host_pub_ip, c->host_pub_port, (uint8_t) HUB_RLY_PUNCH);
+            if (c->host_lan_ip != 0u && c->host_lan_port != 0u
+                && (c->host_lan_ip != c->host_pub_ip || c->host_lan_port != c->host_pub_port))
+                cli_send_punch_to(c, c->host_lan_ip, c->host_lan_port, (uint8_t) HUB_RLY_PUNCH);
+            c->punch_remaining--;
+            c->punch_next_ms = now_ms + 100ULL;
+        }
+
+        /* Instant relay fallback if direct UDP hasn't connected within 450ms */
+        if (c->state != HUB_STATE_CONNECTED && c->state != HUB_STATE_REJECTED
+            && !c->via_relay && c->relay && c->relay_session_id != 0u
+            && (now_ms - c->connect_start_ms) >= HUB_CLI_RLY_FALLBACK_MS) {
+            c->via_relay      = 1;
+            c->transport_mode = HUB_XPORT_RELAYED;
+            cli_send_hello(c, now_ms);
+        }
+
+        /* Periodic keepalive / reconnect / direct-drop relay fallback */
         if (c->state == HUB_STATE_CONNECTED) {
-            if ((now_ms - c->last_rx_ms) > HUB_CLI_TIMEOUT_MS) {
+            if (!c->via_relay && c->relay && c->relay_session_id != 0u
+                && (now_ms - c->last_direct_rx_ms) >= HUB_CLI_DIR_DROP_MS) {
+                /* Direct P2P path stalled (e.g. NAT rebind): fall back seamlessly to relay */
+                c->via_relay      = 1;
+                c->transport_mode = HUB_XPORT_RELAYED;
+                cli_send_ping(c, now_ms);
+                cli_sync_status(c, 0);
+            } else if ((now_ms - c->last_rx_ms) > HUB_CLI_TIMEOUT_MS) {
                 c->state    = HUB_STATE_CONNECTING;
                 c->peer_id  = 0;
                 c->is_admin = 0;
@@ -678,13 +965,18 @@ net_hub_client_thread(void *priv)
                 cli_send_ping(c, now_ms);
             }
         } else if (c->state == HUB_STATE_CONNECTING || c->state == HUB_STATE_DISCONNECTED) {
-            if (c->hostport[0] != '\0' && (now_ms - c->last_hello_ms) >= HUB_CLI_HELLO_MS)
+            if ((c->hostport[0] != '\0' || (c->via_relay && c->relay_session_id != 0u))
+                && (now_ms - c->last_hello_ms) >= HUB_CLI_HELLO_MS)
                 cli_send_hello(c, now_ms);
         }
     }
 
     if (c->state == HUB_STATE_CONNECTED)
         cli_send_sealed(c, HUB_MSG_LEAVE, NULL, 0);
+    if (c->relay) {
+        net_hub_relay_link_destroy(c->relay);
+        c->relay = NULL;
+    }
 }
 
 static void net_hub_client_close(void *priv);
@@ -708,6 +1000,8 @@ net_hub_client_init(const netcard_t *card, const uint8_t *mac_addr, void *priv, 
         snprintf(c->secret, sizeof(c->secret), "%.*s", (int) (sizeof(c->secret) - 1), conf->secret);
         snprintf(c->admin_key, sizeof(c->admin_key), "%.*s", (int) (sizeof(c->admin_key) - 1), conf->nrs_admin_key);
         snprintf(c->nick, sizeof(c->nick), "%.*s", (int) (sizeof(c->nick) - 1), conf->nrs_nick[0] ? conf->nrs_nick : "Player");
+        snprintf(c->relay_url, sizeof(c->relay_url), "%.*s", (int) (sizeof(c->relay_url) - 1), conf->nrs_relay);
+        snprintf(c->room_id_hex, sizeof(c->room_id_hex), "%.*s", (int) (sizeof(c->room_id_hex) - 1), conf->nrs_room_id);
         c->want_encrypt = conf->nrs_encrypt ? 1u : 0u;
     } else {
         snprintf(c->nick, sizeof(c->nick), "Player");
@@ -843,8 +1137,9 @@ net_hub_client_send_admin(int card_num, uint8_t cmd, uint8_t target_peer_id)
 }
 
 int
-net_hub_client_reconfigure(int card_num, const char *hostport, const char *secret,
-                           const char *admin_key, const char *nick, uint8_t encrypt)
+net_hub_client_reconfigure_ex(int card_num, const char *hostport, const char *secret,
+                              const char *admin_key, const char *nick, uint8_t encrypt,
+                              const char *relay_url, const char *room_id_hex)
 {
     if (card_num < 0 || card_num >= NET_CONF_MAX)
         return 0;
@@ -858,6 +1153,10 @@ net_hub_client_reconfigure(int card_num, const char *hostport, const char *secre
         snprintf(net_cards_conf[card_num].nrs_admin_key, sizeof(net_cards_conf[card_num].nrs_admin_key), "%s", admin_key);
     if (nick && nick[0] != '\0')
         snprintf(net_cards_conf[card_num].nrs_nick, sizeof(net_cards_conf[card_num].nrs_nick), "%s", nick);
+    if (relay_url)
+        snprintf(net_cards_conf[card_num].nrs_relay, sizeof(net_cards_conf[card_num].nrs_relay), "%s", relay_url);
+    if (room_id_hex)
+        snprintf(net_cards_conf[card_num].nrs_room_id, sizeof(net_cards_conf[card_num].nrs_room_id), "%s", room_id_hex);
     net_cards_conf[card_num].nrs_encrypt = encrypt ? 1u : 0u;
 
     int ok = 0;
@@ -873,6 +1172,10 @@ net_hub_client_reconfigure(int card_num, const char *hostport, const char *secre
             snprintf(c->admin_key, sizeof(c->admin_key), "%s", admin_key);
         if (nick && nick[0] != '\0')
             snprintf(c->nick, sizeof(c->nick), "%s", nick);
+        if (relay_url)
+            snprintf(c->relay_url, sizeof(c->relay_url), "%s", relay_url);
+        if (room_id_hex)
+            snprintf(c->room_id_hex, sizeof(c->room_id_hex), "%s", room_id_hex);
         c->want_encrypt     = encrypt ? 1u : 0u;
         c->reconfig_pending = 1;
         thread_release_mutex(c->lock);
@@ -881,4 +1184,11 @@ net_hub_client_reconfigure(int card_num, const char *hostport, const char *secre
     }
     hub_reg_lock_release();
     return ok;
+}
+
+int
+net_hub_client_reconfigure(int card_num, const char *hostport, const char *secret,
+                           const char *admin_key, const char *nick, uint8_t encrypt)
+{
+    return net_hub_client_reconfigure_ex(card_num, hostport, secret, admin_key, nick, encrypt, "", "");
 }

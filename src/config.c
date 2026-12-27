@@ -1745,6 +1745,14 @@ load_network(void)
         p = ini_section_get_string(cat, temp, NULL);
         snprintf(nc->nrs_admin_key, sizeof(nc->nrs_admin_key), "%s", p ? p : "");
 
+        sprintf(temp, "net_%02i_nrs_relay", c + 1);
+        p = ini_section_get_string(cat, temp, NULL);
+        snprintf(nc->nrs_relay, sizeof(nc->nrs_relay), "%s", p ? p : "");
+
+        sprintf(temp, "net_%02i_nrs_room_id", c + 1);
+        p = ini_section_get_string(cat, temp, NULL);
+        snprintf(nc->nrs_room_id, sizeof(nc->nrs_room_id), "%s", p ? p : "");
+
         sprintf(temp, "net_%02i_link", c + 1);
         nc->link_state = ini_section_get_int(cat, temp,
                                              (NET_LINK_10_HD | NET_LINK_10_FD |
@@ -4999,6 +5007,18 @@ save_network(void)
             ini_section_delete_var(cat, temp);
         else
             ini_section_set_string(cat, temp, nc->nrs_admin_key);
+
+        sprintf(temp, "net_%02i_nrs_relay", c + 1);
+        if (nc->nrs_relay[0] == '\0')
+            ini_section_delete_var(cat, temp);
+        else
+            ini_section_set_string(cat, temp, nc->nrs_relay);
+
+        sprintf(temp, "net_%02i_nrs_room_id", c + 1);
+        if (nc->nrs_room_id[0] == '\0')
+            ini_section_delete_var(cat, temp);
+        else
+            ini_section_set_string(cat, temp, nc->nrs_room_id);
     }
 
     ini_delete_section_if_empty(config, cat);

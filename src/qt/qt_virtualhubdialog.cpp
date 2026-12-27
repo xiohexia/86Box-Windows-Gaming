@@ -6,9 +6,14 @@
  *
  *          This file is part of the 86Box distribution.
  *
- *          Live & Settings Virtual Hub management dialog (external
- *          86Box-hub launcher, keyed invite copy/paste, peer table,
- *          RTT, duplicate-MAC warning, Lock Room / Kick / Stop Hub).
+ *          Live & Settings Virtual Hub management dialog:
+ *          - 3 Host Modes:
+ *              0: Private LAN / Tailscale (direct IP, v1 invite)
+ *              1: Internet — Auto Direct (UPnP / NAT-PMP + STUN, encrypted)
+ *              2: Internet — On-Demand (Auto NAT + UDP Hole-Punch + Relay, v2 invite)
+ *          - One-click Paste/Copy Keyed Invite (v1 & v2), live peer table
+ *            with transport path (Direct / Direct P2P / Relayed), RTT,
+ *            duplicate-MAC conflict detection, Lock / Kick / Stop Hub.
  */
 #include "qt_virtualhubdialog.hpp"
 
@@ -18,6 +23,7 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QGridLayout>
@@ -32,6 +38,7 @@
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTableWidget>
+#include <QTextStream>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -59,6 +66,12 @@ extern "C" {
 #include <86box/net_hub.h>
 }
 
+enum {
+    HOST_MODE_LAN_TS   = 0,
+    HOST_MODE_AUTO_NAT = 1,
+    HOST_MODE_ONDEMAND = 2
+};
+
 static QString
 formatIpv4(uint32_t ip)
 {
@@ -84,10 +97,11 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     , liveMode(liveMode)
 {
     setWindowTitle(tr("Virtual Hub — Adapter %1").arg(cardNum + 1));
-    setMinimumWidth(620);
+    setMinimumWidth(660);
 
     const netcard_conf_t &nc = net_cards_conf[cardNum];
     curAdminKey              = QString::fromUtf8(nc.nrs_admin_key);
+    curRoomIdHex             = QString::fromUtf8(nc.nrs_room_id);
 
     auto *root = new QVBoxLayout(this);
 
@@ -100,7 +114,7 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     editNick   = new QLineEdit(QString::fromUtf8(nc.nrs_nick[0] ? nc.nrs_nick : "Player"), grpConn);
     chkEncrypt = new QCheckBox(tr("Encrypt traffic (ChaCha20-Poly1305 AEAD)"), grpConn);
 
-    editHost->setPlaceholderText(tr("100.x.y.z:8086 or 127.0.0.1:8086"));
+    editHost->setPlaceholderText(tr("100.x.y.z:8086, WAN IP:port, or click Paste Invite"));
     editKey->setPlaceholderText(tr("Room key (or click Paste Invite)"));
     editNick->setMaxLength(HUB_NICK_MAX - 1);
     chkEncrypt->setChecked(nc.nrs_encrypt != 0);
@@ -129,10 +143,22 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     auto *grpHost = new QGroupBox(tr("Host Room (External 86Box-hub Process — Survives VM Reboots)"), this);
     auto *hostLay = new QGridLayout(grpHost);
 
+    comboHostMode = new QComboBox(grpHost);
+    comboHostMode->addItem(tr("Private LAN / Tailscale (Direct IP)"));
+    comboHostMode->addItem(tr("Internet — Auto Direct (UPnP / NAT-PMP + STUN)"));
+    comboHostMode->addItem(tr("Internet — On-Demand (Auto NAT + Hole-Punch + Relay)"));
+
     spinPort     = new QSpinBox(grpHost);
     spinMaxPeers = new QSpinBox(grpHost);
     chkDhcp      = new QCheckBox(tr("Virtual DHCP (192.168.86.10-50, private LAN, MTU 1200)"), grpHost);
+    lblAdvIp     = new QLabel(tr("Advertise IP / Host:"), grpHost);
     comboAdvIp   = new QComboBox(grpHost);
+    lblRelayUrl  = new QLabel(tr("Relay Server URL:"), grpHost);
+    editRelayUrl = new QLineEdit(QString::fromUtf8(nc.nrs_relay), grpHost);
+    editRelayUrl->setPlaceholderText(tr("wss://86box-relay.<tailnet>.ts.net  or  udp://relay.example.com:8087"));
+    lblNatInfo = new QLabel(QString(), grpHost);
+    lblNatInfo->setWordWrap(true);
+    lblNatInfo->setStyleSheet(QStringLiteral("color: #555; font-size: 11px;"));
 
     spinPort->setRange(1, 65535);
     spinPort->setValue(HUB_DEFAULT_PORT);
@@ -147,7 +173,10 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     net_hub_parse_hostport(nc.nrs_hostname, parsedHost, sizeof(parsedHost), &parsedPort);
     spinPort->setValue(parsedPort);
 
-    btnStartHub = new QPushButton(tr("Launch Local Hub && Connect"), grpHost);
+    if (nc.nrs_relay[0] != '\0')
+        comboHostMode->setCurrentIndex(HOST_MODE_ONDEMAND);
+
+    btnStartHub = new QPushButton(tr("Launch Hub && Connect"), grpHost);
     btnCopyInv  = new QPushButton(tr("Copy Keyed Invite"), grpHost);
     btnLockRoom = new QPushButton(tr("Lock Room"), grpHost);
     btnKickPeer = new QPushButton(tr("Kick Selected"), grpHost);
@@ -157,15 +186,22 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     btnKickPeer->setEnabled(false);
     btnStopHub->setEnabled(false);
 
-    hostLay->addWidget(new QLabel(tr("Listen Port:"), grpHost), 0, 0);
-    hostLay->addWidget(spinPort, 0, 1);
-    hostLay->addWidget(new QLabel(tr("Max Peers:"), grpHost), 0, 2);
-    hostLay->addWidget(spinMaxPeers, 0, 3);
+    hostLay->addWidget(new QLabel(tr("Host Mode:"), grpHost), 0, 0);
+    hostLay->addWidget(comboHostMode, 0, 1, 1, 3);
 
-    hostLay->addWidget(new QLabel(tr("Advertise IP / Host:"), grpHost), 1, 0);
-    hostLay->addWidget(comboAdvIp, 1, 1, 1, 3);
+    hostLay->addWidget(new QLabel(tr("Listen Port:"), grpHost), 1, 0);
+    hostLay->addWidget(spinPort, 1, 1);
+    hostLay->addWidget(new QLabel(tr("Max Peers:"), grpHost), 1, 2);
+    hostLay->addWidget(spinMaxPeers, 1, 3);
 
-    hostLay->addWidget(chkDhcp, 2, 0, 1, 4);
+    hostLay->addWidget(lblAdvIp, 2, 0);
+    hostLay->addWidget(comboAdvIp, 2, 1, 1, 3);
+
+    hostLay->addWidget(lblRelayUrl, 3, 0);
+    hostLay->addWidget(editRelayUrl, 3, 1, 1, 3);
+
+    hostLay->addWidget(chkDhcp, 4, 0, 1, 4);
+    hostLay->addWidget(lblNatInfo, 5, 0, 1, 4);
 
     auto *hostBtnRow = new QHBoxLayout();
     hostBtnRow->addWidget(btnStartHub);
@@ -174,7 +210,7 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     hostBtnRow->addWidget(btnLockRoom);
     hostBtnRow->addWidget(btnKickPeer);
     hostBtnRow->addWidget(btnStopHub);
-    hostLay->addLayout(hostBtnRow, 3, 0, 1, 4);
+    hostLay->addLayout(hostBtnRow, 6, 0, 1, 4);
 
     root->addWidget(grpHost);
 
@@ -187,7 +223,7 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     statLay->addWidget(lblStatus);
 
     peerTable = new QTableWidget(0, 6, grpStatus);
-    peerTable->setHorizontalHeaderLabels({ tr("#"), tr("Nickname"), tr("Guest MAC"), tr("DHCP IP"), tr("RTT"), tr("Status") });
+    peerTable->setHorizontalHeaderLabels({ tr("#"), tr("Nickname"), tr("Guest MAC"), tr("DHCP IP"), tr("RTT"), tr("Path / Status") });
     peerTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     peerTable->setSelectionMode(QAbstractItemView::SingleSelection);
     peerTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -207,6 +243,7 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     footRow->addWidget(btnClose);
     root->addLayout(footRow);
 
+    connect(comboHostMode, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &VirtualHubDialog::onHostModeChanged);
     connect(btnPasteInv, &QPushButton::clicked, this, &VirtualHubDialog::onPasteInvite);
     connect(btnGenKey, &QPushButton::clicked, this, &VirtualHubDialog::onGenerateKey);
     connect(btnCopyInv, &QPushButton::clicked, this, &VirtualHubDialog::onCopyInvite);
@@ -216,6 +253,11 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     connect(btnKickPeer, &QPushButton::clicked, this, &VirtualHubDialog::onKickSelected);
     connect(btnStopHub, &QPushButton::clicked, this, &VirtualHubDialog::onStopHub);
     connect(btnClose, &QPushButton::clicked, this, &QDialog::accept);
+
+    onHostModeChanged(comboHostMode->currentIndex());
+
+    hubFileTimer = new QTimer(this);
+    connect(hubFileTimer, &QTimer::timeout, this, &VirtualHubDialog::pollHubStatusFile);
 
     statusTimer = new QTimer(this);
     connect(statusTimer, &QTimer::timeout, this, &VirtualHubDialog::refreshStatus);
@@ -252,6 +294,18 @@ VirtualHubDialog::nickname() const
     return n.isEmpty() ? QStringLiteral("Player") : n;
 }
 
+QString
+VirtualHubDialog::relayUrl() const
+{
+    return editRelayUrl->text().trimmed();
+}
+
+QString
+VirtualHubDialog::roomIdHex() const
+{
+    return curRoomIdHex;
+}
+
 bool
 VirtualHubDialog::encryptEnabled() const
 {
@@ -264,6 +318,30 @@ VirtualHubDialog::setFeedback(const QString &msg, bool isError)
     lblFeedback->setStyleSheet(isError ? QStringLiteral("color: #c62828; font-weight: bold;")
                                        : QStringLiteral("color: #2e7d32;"));
     lblFeedback->setText(msg);
+}
+
+void
+VirtualHubDialog::onHostModeChanged(int idx)
+{
+    const bool isLan    = (idx == HOST_MODE_LAN_TS);
+    const bool isRelay  = (idx == HOST_MODE_ONDEMAND);
+    const bool isNet    = (idx != HOST_MODE_LAN_TS);
+
+    lblAdvIp->setVisible(isLan);
+    comboAdvIp->setVisible(isLan);
+    lblRelayUrl->setVisible(isRelay);
+    editRelayUrl->setVisible(isRelay);
+
+    if (isNet)
+        chkEncrypt->setChecked(true);
+
+    if (idx == HOST_MODE_LAN_TS) {
+        lblNatInfo->setText(tr("LAN / Tailscale mode: advertises the selected IP directly (zero relay overhead)."));
+    } else if (idx == HOST_MODE_AUTO_NAT) {
+        lblNatInfo->setText(tr("Auto Direct mode: maps UDP port on your router via NAT-PMP/UPnP + discovers WAN IP via STUN (serverless, ChaCha20 encryption forced ON)."));
+    } else {
+        lblNatInfo->setText(tr("On-Demand mode: tries Auto NAT + simultaneous UDP hole-punching, and falls back seamlessly to end-to-end encrypted relay (works on Starlink/CGNAT; supports Tailscale Funnel wss:// or udp:// relays)."));
+    }
 }
 
 void
@@ -341,26 +419,44 @@ VirtualHubDialog::onPasteInvite()
     if (!text.startsWith(QStringLiteral("86hub://")) || !net_hub_invite_decode(text.toUtf8().constData(), &inv)) {
         bool ok = false;
         text    = QInputDialog::getText(this, tr("Paste Virtual Hub Invite"),
-                                        tr("Invite string (86hub://v1:...):"),
+                                        tr("Invite string (86hub://v1:... or 86hub://v2:...):"),
                                         QLineEdit::Normal, text, &ok)
                    .trimmed();
         if (!ok || text.isEmpty())
             return;
         if (!net_hub_invite_decode(text.toUtf8().constData(), &inv)) {
-            setFeedback(tr("Invalid invite string. Expected 86hub://v1:..."), true);
+            setFeedback(tr("Invalid invite string. Expected 86hub://v1:... or 86hub://v2:..."), true);
             return;
         }
     }
 
-    editHost->setText(QStringLiteral("%1:%2").arg(QString::fromUtf8(inv.host)).arg(inv.port));
+    if (inv.host[0] != '\0')
+        editHost->setText(QStringLiteral("%1:%2").arg(QString::fromUtf8(inv.host)).arg(inv.port));
+    else
+        editHost->clear();
+
     editKey->setText(QString::fromUtf8(inv.key));
     chkEncrypt->setChecked((inv.flags & HUB_FLAG_ENCRYPT) != 0);
     curAdminKey.clear();
-    setFeedback(tr("Invite loaded (%1:%2, %3). Click %4.")
-                    .arg(QString::fromUtf8(inv.host))
-                    .arg(inv.port)
-                    .arg((inv.flags & HUB_FLAG_ENCRYPT) ? tr("Encrypted") : tr("Auth-only"))
-                    .arg(btnApply->text()));
+
+    if (inv.version == HUB_INVITE_V2 && inv.relay[0] != '\0') {
+        char rid_hex[HUB_ROOM_ID_LEN * 2 + 1];
+        net_hub_room_id_to_hex(inv.room_id, rid_hex);
+        curRoomIdHex = QString::fromLatin1(rid_hex);
+        editRelayUrl->setText(QString::fromUtf8(inv.relay));
+        setFeedback(tr("On-Demand v2 invite loaded (Relay %1, %2). Click %3.")
+                        .arg(QString::fromUtf8(inv.relay))
+                        .arg((inv.flags & HUB_FLAG_ENCRYPT) ? tr("Encrypted") : tr("Auth-only"))
+                        .arg(btnApply->text()));
+    } else {
+        curRoomIdHex.clear();
+        editRelayUrl->clear();
+        setFeedback(tr("Invite loaded (%1:%2, %3). Click %4.")
+                        .arg(QString::fromUtf8(inv.host))
+                        .arg(inv.port)
+                        .arg((inv.flags & HUB_FLAG_ENCRYPT) ? tr("Encrypted") : tr("Auth-only"))
+                        .arg(btnApply->text()));
+    }
 }
 
 void
@@ -376,9 +472,16 @@ VirtualHubDialog::onGenerateKey()
 void
 VirtualHubDialog::onCopyInvite()
 {
+    if (!lastGeneratedInvite.isEmpty() && comboHostMode->currentIndex() != HOST_MODE_LAN_TS) {
+        if (auto *cb = QApplication::clipboard())
+            cb->setText(lastGeneratedInvite);
+        setFeedback(tr("Copied active invite string to clipboard."));
+        return;
+    }
+
     QString adv = comboAdvIp->currentText().trimmed();
     QString key = editKey->text().trimmed();
-    if (adv.isEmpty()) {
+    if (comboHostMode->currentIndex() == HOST_MODE_LAN_TS && adv.isEmpty()) {
         setFeedback(tr("Enter an Advertise IP or hostname first."), true);
         return;
     }
@@ -389,13 +492,32 @@ VirtualHubDialog::onCopyInvite()
 
     hub_invite_t inv;
     memset(&inv, 0, sizeof(inv));
-    snprintf(inv.host, sizeof(inv.host), "%s", adv.toUtf8().constData());
+    if (!adv.isEmpty())
+        snprintf(inv.host, sizeof(inv.host), "%s", adv.toUtf8().constData());
     inv.port  = static_cast<uint16_t>(spinPort->value());
     inv.flags = static_cast<uint8_t>((chkEncrypt->isChecked() ? HUB_FLAG_ENCRYPT : 0u)
                                      | (chkDhcp->isChecked() ? HUB_FLAG_DHCP : 0u));
     snprintf(inv.key, sizeof(inv.key), "%s", key.toUtf8().constData());
 
-    char out[512] = "";
+    if (comboHostMode->currentIndex() == HOST_MODE_ONDEMAND) {
+        QString rurl = editRelayUrl->text().trimmed();
+        if (rurl.isEmpty()) {
+            setFeedback(tr("Enter a Relay Server URL first (or switch to Auto Direct / LAN mode)."), true);
+            return;
+        }
+        if (curRoomIdHex.length() < static_cast<int>(HUB_ROOM_ID_LEN * 2)) {
+            uint8_t rid[HUB_ROOM_ID_LEN];
+            char    rhex[HUB_ROOM_ID_LEN * 2 + 1];
+            net_hub_random_bytes(rid, sizeof(rid));
+            net_hub_room_id_to_hex(rid, rhex);
+            curRoomIdHex = QString::fromLatin1(rhex);
+        }
+        net_hub_hex_to_room_id(curRoomIdHex.toLatin1().constData(), inv.room_id);
+        snprintf(inv.relay, sizeof(inv.relay), "%s", rurl.toUtf8().constData());
+        inv.flags |= HUB_FLAG_ENCRYPT | HUB_FLAG_RELAY;
+    }
+
+    char out[640] = "";
     if (!net_hub_invite_encode(&inv, out, sizeof(out))) {
         setFeedback(tr("Could not encode invite string."), true);
         return;
@@ -403,12 +525,18 @@ VirtualHubDialog::onCopyInvite()
 
     if (auto *cb = QApplication::clipboard())
         cb->setText(QString::fromLatin1(out));
-    setFeedback(tr("Keyed invite copied to clipboard (%1:%2).").arg(adv).arg(inv.port));
+    setFeedback(tr("Keyed invite copied to clipboard."));
 }
 
 void
 VirtualHubDialog::onStartLocalHub()
 {
+    const int mode = comboHostMode->currentIndex();
+    if (mode == HOST_MODE_ONDEMAND && editRelayUrl->text().trimmed().isEmpty()) {
+        setFeedback(tr("Please enter a Relay Server URL (e.g. wss://your-relay.ts.net or udp://host:8087)."), true);
+        return;
+    }
+
     QString key = editKey->text().trimmed();
     if (key.isEmpty()) {
         onGenerateKey();
@@ -419,7 +547,10 @@ VirtualHubDialog::onStartLocalHub()
     net_hub_generate_key(adm, sizeof(adm));
     curAdminKey = QString::fromLatin1(adm);
 
-    const QString exeDir  = QCoreApplication::applicationDirPath();
+    if (mode != HOST_MODE_LAN_TS)
+        chkEncrypt->setChecked(true);
+
+    const QString exeDir = QCoreApplication::applicationDirPath();
 #ifdef _WIN32
     const QString hubName = QStringLiteral("86Box-hub.exe");
 #else
@@ -431,13 +562,36 @@ VirtualHubDialog::onStartLocalHub()
         return;
     }
 
+    lastGeneratedInvite.clear();
+    pendingStatusFile = QDir::temp().filePath(
+        QStringLiteral("86box_hub_status_%1.txt").arg(spinPort->value()));
+    QFile::remove(pendingStatusFile);
+
     QStringList args;
     args << QStringLiteral("--port") << QString::number(spinPort->value())
          << QStringLiteral("--max-peers") << QString::number(spinMaxPeers->value())
          << QStringLiteral("--secret") << key
          << QStringLiteral("--admin-key") << curAdminKey
-         << QStringLiteral("--advertise") << comboAdvIp->currentText().trimmed()
+         << QStringLiteral("--status-file") << pendingStatusFile
          << QStringLiteral("--quiet");
+
+    if (mode == HOST_MODE_LAN_TS) {
+        args << QStringLiteral("--advertise") << comboAdvIp->currentText().trimmed();
+        curRoomIdHex.clear();
+    } else if (mode == HOST_MODE_AUTO_NAT) {
+        args << QStringLiteral("--auto-nat");
+        curRoomIdHex.clear();
+    } else {
+        uint8_t rid[HUB_ROOM_ID_LEN];
+        char    rhex[HUB_ROOM_ID_LEN * 2 + 1];
+        net_hub_random_bytes(rid, sizeof(rid));
+        net_hub_room_id_to_hex(rid, rhex);
+        curRoomIdHex = QString::fromLatin1(rhex);
+        args << QStringLiteral("--auto-nat")
+             << QStringLiteral("--relay-url") << editRelayUrl->text().trimmed()
+             << QStringLiteral("--room-id") << curRoomIdHex;
+    }
+
     if (chkEncrypt->isChecked())
         args << QStringLiteral("--encrypt");
     if (!chkDhcp->isChecked())
@@ -449,13 +603,96 @@ VirtualHubDialog::onStartLocalHub()
         return;
     }
 
+    /* Host VM always connects to its own local hub via loopback 127.0.0.1 (zero relay lag for host!) */
     editHost->setText(QStringLiteral("127.0.0.1:%1").arg(spinPort->value()));
-    onApplyConnect();
-    onCopyInvite();
-    setFeedback(tr("Launched %1 (PID %2) on UDP %3, connected locally, and copied invite to clipboard.")
-                    .arg(hubName)
-                    .arg(pid)
-                    .arg(spinPort->value()));
+    {
+        const QByteArray hp   = hostPort().toUtf8();
+        const QByteArray rkey = roomKey().toUtf8();
+        const QByteArray akey = curAdminKey.toUtf8();
+        const QByteArray nick = nickname().toUtf8();
+        const uint8_t    enc  = chkEncrypt->isChecked() ? 1u : 0u;
+        /* Host connects locally on 127.0.0.1, but persist relay URL in config for convenience */
+        net_hub_client_reconfigure_ex(cardNum, hp.constData(), rkey.constData(),
+                                      akey.constData(), nick.constData(), enc, "", "");
+        if (mode == HOST_MODE_ONDEMAND) {
+            snprintf(net_cards_conf[cardNum].nrs_relay, sizeof(net_cards_conf[cardNum].nrs_relay),
+                     "%s", editRelayUrl->text().trimmed().toUtf8().constData());
+        }
+        applied = true;
+        if (liveMode) {
+            config_save();
+            refreshStatus();
+        }
+    }
+
+    if (mode == HOST_MODE_LAN_TS) {
+        onCopyInvite();
+        setFeedback(tr("Launched %1 (PID %2) on UDP %3, connected locally, and copied invite.")
+                        .arg(hubName)
+                        .arg(pid)
+                        .arg(spinPort->value()));
+    } else {
+        statusPollAttempts = 0;
+        hubFileTimer->start(250);
+        setFeedback(tr("Launched %1 (PID %2) — running NAT discovery%3 and generating invite...")
+                        .arg(hubName)
+                        .arg(pid)
+                        .arg(mode == HOST_MODE_ONDEMAND ? tr(" + relay registration") : QString()));
+    }
+}
+
+void
+VirtualHubDialog::pollHubStatusFile()
+{
+    statusPollAttempts++;
+    QFile f(pendingStatusFile);
+    if (!f.exists() || !f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        if (statusPollAttempts > 40) {
+            hubFileTimer->stop();
+            setFeedback(tr("Hub launched, but NAT/relay status timed out. You can still Copy Keyed Invite."), true);
+        }
+        return;
+    }
+
+    QString invite;
+    QString natStr;
+    QString rlyStr;
+    bool    rlyReady = false;
+
+    QTextStream in(&f);
+    while (!in.atEnd()) {
+        const QString line = in.readLine();
+        const int     eq   = line.indexOf(QLatin1Char('='));
+        if (eq <= 0)
+            continue;
+        const QString k = line.left(eq).trimmed();
+        const QString v = line.mid(eq + 1).trimmed();
+        if (k == QLatin1String("invite"))
+            invite = v;
+        else if (k == QLatin1String("nat"))
+            natStr = v;
+        else if (k == QLatin1String("relay"))
+            rlyStr = v;
+        else if (k == QLatin1String("relay_ready"))
+            rlyReady = (v == QLatin1String("1"));
+    }
+    f.close();
+
+    if (invite.isEmpty())
+        return;
+
+    lastGeneratedInvite = invite;
+    if (auto *cb = QApplication::clipboard())
+        cb->setText(invite);
+
+    QString info = tr("NAT: %1").arg(natStr.isEmpty() ? tr("Direct") : natStr);
+    if (!rlyStr.isEmpty())
+        info += tr(" | Relay: %1 (%2)").arg(rlyStr, rlyReady ? tr("registered") : tr("connecting..."));
+    lblNatInfo->setText(info);
+
+    setFeedback(tr("Hub ready! Keyed invite copied to clipboard (%1).").arg(natStr));
+    if (rlyStr.isEmpty() || rlyReady || statusPollAttempts > 30)
+        hubFileTimer->stop();
 }
 
 void
@@ -465,15 +702,23 @@ VirtualHubDialog::onApplyConnect()
     const QByteArray key  = roomKey().toUtf8();
     const QByteArray adm  = curAdminKey.toUtf8();
     const QByteArray nick = nickname().toUtf8();
+    const QByteArray rurl = relayUrl().toUtf8();
+    const QByteArray rid  = curRoomIdHex.toUtf8();
     const uint8_t    enc  = chkEncrypt->isChecked() ? 1u : 0u;
 
-    net_hub_client_reconfigure(cardNum, hp.constData(), key.constData(),
-                               adm.constData(), nick.constData(), enc);
+    /* Only pass relay URL to client if we actually have a room_id (from a v2 invite) */
+    const char *use_rurl = (rid.size() >= static_cast<int>(HUB_ROOM_ID_LEN * 2)) ? rurl.constData() : "";
+    const char *use_rid  = (rid.size() >= static_cast<int>(HUB_ROOM_ID_LEN * 2)) ? rid.constData() : "";
+
+    net_hub_client_reconfigure_ex(cardNum, hp.constData(), key.constData(),
+                                  adm.constData(), nick.constData(), enc,
+                                  use_rurl, use_rid);
     applied = true;
 
     if (liveMode) {
         config_save();
-        setFeedback(tr("Saved to config and reconnecting to %1...").arg(hostPort()));
+        setFeedback(tr("Saved to config and reconnecting%1...")
+                        .arg(use_rurl[0] ? tr(" (Direct + Hole-Punch/Relay)") : QStringLiteral(" to ") + hostPort()));
         refreshStatus();
     } else {
         setFeedback(tr("Updated Remote Switch settings (will save when you click OK)."));
@@ -507,7 +752,8 @@ void
 VirtualHubDialog::onStopHub()
 {
     net_hub_client_send_admin(cardNum, HUB_ADMIN_SHUTDOWN, 0);
-    setFeedback(tr("Sent Shutdown command to Virtual Hub."));
+    lastGeneratedInvite.clear();
+    setFeedback(tr("Sent Shutdown command to Virtual Hub (router port mapping will close cleanly)."));
 }
 
 void
@@ -524,11 +770,20 @@ VirtualHubDialog::refreshStatus()
     }
 
     isLocked = (st.hub_flags & HUB_FLAG_LOCKED) != 0;
+    QString xportStr;
+    if (st.transport_mode == HUB_XPORT_RELAYED)
+        xportStr = tr("Relayed (Encrypted)");
+    else if (st.transport_mode == HUB_XPORT_P2P_PUNCHED)
+        xportStr = tr("Direct P2P (Hole-Punched)");
+    else
+        xportStr = tr("Direct");
+
+    QString targetStr = st.remote_host[0] ? QString::fromUtf8(st.remote_host) : QString::fromUtf8(st.relay_url);
     QString stateStr;
     switch (st.state) {
         case HUB_STATE_CONNECTED:
-            stateStr = tr("Connected to %1 | Peer #%2 | %3 | RTT %4 ms | DHCP %5 | TX %6 / RX %7%8%9")
-                           .arg(QString::fromUtf8(st.remote_host))
+            stateStr = tr("Connected (%1) | Peer #%2 | %3 | RTT %4 ms | DHCP %5 | TX %6 / RX %7%8%9")
+                           .arg(xportStr)
                            .arg(st.self_peer_id)
                            .arg((st.hub_flags & HUB_FLAG_ENCRYPT) ? tr("Encrypted") : tr("Auth-only"))
                            .arg(st.self_rtt_ms)
@@ -539,15 +794,17 @@ VirtualHubDialog::refreshStatus()
                            .arg(isLocked ? tr(" | LOCKED") : QString());
             break;
         case HUB_STATE_CONNECTING:
-            stateStr = tr("Connecting to %1...").arg(QString::fromUtf8(st.remote_host));
+            stateStr = tr("Connecting to %1%2...")
+                           .arg(targetStr)
+                           .arg(st.relay_url[0] ? tr(" (trying Direct + Hole-Punch + Relay)") : QString());
             break;
         case HUB_STATE_REJECTED:
             stateStr = tr("Rejected by %1: %2")
-                           .arg(QString::fromUtf8(st.remote_host))
+                           .arg(targetStr)
                            .arg(QString::fromUtf8(net_hub_reject_str(st.reject_reason)));
             break;
         default:
-            stateStr = tr("Disconnected (configure a Hub Address or Launch Local Hub)");
+            stateStr = tr("Disconnected (Paste Invite or Launch Hub)");
             break;
     }
     lblStatus->setText(stateStr);
@@ -570,6 +827,12 @@ VirtualHubDialog::refreshStatus()
             tags << tr("You");
         if (p.flags & HUB_PEER_ADMIN)
             tags << tr("Host");
+        if (p.flags & HUB_PEER_RELAYED)
+            tags << tr("Relayed");
+        else if (p.flags & HUB_PEER_P2P_PUNCHED)
+            tags << tr("Direct P2P");
+        else
+            tags << tr("Direct");
         if (p.flags & HUB_PEER_MAC_CONFLICT)
             tags << tr("MAC CONFLICT! Regenerate MAC");
 

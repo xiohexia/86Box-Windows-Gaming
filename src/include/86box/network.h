@@ -122,6 +122,8 @@ typedef struct netcard_conf_t {
     uint8_t  nrs_encrypt;
     char     nrs_nick[32];
     char     nrs_admin_key[64];
+    char     nrs_relay[128];
+    char     nrs_room_id[24];
 } netcard_conf_t;
 
 extern netcard_conf_t net_cards_conf[NET_CONF_MAX];
