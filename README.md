@@ -17,20 +17,22 @@ What This Fork Adds Over Upstream 86Box
 * **ATI Radeon R100 (Radeon 7200) & R200 (Radeon 8500) AGP with Native Vulkan 3D:**
   * Runtime-loaded **Vulkan** backend (no link-time Vulkan SDK dependency) supporting Hardware TCL, R200 **PVS 1.1** programmable vertex shaders, and multi-stage ATI fragment shaders.
   * Zero-copy persistent VRAM vertex buffer binding, ReBAR AGP vertex fast paths, ATI Smoothvision FSAA resolve, persistent per-VM `VkPipelineCache`, and async zero-readback `direct_fb` scanout.
-  * Tested heavily in Direct3D 8 and OpenGL titles (e.g., *Return to Castle Wolfenstein*, *Need for Speed: Hot Pursuit 2*, *Quake II*).
+  * Tested heavily in Direct3D 8 and OpenGL titles (e.g., *Star Wars Jedi Knight: Jedi Academy* — full playthrough at 2048×1536 / 60 FPS — *Return to Castle Wolfenstein*, *Need for Speed: Hot Pursuit 2*, *Quake II*).
 * **Virtual Layer-2 Ethernet Hub (`86Box-hub`) & Remote Switch (`NRSWITCH`):**
   * Standalone external **`86Box-hub`** executable (~91 KB on Windows, system DLLs only) that survives guest BSODs, VM reboots, and snapshot loads.
   * Learning Layer-2 Ethernet switch (up to 8 peers) carrying raw Ethernet frames — **IPX/SPX, ARP, NetBIOS, DirectPlay, and UDP LAN broadcast discovery** work identically to a physical LAN switch over Tailscale, NetBird, WireGuard, or direct UDP.
   * Built-in isolated private-LAN **Virtual DHCP** (`192.168.86.10`–`.50/24`, **no default gateway / no DNS**, DHCP Option 26 **MTU = 1200** for clean Tailscale framing).
   * **Security:** SHA3-256 challenge-response handshake, 64-bit sliding-window anti-replay, optional **ChaCha20-Poly1305 AEAD** payload encryption, duplicate-MAC conflict detection, and one-click keyed invites (`86hub://v1:...`).
   * Live **Virtual Hub** dialog right inside 86Box (NIC status-bar right-click menu & Settings → Network) with local hub launcher, Copy/Paste Invite, live peer table + RTT, Lock Room, Kick, and Stop Hub.
-* **VM Snapshots, CoW Overlays & Performance Telemetry:**
-  * Full VM snapshot save/load (`--snapshot-load`, `--snapshot-save-at`, `--run-ms`), RAM-backed copy-on-write disk overlays (`--snapshot-overlay`) for safe testing/cloning, CPU/host sampling (`CPUPROF`/`CPUSAMP`), and per-frame wall-clock delta-time / VSync-gap telemetry (`dt=avg/p95/max ms(vg,h)`) when `RADEON_LOG=1`.
+* **VM Snapshots, CoW Overlays, Input & UX Improvements:**
+  * Full VM snapshot save/load (`--snapshot-load`, `--snapshot-save-at`, `--run-ms`) and RAM-backed copy-on-write disk overlays (`--snapshot-overlay`). Saving a snapshot keeps normal `.vhd` disk writes persistent, while loading a snapshot or launching with `--snapshot-overlay` protects disk images in RAM (indicated in the window title bar).
+  * Configurable **PS/2 mouse 200 Hz** polling rate for smooth FPS aiming without bus-mouse IRQ overhead, plus instant native clipboard screenshots on Windows.
+  * CPU/host sampling (`CPUPROF`/`CPUSAMP`) and per-frame wall-clock delta-time / VSync-gap telemetry (`dt=avg/p95/max ms(vg,h)`) when `RADEON_LOG=1`.
 
 Requirements & Notes
 --------------------
 
-* **Host OS:** Developed and tested primarily on **64-bit Windows (MSYS2 UCRT64)** with a Vulkan-capable GPU. POSIX codepaths are implemented for Vulkan and `86Box-hub`, though Linux/macOS builds have not been extensively tested yet.
+* **Host OS & Prebuilt Releases:** Developed and tested primarily on **64-bit Windows (MSYS2 UCRT64)** with a Vulkan-capable GPU. Prebuilt **Windows x64** and **Linux x86_64** binaries are published on the [Releases](https://github.com/xiohexia/86Box-Windows-Gaming/releases) page (POSIX codepaths are implemented for Vulkan and `86Box-hub`, though Linux builds have had lighter runtime testing and macOS is currently unsupported).
 * **ROMs:** Standard 86Box ROMs are required from the [86Box ROMs repository](https://github.com/86Box/roms). Copyrighted ATI Radeon VBIOS dumps are **not** included in this repository — place your own dumps under `roms/video/ati_radeon/` matching the exact filenames expected by the implemented cards:
   * **ATI Radeon 7200 PCI (R100)** (`ati_radeon_7200_pci`) / **ATI Radeon 7200 AGP (R100)** (`ati_radeon_7200_agp`):
     * `roms/video/ati_radeon/radeon7200_155-155mhz.VBI`
