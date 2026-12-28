@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#if defined(_WIN32)
+#if defined(_WIN32) && (defined(__amd64__) || defined(_M_X64))
 extern void cpusamp_attach(void); /* call from the emulation thread */
 extern void cpusamp_stop(void);
 extern void cpusamp_report(FILE *f);

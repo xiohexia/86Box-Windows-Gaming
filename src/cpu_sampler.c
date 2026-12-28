@@ -32,7 +32,7 @@
 #include <86box/plat.h>
 #include <86box/cpu_profile.h>
 
-#if defined(_WIN32)
+#if defined(_WIN32) && (defined(__amd64__) || defined(_M_X64))
 
 #    include <windows.h>
 #    include <tlhelp32.h>
@@ -1926,4 +1926,4 @@ cpusamp_write_symbolized_report(FILE *f)
     coff_symtab_free(&symtab);
 }
 
-#endif /* _WIN32 */
+#endif /* _WIN32 && x86_64 */
