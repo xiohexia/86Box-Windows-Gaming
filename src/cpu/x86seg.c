@@ -698,10 +698,14 @@ seg_load_cache_fill(uint16_t seg, const x86seg *dt, uint32_t addr, uint32_t lo, 
     const int         wide = (s->base == 0) && (s->limit_high == 0xffffffff) && (s->limit_low <= MEM_WIDE_GUARD_LIMIT) && ((s->access & 0x0a) == 0x02);
     const uint16_t    n64  = (s->limit_low || (s->limit_high != 0xffff)) ? CPU_STATUS_NOT64K : 0;
 
+#if !defined(__x86_64__) && !defined(_M_X64)
     /* Wide expand-down segments with limit_low > 0 must run loadseg_pm_fast()
-       so mem_wide_guard_update() refreshes mem_wide_guard_pages. */
+       so mem_wide_guard_update() refreshes mem_wide_guard_pages. On x86-64,
+       build_load_seg_routine() checks mem_wide_guard_pages inline and only
+       misses when the guard must grow. */
     if (wide && (s->limit_low > 0))
         return;
+#endif
 
     e->tag       = seg | (CPL << 16) | SEG_LOAD_CACHE_VALID;
     e->addr      = addr;

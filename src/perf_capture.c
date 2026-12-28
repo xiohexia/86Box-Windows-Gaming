@@ -92,7 +92,6 @@ static int         g_timeline_cnt    = 0;
 static int         g_last_cpu_pct    = -1;
 static int         g_min_cpu_pct     = 999;
 static int         g_max_cpu_pct     = 0;
-static int         g_prev_rend_frames = 0;
 static char        g_rad_lines[PERF_MAX_RAD_LINES][PERF_RAD_LINE_LEN];
 static int         g_rad_line_cnt    = 0;
 static int         g_rad_line_dropped = 0;
@@ -655,10 +654,6 @@ perf_capture_start(int duration_secs, const char *out_path)
     g_last_cpu_pct     = -1;
     g_min_cpu_pct      = 999;
     g_max_cpu_pct      = 0;
-    {
-        const monitor_t *mon0 = video_monitor_by_id(0);
-        g_prev_rend_frames    = mon0 ? atomic_load_explicit(&mon0->mon_actualrenderedframes, memory_order_relaxed) : 0;
-    }
     g_target_secs      = (duration_secs > 0) ? duration_secs : 0;
     g_start_ms         = perf_wall_ms();
     if (out_path && out_path[0])
@@ -743,13 +738,11 @@ perf_capture_on_speed_sample(int speed_percent)
 
         if (g_timeline_cnt < PERF_MAX_TIMELINE) {
             const monitor_t *mon0 = video_monitor_by_id(0);
-            int              curf = mon0 ? atomic_load_explicit(&mon0->mon_actualrenderedframes, memory_order_relaxed) : 0;
-            int              dfps = (curf >= g_prev_rend_frames) ? (curf - g_prev_rend_frames) : curf;
-            g_prev_rend_frames    = curf;
+            int              fps  = mon0 ? atomic_load_explicit(&mon0->mon_actualrenderedframes, memory_order_relaxed) : 0;
             perf_tick_t     *tk   = &g_timeline[g_timeline_cnt++];
             tk->elapsed_ms        = elapsed_ms;
             tk->cpu_pct           = speed_percent;
-            tk->fps               = dfps;
+            tk->fps               = fps;
             tk->res_w             = mon0 ? mon0->mon_unscaled_size_x : 0;
             tk->res_h             = mon0 ? mon0->mon_unscaled_size_y : 0;
         }

@@ -1187,6 +1187,12 @@ mem_wide_guard_update(void)
     uint32_t lim = 0;
     uint32_t pages;
 
+    if (!(msw & 1) || (cpu_state.eflags & VM_FLAG)) {
+        /* Real mode or V86 mode (DOS): never guard low 64 KB. */
+        mem_wide_guard_pages = 0;
+        return;
+    }
+
     if (!(cpu_cur_status & CPU_STATUS_NOTWIDEDS) && (cpu_state.seg_ds.limit_low > lim))
         lim = cpu_state.seg_ds.limit_low;
     if (!(cpu_cur_status & CPU_STATUS_NOTWIDESS) && (cpu_state.seg_ss.limit_low > lim))
@@ -1220,9 +1226,11 @@ mem_wide_guard_update(void)
         }
         mem_wide_guard_pages = pages;
         mem_held_lock_drop();
-    } else {
-        mem_wide_guard_pages = pages;
     }
+    /* Keep mem_wide_guard_pages as a protected-mode high-water mark so
+       16-bit <-> 32-bit Win98 thunks don't thrash 0 -> 16 -> 0 -> 16 and
+       continue hitting the JIT seg_load_cache directly. Resets cleanly on
+       real/V86 entry and flushmmucache(). */
 }
 
 void
@@ -1231,6 +1239,8 @@ flushmmucache(void)
     mem_pt_watch_mark_all_dirty();
     flush_read_lookup();
     flush_write_lookup();
+    mem_wide_guard_pages = 0;
+    mem_wide_guard_update();
     mmuflush++;
 
     pccache  = (uint32_t) 0xffffffff;

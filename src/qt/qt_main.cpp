@@ -474,8 +474,22 @@ main_thread_fn()
 #ifdef Q_OS_WINDOWS
     /* Explicitly raise the Win32 thread priority on the std::thread CPU worker
        (QThread::setPriority on an adopted std::thread can be a no-op in Qt5)
-       so realtime pacing resists normal-priority background host loads. */
+       and opt the emulation thread out of Windows EcoQoS / Power Throttling so
+       desktop Balanced power plans still schedule it onto top-boosting cores. */
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    {
+        using pfn_SetThreadInfo = BOOL(WINAPI *)(HANDLE, THREAD_INFORMATION_CLASS, LPVOID, DWORD);
+        if (HMODULE hk32 = GetModuleHandleW(L"kernel32.dll")) {
+            auto fn = reinterpret_cast<pfn_SetThreadInfo>(reinterpret_cast<void *>(GetProcAddress(hk32, "SetThreadInformation")));
+            if (fn) {
+                THREAD_POWER_THROTTLING_STATE tpts = {};
+                tpts.Version                       = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+                tpts.ControlMask                   = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+                tpts.StateMask                     = 0;
+                fn(GetCurrentThread(), ThreadPowerThrottling, &tpts, sizeof(tpts));
+            }
+        }
+    }
 #endif
 #ifdef Q_OS_MACOS
     /* QoS class, not just pthread priority: without it this thread is
