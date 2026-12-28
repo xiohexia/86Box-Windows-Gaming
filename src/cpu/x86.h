@@ -52,7 +52,6 @@ extern int codegen_flat_ds;
 extern int codegen_wide_ss;
 extern int codegen_wide_ds;
 extern int codegen_flat_es;
-extern int codegen_wide_es;
 extern int timetolive;
 extern int keyboardtimer;
 extern int trap;

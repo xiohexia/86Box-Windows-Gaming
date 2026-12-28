@@ -24,11 +24,6 @@
 #include <stdatomic.h>
 #endif
 
-#define MEM_WIDE_GUARD_LIMIT       0x10000u
-
-extern uint32_t mem_wide_guard_pages;
-extern void     mem_wide_guard_update(void);
-
 #define MEM_MAP_TO_SHADOW_RAM_MASK 1
 #define MEM_MAP_TO_RAM_ADDR_MASK   2
 
@@ -364,6 +359,16 @@ extern page_t *page_lookup[1048576];
 extern uintptr_t readlookup2[2097152];
 extern uintptr_t writelookup2[1048576];
 
+/* The entries of readlookup2 (its first half) and writelookup2, without those
+   of the first LOOKUP_HI_FIRST pages: for the compiled accesses that make
+   their limit test on the slow path only (CPU_STATUS_NOTWIDE0DS). */
+#if defined(USE_DYNAREC) && (defined(__aarch64__) || defined(_M_ARM64) || defined(__amd64__) || defined(_M_X64))
+#    define LOOKUP_HI_FIRST 16
+extern uintptr_t readlookup2_hi[1048576];
+extern uintptr_t writelookup2_hi[1048576];
+extern void      mem_lookup_hi_start(void);
+#endif
+
 /* The entries the string instructions' translate steps found (386_common.h)
    and their virtual pages. A flush, or an eviction of that page, on the CPU
    thread drops them; one from another thread does not. */
@@ -439,6 +444,28 @@ mem_page_lookup(uint32_t page)
 extern uint32_t get_phys_virt;
 extern uint32_t get_phys_phys;
 
+/* Called from any thread after a change to something the block link routines
+   read about the block they link to (codegen_link.h). Only backends using
+   link_epoch / link_short (ARM64) consume this; x86-64 uses direct chaining
+   and mem_page_dirty_bitmap. */
+#if defined(USE_DYNAREC) && !defined(USE_GDBSTUB) && (defined(__aarch64__) || defined(_M_ARM64))
+extern void codegen_link_epoch_move(void);
+extern void codegen_link_epoch_wrap(void);
+
+#    ifdef EMU_CPU_H
+/* The same where only the CPU thread comes. */
+static __inline void
+codegen_link_epoch_move_cpu(void)
+{
+    if (!++cpu_state.link_epoch)
+        codegen_link_epoch_wrap();
+}
+#    endif
+#else
+#    define codegen_link_epoch_move()     ((void) 0)
+#    define codegen_link_epoch_move_cpu() ((void) 0)
+#endif
+
 extern int shadowbios;
 extern int shadowbios_write;
 extern int readlnum;
@@ -463,6 +490,7 @@ extern int mem_a20_state;
 extern int mem_a20_alt;
 extern int mem_a20_chipset;
 extern int mem_a20_key;
+extern int mem_a20_inhibit;
 extern void (*mem_a20_trap)(int state, void *priv);
 extern void  *mem_a20_trap_priv;
 extern int    mem_a20_gate;
@@ -491,6 +519,20 @@ extern uint32_t readmemll_no_mmut(uint32_t addr, uint32_t *a64);
 extern void     writememll_no_mmut(uint32_t addr, uint32_t *a64, uint32_t val);
 
 extern void do_mmutranslate(uint32_t addr, uint32_t *a64, int num, int write);
+
+/* The page table entries a page is translated by, for a string instruction
+   that stays in the page (mem_walk_keep()). */
+typedef struct mem_walk_t {
+    const uint32_t *pde_ptr;
+    const uint32_t *pte_ptr;
+    uint32_t        pde;
+    uint32_t        pte;
+    uint32_t        gen; /* mem_mapping_gen */
+} mem_walk_t;
+
+extern int  mem_walk_keep(mem_walk_t *w, uint32_t addr, int write);
+extern int  mem_walk_holds(const mem_walk_t *w);
+extern void mem_walk_again(const mem_walk_t *w, uint32_t addr, uint32_t *a64);
 
 extern uint8_t  readmembl_2386(uint32_t addr);
 extern void     writemembl_2386(uint32_t addr, uint8_t val);

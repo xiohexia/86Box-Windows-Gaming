@@ -3468,10 +3468,11 @@ const machine_t machines[] = {
         .kbc_p1                   = 0xff,
         .gpio                     = 0xffffffff,
         .gpio_acpi                = 0xffffffff,
-        .device                   = NULL,
+        .device                   = &m24_device,
         .kbd_device               = NULL,
         .fdc_device               = NULL,
         .vid_device               = &ogc_m24_device,
+        .mouse_device             = &m24_kbd_device,
         .snd_device               = NULL,
         .net_device               = NULL,
         .aliases                  = { "Olivetti M21", "Olivetti M24SP", "AT&T PC 6300", "" }
@@ -3498,7 +3499,7 @@ const machine_t machines[] = {
             .max_multi   = 0
         },
         .bus_flags = MACHINE_PC,
-        .flags     = MACHINE_KEYBOARD | MACHINE_MFM,
+        .flags     = MACHINE_KEYBOARD | MACHINE_MOUSE | MACHINE_MFM,
         .ram       = {
             .min  = 128,
             .max  = 640,
@@ -3520,6 +3521,7 @@ const machine_t machines[] = {
         .kbd_device               = NULL,
         .fdc_device               = NULL,
         .vid_device               = NULL,
+        .mouse_device             = &m24_kbd_device,
         .snd_device               = NULL,
         .net_device               = NULL,
         .aliases                  = { "AT&T PC 6300 WGS", "" }
@@ -3831,10 +3833,13 @@ const machine_t machines[] = {
             .max_multi   = 0
         },
         .bus_flags = MACHINE_PC,
-        .flags     = MACHINE_VIDEO_FIXED | MACHINE_KEYBOARD | MACHINE_SOUND | MACHINE_SOUND_FIXED | MACHINE_SASI,
+        .flags     = MACHINE_VIDEO_FIXED | MACHINE_KEYBOARD | MACHINE_MOUSE | MACHINE_SOUND | MACHINE_SOUND_FIXED | MACHINE_SASI,
         .ram       = {
             .min  = 64, /* Mindset DOS 2.11 can't boot with 32KB of RAM */
-            .max  = 256,
+            .max  = 512, /* Schematics decode 00000h-7FFFFh and BIOS v1.07 probes up to 512 KB;
+                            evidenced by the Mindset 128K Memory Module (100509-001 / PWA 100466,
+                            switch for System Unit only vs. Expansion Unit) and the Mindset II
+                            (M1000II) rear 512 KB memory module. */
             .step = 32
         },
         .nvrmask                  = 15,
@@ -9119,11 +9124,11 @@ const machine_t machines[] = {
         .available_flag    = MACHINE_AVAILABLE,
         .gpio_acpi_handler = NULL,
         .cpu               = {
-            /* 386DX socket: 386DX/Am386DX plus Cx486DLC/DRx2 and RapidCAD. */
+            /* The front switch selects the 386DX bus clock, before any CPU multiplier. */
             .package     = CPU_PKG_386DX,
             .block       = CPU_BLOCK_NONE,
             .min_bus     = 16000000,
-            .max_bus     = 40000000,
+            .max_bus     = 20000000,
             .min_voltage = 0,
             .max_voltage = 0,
             .min_multi   = 0,
@@ -9557,7 +9562,7 @@ const machine_t machines[] = {
         .gpio_acpi_handler = NULL,
         .cpu               = {
             .package     = CPU_PKG_386DX | CPU_PKG_SOCKET3,
-            .block       = CPU_BLOCK_NONE,
+            .block       = CPU_BLOCK(CPU_P24T, CPU_Cx5x86),
             .min_bus     = 25000000,
             .max_bus     = 50000000,
             .min_voltage = 3300,
@@ -9584,7 +9589,7 @@ const machine_t machines[] = {
         .kbc_p1                   = 0x000004f0,
         .gpio                     = 0xffffffff,
         .gpio_acpi                = 0xffffffff,
-        .device                   = NULL,
+        .device                   = &exp4349_device,
         .kbd_device               = NULL,
         .fdc_device               = NULL,
         .vid_device               = NULL,
@@ -12095,7 +12100,7 @@ const machine_t machines[] = {
         .gpio_acpi_handler = NULL,
         .cpu               = {
             .package     = CPU_PKG_SOCKET3,
-            .block       = CPU_BLOCK(CPU_Cx486S, CPU_Cx486DX, CPU_Cx5x86),
+            .block       = CPU_BLOCK(CPU_Cx486S, CPU_Cx486DX, CPU_Cx5x86, CPU_P24T),
             .min_bus     = 25000000,
             .max_bus     = 50000000,
             .min_voltage = 3300,
@@ -13051,12 +13056,11 @@ const machine_t machines[] = {
         .vid_device               = &pc9821ap2_video_device,
         .snd_device               = &pc98_86_internal_device,
         .net_device               = NULL,
-        .ide_device               = &ide_pc9821ap_device,
+        .ide_device               = &ide_pc9821ap2_device,
         .aliases                  = { "PC-9821AP2", "PC98AP2", "" }
     },
-    /* Supplied getitf98 BX4 firmware.  Onboard CL-GD5430 window accelerator
-       on an internal PCI bus (no slots) served by the bank-0 PCI BIOS; the
-       PMC is not implemented. */
+    /* Supplied getitf98 BX4 firmware.  Onboard CL-GD5430 window accelerator on
+       the local bus.  The PMC is not implemented. */
     {
         .name              = "[C-BUS] NEC PC-9801BX4",
         .internal_name     = "pc9801bx4",
@@ -13078,7 +13082,7 @@ const machine_t machines[] = {
             .max_multi = 3
         },
         .bus_flags = MACHINE_PC98,
-        .flags = MACHINE_PCI_INTERNAL | MACHINE_VIDEO_FIXED | MACHINE_KEYBOARD | MACHINE_FDC | MACHINE_MOUSE | MACHINE_LPT_PRI | MACHINE_IDE_DUAL | MACHINE_SOUND | MACHINE_UART_PRI,
+        .flags = MACHINE_VIDEO_FIXED | MACHINE_KEYBOARD | MACHINE_FDC | MACHINE_MOUSE | MACHINE_LPT_PRI | MACHINE_IDE_DUAL | MACHINE_SOUND | MACHINE_UART_PRI,
         .ram       = {
             .min  = 2048,
             .max  = 65536,
@@ -13108,9 +13112,9 @@ const machine_t machines[] = {
         .ide_device               = &ide_pc9801bx4_device,
         .aliases = { "PC-9801BX4", "PC98BX4", "" }
     },
-    /* The BX4's firmware on the PC-9821Xe10 board: no PCI bus, no onboard
-       GD5430, the 063Dh strap set, a 2nd CCU (COM4).  Built-in sound is the
-       BX4's CS4231 (pc98_pcm_internal); the PMC is not implemented. */
+    /* The BX4's board and firmware with the 063Dh strap set and a 2nd CCU
+       (COM4).  Built-in sound is the BX4's CS4231 (pc98_pcm_internal); the PMC
+       is not implemented. */
     {
         .name              = "[C-BUS] NEC PC-9821Xe10",
         .internal_name     = "pc9821xe10",
@@ -13227,7 +13231,7 @@ const machine_t machines[] = {
         .gpio_acpi_handler = NULL,
         .cpu               = {
             .package     = CPU_PKG_SOCKET3,
-            .block       = CPU_BLOCK_NONE,
+            .block       = CPU_BLOCK(CPU_P24T, CPU_Cx5x86),
             .min_bus     = 25000000,
             .max_bus     = 50000000,
             .min_voltage = 3300,
@@ -19341,7 +19345,7 @@ const machine_t machines[] = {
         .kbc_p1                   = 0x00000cf0,
         .gpio                     = 0xffffffff,
         .gpio_acpi                = 0xffffffff,
-        .device                   = NULL,
+        .device                   = &acerv35n_device,
         .kbd_device               = NULL,
         .fdc_device               = NULL,
         .vid_device               = NULL,
@@ -26498,7 +26502,7 @@ const machine_t machines[] = {
             .max_multi   = 8.0
         },
         .bus_flags = MACHINE_PS2_AGP | MACHINE_BUS_USB,
-        .flags     = MACHINE_IDE_DUAL | MACHINE_SOUND | MACHINE_APM | MACHINE_ACPI | MACHINE_NIC | MACHINE_USB | MACHINE_UART_DUAL, /* Machine has (optional) internal video: ATI 3D Rage Pro PCI */
+        .flags     = MACHINE_VIDEO | MACHINE_IDE_DUAL | MACHINE_SOUND | MACHINE_APM | MACHINE_ACPI | MACHINE_NIC | MACHINE_USB | MACHINE_UART_DUAL, /* Machine has (optional) internal video: ATI 3D Rage Pro, on the AGP bus */
         .ram       = {
             .min  = 8192,
             .max  = 786432,
@@ -26519,7 +26523,7 @@ const machine_t machines[] = {
         .device                   = NULL,
         .kbd_device               = NULL,
         .fdc_device               = NULL,
-        .vid_device               = NULL,
+        .vid_device               = &mach64ragepro_onboard_device,
         .snd_device               = &cs4235_onboard_device,
         .net_device               = &i82558b_onboard_device,
         .aliases                  = { "Fujitsu ErgoPro x564", "Fujitsu ErgoPro x565", "" }
@@ -29493,6 +29497,15 @@ machine_get_vid_device(int m)
 }
 
 const device_t *
+machine_get_mouse_device(int m)
+{
+    if (machines[m].mouse_device)
+        return (machines[m].mouse_device);
+
+    return (NULL);
+}
+
+const device_t *
 machine_get_tablet_device(int m)
 {
     if (machines[m].tablet_device)
@@ -29660,6 +29673,8 @@ machine_has_jumpered_ecp_dma(int m, int dma)
 {
     if (dma == DMA_ANY)
         return !!(machines[m].jumpered_ecp_dma & MACHINE_DMA_JUMPERS_MASK);
+    else if (dma & MACHINE_DMA_EXT_CONFIG) /* flag rather than a channel number */
+        return !!(machines[m].jumpered_ecp_dma & dma);
     else
         return !!(machines[m].jumpered_ecp_dma & (1 << dma));
 }

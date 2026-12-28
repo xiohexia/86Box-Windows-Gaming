@@ -275,11 +275,15 @@ timer_snapshot_save(snapshot_stream_t *s, UNUSED(void *priv))
 }
 
 static int
-timer_snapshot_load(snapshot_stream_t *s, UNUSED(void *priv), UNUSED(uint32_t version))
+timer_snapshot_load(snapshot_stream_t *s, UNUSED(void *priv), uint32_t version)
 {
-    uint32_t saved_cnt = 0;
+    uint32_t saved_cnt    = 0;
     uint64_t saved_target = 0;
-    uint64_t saved_usec = 0;
+    uint64_t saved_usec   = 0;
+    int      skip_v1      = 0;
+
+    if ((version != 1) && (version != 2))
+        return -1;
 
     if (snap_read_u32(s, &saved_cnt) < 0 ||
         snap_read_u64(s, &saved_target) < 0 ||
@@ -287,8 +291,19 @@ timer_snapshot_load(snapshot_stream_t *s, UNUSED(void *priv), UNUSED(uint32_t ve
         return -1;
 
     if (saved_cnt != timer_reg_cnt) {
-        pclog("snapshot: TIMER count mismatch (file=%u, vm=%u)\n", saved_cnt, timer_reg_cnt);
-        return -1;
+        if (version == 1) {
+            uint32_t v1_cnt = 0;
+            for (uint32_t i = 0; i < timer_reg_cnt; i++) {
+                if (!(timer_reg[i]->flags & TIMER_V1_ADDED))
+                    v1_cnt++;
+            }
+            if (saved_cnt == v1_cnt)
+                skip_v1 = 1;
+        }
+        if (!skip_v1) {
+            pclog("snapshot: TIMER count mismatch (file=%u, vm=%u)\n", saved_cnt, timer_reg_cnt);
+            return -1;
+        }
     }
 
     /* Disable all currently enabled timers before re-inserting saved ones. */
@@ -301,9 +316,21 @@ timer_snapshot_load(snapshot_stream_t *s, UNUSED(void *priv), UNUSED(uint32_t ve
     timer_cnt  = 0;
     TIMER_USEC = saved_usec;
 
-    for (uint32_t i = 0; i < saved_cnt; i++) {
-        if (snap_read_timer(s, timer_reg[i]) < 0)
-            return -1;
+    if (skip_v1) {
+        for (uint32_t i = 0; i < timer_reg_cnt; i++) {
+            if (timer_reg[i]->flags & TIMER_V1_ADDED) {
+                timer_reg[i]->flags &= ~(TIMER_ENABLED | TIMER_SPLIT);
+                timer_reg[i]->in_callback = 0;
+                continue;
+            }
+            if (snap_read_timer(s, timer_reg[i]) < 0)
+                return -1;
+        }
+    } else {
+        for (uint32_t i = 0; i < saved_cnt; i++) {
+            if (snap_read_timer(s, timer_reg[i]) < 0)
+                return -1;
+        }
     }
     if (timer_cnt > 0)
         timer_target_set(timer_arr[timer_cnt - 1].ts_integer);
@@ -316,7 +343,7 @@ timer_snapshot_load(snapshot_stream_t *s, UNUSED(void *priv), UNUSED(uint32_t ve
 void
 timer_snapshot_register(void)
 {
-    snapshot_register("TIMER", 1, timer_snapshot_save, timer_snapshot_load, NULL);
+    snapshot_register("TIMER", 2, timer_snapshot_save, timer_snapshot_load, NULL);
 }
 
 /* The API for big timer periods starts here. */

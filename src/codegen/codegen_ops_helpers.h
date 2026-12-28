@@ -80,6 +80,14 @@ int codegen_addr_bound(ir_data_t *ir, int addr_reg, uint32_t *bound, int *is_con
 int call_far_rm(codeblock_t *block, ir_data_t *ir, int is32, int sel_reg, uint16_t sel, uint32_t ret_pc);
 void *call_far_func(codeblock_t *block, int is32);
 
+/*A wide0 DS or SS (CPU_STATUS_NOTWIDE0DS), now and in every run of the block*/
+static inline int
+codegen_seg_is_wide0(const x86seg *seg)
+{
+    return ((seg == &cpu_state.seg_ds) && (codegen_wide_ds == 2) && !(cpu_cur_status & CPU_STATUS_NOTWIDE0DS)) ||
+           ((seg == &cpu_state.seg_ss) && (codegen_wide_ss == 2) && !(cpu_cur_status & CPU_STATUS_NOTWIDE0SS));
+}
+
 static inline void
 CHECK_SEG_LIMITS(UNUSED(codeblock_t *block), ir_data_t *ir, x86seg *seg, int addr_reg, int end_offset)
 {
@@ -89,14 +97,16 @@ CHECK_SEG_LIMITS(UNUSED(codeblock_t *block), ir_data_t *ir, x86seg *seg, int add
     /*#SS(0) through SS, #GP(0) through the others*/
     void *rout = (seg == &cpu_state.seg_ss) ? codegen_ss_rout : codegen_gpf_rout;
 
-    /*A wide DS, SS or ES has limit_high 0xffffffff, which the 32-bit end of the
+    /*A wide DS or SS has limit_high 0xffffffff, which the 32-bit end of the
       access can't exceed: only the low bound is tested*/
-    if ((seg == &cpu_state.seg_ds && codegen_wide_ds && !(cpu_cur_status & CPU_STATUS_NOTWIDEDS)) || (seg == &cpu_state.seg_ss && codegen_wide_ss && !(cpu_cur_status & CPU_STATUS_NOTWIDESS)) || (seg == &cpu_state.seg_es && codegen_wide_es && !(cpu_cur_status & CPU_STATUS_NOTWIDEES))) {
+    if ((seg == &cpu_state.seg_ds && codegen_wide_ds && !(cpu_cur_status & CPU_STATUS_NOTWIDEDS)) || (seg == &cpu_state.seg_ss && codegen_wide_ss && !(cpu_cur_status & CPU_STATUS_NOTWIDESS))) {
 #if defined __amd64__ || defined _M_X64
         uop_CMP_ABS_JB(ir, addr_reg, (uint32_t) ((uintptr_t) &seg->limit_low - (uintptr_t) &cpu_state), rout);
 #else
         uop_CMP_JB(ir, addr_reg, ireg_seg_limit_low(seg), rout);
 #endif
+        if (codegen_seg_is_wide0(seg))
+            ir->uops[ir->wr_pos - 1].late_limits = LATE_LIMIT_LOW;
         return;
     }
 
@@ -158,15 +168,18 @@ CHECK_STACK_LIMITS(codeblock_t *block, ir_data_t *ir, int addr_reg, int n, int t
     }
 #ifdef CODEGEN_BACKEND_HAS_STACK_LIMIT_UOPS
     (void) temp_reg;
-    if (codegen_flat_ss && !(cpu_cur_status & CPU_STATUS_NOTFLATSS))
+    if (codegen_flat_ss && !(cpu_cur_status & CPU_STATUS_NOTFLATSS)) {
         uop_CMN_IMM_JC(ir, addr_reg, n - 1, codegen_ss_rout);
-    else if (codegen_wide_ss && !(cpu_cur_status & CPU_STATUS_NOTWIDESS))
+        ir->uops[ir->wr_pos - 1].late_limits = LATE_LIMIT_TOP;
+    } else if (codegen_wide_ss && !(cpu_cur_status & CPU_STATUS_NOTWIDESS)) {
 #if defined __amd64__ || defined _M_X64
         uop_CMP_ABS_JNWITHIN_TOP(ir, addr_reg, n - 1, codegen_ss_rout);
 #else
         uop_CMP_JNWITHIN_TOP(ir, addr_reg, ireg_seg_limit_low(&cpu_state.seg_ss), n - 1, codegen_ss_rout);
 #endif
-    else {
+        if (codegen_seg_is_wide0(&cpu_state.seg_ss))
+            ir->uops[ir->wr_pos - 1].late_limits = LATE_LIMIT_LOW | LATE_LIMIT_TOP;
+    } else {
         /*A 32-bit end that wrapped passes the high limit test*/
         CHECK_SEG_LIMITS(block, ir, &cpu_state.seg_ss, addr_reg, n - 1);
         uop_CMN_IMM_JC(ir, addr_reg, n - 1, codegen_ss_rout);
@@ -246,6 +259,9 @@ int  codegen_flags_jcc_read(ir_data_t *ir, int flag);
 
 /*The instruction is #UD; returns the handler's -1*/
 uint32_t codegen_ud(ir_data_t *ir);
+
+/*MMX register reg written: its sign and exponent for the softfloat FPU*/
+void codegen_mmx_written(ir_data_t *ir, int reg);
 
 int codegen_can_unroll_full(codeblock_t *block, ir_data_t *ir, uint32_t next_pc, uint32_t dest_addr);
 static inline int

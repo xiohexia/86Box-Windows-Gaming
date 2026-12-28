@@ -296,32 +296,37 @@ readmemb_fetch(uint32_t s, uint32_t a)
 #define SEG_NOT_WRITABLE(seg) \
     (!((seg)->access & 2) || ((msw & 1) && !(cpu_state.eflags & VM_FLAG) && ((seg)->access & 8)))
 
+/* A null selector also leaves base 0xffffffff (loadseg()), which the access
+   reads anyway: the mark is read only for a segment with that base, which a
+   descriptor can hold too */
+#define SEG_IS_NULL(seg) (((seg)->base == 0xffffffff) && (seg)->null_sel)
+
 #define SEG_CHECK_READ(seg)                  \
     do {                                     \
-        if ((seg)->base == 0xffffffff) {     \
+        if (SEG_IS_NULL(seg)) {              \
             x86gpf("Segment can't read", 0); \
             return 1;                        \
         }                                    \
     } while (0)
 
-#define SEG_CHECK_READ_REP(seg)              \
-    if ((seg)->base == 0xffffffff) {         \
-        x86gpf("Segment can't read", 0);     \
-        break;                               \
+#define SEG_CHECK_READ_REP(seg)          \
+    if (SEG_IS_NULL(seg)) {              \
+        x86gpf("Segment can't read", 0); \
+        break;                           \
     }
 
-#define SEG_CHECK_WRITE(seg)                                          \
-    do {                                                              \
-        if (((seg)->base == 0xffffffff) || SEG_NOT_WRITABLE(seg)) {   \
-            x86gpf("Segment can't write", 0);                         \
-            return 1;                                                 \
-        }                                                             \
+#define SEG_CHECK_WRITE(seg)                                 \
+    do {                                                     \
+        if (SEG_IS_NULL(seg) || SEG_NOT_WRITABLE(seg)) {     \
+            x86gpf("Segment can't write", 0);                \
+            return 1;                                        \
+        }                                                    \
     } while (0)
 
-#define SEG_CHECK_WRITE_REP(seg)                                  \
-    if (((seg)->base == 0xffffffff) || SEG_NOT_WRITABLE(seg)) {   \
-        x86gpf("Segment can't write", 0);                         \
-        break;                                                    \
+#define SEG_CHECK_WRITE_REP(seg)                     \
+    if (SEG_IS_NULL(seg) || SEG_NOT_WRITABLE(seg)) { \
+        x86gpf("Segment can't write", 0);            \
+        break;                                       \
     }
 
 #define CHECK_READ(chseg, low, high)                                                  \
@@ -891,13 +896,17 @@ seteaq(uint64_t v)
             writememwl_2386(easeg + cpu_state.eaaddr, v);                                 \
         } else                                                                            \
             cpu_state.regs[cpu_rm].w = v
-#    define seteal16(v)                                                                   \
-        if (cpu_mod != 3) {                                                               \
-            CHECK_WRITE_COMMON(cpu_state.ea_seg, cpu_state.eaaddr, cpu_state.eaaddr + 3); \
-            writememwl_2386(easeg + cpu_state.eaaddr, v);                                 \
-            writememwl_2386(easeg + cpu_state.eaaddr + 2, v >> 16);                       \
-        } else                                                                            \
-            cpu_state.regs[cpu_rm].l = v
+#    define seteal16(v)                                                                       \
+        do {                                                                                  \
+            if (cpu_mod != 3) {                                                               \
+                CHECK_WRITE_COMMON(cpu_state.ea_seg, cpu_state.eaaddr, cpu_state.eaaddr + 3); \
+                writememwl_2386(easeg + cpu_state.eaaddr, v);                                 \
+                if (!cpu_state.abrt) {                                                        \
+                    writememwl_2386(easeg + cpu_state.eaaddr + 2, v >> 16);                   \
+                }                                                                             \
+            } else                                                                            \
+                cpu_state.regs[cpu_rm].l = v;                                                 \
+        } while (0)
 #    define seteal(v)                                                                     \
         if (cpu_mod != 3) {                                                               \
             CHECK_WRITE_COMMON(cpu_state.ea_seg, cpu_state.eaaddr, cpu_state.eaaddr + 3); \
@@ -1058,17 +1067,21 @@ seteaq(uint64_t v)
                 writememw_ea(easeg, cpu_state.eaaddr, v);                                 \
         } else                                                                            \
             cpu_state.regs[cpu_rm].w = v
-#    define seteal16(v)                                                                   \
-        if (cpu_mod != 3) {                                                               \
-            CHECK_WRITE_COMMON(cpu_state.ea_seg, cpu_state.eaaddr, cpu_state.eaaddr + 3); \
-            if (eal_w)                                                                    \
-                *eal_w = v;                                                               \
-            else {                                                                        \
-                writememw_ea(easeg, cpu_state.eaaddr, v);                                 \
-                writememw_ea(easeg, cpu_state.eaaddr + 2, v >> 16);                       \
-            }                                                                             \
-        } else                                                                            \
-            cpu_state.regs[cpu_rm].l = v
+#    define seteal16(v)                                                                       \
+        do {                                                                                  \
+            if (cpu_mod != 3) {                                                               \
+                CHECK_WRITE_COMMON(cpu_state.ea_seg, cpu_state.eaaddr, cpu_state.eaaddr + 3); \
+                if (eal_w)                                                                    \
+                    *eal_w = v;                                                               \
+                else {                                                                        \
+                    writememw_ea(easeg, cpu_state.eaaddr, v);                                 \
+                    if (!cpu_state.abrt) {                                                    \
+                        writememw_ea(easeg, cpu_state.eaaddr + 2, v >> 16);                   \
+                    }                                                                         \
+                }                                                                             \
+            } else                                                                            \
+                cpu_state.regs[cpu_rm].l = v;                                                 \
+        } while (0)
 #    define seteal(v)                                                                     \
         if (cpu_mod != 3) {                                                               \
             CHECK_WRITE_COMMON(cpu_state.ea_seg, cpu_state.eaaddr, cpu_state.eaaddr + 3); \

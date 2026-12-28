@@ -34,9 +34,9 @@ uint8_t *block_write_data = NULL;
 
 int      codegen_flat_ds;
 int      codegen_flat_ss;
+/*0: not wide, 1: wide, 2: wide0 as well (CPU_STATUS_NOTWIDE0DS)*/
 int      codegen_wide_ds;
 int      codegen_wide_ss;
-int      codegen_wide_es;
 int      codegen_v86_64k;
 int      mmx_ebx_ecx_loaded;
 int      codegen_flags_changed = 0;
@@ -44,6 +44,7 @@ int      codegen_fpu_entered   = 0;
 int      codegen_fpu_es_check  = 0;
 int      codegen_mmx_entered   = 0;
 int      codegen_sse_entered   = 0;
+int      codegen_in_place_end  = 0;
 uint8_t  codegen_fpu_tag_valid   = 0;
 uint8_t  codegen_fpu_tag_empty   = 0;
 uint8_t  codegen_fpu_tag_not_i64 = 0;
@@ -413,6 +414,8 @@ const uint8_t codegen_link_set_mtf[6][4] = {
 static const uint8_t link_set_lru[6] = { 2, 1, 2, 0, 1, 0 };
 #        endif
 
+codegen_link_slot_t codegen_link_targets[CODEGEN_LINK_TARGETS];
+
 uint16_t        codegen_link_site_set[BLOCK_SIZE * CODEGEN_LINK_SLOTS];
 static uint16_t link_set_free[CODEGEN_LINK_SETS];
 static int      link_set_free_nr;
@@ -421,6 +424,7 @@ static void
 link_sets_reset(void)
 {
     memset(codegen_link_site_set, 0, sizeof(codegen_link_site_set));
+    memset(codegen_link_targets, 0, sizeof(codegen_link_targets));
     link_set_free_nr = 0;
     for (int c = CODEGEN_LINK_SETS - 1; c > 0; c--)
         link_set_free[link_set_free_nr++] = c;
@@ -499,10 +503,23 @@ link_set_keep(codegen_link_slot_t *slot)
 void
 codegen_link_reset(void)
 {
-    memset(codegen_link_slots, 0, sizeof(codegen_link_slots));
 #    if defined(__amd64__) || defined(_M_X64)
+    memset(codegen_link_slots, 0, sizeof(codegen_link_slots));
     memset(codegen_exec_cache, 0, sizeof(codegen_exec_cache));
+#    else
+    /*Compiled exits rely on where their fixed slots say they leave to*/
+    for (int c = 0; c < BLOCK_SIZE * CODEGEN_LINK_SLOTS; c++) {
+        codegen_link_slot_t *slot = &codegen_link_slots[0][0] + c;
+
+        if (slot->fixed) {
+            slot->entry = NULL;
+            slot->state = slot->epoch = 0;
+        } else
+            memset(slot, 0, sizeof(codegen_link_slot_t));
+    }
 #    endif
+    if (!cpu_state.link_epoch)
+        cpu_state.link_epoch = 1;
 #    ifdef CODEGEN_BACKEND_HAS_LINK_SETS
     link_sets_reset();
 #    endif
@@ -510,6 +527,25 @@ codegen_link_reset(void)
     codegen_direct_unlink_all();
 #    endif
 }
+
+#    if !defined(__amd64__) && !defined(_M_X64)
+/*It is 0 now: no slot may hold a value it takes again*/
+void
+codegen_link_epoch_wrap(void)
+{
+    cpu_state.link_epoch = 1;
+    codegen_link_reset();
+}
+
+void
+codegen_link_epoch_move(void)
+{
+    if (is_cpu_thread)
+        codegen_link_epoch_move_cpu();
+    else if (codegen_block_link)
+        __atomic_store_n(&cpu_events.link_stop, 1, __ATOMIC_RELEASE);
+}
+#    endif
 
 #    if defined(__amd64__) || defined(_M_X64)
 void
@@ -605,6 +641,7 @@ codegen_link_block_changed(codeblock_t *block)
 #    if defined(__amd64__) || defined(_M_X64)
     link_gen_last = (link_gen_last + 1u) & CODEGEN_HOT_GEN_MASK;
 #    else
+    codegen_link_epoch_move_cpu();
     link_gen_last++;
 #    endif
     if (!link_gen_last) {
@@ -639,6 +676,30 @@ link_slots_clear(codeblock_t *block)
 #    endif
     memset(codegen_link_slots[get_block_nr(block)], 0, sizeof(codegen_link_slots[0]));
 }
+
+int      codegen_link_exits;
+int      codegen_link_pc_known;
+uint32_t codegen_link_pc;
+
+#    if !defined(__amd64__) && !defined(_M_X64)
+codegen_link_slot_t *
+codegen_link_exit_slot(codeblock_t *block, int site, codegen_link_kind_t *kind)
+{
+    codegen_link_slot_t *slot = &codegen_link_slots[get_block_nr(block)][site % CODEGEN_LINK_SLOTS];
+
+    /*Not where exits share a slot, nor in a block that changed CS. The slot
+      of a kept version put back is empty, so its exit is compared again
+      before the slot gets an epoch*/
+    *kind = CODEGEN_LINK_ANY;
+    if (codegen_link_pc_known && (codegen_link_exits <= CODEGEN_LINK_SLOTS) && (cs == block->_cs)) {
+        slot->exit_pc = codegen_link_pc;
+        slot->exit_cs = cs;
+        slot->fixed   = 1;
+        *kind         = (((cs + codegen_link_pc) ^ block->pc) & ~0xfff) ? CODEGEN_LINK_OTHER_PAGE : CODEGEN_LINK_SAME_PAGE;
+    }
+    return slot;
+}
+#    endif
 
 void
 codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
@@ -730,12 +791,21 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
         return;
     }
 #    else
-    const uint32_t cr0_bits = cr0 & 0xc0000000;
     const uint32_t page     = phys & ~0xfff;
-    const uint16_t npxc     = cpu_state.npxc & 0x0f00;
+    const uint32_t state    = CODEGEN_LINK_STATE(cpu_cur_status, cpu_state.npxc, cr0);
     uintptr_t     *xlat     = NULL;
     uintptr_t      xlat_val = 0;
-    uint32_t  *hslot    = codegen_hash_find_slot(phys, block->status, nr);
+#        ifdef CODEGEN_BACKEND_HAS_LINK_SETS
+    bool           other_target;
+#        endif
+    uint32_t      *hslot;
+
+    if (__atomic_load_n(&cpu_events.link_stop, __ATOMIC_RELAXED)) {
+        (void) __atomic_exchange_n(&cpu_events.link_stop, 0, __ATOMIC_ACQUIRE);
+        codegen_link_epoch_move_cpu();
+    }
+
+    hslot = codegen_hash_find_slot(phys, block->status, nr);
     if (hslot == NULL)
         return;
     if (cr0 >> 31) {
@@ -752,19 +822,23 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
             return;
     } else if (((virt & rammask) & ~0xfff) != (phys & ~0xfff))
         return;
-    if (slot->entry && (slot->block == block) && (slot->gen == block->link_gen)
-        && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
-        && (slot->status == cpu_cur_status) && (slot->npxc == npxc)
-        && (slot->cr0_bits == cr0_bits) && (slot->rammask == rammask)
-        && (slot->xlat == xlat) && (slot->xlat_val == xlat_val)
-        && (slot->hash == hslot) && (slot->phys_page == page)) {
-#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-        codegen_direct_patch(from, block, nr);
-#        endif
+
+    /*The exit's own slot, whatever it held. An interrupt or a trap may have
+      been taken since a fixed one's exit*/
+    if (slot->fixed && ((slot->exit_pc != cpu_state.pc) || (slot->exit_cs != cs)))
         return;
-    }
+    /* A previously linked exit can return to the dispatcher for timing or
+       event checks. The block generation covers the target's compiled state;
+       current CPU and translation guards still have to match the record. */
+    if (slot->entry && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
+        && (slot->block == block) && (slot->gen == block->link_gen) && (slot->state == state)
+        && (slot->phys_page == page) && (slot->rammask == rammask)
+        && (slot->xlat == xlat) && (slot->xlat_val == xlat_val)
+        && (slot->hash == hslot))
+        return;
 #        ifdef CODEGEN_BACKEND_HAS_LINK_SETS
-    if (slot->entry && ((slot->exit_pc != cpu_state.pc) || (slot->exit_cs != cs)))
+    other_target = slot->entry && ((slot->exit_pc != cpu_state.pc) || (slot->exit_cs != cs));
+    if (other_target)
         link_set_keep(slot);
 #        endif
 
@@ -773,10 +847,8 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
     slot->exit_cs    = cs;
     slot->block      = block;
     slot->gen        = block->link_gen;
-    slot->status     = cpu_cur_status;
-    slot->npxc       = npxc;
-    slot->cr0_bits   = cr0_bits;
-    slot->virt       = virt;
+    slot->state      = state;
+    slot->epoch      = 0;
     slot->phys_page  = page;
     slot->rammask    = rammask;
     slot->xlat       = xlat;
@@ -790,8 +862,9 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
     slot->page_mask  = block->page_mask;
     slot->dirty_mask = block->dirty_mask;
     slot->entry      = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
-#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    codegen_direct_patch(from, block, nr);
+#        ifdef CODEGEN_BACKEND_HAS_LINK_SETS
+    if (other_target)
+        codegen_link_targets[CODEGEN_LINK_TARGET(virt)] = *slot;
 #        endif
 #    endif
 }
@@ -1959,6 +2032,7 @@ codegen_block_start_recompile(codeblock_t *block)
     codegen_fpu_es_check  = 0;
     codegen_mmx_entered   = 0;
     codegen_sse_entered   = 0;
+    codegen_in_place_end  = 0;
     codegen_fpu_class_dirty = 0;
     codegen_fpu_c1_clear    = 0;
 
@@ -1975,9 +2049,8 @@ codegen_block_start_recompile(codeblock_t *block)
     codegen_flat_ds = !(block->status & CPU_STATUS_NOTFLATDS);
     codegen_flat_ss = !(block->status & CPU_STATUS_NOTFLATSS);
     codegen_flat_es = !(block->status & CPU_STATUS_NOTFLATES);
-    codegen_wide_ds = !(block->status & CPU_STATUS_NOTWIDEDS);
-    codegen_wide_ss = !(block->status & CPU_STATUS_NOTWIDESS);
-    codegen_wide_es = !(block->status & CPU_STATUS_NOTWIDEES);
+    codegen_wide_ds = (block->status & CPU_STATUS_NOTWIDEDS) ? 0 : ((block->status & CPU_STATUS_NOTWIDE0DS) ? 1 : 2);
+    codegen_wide_ss = (block->status & CPU_STATUS_NOTWIDESS) ? 0 : ((block->status & CPU_STATUS_NOTWIDE0SS) ? 1 : 2);
     codegen_v86_64k = (block->status & CPU_STATUS_V86) && !(block->status & CPU_STATUS_NOT64K);
 
     if (block->flags & CODEBLOCK_BYTE_MASK) {

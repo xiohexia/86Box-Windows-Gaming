@@ -7,7 +7,10 @@
         return 1;                                                                 \
     }
 
+/* Real and V86 mode: both words are read before CS is loaded. A page fault on
+   the stack has to leave CS as it was, for the RETF to be run again. */
 #define RETF_a16(stack_offset)                        \
+    uint16_t retf_cs;                                 \
     if ((msw & 1) && !(cpu_state.eflags & VM_FLAG)) { \
         op_pmoderetf(0, stack_offset);                \
         return 1;                                     \
@@ -15,14 +18,15 @@
     if (stack32) {                                    \
         cpu_state.pc = readmemw(ss, ESP);             \
         RETF_RM_IP_TEST();                            \
-        op_loadcs(readmemw(ss, ESP + 2));             \
+        retf_cs = readmemw(ss, ESP + 2);              \
     } else {                                          \
         cpu_state.pc = readmemw(ss, SP);              \
         RETF_RM_IP_TEST();                            \
-        op_loadcs(readmemw(ss, (SP + 2) & 0xffff));   \
+        retf_cs = readmemw(ss, (SP + 2) & 0xffff);    \
     }                                                 \
     if (cpu_state.abrt)                               \
         return 1;                                     \
+    op_loadcs(retf_cs);                               \
     if (stack32)                                      \
         ESP += 4 + stack_offset;                      \
     else                                              \
@@ -30,19 +34,21 @@
     cycles -= timing_retf_rm;
 
 #define RETF_a32(stack_offset)                        \
+    uint16_t retf_cs;                                 \
     if ((msw & 1) && !(cpu_state.eflags & VM_FLAG)) { \
         op_pmoderetf(1, stack_offset);                \
         return 1;                                     \
     }                                                 \
     if (stack32) {                                    \
         cpu_state.pc = readmeml(ss, ESP);             \
-        op_loadcs(readmeml(ss, ESP + 4) & 0xffff);    \
+        retf_cs = readmeml(ss, ESP + 4) & 0xffff;     \
     } else {                                          \
         cpu_state.pc = readmeml(ss, SP);              \
-        op_loadcs(readmeml(ss, SP + 4) & 0xffff);     \
+        retf_cs = readmeml(ss, SP + 4) & 0xffff;      \
     }                                                 \
     if (cpu_state.abrt)                               \
         return 1;                                     \
+    op_loadcs(retf_cs);                               \
     if (stack32)                                      \
         ESP += 8 + stack_offset;                      \
     else                                              \
@@ -116,9 +122,13 @@ opIRET_186(UNUSED(uint32_t fetchdat))
         return 1;
     }
     if (msw & 1) {
-        optype = IRET;
+        /* NMIs are unblocked before the stack is read, so also if IRET faults */
+        nmi_enable = 1;
+        optype     = IRET;
         op_pmodeiret(0);
         optype = 0;
+        if (cpu_state.abrt)
+            return 1;
     } else {
         uint16_t new_cs;
         if (stack32) {
@@ -156,9 +166,13 @@ opIRET_286(UNUSED(uint32_t fetchdat))
         return 1;
     }
     if (msw & 1) {
-        optype = IRET;
+        /* NMIs are unblocked before the stack is read, so also if IRET faults */
+        nmi_enable = 1;
+        optype     = IRET;
         op_pmodeiret(0);
         optype = 0;
+        if (cpu_state.abrt)
+            return 1;
     } else {
         uint16_t new_cs;
         if (stack32) {
@@ -223,9 +237,13 @@ opIRET(UNUSED(uint32_t fetchdat))
         }
     } else {
         if (msw & 1) {
-            optype = IRET;
+            /* NMIs are unblocked before the stack is read, so also if IRET faults */
+            nmi_enable = 1;
+            optype     = IRET;
             op_pmodeiret(0);
             optype = 0;
+            if (cpu_state.abrt)
+                return 1;
         } else {
             uint16_t new_cs;
             if (stack32) {
@@ -264,9 +282,13 @@ opIRETD(UNUSED(uint32_t fetchdat))
         return 1;
     }
     if (msw & 1) {
-        optype = IRET;
+        /* NMIs are unblocked before the stack is read, so also if IRET faults */
+        nmi_enable = 1;
+        optype     = IRET;
         op_pmodeiret(1);
         optype = 0;
+        if (cpu_state.abrt)
+            return 1;
     } else {
         uint16_t new_cs;
         if (stack32) {

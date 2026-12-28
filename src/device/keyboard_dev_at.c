@@ -94,7 +94,9 @@ keyboard_at_snapshot_save(snapshot_stream_t *s, void *priv)
         snap_write_pod(s, keyboard_mode) < 0 ||
         snap_write_pod(s, inv_cmd_response) < 0 ||
         snap_write_pod(s, is_special) < 0 ||
-        snap_write_pod(s, bat_counter) < 0)
+        snap_write_pod(s, bat_counter) < 0 ||
+        snap_write_pod(s, dev->bat_polls) < 0 ||
+        snap_write_pod(s, dev->bat_left) < 0)
         return -1;
     return 0;
 }
@@ -102,7 +104,7 @@ keyboard_at_snapshot_save(snapshot_stream_t *s, void *priv)
 static int
 keyboard_at_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
 {
-    if (version != 1)
+    if ((version != 1) && (version != 2))
         return -1;
     atkbc_dev_t *dev = (atkbc_dev_t *) priv;
     if (snap_read(s, &dev->type, offsetof(atkbc_dev_t, queue_lock) - offsetof(atkbc_dev_t, type)) < 0 ||
@@ -115,6 +117,13 @@ keyboard_at_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
         snap_read_pod(s, is_special) < 0 ||
         snap_read_pod(s, bat_counter) < 0)
         return -1;
+    if (version >= 2) {
+        if (snap_read_pod(s, dev->bat_polls) < 0 ||
+            snap_read_pod(s, dev->bat_left) < 0)
+            return -1;
+    } else {
+        dev->bat_left = 0;
+    }
     return 0;
 }
 
@@ -6312,7 +6321,7 @@ keyboard_at_init(const device_t *info)
 #endif
 
     /* Return our private data to the I/O layer. */
-    snapshot_register("KBDAT", 1, keyboard_at_snapshot_save, keyboard_at_snapshot_load, dev);
+    snapshot_register("KBDAT", 2, keyboard_at_snapshot_save, keyboard_at_snapshot_load, dev);
     return dev;
 }
 

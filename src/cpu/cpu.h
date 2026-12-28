@@ -119,7 +119,10 @@ typedef struct {
     uint16_t seg;
     uint32_t limit_low;
     uint32_t limit_high;
-    int      checked; /*Non-zero if selector is known to be valid*/
+    int      checked;  /*Non-zero if selector is known to be valid*/
+    uint32_t null_sel; /*Loaded with a null selector: every access is #GP(0).
+                         The base is then 0xffffffff, which the recompiled
+                         code compares first: a descriptor can hold it too*/
 } x86seg;
 
 typedef union {
@@ -368,7 +371,23 @@ typedef struct {
        (max(0, cycles_old - (timer_target - tsc_old)), or INT32_MAX when
        disarmed by an event, slow-path C call, dirty store, or timer update). */
     int32_t chain_stop;
+#    if defined(__aarch64__) || defined(_M_ARM64) || defined(__amd64__) || defined(_M_X64)
+    /* For the block link routines (codegen_link.h). link_short is 0 once C
+       may have run since they last made every check, else the state they
+       found, and link_floor then is how many cycles must be left for no
+       timer to be due. link_epoch is moved by codegen_link_epoch_move(),
+       and compared with link_short as one 64-bit word. */
+    uint32_t link_short;
+    uint32_t link_epoch;
+    int32_t  link_floor;
+#    endif
 #endif
+
+    /* The start of the block that runs: the cycles left there, and the TSC
+       at which they run out (the TSC there plus them), which a linked block
+       does not change. */
+    int32_t  block_cycles;
+    uint64_t tsc_end;
 
     /* SSE state placed at the end of cpu_state_t so existing cpu_state_offset()
        displacements remain unchanged. */
@@ -402,35 +421,27 @@ typedef struct {
    ADD/SUB/MUL/DIV/SQRT results to single, so such blocks are compiled
    with a round-to-single uop after each of those ops. */
 #define CPU_STATUS_FPU_PC24 (1 << 5)
-/* x87 rounding control != nearest: only FADD's memory-operand form
-   bails to the interpreter for it (other FPU arith always rounds to
-   nearest); such blocks must not be reused once RC changes. */
+/* x87 rounding control != nearest: FADD's memory-operand form and the
+   FDIV family compile differently for it (other FPU arith always rounds
+   to nearest); such blocks must not be reused once RC is nearest. */
 #define CPU_STATUS_FPU_RC_NZ (1 << 6)
 /* SSE MXCSR has at least one unmasked exception ((mxcsr & 0x1f80) != 0x1f80).
    Blocks compiled under this bit hand SSE FP arithmetic to the interpreter
    for exact #XF (vector 19) delivery. Masked FTZ/RC modes stay natively JIT'd
-   via cpu_state.sse_fp_control. */
+   via cpu_state.sse_fp_control (checked cheaply in codegen_mxcsr_use_sse). */
 #define CPU_STATUS_SSE_NONDEF (1 << 7)
-/* SSE MXCSR has non-default rounding control or Flush-To-Zero ((mxcsr & 0xe000) != 0).
-   Blocks compiled with this bit clear skip LDMXCSR completely because host MXCSR
-   already matches guest RC=RN, FTZ=0. */
-#define CPU_STATUS_SSE_RC_FTZ (1 << 15)
-#define CPU_STATUS_FLAGS      0x80ff
+#define CPU_STATUS_FLAGS      0x00ff
 
 /*If the cpu_state.flags below are set in cpu_cur_status, they must be set in block->status.
   Otherwise they are ignored*/
 #define CPU_STATUS_NOTFLATDS (1 << 8)
 #define CPU_STATUS_NOTFLATSS (1 << 9)
 #define CPU_STATUS_NOTFLATES (1 << 10)
-/* DS (SS, ES) not "wide": wide is base == 0, limit_high == 0xffffffff,
-   limit_low <= MEM_WIDE_GUARD_LIMIT (so mem_wide_guard_pages holds every
-   page below limit_low at LOOKUP_INV in readlookup2/writelookup2), which an
-   expand-down segment with B set has (Win9x's Win32 DS, ES and SS), and for
-   DS/ES a writable data segment as well (base == 0 excludes the 0xffffffff
-   null selector mark). The compiled limit check of a wide segment needs only
-   its low bound (and can be folded into mem_slow on x86-64), its memory
-   accesses omit the zero segment base register, and a wide DS/ES needs no
-   null or writable check (CHECK_SEG_LIMITS, codegen_reg_read_seg,
+/* DS (SS) not "wide": wide is limit_high == 0xffffffff, which an expand-down
+   segment with B set has (Win9x's Win32 DS and SS), and for DS a writable
+   data segment as well (base == 0 excludes the 0xffffffff null selector mark).
+   The compiled limit check of a wide segment needs only its low bound, and a
+   wide DS needs no null or writable check (CHECK_SEG_LIMITS,
    codegen_check_seg_read/write). */
 #define CPU_STATUS_NOTWIDEDS (1 << 11)
 #define CPU_STATUS_NOTWIDESS (1 << 12)
@@ -441,8 +452,13 @@ typedef struct {
    interrupt's stack switch undone after a faulting frame push puts back
    the value from before the switch. */
 #define CPU_STATUS_NOT64K    (1 << 13)
-#define CPU_STATUS_NOTWIDEES (1 << 14)
-#define CPU_STATUS_MASK      0x7f00
+/* DS (SS) not "wide0": wide, with base 0 and a limit_low of at most
+   CPU_WIDE0_LOW_MAX. An offset below the low limit is then on one of the
+   pages readlookup2_hi and writelookup2_hi never hold (mem.h), so an access
+   through those tests it on its slow path only. */
+#define CPU_STATUS_NOTWIDE0DS (1 << 14)
+#define CPU_STATUS_NOTWIDE0SS (1 << 15)
+#define CPU_STATUS_MASK      0xff00
 
 
 #ifdef EXTREME_DEBUG
@@ -599,32 +615,26 @@ extern int cpu_soft_reset_keeps_fpu(void);
 
 extern uint16_t cpu_cur_status;
 
-#ifndef MEM_WIDE_GUARD_LIMIT
-#    define MEM_WIDE_GUARD_LIMIT 0x10000u
-#endif
-extern void mem_wide_guard_update(void);
+#define CPU_WIDE0_LOW_MAX 0x10000
 
-/* The NOTWIDEDS/NOTWIDESS/NOTWIDEES bit of a segment just loaded, set
-   wherever its NOTFLAT bit is: status with that bit updated */
+/* The NOTWIDEDS/NOTWIDESS and NOTWIDE0DS/NOTWIDE0SS bits of a segment just
+   loaded, set wherever its NOTFLAT bit is: status with those bits updated */
 __attribute__((always_inline)) static inline uint16_t
 cpu_wide_status(const x86seg *s, uint16_t status)
 {
+    const int is_wide0 = (s->base == 0) && (s->limit_low <= CPU_WIDE0_LOW_MAX);
+
     if (s == &cpu_state.seg_ds) {
-        /*base == 0 also excludes the null selector's 0xffffffff mark*/
-        if ((s->base == 0) && (s->limit_high == 0xffffffff) && (s->limit_low <= MEM_WIDE_GUARD_LIMIT) && ((s->access & 0x0a) == 0x02))
-            status &= ~CPU_STATUS_NOTWIDEDS;
-        else
-            status |= CPU_STATUS_NOTWIDEDS;
+        status |= CPU_STATUS_NOTWIDEDS | CPU_STATUS_NOTWIDE0DS;
+        /*A null selector (access 80h) is never wide. A descriptor with the
+          base a null selector also has, 0xffffffff, is left on the checked
+          paths*/
+        if ((s->limit_high == 0xffffffff) && ((s->access & 0x0a) == 0x02) && (s->base != 0xffffffff))
+            status &= is_wide0 ? ~(CPU_STATUS_NOTWIDEDS | CPU_STATUS_NOTWIDE0DS) : ~CPU_STATUS_NOTWIDEDS;
     } else if (s == &cpu_state.seg_ss) {
-        if ((s->base == 0) && (s->limit_high == 0xffffffff) && (s->limit_low <= MEM_WIDE_GUARD_LIMIT))
-            status &= ~CPU_STATUS_NOTWIDESS;
-        else
-            status |= CPU_STATUS_NOTWIDESS;
-    } else if (s == &cpu_state.seg_es) {
-        if ((s->base == 0) && (s->limit_high == 0xffffffff) && (s->limit_low <= MEM_WIDE_GUARD_LIMIT) && ((s->access & 0x0a) == 0x02))
-            status &= ~CPU_STATUS_NOTWIDEES;
-        else
-            status |= CPU_STATUS_NOTWIDEES;
+        status |= CPU_STATUS_NOTWIDESS | CPU_STATUS_NOTWIDE0SS;
+        if (s->limit_high == 0xffffffff)
+            status &= is_wide0 ? ~(CPU_STATUS_NOTWIDESS | CPU_STATUS_NOTWIDE0SS) : ~CPU_STATUS_NOTWIDESS;
     }
     return status;
 }
@@ -633,7 +643,6 @@ static inline void
 cpu_set_wide_status(const x86seg *s)
 {
     cpu_cur_status = cpu_wide_status(s, cpu_cur_status);
-    mem_wide_guard_update();
 }
 
 /* A segment's limits were just written: other than 0..0xffff, NOT64K is

@@ -48,6 +48,9 @@ void codegen_backend_add_cycles_mem(codeblock_t *block, int32_t delta);
    CHKCOP case. A backend without it compiles them with FCOM (FCOMPP with
    FCOM_SIGNED_ZERO), which leave that case out. */
 #define CODEGEN_BACKEND_HAS_FCOM_CHKCOP
+/* FADD_RC_S, FADD of memory with RC other than nearest at 24-bit precision.
+   A backend without it leaves that to the interpreter. */
+#define CODEGEN_BACKEND_HAS_FADD_RC_S
 /* The exits of the uops that can leave the block charge what imm_data2 adds
    to cycles on their exit path (codegen_exit_cycles). A backend without it
    leaves those cycles uncharged there, but for codegen_exit_on_one's, which
@@ -70,6 +73,10 @@ void codegen_backend_add_cycles_mem(codeblock_t *block, int32_t delta);
    the block (codegen_lazy_stubs_emit). A backend without it writes them
    back before each of those uops. */
 #define CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
+/* Accesses can make the limit test of a segment with base 0 on their slow
+   path (uop_t's late_limits). A backend without it makes every test before
+   the access. */
+#define CODEGEN_BACKEND_HAS_LATE_LIMITS
 void codegen_lazy_stubs_emit(codeblock_t *block);
 /* CMP_IMM_JZ_DEST_COLD, TEST_IMM_JZ_DEST_COLD and FCMP_JWITHIN_DEST_COLD, the
    branches over a cold region (UOP_TYPE_COLD). A backend without them writes
@@ -97,6 +104,9 @@ extern int codegen_has_sse41;
 extern int codegen_has_fma;
 extern int codegen_has_avx2;
 extern void *(*codegen_enter_rout)(const void *entry);
+/*LOAD_PTR_IDX, STORE_PTR_IDX and STORE_PTR_REG: what compiles softfloat x87
+  instructions (codegen_ops_fpu_sf.c)*/
+#define CODEGEN_BACKEND_HAS_PTR_IDX
 
 /* Blocks jump straight to their successor when nothing between them needs
    the C loop (codegen_link.h). The option below adds work to every loop
@@ -182,4 +192,11 @@ codegen_prepare_chain_state(void)
 }
 /* 0: blocks end with the plain return and the loop never links them. */
 extern int codegen_block_link;
+/* On x86-64 direct chaining uses chain_stop/codegen_ras_state instead of
+   link_short, so block emitters do not need link_short clearing hooks. */
+#    define codegen_link_call(block, dest, is_local) ((void) 0)
+#    define codegen_link_store(block, p, size)       ((void) 0)
+#else
+#    define codegen_link_call(block, dest, is_local) ((void) 0)
+#    define codegen_link_store(block, p, size)       ((void) 0)
 #endif

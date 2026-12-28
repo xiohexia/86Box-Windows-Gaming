@@ -453,19 +453,30 @@ SettingsMachine::updateCpuChoices(int machineId)
     int   removeRows = modelCpu->rowCount();
     QSignalBlocker cpuSignals(ui->comboBoxCPU);
 
-    int i                    = 0;
-    int eligibleRows         = 0;
-    int selectedCpuFamilyRow = 0;
+    int  i                    = 0;
+    int  eligibleRows         = 0;
+    int  selectedCpuFamilyRow = 0;
+    int  baseCpuFamilyRow     = -1;
+    bool preferredFound       = false;
     Models::Batch cpuRows(modelCpu);
     while (cpu_families[i].package != 0) {
         if (cpu_family_is_eligible(&cpu_families[i], machineId)) {
             cpuRows.add(QString("%1 %2").arg(cpu_families[i].manufacturer, cpu_families[i].name), i);
-            if (&cpu_families[i] == preferredFamily)
+            if ((baseCpuFamilyRow < 0) && cpu_family_is_base(&cpu_families[i], machineId))
+                baseCpuFamilyRow = eligibleRows;
+            if (&cpu_families[i] == preferredFamily) {
                 selectedCpuFamilyRow = eligibleRows;
+                preferredFound       = true;
+            }
             ++eligibleRows;
         }
         ++i;
     }
+    /* Prefer the machine's base CPU series when the previous selection does
+       not carry over; extra families (such as V30 on a 286 machine) stay
+       available in the list without becoming the default. */
+    if (!preferredFound && (baseCpuFamilyRow >= 0))
+        selectedCpuFamilyRow = baseCpuFamilyRow;
     cpuRows.commit();
     modelCpu->removeRows(0, removeRows);
     ui->comboBoxCPU->setEnabled(eligibleRows > 1);
@@ -498,8 +509,11 @@ SettingsMachine::updateCpuSpeeds(int preferredSpeed)
     Models::Batch rows(model);
     for (int i = 0; cpuFamily->cpus[i].cpu_type != 0; ++i) {
         if (cpu_is_eligible(cpuFamily, i, machineId)) {
-            auto    cpuName  = QString::fromUtf8(cpuFamily->cpus[i].name);
-            uint8_t cpuFlags = cpuFamily->cpus[i].cpu_flags;
+            const CPU *entry = &cpuFamily->cpus[i];
+            auto cpuName = machines[machineId].init == machine_pc9801da_init
+                               ? QString::number(cpu_board_speed(machineId, cpuFamily, entry) / 1000000)
+                               : QString::fromUtf8(entry->name);
+            uint8_t cpuFlags = entry->cpu_flags;
 
             if (cpuFlags & CPU_UNDERCLOCK)
                 cpuName = cpuName.append(" (%1)").arg(tr("Underclocked"));
@@ -567,6 +581,11 @@ SettingsMachine::on_comboBoxSpeed_currentIndexChanged(int index)
             ui->checkBoxOverrideInterpreter->setEnabled(false);
         else
             ui->checkBoxOverrideInterpreter->setEnabled(true);
+
+        if (cpuType >= CPU_286)
+            ui->checkBoxLegacy808x->setEnabled(false);
+        else
+            ui->checkBoxLegacy808x->setEnabled(true);
 
         // win_settings_machine_recalc_fpu
         // A board without an FPU socket only offers the CPU's own FPU.
@@ -637,14 +656,13 @@ SettingsMachine::on_pushButtonConfigure_clicked()
                 original.insert(option->name, config_get_string(device->name, option->name, nullptr));
         }
     }
-    const bool skipTimerChecks = config_get_int(device->name, "skip_timer_checks", 0) != 0;
     if (!DeviceConfig::ConfigureDevice(device))
         return;
 
     if (remember)
         originalMachineConfig.insert(device, original);
-    if (skipTimerChecks != (config_get_int(device->name, "skip_timer_checks", 0) != 0))
-        updateCpuChoices(machineId);
+    if (machines[machineId].init == machine_pc9801da_init)
+        updateCpuSpeeds(0);
 
     /* The PB810 BIOS choice affects video and the IBM 5140's optional
        serial/parallel adapter determines whether COM1 is present. */

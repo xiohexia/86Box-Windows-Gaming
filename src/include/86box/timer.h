@@ -15,9 +15,10 @@ extern uint64_t tsc;
 #define MAX_USEC64    1000000ULL
 #define MAX_USEC      1000000.0
 
-#define TIMER_PROCESS 4
-#define TIMER_SPLIT   2
-#define TIMER_ENABLED 1
+#define TIMER_V1_ADDED 8
+#define TIMER_PROCESS  4
+#define TIMER_SPLIT    2
+#define TIMER_ENABLED  1
 
 /*Timers are based on the CPU Time Stamp Counter. Timer timestamps are in a
   32:32 fixed point format, with the integer part compared against the TSC. The

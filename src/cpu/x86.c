@@ -632,8 +632,7 @@ reset_common(int hard, int src)
 #ifdef USE_DYNAREC
     /* The data segments come out of reset with a 64K limit: not flat, so
        the recompiler keeps their limit checks */
-    cpu_cur_status |= CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTFLATES | CPU_STATUS_NOTWIDEDS | CPU_STATUS_NOTWIDESS | CPU_STATUS_NOTWIDEES;
-    mem_wide_guard_update();
+    cpu_cur_status |= CPU_STATUS_NOTFLATDS | CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTFLATES | CPU_STATUS_NOTWIDEDS | CPU_STATUS_NOTWIDESS | CPU_STATUS_NOTWIDE0DS | CPU_STATUS_NOTWIDE0SS;
 #endif
 #ifdef USE_DYNAREC
     if (hard)
@@ -658,7 +657,7 @@ reset_common(int hard, int src)
         cpu_state.sse_fp_control = cpu_state.old_fp_control & ~0xe000u;
 #endif
         memset(cpu_state.XMM, 0, sizeof(cpu_state.XMM));
-        cpu_cur_status &= ~(CPU_STATUS_SSE_NONDEF | CPU_STATUS_SSE_RC_FTZ);
+        cpu_cur_status &= ~CPU_STATUS_SSE_NONDEF;
     }
     /* The local APIC goes through INIT at the INIT pin, and after RESET's
        vendor reset as well, which sets its registers but not what it holds

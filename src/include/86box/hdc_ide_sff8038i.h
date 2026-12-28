@@ -57,6 +57,10 @@ typedef struct sff8038i_t {
     uint8_t  (*ven_read)(uint16_t port, uint8_t val, void *priv);
 
     void     *priv;
+
+    int      resume_done;
+    int      resume_len;
+    uint8_t *resume_data;
 } sff8038i_t;
 
 extern const device_t sff8038i_device;

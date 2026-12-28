@@ -340,6 +340,16 @@ sff_bus_master_dma(uint8_t *data, int transfer_length, int total_length, int out
         return 2; /*DMA disabled*/
     }
 
+    uint8_t *orig_data = data;
+    int      orig_len  = transfer_length;
+
+    /* A block that stopped at the end of the PRD table continues once the host restarts the bus master. */
+    if (dev->resume_done && (dev->resume_data == data) && (dev->resume_len == transfer_length)) {
+        data            += dev->resume_done;
+        transfer_length -= dev->resume_done;
+    }
+    dev->resume_done = 0;
+
     sff_log("SFF-8038i Bus master %s: %i bytes\n", out ? "write" : "read", transfer_length);
 
     while (1) {
@@ -380,9 +390,16 @@ sff_bus_master_dma(uint8_t *data, int transfer_length, int total_length, int out
                     return 1; /* We have exhausted the data to transfer but there's more blocks left, break. */
                 }
             } else if (transfer_length && dev->eot) {
+                /*
+                   Not an error: the PRD table is exhausted, so the bus master stops (Active
+                   clears) and the device waits for the host to start it again with a new table.
+                 */
                 sff_log("Total transfer length greater than sum of all blocks\n");
-                dev->status |= 2;
-                return 0; /* There is data left to transfer but we have reached EOT - return with error. */
+                dev->resume_done = orig_len - transfer_length;
+                dev->resume_len  = orig_len;
+                dev->resume_data = orig_data;
+                dev->status &= ~1;
+                return 2;
             } else if (dev->eot) {
                 sff_log("Regular EOT\n");
                 dev->status &= ~3;
@@ -472,6 +489,7 @@ sff_bus_master_reset(sff8038i_t *dev)
     dev->addr               = 0x00000000;
     dev->ptr0               = 0x00;
     dev->count = dev->eot = 0x00000000;
+    dev->resume_done = 0;
     dev->irq_state = 0;
 
     ide_pri_disable();
@@ -624,6 +642,9 @@ sff_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
     uint16_t new_base    = dev->base;
     dev->enabled         = old_enabled;
     dev->base            = old_base;
+    dev->resume_done     = 0;
+    dev->resume_len      = 0;
+    dev->resume_data     = NULL;
     sff_bus_master_handler(dev, new_enabled, new_base);
     return 0;
 }

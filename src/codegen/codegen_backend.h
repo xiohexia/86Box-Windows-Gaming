@@ -122,16 +122,14 @@ codegen_hash_find_slot(uint32_t phys, uint16_t status, uint32_t nr)
 static inline void
 codegen_hash_insert(uint32_t phys, uint16_t status, uint32_t nr)
 {
-    (void) status;
-    codeblock_hash[HASH(phys)] = nr;
+    codeblock_hash[BLOCK_HASH(phys, status)] = nr;
 }
 
 static inline void
 codegen_hash_remove(uint32_t phys, uint16_t status, uint32_t nr)
 {
-    const uint32_t h = HASH(phys);
+    const uint32_t h = BLOCK_HASH(phys, status);
 
-    (void) status;
     if (codeblock_hash[h] == nr)
         codeblock_hash[h] = BLOCK_INVALID;
 }
@@ -139,9 +137,8 @@ codegen_hash_remove(uint32_t phys, uint16_t status, uint32_t nr)
 static inline uint32_t *
 codegen_hash_find_slot(uint32_t phys, uint16_t status, uint32_t nr)
 {
-    const uint32_t h = HASH(phys);
+    const uint32_t h = BLOCK_HASH(phys, status);
 
-    (void) status;
     return (codeblock_hash[h] == nr) ? &codeblock_hash[h] : NULL;
 }
 #endif

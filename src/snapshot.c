@@ -250,7 +250,7 @@ snap_read_timer(snapshot_stream_t *s, pc_timer_t *t)
     t->ts_frac     = ts_fr;
     t->period      = per;
     t->in_callback = 0;
-    t->flags       = (int) (fl & TIMER_SPLIT);
+    t->flags       = (t->flags & TIMER_V1_ADDED) | (int) (fl & TIMER_SPLIT);
     if (fl & TIMER_ENABLED)
         timer_enable(t);
     return 0;
@@ -493,6 +493,10 @@ snapshot_load_now(const char *path)
             free(raw_buf);
             ret = -1;
             break;
+        }
+        if (st.pos != st.len) {
+            pclog("snapshot: WARNING section '%s' v%u size mismatch (read=%llu len=%llu)\n",
+                  sec->tag, chdr.version, (unsigned long long) st.pos, (unsigned long long) st.len);
         }
 
         free(raw_buf);

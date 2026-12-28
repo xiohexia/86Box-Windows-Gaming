@@ -107,11 +107,7 @@ RecompOpFn recomp_opcodes_0f[512] = {
 /*c0*/  ropXADD_b,      ropXADD_w,      ropSSE_CMPPS,   NULL,           ropSSE_PINSRW,  ropSSE_PEXTRW,  ropSSE_SHUFPS,  NULL,           ropBSWAP,       ropBSWAP,       ropBSWAP,       ropBSWAP,       ropBSWAP,       ropBSWAP,       ropBSWAP,       ropBSWAP,
 /*d0*/  NULL,           NULL,           NULL,           NULL,           NULL,           ropPMULLW,      NULL,           ropSSE_PMOVMSKB,ropPSUBUSB,     ropPSUBUSW,     ropSSE_PMINUB,  ropPAND,        ropPADDUSB,     ropPADDUSW,     ropSSE_PMAXUB,  ropPANDN,
 /*e0*/  ropSSE_PAVGB,   NULL,           NULL,           ropSSE_PAVGW,   ropSSE_PMULHUW, ropPMULHW,      NULL,           ropSSE_MOVNTQ,  ropPSUBSB,      ropPSUBSW,      ropSSE_PMINSW,  ropPOR,         ropPADDSB,      ropPADDSW,      ropSSE_PMAXSW,  ropPXOR,
-#if defined __ARM_EABI__ || defined _ARM_ || defined _M_ARM || defined __aarch64__ || defined _M_ARM64
-/*f0*/  NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           ropSSE_PSADBW,  NULL,           ropPSUBB,       ropPSUBW,       ropPSUBD,       NULL,           ropPADDB,       ropPADDW,       ropPADDD,       NULL,
-#else
 /*f0*/  NULL,           NULL,           NULL,           NULL,           NULL,           ropPMADDWD,     ropSSE_PSADBW,  NULL,           ropPSUBB,       ropPSUBW,       ropPSUBD,       NULL,           ropPADDB,       ropPADDW,       ropPADDD,       NULL,
-#endif
 
         /*32-bit data*/
 /*      00              01              02              03              04              05              06              07              08              09              0a              0b              0c              0d              0e              0f*/
@@ -133,11 +129,7 @@ RecompOpFn recomp_opcodes_0f[512] = {
 /*c0*/  ropXADD_b,      ropXADD_l,      ropSSE_CMPPS,   NULL,           ropSSE_PINSRW,  ropSSE_PEXTRW,  ropSSE_SHUFPS,  NULL,           ropBSWAP,       ropBSWAP,       ropBSWAP,       ropBSWAP,       ropBSWAP,       ropBSWAP,       ropBSWAP,       ropBSWAP,
 /*d0*/  NULL,           NULL,           NULL,           NULL,           NULL,           ropPMULLW,      NULL,           ropSSE_PMOVMSKB,ropPSUBUSB,     ropPSUBUSW,     ropSSE_PMINUB,  ropPAND,        ropPADDUSB,     ropPADDUSW,     ropSSE_PMAXUB,  ropPANDN,
 /*e0*/  ropSSE_PAVGB,   NULL,           NULL,           ropSSE_PAVGW,   ropSSE_PMULHUW, ropPMULHW,      NULL,           ropSSE_MOVNTQ,  ropPSUBSB,      ropPSUBSW,      ropSSE_PMINSW,  ropPOR,         ropPADDSB,      ropPADDSW,      ropSSE_PMAXSW,  ropPXOR,
-#if defined __ARM_EABI__ || defined _ARM_ || defined _M_ARM || defined __aarch64__ || defined _M_ARM64
-/*f0*/  NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           ropSSE_PSADBW,  NULL,           ropPSUBB,       ropPSUBW,       ropPSUBD,       NULL,           ropPADDB,       ropPADDW,       ropPADDD,       NULL,
-#else
 /*f0*/  NULL,           NULL,           NULL,           NULL,           NULL,           ropPMADDWD,     ropSSE_PSADBW,  NULL,           ropPSUBB,       ropPSUBW,       ropPSUBD,       NULL,           ropPADDB,       ropPADDW,       ropPADDD,       NULL,
-#endif
     // clang-format on
 };
 
@@ -227,8 +219,8 @@ RecompOpFn recomp_opcodes_0f_f3[512] = {
 
 RecompOpFn recomp_opcodes_3DNOW[256] = {
 // clang-format off
-#if defined __ARM_EABI__ || defined _ARM_ || defined _M_ARM || defined __aarch64__ || defined _M_ARM64
-    /* ARM64: enable only opcodes with implemented and validated rop+lowerer support. */
+#if defined __ARM_EABI__ || defined _ARM_ || defined _M_ARM || defined __aarch64__ || defined _M_ARM64 || defined __loongarch_lp64
+    /* ARM64 / LoongArch64: enable only opcodes with implemented and validated rop+lowerer support. */
     [0x0c] = ropPI2FW,
     [0x0d] = ropPI2FD,
     [0x1c] = ropPF2IW,
@@ -255,8 +247,8 @@ RecompOpFn recomp_opcodes_3DNOW[256] = {
     [0xbf] = ropPAVGUSB,
 #else
 /*      00              01              02              03              04              05              06              07              08              09              0a              0b              0c              0d              0e              0f*/
-/*00*/  NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           ropPI2FD,       NULL,           NULL,
-/*10*/  NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           ropPF2ID,       NULL,           NULL,
+/*00*/  NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           ropPI2FW,       ropPI2FD,       NULL,           NULL,
+/*10*/  NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           ropPF2IW,       ropPF2ID,       NULL,           NULL,
 /*20*/  NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,
 /*30*/  NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,           NULL,
 
