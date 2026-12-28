@@ -152,6 +152,7 @@ cd build/regular && ctest
 
 - Commit messages: Concise, describe what/why (e.g., `s3: preserve the first character at VGA blanking rollover`)
 - Branch naming: Descriptive (e.g., `ps2-ethernet`, `feat/ati-radeon-r200`)
+- Release tags (`vX.Y.Z`): Always create an **annotated tag** whose message contains a user-facing Markdown `## What's Changed` bullet list (`.github/workflows/release.yml` publishes the annotated tag message + commit log + compare link directly to the GitHub Release page)
 - PRs to upstream must follow [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## Important Notes
