@@ -367,20 +367,22 @@ typedef struct {
     uint32_t handover_walk;
     uint32_t handover_walk_part;
 
-    /* Cycle threshold below which direct-chained exits drop back to link_rout
-       (max(0, cycles_old - (timer_target - tsc_old)), or INT32_MAX when
-       disarmed by an event, slow-path C call, dirty store, or timer update). */
-    int32_t chain_stop;
 #    if defined(__aarch64__) || defined(_M_ARM64) || defined(__amd64__) || defined(_M_X64)
     /* For the block link routines (codegen_link.h). link_short is 0 once C
        may have run since they last made every check, else the state they
        found, and link_floor then is how many cycles must be left for no
        timer to be due. link_epoch is moved by codegen_link_epoch_move(),
-       and compared with link_short as one 64-bit word. */
+       and compared with link_short as one 64-bit word (requires 8-byte
+       alignment for link_short on arm64). */
     uint32_t link_short;
     uint32_t link_epoch;
     int32_t  link_floor;
 #    endif
+
+    /* Cycle threshold below which direct-chained exits drop back to link_rout
+       (max(0, cycles_old - (timer_target - tsc_old)), or INT32_MAX when
+       disarmed by an event, slow-path C call, dirty store, or timer update). */
+    int32_t chain_stop;
 #endif
 
     /* The start of the block that runs: the cycles left there, and the TSC
