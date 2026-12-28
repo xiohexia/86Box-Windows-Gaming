@@ -28,6 +28,7 @@
 #include <86box/debugger.h>
 #include <86box/gdbstub.h>
 #include <86box/cpu_profile.h>
+#include <86box/perf_capture.h>
 #include <86box/io.h>
 #include <86box/timer.h>
 #include <86box/nvr.h>
@@ -804,6 +805,7 @@ runctl_speed_update(void)
 #endif
 
     atomic_store_explicit(&speed, pct, memory_order_relaxed);
+    perf_capture_on_speed_sample(pct);
     ui_notify(UI_NOTIFY_SPEED);
 }
 

@@ -24,6 +24,8 @@
 #include <86box/video.h>
 #include <86box/vid_svga.h>
 #include <86box/vid_ati_radeon.h>
+#include <86box/cpu_profile.h>
+#include <86box/perf_capture.h>
 
 uint64_t radeon_vk_live_rt_2mb_mask  = 0u;
 uint64_t radeon_vk_dirty_rt_2mb_mask = 0u;
@@ -5436,7 +5438,8 @@ rvk_worker_exec_job(radeon_vk_t *vk, const rvk_job_t *job)
 static void
 rvk_worker_main(void *param)
 {
-    radeon_vk_t *vk = (radeon_vk_t *) param;
+    radeon_vk_t *vk        = (radeon_vk_t *) param;
+    int          samp_slot = cpusamp_register_thread("radeon_vk");
 
     for (;;) {
         uint64_t tail = __atomic_load_n(&vk->job_tail, __ATOMIC_RELAXED);
@@ -5459,6 +5462,8 @@ rvk_worker_main(void *param)
         if (__atomic_load_n(&vk->worker_waiter, __ATOMIC_SEQ_CST))
             thread_set_event(vk->worker_done_ev);
     }
+
+    cpusamp_unregister_thread(samp_slot);
 }
 
 static void
@@ -6760,7 +6765,7 @@ void
 radeon_vk_perf_pflip(radeon_t *dev)
 {
     radeon_vk_t *vk = dev->r3d.vk;
-    if (!vk || !vk->ready || !radeon_do_log)
+    if (!vk || !vk->ready || (!radeon_do_log && !perf_capture_is_active()))
         return;
 
     uint64_t now = rvk_now_us();
@@ -6783,8 +6788,9 @@ radeon_vk_perf_pflip(radeon_t *dev)
 void
 radeon_vk_perf_vsync(radeon_t *dev)
 {
-    radeon_vk_t *vk = dev->r3d.vk;
-    if (!vk || !vk->ready || !radeon_do_log)
+    radeon_vk_t *vk  = dev->r3d.vk;
+    const int    cap = perf_capture_is_active();
+    if (!vk || !vk->ready || (!radeon_do_log && !cap))
         return;
 
     vk->perf_vsyncs++;
@@ -6815,23 +6821,29 @@ radeon_vk_perf_vsync(radeon_t *dev)
             dt_p95_ms        = (double) vk->perf_pflip_dt_us[p95_idx] / 1000.0;
             dt_max_ms        = (double) vk->perf_pflip_dt_us[cnt - 1u] / 1000.0;
         }
-        radeon_log("RADEON PERF(60v): pf=%u fl=%u(sub=%u) dr=%u(vbh=%u,vs=%u) tup=%u upc=%u(i=%u,d=%u,o=%u,p=%u) fcc=%u upz=%u fcz=%u lut=%d vk=%.1fms(w=%.1f) rb=%.1fms rec=%.1fms(w=%.1f) draw=%.1fms upk=%.1fms cp=%.1fms mmr=%u(0x%04x) hd=%uKB dt=%.1f/%.1f/%.1fms(vg=%u,h=%u)\n",
-                   dev->perf_pflips, vk->perf_flushes, vk->perf_submits, vk->perf_draws,
-                   vk->perf_vb_hits, vk->perf_vram_syncs, vk->perf_tex_up,
-                   vk->perf_up_col, vk->perf_up_inv, vk->perf_up_drt, vk->perf_up_off, vk->perf_up_pf,
-                   vk->perf_fc_col, vk->perf_up_zb, vk->perf_fc_zb, dev->svga.lut_map,
-                   (double) vk->perf_vk_us / 1000.0,
-                   (double) wvk_us / 1000.0,
-                   (double) vk->perf_rb_us / 1000.0,
-                   (double) vk->perf_rec_us / 1000.0,
-                   (double) wrec_us / 1000.0,
-                   (double) vk->perf_draw_us / 1000.0,
-                   (double) dev->r3d.perf_unpack_us / 1000.0,
-                   (double) dev->r3d.perf_cp_us / 1000.0,
-                   dev->r3d.perf_mmio_reads, dev->r3d.perf_top_rd_reg,
-                   dev->r3d.perf_hostdata_bytes >> 10,
-                   dt_avg_ms, dt_p95_ms, dt_max_ms,
-                   vk->perf_pflip_max_vgap, vk->perf_pflip_hitches);
+        char pline[288];
+        snprintf(pline, sizeof(pline),
+                 "RADEON PERF(60v): pf=%u fl=%u(sub=%u) dr=%u(vbh=%u,vs=%u) tup=%u upc=%u(i=%u,d=%u,o=%u,p=%u) fcc=%u upz=%u fcz=%u lut=%d vk=%.1fms(w=%.1f) rb=%.1fms rec=%.1fms(w=%.1f) draw=%.1fms upk=%.1fms cp=%.1fms mmr=%u(0x%04x) hd=%uKB dt=%.1f/%.1f/%.1fms(vg=%u,h=%u)\n",
+                 dev->perf_pflips, vk->perf_flushes, vk->perf_submits, vk->perf_draws,
+                 vk->perf_vb_hits, vk->perf_vram_syncs, vk->perf_tex_up,
+                 vk->perf_up_col, vk->perf_up_inv, vk->perf_up_drt, vk->perf_up_off, vk->perf_up_pf,
+                 vk->perf_fc_col, vk->perf_up_zb, vk->perf_fc_zb, dev->svga.lut_map,
+                 (double) vk->perf_vk_us / 1000.0,
+                 (double) wvk_us / 1000.0,
+                 (double) vk->perf_rb_us / 1000.0,
+                 (double) vk->perf_rec_us / 1000.0,
+                 (double) wrec_us / 1000.0,
+                 (double) vk->perf_draw_us / 1000.0,
+                 (double) dev->r3d.perf_unpack_us / 1000.0,
+                 (double) dev->r3d.perf_cp_us / 1000.0,
+                 dev->r3d.perf_mmio_reads, dev->r3d.perf_top_rd_reg,
+                 dev->r3d.perf_hostdata_bytes >> 10,
+                 dt_avg_ms, dt_p95_ms, dt_max_ms,
+                 vk->perf_pflip_max_vgap, vk->perf_pflip_hitches);
+        if (radeon_do_log)
+            radeon_log("%s", pline);
+        if (cap)
+            perf_capture_record_radeon_line(pline);
     }
     dev->perf_pflips             = 0;
     vk->perf_pflip_dt_cnt        = 0;
@@ -7011,6 +7023,7 @@ rvk_create_dummy_texture(radeon_vk_t *vk)
 radeon_vk_t *
 radeon_vk_init(radeon_t *dev)
 {
+    perf_capture_record_radeon_vk_info("Vulkan init failed / software fallback", 0, 0, 0);
     radeon_vk_t *vk = calloc(1, sizeof(radeon_vk_t));
     if (!vk)
         return NULL;
@@ -7483,6 +7496,9 @@ radeon_vk_init(radeon_t *dev)
     vk->batch_id   = 1u;
     vk->cur_rt_idx = -1;
     vk->ready      = 1;
+    perf_capture_record_radeon_vk_info(vk->phys_props.deviceName,
+                                       vk->phys_props.apiVersion,
+                                       vk->phys_props.driverVersion, 1);
     pclog("RADEON VK: initialized on %s (API %u.%u.%u, BC=%d, aniso=%d, bgra_vtx=%d, vram_buf=%d(rebar=%d), worker=%d, rebar=%d, cached_rb=%d, ubo_stride=%u, pcache=%uKB)\n",
           vk->phys_props.deviceName,
           VK_VERSION_MAJOR(vk->phys_props.apiVersion),
@@ -7705,6 +7721,7 @@ radeon_vk_close(radeon_vk_t *vk)
 struct radeon_vk_t *
 radeon_vk_init(UNUSED(radeon_t *dev))
 {
+    perf_capture_record_radeon_vk_info("built without Vulkan headers", 0, 0, 0);
     return NULL;
 }
 

@@ -106,6 +106,7 @@
 #if 0
 static QByteArray buf;
 #endif
+#include <86box/perf_capture.h>
 extern QElapsedTimer elapsed_timer;
 extern MainWindow   *main_window;
 QElapsedTimer        elapsed_timer;
@@ -709,10 +710,14 @@ plat_mmap(size_t size, uint8_t executable, uint8_t* large)
         if (p) {
             if (large)
                 *large = 1;
+            perf_capture_record_large_pages(1, 1);
             return p;
         }
+        perf_capture_record_large_pages(1, 0);
         pclog("Large page allocation of %llu bytes failed (error %lu); falling back to 4K pages.\n",
               (unsigned long long) rounded, GetLastError());
+    } else {
+        perf_capture_record_large_pages(priv_granted ? 1 : 0, 0);
     }
     return VirtualAlloc(NULL, size, MEM_COMMIT, executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
 #elif defined Q_OS_UNIX

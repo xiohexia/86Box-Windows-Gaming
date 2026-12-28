@@ -204,6 +204,8 @@ add_library(ui STATIC
     qt_slirpforwardingdialog.hpp
     qt_virtualhubdialog.cpp
     qt_virtualhubdialog.hpp
+    qt_perfprofiledialog.cpp
+    qt_perfprofiledialog.hpp
     qt_settingsports.cpp
     qt_settingsports.hpp
     qt_settingsports.ui

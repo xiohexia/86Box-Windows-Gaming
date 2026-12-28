@@ -13,6 +13,7 @@
 #include <86box/path.h>
 #include <86box/rom.h>
 #include <86box/version.h>
+#include <86box/perf_capture.h>
 
 /* SetThreadDescription was added in 14393. Revisit if we ever start requiring 10. */
 static HRESULT(WINAPI *pSetThreadDescription)(HANDLE hThread, PCWSTR lpThreadDescription) = NULL;
@@ -228,7 +229,8 @@ plat_mmap(size_t size, uint8_t executable, uint8_t* large)
 {
     if (large)
         *large = 0;
-    static bool priv_tried = false;
+    static bool priv_tried   = false;
+    static bool priv_granted = false;
     if (!priv_tried) {
         priv_tried = true;
         HANDLE tok;
@@ -238,20 +240,26 @@ plat_mmap(size_t size, uint8_t executable, uint8_t* large)
             tp.PrivilegeCount   = 1;
             if (LookupPrivilegeValueW(NULL, L"SeLockMemoryPrivilege", &tp.Privileges[0].Luid)) {
                 tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                SetLastError(ERROR_SUCCESS);
                 AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL);
+                priv_granted = (GetLastError() == ERROR_SUCCESS);
             }
             CloseHandle(tok);
         }
     }
     size_t lp = GetLargePageMinimum();
-    if (lp) {
+    if (lp && priv_granted) {
         size_t rounded = (size + lp - 1) & ~(lp - 1);
         void* p = VirtualAlloc(NULL, rounded, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
         if (p) {
             if (large)
                 *large = 1;
+            perf_capture_record_large_pages(1, 1);
             return p;
         }
+        perf_capture_record_large_pages(1, 0);
+    } else {
+        perf_capture_record_large_pages(priv_granted ? 1 : 0, 0);
     }
     return VirtualAlloc(NULL, size, MEM_COMMIT, executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
 }

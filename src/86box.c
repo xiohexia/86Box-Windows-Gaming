@@ -115,6 +115,7 @@
 #include <86box/version.h>
 #include <86box/gdbstub.h>
 #include <86box/cpu_profile.h>
+#include <86box/perf_capture.h>
 #include <86box/debugger.h>
 #include <86box/automation.h>
 #include <86box/pc_block.h>
@@ -1057,6 +1058,20 @@ usage:
             if ((c + 1) == argc)
                 goto usage;
             snapshot_set_run_limit_ms(strtoull(argv[++c], NULL, 0));
+        } else if (!strcasecmp(argv[c], "--perf-capture")) {
+            if ((c + 1) == argc)
+                goto usage;
+            int secs = atoi(argv[++c]);
+            const char *outp = NULL;
+            if ((c + 2) < argc && !strcasecmp(argv[c + 1], "--perf-out")) {
+                c += 2;
+                outp = argv[c];
+            }
+            perf_capture_set_startup(secs > 0 ? secs : 15, outp);
+        } else if (!strcasecmp(argv[c], "--perf-out")) {
+            if ((c + 1) == argc)
+                goto usage;
+            perf_capture_set_startup(15, argv[++c]);
         } else if (!strcasecmp(argv[c], "--fast-forward")) {
             start_fast_forward = 1;
         } else if (!strcasecmp(argv[c], "--paused")) {
@@ -2251,6 +2266,7 @@ pc_reset_hard(void)
 void
 pc_close(UNUSED(thread_t *ptr))
 {
+    perf_capture_close();
     cpuprof_close();
 
     /* Wait a while so things can shut down. */

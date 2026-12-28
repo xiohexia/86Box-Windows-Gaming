@@ -29,6 +29,7 @@
 #include <86box/vid_svga_render.h>
 #include "cpu.h"
 #include <86box/vid_ati_radeon.h>
+#include <86box/cpu_profile.h>
 
 static const int radeon_ppll_post_div[8] = { 1, 2, 4, 8, 3, 1, 6, 12 };
 
@@ -470,7 +471,8 @@ radeon_scanout_convert_line(uint32_t *p, const uint32_t *src, int n, int count,
 static void
 radeon_scanout_worker(void *param)
 {
-    radeon_t *dev = (radeon_t *) param;
+    radeon_t *dev       = (radeon_t *) param;
+    int       samp_slot = cpusamp_register_thread("radeon_scan");
 
     for (;;) {
         thread_wait_event(dev->scan_wake, -1);
@@ -499,6 +501,8 @@ radeon_scanout_worker(void *param)
 
         thread_set_event(dev->scan_done);
     }
+
+    cpusamp_unregister_thread(samp_slot);
 }
 
 void

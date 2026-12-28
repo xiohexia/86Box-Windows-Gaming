@@ -32,7 +32,7 @@
 #include <86box/plat.h>
 #include <86box/cpu_profile.h>
 
-#if defined(ENABLE_CPU_SAMPLER) && defined(_WIN32)
+#if defined(_WIN32)
 
 #    include <windows.h>
 #    include <tlhelp32.h>
@@ -592,17 +592,10 @@ cpusamp_set_paused(int paused)
 void
 cpusamp_attach(void)
 {
-    HANDLE      self;
-    const char *env;
+    HANDLE self;
 
-    if (samp_thread)
+    if (samp_emu_thread)
         return;
-
-    env = getenv("CPUSAMP_HZ");
-    if (env && atoi(env) >= 100 && atoi(env) <= 4000)
-        samp_hz = atoi(env);
-
-    samp_init_modules();
 
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
                          GetCurrentProcess(), &self,
@@ -610,26 +603,106 @@ cpusamp_attach(void)
         return;
 
     samp_emu_thread = self;
-    samp_thread     = CreateThread(NULL, 0, samp_thread_fn, NULL, 0, NULL);
 
-    if (samp_thread) {
-        SetThreadPriority(samp_thread, THREAD_PRIORITY_ABOVE_NORMAL);
-        pclog("cpusamp: sampling emulation thread at %d Hz (%d modules cached)\n", samp_hz, samp_mod_count);
+#    ifdef ENABLE_CPU_SAMPLER
+    {
+        const char *env = getenv("CPUSAMP_HZ");
+        if (env && atoi(env) >= 100 && atoi(env) <= 4000)
+            samp_hz = atoi(env);
+
+        samp_init_modules();
+        InterlockedExchange(&samp_stop, 0);
+        samp_thread = CreateThread(NULL, 0, samp_thread_fn, NULL, 0, NULL);
+        if (samp_thread) {
+            SetThreadPriority(samp_thread, THREAD_PRIORITY_ABOVE_NORMAL);
+            pclog("cpusamp: sampling emulation thread at %d Hz (%d modules cached)\n", samp_hz, samp_mod_count);
+        }
     }
+#    endif
 }
 
 void
 cpusamp_stop(void)
 {
+    if (samp_thread) {
+        InterlockedExchange(&samp_stop, 1);
+        WaitForSingleObject(samp_thread, 2000);
+        CloseHandle(samp_thread);
+        samp_thread = NULL;
+    }
+    if (samp_emu_thread) {
+        CloseHandle(samp_emu_thread);
+        samp_emu_thread = NULL;
+    }
+}
+
+int
+cpusamp_capture_start(int hz)
+{
+    if (!samp_emu_thread)
+        return 0;
+
+    if (hz >= 100 && hz <= 4000)
+        samp_hz = hz;
+
+    /* Pause/stop any running sampler thread before refreshing module table & resetting. */
+    if (samp_thread) {
+        InterlockedExchange(&samp_stop, 1);
+        WaitForSingleObject(samp_thread, 2000);
+        CloseHandle(samp_thread);
+        samp_thread = NULL;
+    }
+
+    samp_init_modules();
+    cpusamp_reset_all();
+    InterlockedExchange(&samp_paused, 0);
+    InterlockedExchange(&samp_stop, 0);
+
+    samp_thread = CreateThread(NULL, 0, samp_thread_fn, NULL, 0, NULL);
+    if (!samp_thread)
+        return 0;
+    SetThreadPriority(samp_thread, THREAD_PRIORITY_ABOVE_NORMAL);
+    return 1;
+}
+
+void
+cpusamp_capture_stop(void)
+{
     if (!samp_thread)
         return;
 
+#    ifdef ENABLE_CPU_SAMPLER
+    /* In always-on profiler builds, pause during dump rather than killing thread. */
+    InterlockedExchange(&samp_paused, 1);
+#    else
     InterlockedExchange(&samp_stop, 1);
     WaitForSingleObject(samp_thread, 2000);
     CloseHandle(samp_thread);
     samp_thread = NULL;
-    CloseHandle(samp_emu_thread);
-    samp_emu_thread = NULL;
+#    endif
+}
+
+void
+cpusamp_get_pe_build_id(uint32_t *out_timestamp, uint32_t *out_image_size)
+{
+    uint32_t ts  = 0;
+    uint32_t sz  = 0;
+    uintptr_t mb = (uintptr_t) GetModuleHandleA(NULL);
+
+    if (mb) {
+        const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *) mb;
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0) {
+            const IMAGE_NT_HEADERS64 *nt = (const IMAGE_NT_HEADERS64 *) (mb + (uintptr_t) dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                ts = nt->FileHeader.TimeDateStamp;
+                sz = nt->OptionalHeader.SizeOfImage;
+            }
+        }
+    }
+    if (out_timestamp)
+        *out_timestamp = ts;
+    if (out_image_size)
+        *out_image_size = sz;
 }
 
 static int
@@ -1210,4 +1283,647 @@ cpusamp_reset_all(void)
     InterlockedExchange(&samp_reset_lock, 0);
 }
 
-#endif /* ENABLE_CPU_SAMPLER && _WIN32 */
+/* ================================================================== */
+/* On-Demand PE/COFF Self-Symbolizer (zero runtime/RAM cost when idle) */
+/* ================================================================== */
+typedef struct {
+    uint32_t rva;
+    uint32_t name_off;
+} coff_sym_entry_t;
+
+typedef struct {
+    coff_sym_entry_t *syms;
+    uint32_t          count;
+    char             *names;
+    uint32_t          names_len;
+    uint32_t          names_cap;
+} coff_symtab_t;
+
+static int
+coff_sym_cmp(const void *a, const void *b)
+{
+    const coff_sym_entry_t *xa = (const coff_sym_entry_t *) a;
+    const coff_sym_entry_t *xb = (const coff_sym_entry_t *) b;
+    if (xa->rva < xb->rva)
+        return -1;
+    if (xa->rva > xb->rva)
+        return 1;
+    return 0;
+}
+
+static uint32_t
+coff_intern_name(coff_symtab_t *st, const char *s, size_t len)
+{
+    if (len > 120u)
+        len = 120u;
+    if (st->names_len + len + 1u > st->names_cap) {
+        uint32_t ncap = st->names_cap ? (st->names_cap * 2u) : 65536u;
+        while (ncap < st->names_len + len + 1u)
+            ncap *= 2u;
+        char *nb = (char *) realloc(st->names, ncap);
+        if (!nb)
+            return UINT32_MAX;
+        st->names     = nb;
+        st->names_cap = ncap;
+    }
+    uint32_t off = st->names_len;
+    memcpy(st->names + off, s, len);
+    st->names[off + len] = '\0';
+    st->names_len += (uint32_t) len + 1u;
+    return off;
+}
+
+static void
+coff_symtab_free(coff_symtab_t *st)
+{
+    free(st->syms);
+    free(st->names);
+    memset(st, 0, sizeof(*st));
+}
+
+static int
+coff_symtab_load_self(coff_symtab_t *st)
+{
+    memset(st, 0, sizeof(*st));
+
+    char exe_path[MAX_PATH];
+    DWORD plen = GetModuleFileNameA(NULL, exe_path, MAX_PATH);
+    if (plen == 0 || plen >= MAX_PATH)
+        return 0;
+
+    FILE *fp = fopen(exe_path, "rb");
+    if (!fp)
+        return 0;
+
+    IMAGE_DOS_HEADER dos;
+    if (fread(&dos, sizeof(dos), 1, fp) != 1 || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0) {
+        fclose(fp);
+        return 0;
+    }
+
+    if (fseek(fp, dos.e_lfanew, SEEK_SET) != 0) {
+        fclose(fp);
+        return 0;
+    }
+
+    DWORD sig = 0;
+    IMAGE_FILE_HEADER fh;
+    if (fread(&sig, sizeof(sig), 1, fp) != 1 || sig != IMAGE_NT_SIGNATURE ||
+        fread(&fh, sizeof(fh), 1, fp) != 1) {
+        fclose(fp);
+        return 0;
+    }
+
+    if (fh.PointerToSymbolTable == 0 || fh.NumberOfSymbols == 0 || fh.NumberOfSections == 0 ||
+        fh.NumberOfSections > 128) {
+        fclose(fp);
+        return 0;
+    }
+
+    if (fseek(fp, (long) fh.SizeOfOptionalHeader, SEEK_CUR) != 0) {
+        fclose(fp);
+        return 0;
+    }
+
+    IMAGE_SECTION_HEADER secs[128];
+    if (fread(secs, sizeof(IMAGE_SECTION_HEADER), fh.NumberOfSections, fp) != fh.NumberOfSections) {
+        fclose(fp);
+        return 0;
+    }
+
+    /* Read COFF string table immediately following the 18-byte symbol table. */
+    uint64_t strtab_off = (uint64_t) fh.PointerToSymbolTable + (uint64_t) fh.NumberOfSymbols * 18ULL;
+    if (_fseeki64(fp, (long long) strtab_off, SEEK_SET) != 0) {
+        fclose(fp);
+        return 0;
+    }
+
+    uint32_t strtab_sz = 0;
+    if (fread(&strtab_sz, sizeof(strtab_sz), 1, fp) != 1 || strtab_sz < 4u || strtab_sz > (64u * 1024u * 1024u)) {
+        fclose(fp);
+        return 0;
+    }
+
+    char *strtab = (char *) malloc(strtab_sz + 1u);
+    if (!strtab) {
+        fclose(fp);
+        return 0;
+    }
+    memset(strtab, 0, 4u);
+    if (strtab_sz > 4u && fread(strtab + 4, 1, strtab_sz - 4u, fp) != (size_t) (strtab_sz - 4u)) {
+        free(strtab);
+        fclose(fp);
+        return 0;
+    }
+    strtab[strtab_sz] = '\0';
+
+    /* Stream the COFF symbol table in chunks to keep peak memory small. */
+    if (_fseeki64(fp, (long long) fh.PointerToSymbolTable, SEEK_SET) != 0) {
+        free(strtab);
+        fclose(fp);
+        return 0;
+    }
+
+    uint32_t sym_cap = 16384u;
+    st->syms         = (coff_sym_entry_t *) malloc(sym_cap * sizeof(coff_sym_entry_t));
+    if (!st->syms) {
+        free(strtab);
+        fclose(fp);
+        return 0;
+    }
+
+    uint8_t  raw_chunk[4096 * 18];
+    uint32_t idx         = 0;
+    uint32_t skip_aux    = 0;
+    uint32_t chunk_pos   = 0;
+    uint32_t chunk_count = 0;
+
+    while (idx < fh.NumberOfSymbols) {
+        if (chunk_pos >= chunk_count) {
+            uint32_t want = fh.NumberOfSymbols - idx;
+            if (want > 4096u)
+                want = 4096u;
+            size_t got = fread(raw_chunk, 18, want, fp);
+            if (got == 0)
+                break;
+            chunk_count = (uint32_t) got;
+            chunk_pos   = 0;
+        }
+
+        const uint8_t *p = raw_chunk + chunk_pos * 18u;
+        chunk_pos++;
+        idx++;
+
+        if (skip_aux > 0u) {
+            skip_aux--;
+            continue;
+        }
+
+        uint32_t n0      = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+        uint32_t n1      = (uint32_t) p[4] | ((uint32_t) p[5] << 8) | ((uint32_t) p[6] << 16) | ((uint32_t) p[7] << 24);
+        uint32_t val     = (uint32_t) p[8] | ((uint32_t) p[9] << 8) | ((uint32_t) p[10] << 16) | ((uint32_t) p[11] << 24);
+        int16_t  sec     = (int16_t) ((uint16_t) p[12] | ((uint16_t) p[13] << 8));
+        uint8_t  sclass  = p[16];
+        uint8_t  naux    = p[17];
+        skip_aux         = naux;
+
+        if (sec < 1 || sec > (int16_t) fh.NumberOfSections)
+            continue;
+        if (sclass != IMAGE_SYM_CLASS_EXTERNAL && sclass != IMAGE_SYM_CLASS_STATIC)
+            continue;
+
+        const IMAGE_SECTION_HEADER *sh = &secs[sec - 1];
+        if (!(sh->Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE)))
+            continue;
+
+        char        inline_name[9];
+        const char *name = NULL;
+        size_t      nlen = 0;
+
+        if (n0 == 0u) {
+            if (n1 >= 4u && n1 < strtab_sz) {
+                name = strtab + n1;
+                nlen = strnlen(name, strtab_sz - n1);
+            }
+        } else {
+            memcpy(inline_name, p, 8);
+            inline_name[8] = '\0';
+            name           = inline_name;
+            nlen           = strlen(inline_name);
+        }
+
+        if (!name || nlen == 0u)
+            continue;
+        /* Skip section pseudo-symbols (.text, .rdata) and compiler local labels (.L*, .refptr.*) */
+        if (name[0] == '.')
+            continue;
+
+        if (st->count >= sym_cap) {
+            uint32_t ncap = sym_cap * 2u;
+            coff_sym_entry_t *ns = (coff_sym_entry_t *) realloc(st->syms, ncap * sizeof(coff_sym_entry_t));
+            if (!ns)
+                break;
+            st->syms = ns;
+            sym_cap  = ncap;
+        }
+
+        uint32_t noff = coff_intern_name(st, name, nlen);
+        if (noff == UINT32_MAX)
+            break;
+
+        st->syms[st->count].rva      = sh->VirtualAddress + val;
+        st->syms[st->count].name_off = noff;
+        st->count++;
+    }
+
+    free(strtab);
+    fclose(fp);
+
+    if (st->count > 1u)
+        qsort(st->syms, st->count, sizeof(coff_sym_entry_t), coff_sym_cmp);
+
+    return st->count > 0u;
+}
+
+static const char *
+coff_lookup_rva(const coff_symtab_t *st, uint32_t rva, uint32_t *out_delta)
+{
+    if (!st || st->count == 0u)
+        return NULL;
+
+    uint32_t lo = 0;
+    uint32_t hi = st->count;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (st->syms[mid].rva <= rva)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    if (lo == 0u)
+        return NULL;
+
+    const coff_sym_entry_t *e     = &st->syms[lo - 1u];
+    uint32_t                delta = rva - e->rva;
+    if (delta > 0x100000u) /* >1 MB away is unlikely to be the same function */
+        return NULL;
+    if (out_delta)
+        *out_delta = delta;
+    return st->names + e->name_off;
+}
+
+static void
+samp_format_sym(const coff_symtab_t *st, char *buf, size_t bufsz, uint64_t pc, int with_offset)
+{
+    const samp_mod_t *m = samp_find_mod((uintptr_t) pc);
+    if (m) {
+        if (m->is_main) {
+            uint32_t    rva   = (uint32_t) (pc - (uint64_t) m->base);
+            uint32_t    delta = 0;
+            const char *nm    = coff_lookup_rva(st, rva, &delta);
+            if (nm) {
+                if (with_offset && delta != 0u)
+                    snprintf(buf, bufsz, "%s+0x%x", nm, delta);
+                else
+                    snprintf(buf, bufsz, "%s", nm);
+                return;
+            }
+            snprintf(buf, bufsz, "86Box+0x%x", rva);
+            return;
+        }
+        snprintf(buf, bufsz, "%s+0x%llx", m->name, (unsigned long long) (pc - (uint64_t) m->base));
+        return;
+    }
+    snprintf(buf, bufsz, "abs:0x%llx", (unsigned long long) pc);
+}
+
+typedef struct {
+    char     label[144];
+    char     mod[48];
+    uint64_t count;
+} sym_agg_t;
+
+static int
+sym_agg_cmp(const void *a, const void *b)
+{
+    const sym_agg_t *xa = (const sym_agg_t *) a;
+    const sym_agg_t *xb = (const sym_agg_t *) b;
+    if (xa->count < xb->count)
+        return 1;
+    if (xa->count > xb->count)
+        return -1;
+    return 0;
+}
+
+typedef struct {
+    char     stack[512];
+    uint64_t count;
+} sym_stack_agg_t;
+
+static int
+sym_stack_agg_cmp(const void *a, const void *b)
+{
+    const sym_stack_agg_t *xa = (const sym_stack_agg_t *) a;
+    const sym_stack_agg_t *xb = (const sym_stack_agg_t *) b;
+    if (xa->count < xb->count)
+        return 1;
+    if (xa->count > xb->count)
+        return -1;
+    return 0;
+}
+
+static int
+samp_is_interesting_mod(const char *name)
+{
+    static const char *const keys[] = {
+        "86box", "vulkan", "nvoglv", "nvgpu", "nvwgf", "amdvlk", "atiogl", "atio6a",
+        "igvk", "ig9icd", "ig10", "igxel", "opengl32", "d3d", "dxgi", "openal",
+        "winmm", "dsound", "audioses", "mmdevapi", "ntdll", "win32u", "qt5", "qt6", "sdl3"
+    };
+    char low[64];
+    size_t n = strlen(name);
+    if (n >= sizeof(low))
+        n = sizeof(low) - 1;
+    for (size_t i = 0; i < n; i++)
+        low[i] = (name[i] >= 'A' && name[i] <= 'Z') ? (char) (name[i] + 32) : name[i];
+    low[n] = '\0';
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+        if (strstr(low, keys[k]) != NULL)
+            return 1;
+    }
+    return 0;
+}
+
+void
+cpusamp_write_symbolized_report(FILE *f)
+{
+    if (!f)
+        return;
+
+    if (!samp_total) {
+        fprintf(f, "  (No sampler samples collected.)\n");
+        return;
+    }
+
+    coff_symtab_t symtab;
+    int           has_syms = coff_symtab_load_self(&symtab);
+
+    uint64_t os_wait_samples = 0;
+    for (int i = 0; i < CPUSAMP_TAB_SIZE; i++) {
+        if (!samp_host[i].count)
+            continue;
+        const samp_mod_t *m = samp_find_mod((uintptr_t) samp_host[i].key);
+        if (m && m->is_wait_dll)
+            os_wait_samples += samp_host[i].count;
+    }
+    uint64_t active_host_c = (samp_elsewhere >= os_wait_samples) ? (samp_elsewhere - os_wait_samples) : 0;
+    uint64_t active_total  = (samp_total >= os_wait_samples) ? (samp_total - os_wait_samples) : 0;
+
+    fprintf(f, "  Sampler: %d Hz | %llu samples (%llu active, %llu OS wait/pacing) | COFF symbols: %u%s\n",
+            samp_hz, (unsigned long long) samp_total,
+            (unsigned long long) active_total, (unsigned long long) os_wait_samples,
+            symtab.count, has_syms ? "" : " (stripped binary — RVAs only)");
+    fprintf(f, "  Emulation thread split:\n");
+    fprintf(f, "    JIT translated guest code : %6.2f%%\n",
+            100.0 * (double) (samp_in_cache - samp_stub - samp_stale) / (double) samp_total);
+    fprintf(f, "    JIT shared runtime stubs  : %6.2f%%\n",
+            100.0 * (double) samp_stub / (double) samp_total);
+    fprintf(f, "    JIT stale/reclaimed       : %6.2f%%\n",
+            100.0 * (double) samp_stale / (double) samp_total);
+    fprintf(f, "    Active Host C / Drivers   : %6.2f%%\n",
+            100.0 * (double) active_host_c / (double) samp_total);
+    fprintf(f, "    OS Wait / Pacing (sleep)  : %6.2f%%\n",
+            100.0 * (double) os_wait_samples / (double) samp_total);
+    if (samp_dropped || samp_stack_dropped || samp_failed) {
+        fprintf(f, "    (lost: %llu table-full, %llu stack-full, %llu suspend/ctx failures)\n",
+                (unsigned long long) samp_dropped,
+                (unsigned long long) samp_stack_dropped,
+                (unsigned long long) samp_failed);
+    }
+
+    /* Worker threads */
+    {
+        int any_w = 0;
+        for (int i = 0; i < CPUSAMP_MAX_WORKERS; i++)
+            if (samp_workers[i].total)
+                any_w = 1;
+        if (any_w) {
+            fprintf(f, "\n  Worker threads:\n");
+            for (int i = 0; i < CPUSAMP_MAX_WORKERS; i++) {
+                if (samp_workers[i].total) {
+                    fprintf(f, "    %-18s %6.2f%% active (%llu busy / %llu total)\n",
+                            samp_workers[i].name,
+                            100.0 * (double) samp_workers[i].busy / (double) samp_workers[i].total,
+                            (unsigned long long) samp_workers[i].busy,
+                            (unsigned long long) samp_workers[i].total);
+                }
+            }
+        }
+    }
+
+    /* Shared JIT runtime routines */
+#    if defined(USE_DYNAREC) && (defined(__x86_64__) || defined(_M_X64))
+    if (samp_stub) {
+        struct {
+            const char *name;
+            uint64_t    count;
+        } agg[64];
+        int n = 0;
+
+        for (int i = 0; i < CPUSAMP_TAB_SIZE; i++) {
+            if (!samp_stubaddr[i].count)
+                continue;
+            const char *nm = codegen_stub_name_at((const void *) (uintptr_t) samp_stubaddr[i].key);
+            int         j;
+            for (j = 0; j < n; j++)
+                if (agg[j].name == nm)
+                    break;
+            if (j == n) {
+                if (n >= 64)
+                    continue;
+                agg[n].name  = nm;
+                agg[n].count = 0;
+                n++;
+            }
+            agg[j].count += samp_stubaddr[i].count;
+        }
+        fprintf(f, "\n  JIT shared runtime stubs (%.2f%% of total):\n",
+                100.0 * (double) samp_stub / (double) samp_total);
+        for (int i = 0; i < n; i++) {
+            int best = i;
+            for (int j = i + 1; j < n; j++)
+                if (agg[j].count > agg[best].count)
+                    best = j;
+            if (best != i) {
+                const char *tn  = agg[i].name;
+                uint64_t    tc  = agg[i].count;
+                agg[i].name     = agg[best].name;
+                agg[i].count    = agg[best].count;
+                agg[best].name  = tn;
+                agg[best].count = tc;
+            }
+            if (i < 16)
+                fprintf(f, "    %6.2f%%  (%6llu)  %s\n",
+                        100.0 * (double) agg[i].count / (double) samp_total,
+                        (unsigned long long) agg[i].count,
+                        agg[i].name);
+        }
+    }
+#    endif
+
+    /* Top Host Functions (aggregated by symbolized function name!) */
+    if (samp_elsewhere > 0) {
+        const size_t max_agg = 1024;
+        sym_agg_t   *agg     = (sym_agg_t *) calloc(max_agg, sizeof(sym_agg_t));
+        size_t       agg_n   = 0;
+
+        if (agg) {
+            for (int i = 0; i < CPUSAMP_TAB_SIZE; i++) {
+                if (!samp_host[i].count)
+                    continue;
+                uint64_t          pc = samp_host[i].key;
+                const samp_mod_t *m  = samp_find_mod((uintptr_t) pc);
+                char              lbl[144];
+                char              modn[48];
+
+                if (m && m->is_main) {
+                    samp_format_sym(&symtab, lbl, sizeof(lbl), pc, 0);
+                    snprintf(modn, sizeof(modn), "%s", m->name);
+                } else if (m) {
+                    /* Aggregate external DLL samples by DLL name so e.g. nvoglv64.dll isn't fragmented across 500 addresses */
+                    snprintf(lbl, sizeof(lbl), "%s (external)", m->name);
+                    snprintf(modn, sizeof(modn), "%s", m->name);
+                } else {
+                    snprintf(lbl, sizeof(lbl), "unknown (0x%llx)", (unsigned long long) pc);
+                    snprintf(modn, sizeof(modn), "unknown");
+                }
+
+                size_t j;
+                for (j = 0; j < agg_n; j++) {
+                    if (strcmp(agg[j].label, lbl) == 0)
+                        break;
+                }
+                if (j == agg_n) {
+                    if (agg_n < max_agg) {
+                        snprintf(agg[agg_n].label, sizeof(agg[agg_n].label), "%s", lbl);
+                        snprintf(agg[agg_n].mod, sizeof(agg[agg_n].mod), "%s", modn);
+                        agg[agg_n].count = samp_host[i].count;
+                        agg_n++;
+                    }
+                } else {
+                    agg[j].count += samp_host[i].count;
+                }
+            }
+
+            qsort(agg, agg_n, sizeof(sym_agg_t), sym_agg_cmp);
+
+            fprintf(f, "\n  Top Host Functions & DLLs (%.2f%% of total emu thread):\n",
+                    100.0 * (double) samp_elsewhere / (double) samp_total);
+            fprintf(f, "    %7s  %7s  %7s  %s\n", "%Total", "%HostC", "Samples", "Function / Module");
+            for (size_t i = 0; i < agg_n && i < 35u; i++) {
+                fprintf(f, "    %6.2f%%  %6.2f%%  %7llu  %s\n",
+                        100.0 * (double) agg[i].count / (double) samp_total,
+                        100.0 * (double) agg[i].count / (double) samp_elsewhere,
+                        (unsigned long long) agg[i].count,
+                        agg[i].label);
+            }
+            free(agg);
+        }
+    }
+
+    /* Top Symbolized Callstacks (aggregated by symbolized stack path!) */
+    {
+        const size_t     max_sagg = 512;
+        sym_stack_agg_t *sagg     = (sym_stack_agg_t *) calloc(max_sagg, sizeof(sym_stack_agg_t));
+        size_t           sagg_n   = 0;
+
+        if (sagg) {
+            for (int i = 0; i < CPUSAMP_STACK_SIZE; i++) {
+                const samp_stack_ent_t *e = &samp_stacks_cum[i];
+                if (!e->count)
+                    continue;
+
+                const char *tname = (e->thread_id == 0) ? "emu" : samp_workers[e->thread_id - 1].name;
+                char        sbuf[512];
+                size_t      pos   = (size_t) snprintf(sbuf, sizeof(sbuf), "%s", tname);
+                int         started = 0;
+
+                for (int d = (int) e->depth - 1; d >= 0 && pos + 8 < sizeof(sbuf); d--) {
+                    char fbuf[96];
+                    samp_format_sym(&symtab, fbuf, sizeof(fbuf), e->frames[d], 0);
+                    /* Skip boring thread-entry CRT/OS frames at the root of the stack */
+                    if (!started && d > 0) {
+                        if (strncmp(fbuf, "ntdll.dll+", 10) == 0
+                            || strncmp(fbuf, "KERNEL32.DLL+", 13) == 0
+                            || strncmp(fbuf, "kernel32.dll+", 13) == 0
+                            || strncmp(fbuf, "ucrtbase.dll+", 13) == 0
+                            || strcmp(fbuf, "pthread_create_wrapper") == 0
+                            || strcmp(fbuf, "execute_native_thread_routine") == 0
+                            || strcmp(fbuf, "_Z14main_thread_fnv") == 0) {
+                            continue;
+                        }
+                    }
+                    started = 1;
+                    pos += (size_t) snprintf(sbuf + pos, sizeof(sbuf) - pos, " ; %s", fbuf);
+                }
+
+                size_t j;
+                for (j = 0; j < sagg_n; j++) {
+                    if (strcmp(sagg[j].stack, sbuf) == 0)
+                        break;
+                }
+                if (j == sagg_n) {
+                    if (sagg_n < max_sagg) {
+                        snprintf(sagg[sagg_n].stack, sizeof(sagg[sagg_n].stack), "%s", sbuf);
+                        sagg[sagg_n].count = e->count;
+                        sagg_n++;
+                    }
+                } else {
+                    sagg[j].count += e->count;
+                }
+            }
+
+            if (sagg_n > 0) {
+                qsort(sagg, sagg_n, sizeof(sym_stack_agg_t), sym_stack_agg_cmp);
+                fprintf(f, "\n  Top Symbolized Callstacks (emu + workers):\n");
+                for (size_t i = 0; i < sagg_n && i < 30u; i++) {
+                    fprintf(f, "    %6.2f%%  (%6llu)  %s\n",
+                            100.0 * (double) sagg[i].count / (double) samp_total,
+                            (unsigned long long) sagg[i].count,
+                            sagg[i].stack);
+                }
+            }
+            free(sagg);
+        }
+    }
+
+    /* Top Guest PCs & Top Guest PCs exiting into C */
+    {
+        samp_ent_t *sorted = (samp_ent_t *) malloc(CPUSAMP_TAB_SIZE * sizeof(samp_ent_t));
+        if (sorted) {
+            if (samp_in_cache > 0) {
+                memcpy(sorted, samp_guest, CPUSAMP_TAB_SIZE * sizeof(samp_ent_t));
+                qsort(sorted, CPUSAMP_TAB_SIZE, sizeof(samp_ent_t), samp_cmp);
+                if (sorted[0].count) {
+                    fprintf(f, "\n  Top Guest Code PCs (in JIT):\n");
+                    for (int i = 0; i < 15 && sorted[i].count; i++) {
+                        fprintf(f, "    0x%08llx  %6.2f%%  (%6llu)\n",
+                                (unsigned long long) sorted[i].key,
+                                100.0 * (double) sorted[i].count / (double) samp_in_cache,
+                                (unsigned long long) sorted[i].count);
+                    }
+                }
+            }
+            if (samp_elsewhere > 0) {
+                memcpy(sorted, samp_guest_in_c, CPUSAMP_TAB_SIZE * sizeof(samp_ent_t));
+                qsort(sorted, CPUSAMP_TAB_SIZE, sizeof(samp_ent_t), samp_cmp);
+                if (sorted[0].count) {
+                    fprintf(f, "\n  Top Guest PCs Triggering Host C:\n");
+                    for (int i = 0; i < 15 && sorted[i].count; i++) {
+                        fprintf(f, "    0x%08llx  %6.2f%%  (%6llu)\n",
+                                (unsigned long long) sorted[i].key,
+                                100.0 * (double) sorted[i].count / (double) samp_elsewhere,
+                                (unsigned long long) sorted[i].count);
+                    }
+                }
+            }
+            free(sorted);
+        }
+    }
+
+    /* Key Loaded Modules (for cross-referencing GPU/audio/OS DLLs) */
+    fprintf(f, "\n  Key Loaded Modules:\n");
+    for (int i = 0; i < samp_mod_count; i++) {
+        if (samp_mods[i].is_main || samp_is_interesting_mod(samp_mods[i].name)) {
+            fprintf(f, "    %-28s base=0x%016llx size=0x%llx%s\n",
+                    samp_mods[i].name,
+                    (unsigned long long) samp_mods[i].base,
+                    (unsigned long long) (samp_mods[i].end - samp_mods[i].base),
+                    samp_mods[i].is_main ? " [MAIN]" : "");
+        }
+    }
+
+    coff_symtab_free(&symtab);
+}
+
+#endif /* _WIN32 */

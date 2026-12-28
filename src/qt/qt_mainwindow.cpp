@@ -41,6 +41,7 @@
 #include "qt_renderercommon.hpp"
 
 #include "qt_cgasettingsdialog.hpp"
+#include "qt_perfprofiledialog.hpp"
 
 #include "qt_defs.hpp"
 
@@ -540,6 +541,16 @@ MainWindow::MainWindow(QWidget *parent)
                                                        tr("86Box Snapshots (*.86snap);;All files (*)"));
         if (!path.isEmpty())
             snapshot_request_load(path.toUtf8().constData());
+    });
+    ui->menuTools->addSeparator();
+    auto *act_perf_prof = ui->menuTools->addAction(tr("Performance Profile..."));
+    connect(act_perf_prof, &QAction::triggered, this, [this]() {
+        auto *perf_dlg = findChild<PerfProfileDialog *>();
+        if (!perf_dlg)
+            perf_dlg = new PerfProfileDialog(this);
+        perf_dlg->show();
+        perf_dlg->raise();
+        perf_dlg->activateWindow();
     });
 
     connect(this, &MainWindow::forceInterpretationCompleted, this, [this]() {

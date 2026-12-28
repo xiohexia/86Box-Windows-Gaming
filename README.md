@@ -29,7 +29,8 @@ What This Fork Adds Over Upstream 86Box
 * **VM Snapshots, CoW Overlays, Input & UX Improvements:**
   * Full VM snapshot save/load (`--snapshot-load`, `--snapshot-save-at`, `--run-ms`) and RAM-backed copy-on-write disk overlays (`--snapshot-overlay`). Saving a snapshot keeps normal `.vhd` disk writes persistent, while loading a snapshot or launching with `--snapshot-overlay` protects disk images in RAM (indicated in the window title bar).
   * Configurable **PS/2 mouse 200 Hz** polling rate for smooth FPS aiming without bus-mouse IRQ overhead, plus instant native clipboard screenshots on Windows.
-  * CPU/host sampling (`CPUPROF`/`CPUSAMP`) and per-frame wall-clock delta-time / VSync-gap telemetry (`dt=avg/p95/max ms(vg,h)`) when `RADEON_LOG=1`.
+  * Built-in **Tools → Performance Profile…** (and `--perf-capture <secs> [--perf-out <file>]`): zero-overhead-when-idle diagnostics & self-symbolized 1 kHz multi-thread callstack profiler right inside regular `86Box.exe` — captures host CPU/power plan/Large Pages/RDP/renderer/Vulkan status, sanitized VM config, per-second CPU % timeline, Radeon `RADEON PERF(60v)` telemetry, and top symbolized C functions & callstacks into one shareable `.txt` report.
+  * Advanced always-on CPU/host sampling (`CPUPROF`/`CPUSAMP`) and per-frame wall-clock delta-time / VSync-gap telemetry (`dt=avg/p95/max ms(vg,h)`) when `RADEON_LOG=1`.
 
 Tested Games (Windows 98 SE, Pentium III 1400 MHz + Radeon 8500 AGP)
 --------------------------------------------------------------------

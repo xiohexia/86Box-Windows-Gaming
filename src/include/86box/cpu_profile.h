@@ -18,13 +18,14 @@
 #define EMU_CPU_PROFILE_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#if defined(ENABLE_CPU_SAMPLER) && defined(_WIN32)
+#if defined(_WIN32)
 extern void cpusamp_attach(void); /* call from the emulation thread */
 extern void cpusamp_stop(void);
 extern void cpusamp_report(FILE *f);
@@ -35,6 +36,11 @@ extern int  cpusamp_register_thread(const char *name);
 extern void cpusamp_unregister_thread(int slot);
 extern int  cpusamp_dump_dir(const char *dir);
 extern void cpusamp_summary_json(char *buf, size_t bufsz);
+/* On-demand capture & self-symbolized report (zero overhead when idle). */
+extern int  cpusamp_capture_start(int hz);
+extern void cpusamp_capture_stop(void);
+extern void cpusamp_write_symbolized_report(FILE *f);
+extern void cpusamp_get_pe_build_id(uint32_t *out_timestamp, uint32_t *out_image_size);
 #else
 static __inline void cpusamp_attach(void) { }
 static __inline void cpusamp_stop(void) { }
@@ -49,6 +55,16 @@ static __inline void cpusamp_summary_json(char *buf, size_t bufsz)
 {
     if (buf && bufsz)
         buf[0] = '\0';
+}
+static __inline int  cpusamp_capture_start(int hz) { (void) hz; return 0; }
+static __inline void cpusamp_capture_stop(void) { }
+static __inline void cpusamp_write_symbolized_report(FILE *f) { (void) f; }
+static __inline void cpusamp_get_pe_build_id(uint32_t *out_timestamp, uint32_t *out_image_size)
+{
+    if (out_timestamp)
+        *out_timestamp = 0;
+    if (out_image_size)
+        *out_image_size = 0;
 }
 #endif
 
