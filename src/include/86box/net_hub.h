@@ -276,6 +276,7 @@ uint16_t          net_hub_server_port(const net_hub_server_t *srv);
 const hub_nat_state_t *net_hub_server_nat(const net_hub_server_t *srv);
 void              net_hub_server_room_id(const net_hub_server_t *srv, uint8_t out[HUB_ROOM_ID_LEN]);
 int               net_hub_server_relay_registered(const net_hub_server_t *srv);
+int               net_hub_server_peer_count(const net_hub_server_t *srv);
 uint32_t          net_hub_server_public_ip(const net_hub_server_t *srv);
 uint16_t          net_hub_server_public_port(const net_hub_server_t *srv);
 

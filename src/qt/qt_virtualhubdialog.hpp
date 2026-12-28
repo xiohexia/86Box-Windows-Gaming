@@ -63,9 +63,10 @@ private:
     /* Local External Hub (86Box-hub) controls */
     QComboBox   *comboHostMode = nullptr;
     QSpinBox    *spinPort      = nullptr;
-    QSpinBox    *spinMaxPeers  = nullptr;
-    QCheckBox   *chkDhcp       = nullptr;
-    QLabel      *lblAdvIp      = nullptr;
+    QSpinBox    *spinMaxPeers   = nullptr;
+    QCheckBox   *chkDhcp        = nullptr;
+    QCheckBox   *chkKeepRunning = nullptr;
+    QLabel      *lblAdvIp       = nullptr;
     QComboBox   *comboAdvIp    = nullptr;
     QLabel      *lblRelayUrl   = nullptr;
     QLineEdit   *editRelayUrl  = nullptr;

@@ -1,0 +1,4 @@
+/*
+ * 86Box-hub Windows icon resource (keeps standalone executable tiny).
+ */
+10 ICON DISCARDABLE "../qt/icons/network.ico"

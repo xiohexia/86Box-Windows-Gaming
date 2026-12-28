@@ -141,7 +141,7 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     root->addWidget(grpConn);
 
     /* ---- 2. External Local Hub (86Box-hub) Launcher & Controls ---- */
-    auto *grpHost = new QGroupBox(tr("Host Room (External 86Box-hub Process — Survives VM Reboots)"), this);
+    auto *grpHost = new QGroupBox(tr("Host Room (External 86Box-hub — Tray Icon && Auto-Close)"), this);
     auto *hostLay = new QGridLayout(grpHost);
 
     comboHostMode = new QComboBox(grpHost);
@@ -149,10 +149,12 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     comboHostMode->addItem(tr("Internet — Auto Direct (UPnP / NAT-PMP + STUN)"));
     comboHostMode->addItem(tr("Internet — On-Demand (Auto NAT + Hole-Punch + Relay)"));
 
-    spinPort     = new QSpinBox(grpHost);
-    spinMaxPeers = new QSpinBox(grpHost);
-    chkDhcp      = new QCheckBox(tr("Virtual DHCP (192.168.86.10-50, private LAN, MTU 1200)"), grpHost);
-    lblAdvIp     = new QLabel(tr("Advertise IP / Host:"), grpHost);
+    spinPort       = new QSpinBox(grpHost);
+    spinMaxPeers   = new QSpinBox(grpHost);
+    chkDhcp        = new QCheckBox(tr("Virtual DHCP (192.168.86.10-50, private LAN, MTU 1200)"), grpHost);
+    chkKeepRunning = new QCheckBox(tr("Keep hub running after 86Box closes (stays in system tray)"), grpHost);
+    chkKeepRunning->setChecked(false);
+    lblAdvIp       = new QLabel(tr("Advertise IP / Host:"), grpHost);
     comboAdvIp   = new QComboBox(grpHost);
     lblRelayUrl  = new QLabel(tr("Relay Server URL:"), grpHost);
     editRelayUrl = new QLineEdit(QString::fromUtf8(nc.nrs_relay), grpHost);
@@ -202,7 +204,8 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     hostLay->addWidget(editRelayUrl, 3, 1, 1, 3);
 
     hostLay->addWidget(chkDhcp, 4, 0, 1, 4);
-    hostLay->addWidget(lblNatInfo, 5, 0, 1, 4);
+    hostLay->addWidget(chkKeepRunning, 5, 0, 1, 4);
+    hostLay->addWidget(lblNatInfo, 6, 0, 1, 4);
 
     auto *hostBtnRow = new QHBoxLayout();
     hostBtnRow->addWidget(btnStartHub);
@@ -211,7 +214,7 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     hostBtnRow->addWidget(btnLockRoom);
     hostBtnRow->addWidget(btnKickPeer);
     hostBtnRow->addWidget(btnStopHub);
-    hostLay->addLayout(hostBtnRow, 6, 0, 1, 4);
+    hostLay->addLayout(hostBtnRow, 7, 0, 1, 4);
 
     root->addWidget(grpHost);
 
@@ -587,7 +590,11 @@ VirtualHubDialog::onStartLocalHub()
          << QStringLiteral("--secret") << key
          << QStringLiteral("--admin-key") << curAdminKey
          << QStringLiteral("--status-file") << pendingStatusFile
+         << QStringLiteral("--tray")
          << QStringLiteral("--quiet");
+
+    if (!chkKeepRunning->isChecked())
+        args << QStringLiteral("--owner-pid") << QString::number(QCoreApplication::applicationPid());
 
     if (mode == HOST_MODE_LAN_TS) {
         args << QStringLiteral("--advertise") << comboAdvIp->currentText().trimmed();

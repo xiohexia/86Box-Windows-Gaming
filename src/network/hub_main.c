@@ -25,8 +25,11 @@
 #    include <winsock2.h>
 #    include <ws2tcpip.h>
 #    include <windows.h>
+#    include <shellapi.h>
 #    include <iphlpapi.h>
 #else
+#    include <errno.h>
+#    include <unistd.h>
 #    include <arpa/inet.h>
 #    include <ifaddrs.h>
 #    include <net/if.h>
@@ -43,6 +46,365 @@ on_signal(int sig)
     (void) sig;
     g_stop = 1;
 }
+
+#ifdef _WIN32
+#    define WM_HUB_TRAY_ICON   (WM_APP + 1)
+#    define WM_HUB_TRAY_UPDATE (WM_APP + 2)
+#    define WM_HUB_TRAY_QUIT   (WM_APP + 3)
+
+#    define ID_TRAY_HEADER     1001
+#    define ID_TRAY_STATUS     1002
+#    define ID_TRAY_COPY_INV   1003
+#    define ID_TRAY_KEEP       1004
+#    define ID_TRAY_EXIT       1005
+
+static CRITICAL_SECTION g_tray_cs;
+static int              g_tray_cs_init        = 0;
+static volatile HWND    g_tray_hwnd           = NULL;
+static HANDLE           g_tray_thread         = NULL;
+static HANDLE           g_tray_ready_evt      = NULL;
+static UINT             g_msg_taskbar_created = 0;
+static NOTIFYICONDATAW  g_tray_nid;
+static int              g_tray_nid_added      = 0;
+static HICON            g_tray_icon           = NULL;
+static volatile LONG    g_keep_after_owner    = 0;
+static int              g_has_owner_pid       = 0;
+
+static uint16_t         g_tray_port           = 0;
+static uint8_t          g_tray_max_peers      = 0;
+static int              g_tray_peers          = 0;
+static char             g_tray_invite[640]    = "";
+static char             g_tray_status[160]    = "";
+
+static void
+hub_tray_build_tip(wchar_t *out, size_t out_chars)
+{
+    uint16_t port;
+    uint8_t  max_p;
+    int      peers;
+    char     st[160];
+
+    EnterCriticalSection(&g_tray_cs);
+    port  = g_tray_port;
+    max_p = g_tray_max_peers;
+    peers = g_tray_peers;
+    snprintf(st, sizeof(st), "%s", g_tray_status);
+    LeaveCriticalSection(&g_tray_cs);
+
+    if (st[0] != '\0')
+        _snwprintf(out, out_chars, L"86Box Virtual Hub (:%u) \x2014 %d/%u peers\n%hs",
+                   (unsigned) port, peers, (unsigned) max_p, st);
+    else
+        _snwprintf(out, out_chars, L"86Box Virtual Hub (:%u) \x2014 %d/%u peers",
+                   (unsigned) port, peers, (unsigned) max_p);
+    out[out_chars - 1] = L'\0';
+}
+
+static void
+hub_tray_add_icon(HWND hwnd)
+{
+    memset(&g_tray_nid, 0, sizeof(g_tray_nid));
+    g_tray_nid.cbSize           = sizeof(g_tray_nid);
+    g_tray_nid.hWnd             = hwnd;
+    g_tray_nid.uID              = 1;
+    g_tray_nid.uFlags           = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    g_tray_nid.uCallbackMessage = WM_HUB_TRAY_ICON;
+    g_tray_nid.hIcon            = g_tray_icon;
+    hub_tray_build_tip(g_tray_nid.szTip, sizeof(g_tray_nid.szTip) / sizeof(g_tray_nid.szTip[0]));
+    if (Shell_NotifyIconW(NIM_ADD, &g_tray_nid))
+        g_tray_nid_added = 1;
+}
+
+static void
+hub_tray_update_tip(void)
+{
+    if (!g_tray_nid_added)
+        return;
+    g_tray_nid.uFlags = NIF_TIP;
+    hub_tray_build_tip(g_tray_nid.szTip, sizeof(g_tray_nid.szTip) / sizeof(g_tray_nid.szTip[0]));
+    Shell_NotifyIconW(NIM_MODIFY, &g_tray_nid);
+}
+
+static void
+hub_tray_show_balloon(const wchar_t *title, const wchar_t *body)
+{
+    if (!g_tray_nid_added)
+        return;
+    g_tray_nid.uFlags      = NIF_INFO;
+    g_tray_nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+    _snwprintf(g_tray_nid.szInfoTitle, sizeof(g_tray_nid.szInfoTitle) / sizeof(g_tray_nid.szInfoTitle[0]), L"%ls", title);
+    g_tray_nid.szInfoTitle[(sizeof(g_tray_nid.szInfoTitle) / sizeof(g_tray_nid.szInfoTitle[0])) - 1] = L'\0';
+    _snwprintf(g_tray_nid.szInfo, sizeof(g_tray_nid.szInfo) / sizeof(g_tray_nid.szInfo[0]), L"%ls", body);
+    g_tray_nid.szInfo[(sizeof(g_tray_nid.szInfo) / sizeof(g_tray_nid.szInfo[0])) - 1] = L'\0';
+    Shell_NotifyIconW(NIM_MODIFY, &g_tray_nid);
+}
+
+static void
+hub_tray_copy_invite(HWND hwnd)
+{
+    char inv[640];
+    EnterCriticalSection(&g_tray_cs);
+    snprintf(inv, sizeof(inv), "%s", g_tray_invite);
+    LeaveCriticalSection(&g_tray_cs);
+
+    if (inv[0] == '\0')
+        return;
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, inv, -1, NULL, 0);
+    if (wlen <= 0)
+        return;
+
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, (size_t) wlen * sizeof(WCHAR));
+    if (!hMem)
+        return;
+
+    WCHAR *dst = (WCHAR *) GlobalLock(hMem);
+    if (!dst) {
+        GlobalFree(hMem);
+        return;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, inv, -1, dst, wlen);
+    GlobalUnlock(hMem);
+
+    if (OpenClipboard(hwnd)) {
+        EmptyClipboard();
+        if (!SetClipboardData(CF_UNICODETEXT, hMem))
+            GlobalFree(hMem);
+        CloseClipboard();
+        hub_tray_show_balloon(L"86Box Virtual Hub", L"Keyed invite copied to clipboard.");
+    } else {
+        GlobalFree(hMem);
+    }
+}
+
+static void
+hub_tray_show_menu(HWND hwnd)
+{
+    HMENU hMenu = CreatePopupMenu();
+    if (!hMenu)
+        return;
+
+    uint16_t port;
+    uint8_t  max_p;
+    int      peers;
+    char     st[160];
+    int      has_inv;
+
+    EnterCriticalSection(&g_tray_cs);
+    port    = g_tray_port;
+    max_p   = g_tray_max_peers;
+    peers   = g_tray_peers;
+    has_inv = (g_tray_invite[0] != '\0');
+    snprintf(st, sizeof(st), "%s", g_tray_status);
+    LeaveCriticalSection(&g_tray_cs);
+
+    wchar_t hdr[128];
+    _snwprintf(hdr, 128, L"86Box Virtual Hub \x2014 UDP :%u (%d/%u peers)",
+               (unsigned) port, peers, (unsigned) max_p);
+    hdr[127] = L'\0';
+    AppendMenuW(hMenu, MF_STRING | MF_DISABLED | MF_GRAYED, ID_TRAY_HEADER, hdr);
+
+    if (st[0] != '\0') {
+        wchar_t sub[192];
+        _snwprintf(sub, 192, L"%hs", st);
+        sub[191] = L'\0';
+        AppendMenuW(hMenu, MF_STRING | MF_DISABLED | MF_GRAYED, ID_TRAY_STATUS, sub);
+    }
+
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hMenu, MF_STRING | (has_inv ? 0u : (MF_DISABLED | MF_GRAYED)),
+                ID_TRAY_COPY_INV, L"Copy Keyed Invite");
+
+    if (g_has_owner_pid) {
+        UINT chk = InterlockedCompareExchange(&g_keep_after_owner, 0, 0) ? MF_CHECKED : MF_UNCHECKED;
+        AppendMenuW(hMenu, MF_STRING | chk, ID_TRAY_KEEP, L"Keep Running After 86Box Closes");
+    }
+
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hMenu, MF_STRING, ID_TRAY_EXIT, L"Exit Virtual Hub");
+
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    UINT cmd = (UINT) TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                     pt.x, pt.y, 0, hwnd, NULL);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(hMenu);
+
+    if (cmd == ID_TRAY_COPY_INV) {
+        hub_tray_copy_invite(hwnd);
+    } else if (cmd == ID_TRAY_KEEP) {
+        LONG cur = InterlockedCompareExchange(&g_keep_after_owner, 0, 0);
+        InterlockedExchange(&g_keep_after_owner, cur ? 0 : 1);
+    } else if (cmd == ID_TRAY_EXIT) {
+        g_stop = 1;
+        PostMessageW(hwnd, WM_HUB_TRAY_QUIT, 0, 0);
+    }
+}
+
+static LRESULT CALLBACK
+hub_tray_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if (g_msg_taskbar_created && msg == g_msg_taskbar_created) {
+        g_tray_nid_added = 0;
+        hub_tray_add_icon(hwnd);
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_HUB_TRAY_ICON:
+            if (lParam == WM_RBUTTONUP || lParam == WM_LBUTTONUP || lParam == WM_CONTEXTMENU)
+                hub_tray_show_menu(hwnd);
+            return 0;
+
+        case WM_HUB_TRAY_UPDATE:
+            hub_tray_update_tip();
+            return 0;
+
+        case WM_CLOSE:
+            g_stop = 1;
+            /* fall through */
+        case WM_HUB_TRAY_QUIT:
+            if (g_tray_nid_added) {
+                Shell_NotifyIconW(NIM_DELETE, &g_tray_nid);
+                g_tray_nid_added = 0;
+            }
+            DestroyWindow(hwnd);
+            return 0;
+
+        case WM_QUERYENDSESSION:
+            return TRUE;
+
+        case WM_ENDSESSION:
+            if (wParam) {
+                g_stop = 1;
+                if (g_tray_nid_added) {
+                    Shell_NotifyIconW(NIM_DELETE, &g_tray_nid);
+                    g_tray_nid_added = 0;
+                }
+            }
+            return 0;
+
+        case WM_DESTROY:
+            if (g_tray_nid_added) {
+                Shell_NotifyIconW(NIM_DELETE, &g_tray_nid);
+                g_tray_nid_added = 0;
+            }
+            g_tray_hwnd = NULL;
+            PostQuitMessage(0);
+            return 0;
+
+        default:
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+static DWORD WINAPI
+hub_tray_thread_fn(LPVOID param)
+{
+    (void) param;
+    HINSTANCE hInst = GetModuleHandleW(NULL);
+
+    g_msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = hub_tray_wndproc;
+    wc.hInstance     = hInst;
+    wc.lpszClassName = L"86BoxVirtualHubTrayWnd";
+    RegisterClassExW(&wc);
+
+    int cx = GetSystemMetrics(SM_CXSMICON);
+    int cy = GetSystemMetrics(SM_CYSMICON);
+    g_tray_icon = (HICON) LoadImageW(hInst, MAKEINTRESOURCEW(10), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+    if (!g_tray_icon)
+        g_tray_icon = LoadIconW(NULL, MAKEINTRESOURCEW(32512)); /* IDI_APPLICATION */
+
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"86Box Virtual Hub",
+                                WS_OVERLAPPED, 0, 0, 0, 0,
+                                NULL, NULL, hInst, NULL);
+    g_tray_hwnd = hwnd;
+    if (hwnd)
+        hub_tray_add_icon(hwnd);
+
+    if (g_tray_ready_evt)
+        SetEvent(g_tray_ready_evt);
+
+    if (hwnd) {
+        MSG msg;
+        while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if (g_tray_icon) {
+        DestroyIcon(g_tray_icon);
+        g_tray_icon = NULL;
+    }
+    UnregisterClassW(wc.lpszClassName, hInst);
+    return 0;
+}
+
+static void
+hub_tray_start(uint16_t port, uint8_t max_peers, const char *invite_str,
+               const char *status_line, int has_owner_pid)
+{
+    InitializeCriticalSection(&g_tray_cs);
+    g_tray_cs_init   = 1;
+    g_has_owner_pid  = has_owner_pid;
+    g_tray_port      = port;
+    g_tray_max_peers = max_peers;
+    g_tray_peers     = 0;
+    snprintf(g_tray_invite, sizeof(g_tray_invite), "%s", invite_str ? invite_str : "");
+    snprintf(g_tray_status, sizeof(g_tray_status), "%s", status_line ? status_line : "");
+
+    g_tray_ready_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_tray_thread    = CreateThread(NULL, 0, hub_tray_thread_fn, NULL, 0, NULL);
+    if (g_tray_thread && g_tray_ready_evt)
+        WaitForSingleObject(g_tray_ready_evt, 2000);
+    if (g_tray_ready_evt) {
+        CloseHandle(g_tray_ready_evt);
+        g_tray_ready_evt = NULL;
+    }
+}
+
+static void
+hub_tray_set_state(int peers, const char *status_line, const char *invite_str)
+{
+    if (!g_tray_cs_init)
+        return;
+    EnterCriticalSection(&g_tray_cs);
+    g_tray_peers = peers;
+    if (status_line)
+        snprintf(g_tray_status, sizeof(g_tray_status), "%s", status_line);
+    if (invite_str)
+        snprintf(g_tray_invite, sizeof(g_tray_invite), "%s", invite_str);
+    LeaveCriticalSection(&g_tray_cs);
+
+    HWND hwnd = g_tray_hwnd;
+    if (hwnd)
+        PostMessageW(hwnd, WM_HUB_TRAY_UPDATE, 0, 0);
+}
+
+static void
+hub_tray_stop(void)
+{
+    HWND hwnd = g_tray_hwnd;
+    if (hwnd)
+        PostMessageW(hwnd, WM_HUB_TRAY_QUIT, 0, 0);
+    if (g_tray_thread) {
+        WaitForSingleObject(g_tray_thread, 2000);
+        CloseHandle(g_tray_thread);
+        g_tray_thread = NULL;
+    }
+    if (g_tray_cs_init) {
+        DeleteCriticalSection(&g_tray_cs);
+        g_tray_cs_init = 0;
+    }
+}
+#endif
 
 static void
 fmt_ipv4(uint32_t ip_host, char *out, size_t out_sz)
@@ -183,6 +545,8 @@ print_usage(const char *prog)
            "  --relay-url <url>    Rendezvous/Relay URL (wss://..., ws://..., or udp://host:port)\n"
            "  --room-id <16hex>    Explicit 64-bit room ID for relay mode (default: random)\n"
            "  --status-file <path> Write discovered invite & NAT status for GUI integration\n"
+           "  --owner-pid <pid>    Automatically shut down when owner process exits\n"
+           "  --tray               Show Windows system tray icon with status & Exit menu\n"
            "  --no-dhcp            Disable built-in private-LAN Virtual DHCP server\n"
            "  --quiet              Suppress join/leave log lines\n\n"
            "Relay Server Mode Usage: %s --relay [options]\n"
@@ -296,8 +660,10 @@ main(int argc, char **argv)
     cfg.max_peers    = (uint8_t) HUB_MAX_PEERS;
     cfg.dhcp_enabled = 1;
 
-    char advertise[HUB_HOST_MAX] = "";
-    char status_file[512]        = "";
+    char          advertise[HUB_HOST_MAX] = "";
+    char          status_file[512]        = "";
+    unsigned long owner_pid               = 0;
+    int           use_tray                = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
@@ -330,6 +696,10 @@ main(int argc, char **argv)
                 cfg.has_room_id = 1;
         } else if (strcmp(argv[i], "--status-file") == 0 && i + 1 < argc) {
             snprintf(status_file, sizeof(status_file), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--owner-pid") == 0 && i + 1 < argc) {
+            owner_pid = strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--tray") == 0) {
+            use_tray = 1;
         } else if (strcmp(argv[i], "--no-dhcp") == 0) {
             cfg.dhcp_enabled = 0;
         } else if (strcmp(argv[i], "--quiet") == 0) {
@@ -404,6 +774,31 @@ main(int argc, char **argv)
     net_hub_invite_encode(&inv, invite_str, sizeof(invite_str));
     write_status_file(status_file, srv, &cfg, advertise, adv_port, invite_str);
 
+#ifdef _WIN32
+    HANDLE hOwner = NULL;
+    if (owner_pid > 0) {
+        hOwner = OpenProcess(SYNCHRONIZE, FALSE, (DWORD) owner_pid);
+        if (!hOwner && GetLastError() == ERROR_INVALID_PARAMETER)
+            g_stop = 1; /* Owner process already exited before startup finished */
+    }
+    char tray_line[160] = "";
+    if (use_tray && !g_stop) {
+        const hub_nat_state_t *nat = net_hub_server_nat(srv);
+        if (cfg.relay_url[0]) {
+            snprintf(tray_line, sizeof(tray_line), "On-Demand (%s)",
+                     net_hub_server_relay_registered(srv) ? "Relay ready" : "Relay connecting...");
+        } else if (nat && nat->summary[0]) {
+            snprintf(tray_line, sizeof(tray_line), "NAT: %s", nat->summary);
+        } else {
+            snprintf(tray_line, sizeof(tray_line), "Direct LAN / Tailscale");
+        }
+        hub_tray_start(net_hub_server_port(srv), cfg.max_peers, invite_str, tray_line, owner_pid > 0);
+    }
+#else
+    (void) use_tray;
+    int owner_poll_div = 0;
+#endif
+
     if (!cfg.quiet) {
         const hub_nat_state_t *nat = net_hub_server_nat(srv);
         printf("============================================================\n");
@@ -425,15 +820,53 @@ main(int argc, char **argv)
     }
 
     int last_rly_ready = net_hub_server_relay_registered(srv);
+    int last_peers     = -1;
     while (!g_stop && !net_hub_server_should_stop(srv)) {
         net_hub_server_poll(srv, 50);
-        int cur_rly = net_hub_server_relay_registered(srv);
+
+#ifdef _WIN32
+        if (hOwner && !InterlockedCompareExchange(&g_keep_after_owner, 0, 0)
+            && WaitForSingleObject(hOwner, 0) == WAIT_OBJECT_0) {
+            g_stop = 1;
+            break;
+        }
+#else
+        if (owner_pid > 0 && (++owner_poll_div >= 10)) {
+            owner_poll_div = 0;
+            if (kill((pid_t) owner_pid, 0) != 0 && errno == ESRCH) {
+                g_stop = 1;
+                break;
+            }
+        }
+#endif
+
+        int cur_rly   = net_hub_server_relay_registered(srv);
+        int cur_peers = net_hub_server_peer_count(srv);
         if (status_file[0] && cur_rly != last_rly_ready) {
-            last_rly_ready = cur_rly;
             write_status_file(status_file, srv, &cfg, advertise, adv_port, invite_str);
         }
+#ifdef _WIN32
+        if (use_tray && (cur_rly != last_rly_ready || cur_peers != last_peers)) {
+            if (cfg.relay_url[0]) {
+                snprintf(tray_line, sizeof(tray_line), "On-Demand (%s)",
+                         cur_rly ? "Relay ready" : "Relay connecting...");
+            }
+            hub_tray_set_state(cur_peers, tray_line, NULL);
+        }
+#else
+        (void) cur_peers;
+        (void) last_peers;
+#endif
+        last_rly_ready = cur_rly;
+        last_peers     = cur_peers;
     }
 
+#ifdef _WIN32
+    if (use_tray)
+        hub_tray_stop();
+    if (hOwner)
+        CloseHandle(hOwner);
+#endif
     if (status_file[0])
         remove(status_file);
     net_hub_server_destroy(srv);

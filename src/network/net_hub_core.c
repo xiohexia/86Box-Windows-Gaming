@@ -1252,6 +1252,19 @@ net_hub_server_relay_registered(const net_hub_server_t *srv)
     return srv ? srv->relay_registered : 0;
 }
 
+int
+net_hub_server_peer_count(const net_hub_server_t *srv)
+{
+    if (!srv)
+        return 0;
+    int cnt = 0;
+    for (uint8_t i = 0; i < srv->cfg.max_peers; i++) {
+        if (srv->peers[i].active)
+            cnt++;
+    }
+    return cnt;
+}
+
 uint32_t
 net_hub_server_public_ip(const net_hub_server_t *srv)
 {

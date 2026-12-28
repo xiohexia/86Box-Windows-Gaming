@@ -170,19 +170,23 @@ if(ENABLE_MODEM_DEBUG)
 endif()
 
 # Standalone external Layer-2 Virtual Ethernet Hub & Relay executable (zero Qt/SDL/Vulkan deps)
-add_executable(86Box-hub
+set(HUB_SOURCES
     hub_main.c
     net_hub_core.c
     net_hub_crypto.c
     net_hub_nat.c
     net_hub_relay.c
 )
+if(WIN32)
+    list(APPEND HUB_SOURCES hub_icon.rc)
+endif()
+add_executable(86Box-hub ${HUB_SOURCES})
 target_include_directories(86Box-hub PRIVATE ${CMAKE_SOURCE_DIR}/src/include)
 set_target_properties(86Box-hub PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/src"
 )
 if(WIN32)
-    target_link_libraries(86Box-hub PRIVATE ws2_32 iphlpapi bcrypt winhttp)
+    target_link_libraries(86Box-hub PRIVATE ws2_32 iphlpapi bcrypt winhttp shell32 user32 gdi32)
 elseif(UNIX)
     find_package(Threads REQUIRED)
     target_link_libraries(86Box-hub PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
