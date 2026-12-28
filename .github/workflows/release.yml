@@ -309,7 +309,7 @@ jobs:
           fi
 
           if [[ -n "$prev_tag" ]]; then
-            commits=$(git log --no-merges --pretty=format:'- %s (%h)' "${prev_tag}..${TAG}")
+            commits=$(git log --first-parent --pretty=format:'- %s (%h)' "${prev_tag}..${TAG}")
             if [[ -n "$commits" ]]; then
               if [[ -z "$tag_msg" ]]; then
                 printf '## What'\''s Changed\n\n%s\n\n' "$commits" >> "$notes_file"
