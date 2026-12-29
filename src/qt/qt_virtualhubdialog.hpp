@@ -39,6 +39,7 @@ private slots:
     void onToggleLock();
     void onKickSelected();
     void onStopHub();
+    void onReplugCable();
     void pollHubStatusFile();
     void refreshStatus();
 
@@ -78,9 +79,10 @@ private:
     QPushButton *btnStopHub    = nullptr;
 
     /* Live status & peer table */
-    QLabel       *lblStatus    = nullptr;
-    QLabel       *lblFeedback  = nullptr;
-    QTableWidget *peerTable    = nullptr;
+    QLabel       *lblStatus     = nullptr;
+    QLabel       *lblFeedback   = nullptr;
+    QPushButton  *btnReplug     = nullptr;
+    QTableWidget *peerTable     = nullptr;
     QTimer       *statusTimer  = nullptr;
     QTimer       *hubFileTimer = nullptr;
 

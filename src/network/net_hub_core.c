@@ -49,7 +49,7 @@ typedef int hub_sock_t;
 #define HUB_RELAY_REG_MS     15000ULL
 #define HUB_NAT_RENEW_MS     1200000ULL /* 20 minutes */
 #define HUB_LEASE_POOL_START 10u
-#define HUB_LEASE_POOL_COUNT 41u /* 192.168.86.10 .. 192.168.86.50 */
+#define HUB_LEASE_POOL_COUNT 240u /* 192.168.86.10 .. 192.168.86.249 */
 #define HUB_SUBNET_PREFIX    0xc0a85600u /* 192.168.86.0 */
 #define HUB_SERVER_IP        0xc0a85601u /* 192.168.86.1 */
 
@@ -103,6 +103,7 @@ typedef struct hub_peer_t {
 
 typedef struct hub_lease_t {
     int      used;
+    uint8_t  passive; /* 1 = passively observed from ARP/IPv4, 0 = granted by DHCP */
     uint8_t  mac[6];
     uint32_t ip; /* host byte order */
     uint64_t last_ms;
@@ -348,44 +349,59 @@ ip_checksum(const uint8_t *data, size_t len)
 }
 
 static uint32_t
-hub_dhcp_alloc_ip(net_hub_server_t *srv, const uint8_t mac[6], uint32_t req_ip, uint64_t now_ms)
+hub_dhcp_preferred_slot(const uint8_t mac[6])
 {
-    /* 1. Existing lease for this MAC */
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 6; i++) {
+        h ^= (uint32_t) mac[i];
+        h *= 16777619u;
+    }
+    return h % HUB_LEASE_POOL_COUNT;
+}
+
+static uint32_t
+hub_dhcp_alloc_ip(net_hub_server_t *srv, const uint8_t mac[6], uint64_t now_ms)
+{
+    /* 1. Existing authoritative DHCP lease for this MAC */
     for (uint32_t i = 0; i < HUB_LEASE_POOL_COUNT; i++) {
-        if (srv->leases[i].used && memcmp(srv->leases[i].mac, mac, 6) == 0) {
+        if (srv->leases[i].used && !srv->leases[i].passive
+            && memcmp(srv->leases[i].mac, mac, 6) == 0) {
             srv->leases[i].last_ms = now_ms;
             return srv->leases[i].ip;
         }
     }
-    /* 2. Requested IP if in pool and free */
-    if (req_ip >= (HUB_SUBNET_PREFIX + HUB_LEASE_POOL_START)
-        && req_ip < (HUB_SUBNET_PREFIX + HUB_LEASE_POOL_START + HUB_LEASE_POOL_COUNT)) {
-        uint32_t idx = req_ip - (HUB_SUBNET_PREFIX + HUB_LEASE_POOL_START);
+    /* Clear any passive ARP/IPv4 reservation for this MAC before assigning its
+       authoritative deterministic DHCP slot. */
+    for (uint32_t i = 0; i < HUB_LEASE_POOL_COUNT; i++) {
+        if (srv->leases[i].used && srv->leases[i].passive
+            && memcmp(srv->leases[i].mac, mac, 6) == 0) {
+            srv->leases[i].used    = 0;
+            srv->leases[i].passive = 0;
+        }
+    }
+    /* 2. Deterministic MAC-hashed slot (linear probe on collision) so each VM
+       gets the same stable, collision-free IP even across hub restarts. */
+    uint32_t base = hub_dhcp_preferred_slot(mac);
+    for (uint32_t off = 0; off < HUB_LEASE_POOL_COUNT; off++) {
+        uint32_t idx = (base + off) % HUB_LEASE_POOL_COUNT;
         if (!srv->leases[idx].used) {
             srv->leases[idx].used    = 1;
-            srv->leases[idx].ip      = req_ip;
+            srv->leases[idx].passive = 0;
+            srv->leases[idx].ip      = HUB_SUBNET_PREFIX + HUB_LEASE_POOL_START + idx;
             srv->leases[idx].last_ms = now_ms;
             memcpy(srv->leases[idx].mac, mac, 6);
-            return req_ip;
+            return srv->leases[idx].ip;
         }
     }
-    /* 3. First free slot */
-    for (uint32_t i = 0; i < HUB_LEASE_POOL_COUNT; i++) {
-        if (!srv->leases[i].used) {
-            srv->leases[i].used    = 1;
-            srv->leases[i].ip      = HUB_SUBNET_PREFIX + HUB_LEASE_POOL_START + i;
-            srv->leases[i].last_ms = now_ms;
-            memcpy(srv->leases[i].mac, mac, 6);
-            return srv->leases[i].ip;
-        }
-    }
-    /* 4. Evict oldest unused lease */
+    /* 3. Pool full: evict oldest lease */
     uint32_t oldest = 0;
     for (uint32_t i = 1; i < HUB_LEASE_POOL_COUNT; i++) {
         if (srv->leases[i].last_ms < srv->leases[oldest].last_ms)
             oldest = i;
     }
     srv->leases[oldest].used    = 1;
+    srv->leases[oldest].passive = 0;
+    srv->leases[oldest].ip      = HUB_SUBNET_PREFIX + HUB_LEASE_POOL_START + oldest;
     srv->leases[oldest].last_ms = now_ms;
     memcpy(srv->leases[oldest].mac, mac, 6);
     return srv->leases[oldest].ip;
@@ -396,10 +412,108 @@ hub_dhcp_release_ip(net_hub_server_t *srv, const uint8_t mac[6])
 {
     for (uint32_t i = 0; i < HUB_LEASE_POOL_COUNT; i++) {
         if (srv->leases[i].used && memcmp(srv->leases[i].mac, mac, 6) == 0) {
-            srv->leases[i].used = 0;
-            return;
+            srv->leases[i].used    = 0;
+            srv->leases[i].passive = 0;
         }
     }
+}
+
+static void
+hub_peer_observe_ip(net_hub_server_t *srv, hub_peer_t *sender,
+                    const uint8_t *eth, size_t eth_len, uint64_t now_ms)
+{
+    if (eth_len < 34u)
+        return;
+
+    uint16_t       etype   = rd16_be(eth + 12);
+    uint32_t       obs_ip  = 0u;
+    const uint8_t *obs_mac = NULL;
+
+    if (etype == 0x0806u && eth_len >= 42u) {
+        /* ARP: Ethernet (1) / IPv4 (0x0800), HLEN=6, PLEN=4 */
+        if (rd16_be(eth + 14) == 1u && rd16_be(eth + 16) == 0x0800u
+            && eth[18] == 6u && eth[19] == 4u) {
+            obs_mac = eth + 22;
+            obs_ip  = rd32_be(eth + 28);
+        }
+    } else if (etype == 0x0800u && (eth[14] >> 4) == 4u) {
+        obs_mac = eth + 6;
+        obs_ip  = rd32_be(eth + 26);
+    }
+
+    if (!obs_mac || (obs_mac[0] & 1u) || mac_is_zero(obs_mac))
+        return;
+    /* Only learn valid host addresses in the Virtual Hub private subnet 192.168.86.2..254 */
+    if ((obs_ip & 0xffffff00u) != HUB_SUBNET_PREFIX)
+        return;
+    uint8_t host_octet = (uint8_t) (obs_ip & 0xffu);
+    if (host_octet < 2u || host_octet > 254u)
+        return;
+
+    /* Reserve this IP passively in the lease table if free, so DHCP will never
+       hand a live peer's cached/static IP to another guest, while still letting
+       this peer migrate cleanly to its deterministic MAC-hashed slot on renew. */
+    if (obs_ip >= (HUB_SUBNET_PREFIX + HUB_LEASE_POOL_START)
+        && obs_ip < (HUB_SUBNET_PREFIX + HUB_LEASE_POOL_START + HUB_LEASE_POOL_COUNT)) {
+        uint32_t idx = obs_ip - (HUB_SUBNET_PREFIX + HUB_LEASE_POOL_START);
+        if (srv->leases[idx].used && memcmp(srv->leases[idx].mac, obs_mac, 6) == 0) {
+            srv->leases[idx].last_ms = now_ms;
+        } else if (!srv->leases[idx].used) {
+            for (uint32_t i = 0; i < HUB_LEASE_POOL_COUNT; i++) {
+                if (srv->leases[i].used && srv->leases[i].passive
+                    && memcmp(srv->leases[i].mac, obs_mac, 6) == 0) {
+                    srv->leases[i].used    = 0;
+                    srv->leases[i].passive = 0;
+                }
+            }
+            srv->leases[idx].used    = 1;
+            srv->leases[idx].passive = 1;
+            srv->leases[idx].ip      = obs_ip;
+            srv->leases[idx].last_ms = now_ms;
+            memcpy(srv->leases[idx].mac, obs_mac, 6);
+        }
+    }
+
+    if (sender->dhcp_ip != obs_ip) {
+        sender->dhcp_ip = obs_ip;
+        hub_broadcast_status(srv);
+    }
+}
+
+static int
+hub_try_handle_dhcp_arp(net_hub_server_t *srv, hub_peer_t *sender,
+                        const uint8_t *eth, size_t eth_len, uint64_t now_ms)
+{
+    /* Answer ARP requests for our Virtual DHCP server IP (192.168.86.1) so
+       unicast DHCPREQUEST renewals (winipcfg Renew / ipconfig /renew / T1)
+       and DHCPRELEASE succeed immediately without ARP timeouts. */
+    if (eth_len < 42u || rd16_be(eth + 12) != 0x0806u)
+        return 0;
+    if (rd16_be(eth + 14) != 1u || rd16_be(eth + 16) != 0x0800u
+        || eth[18] != 6u || eth[19] != 4u || rd16_be(eth + 20) != 1u)
+        return 0;
+    if (rd32_be(eth + 38) != HUB_SERVER_IP)
+        return 0;
+
+    hub_peer_observe_ip(srv, sender, eth, eth_len, now_ms);
+
+    uint8_t arp[60];
+    memset(arp, 0, sizeof(arp));
+    memcpy(arp + 0, eth + 22, 6);        /* Ethernet Dst: requester MAC */
+    memcpy(arp + 6, hub_server_mac, 6);  /* Ethernet Src: Virtual DHCP MAC */
+    wr16_be(arp + 12, 0x0806u);          /* EtherType: ARP */
+    wr16_be(arp + 14, 1u);               /* HTYPE: Ethernet */
+    wr16_be(arp + 16, 0x0800u);          /* PTYPE: IPv4 */
+    arp[18] = 6u;                        /* HLEN */
+    arp[19] = 4u;                        /* PLEN */
+    wr16_be(arp + 20, 2u);               /* OPER: Reply */
+    memcpy(arp + 22, hub_server_mac, 6); /* SHA */
+    wr32_be(arp + 28, HUB_SERVER_IP);    /* SPA: 192.168.86.1 */
+    memcpy(arp + 32, eth + 22, 6);       /* THA */
+    memcpy(arp + 38, eth + 28, 4);       /* TPA */
+
+    hub_send_sealed(srv, sender, HUB_MSG_FRAME, arp, sizeof(arp));
+    return 1;
 }
 
 static int
@@ -463,17 +577,43 @@ hub_try_handle_dhcp(net_hub_server_t *srv, hub_peer_t *sender,
         hub_broadcast_status(srv);
         return 1;
     }
+    if (msg_type == 4u) { /* DHCPDECLINE: client saw ARP conflict; quarantine that slot */
+        uint32_t dec_ip = req_ip ? req_ip : rd32_be(bootp + 12);
+        hub_dhcp_release_ip(srv, chaddr);
+        if (dec_ip >= (HUB_SUBNET_PREFIX + HUB_LEASE_POOL_START)
+            && dec_ip < (HUB_SUBNET_PREFIX + HUB_LEASE_POOL_START + HUB_LEASE_POOL_COUNT)) {
+            uint32_t idx             = dec_ip - (HUB_SUBNET_PREFIX + HUB_LEASE_POOL_START);
+            srv->leases[idx].used    = 1;
+            srv->leases[idx].passive = 0;
+            srv->leases[idx].ip      = dec_ip;
+            srv->leases[idx].last_ms = now_ms;
+            memset(srv->leases[idx].mac, 0, 6);
+        }
+        sender->dhcp_ip = 0;
+        hub_broadcast_status(srv);
+        return 1;
+    }
     if (msg_type != 1u && msg_type != 3u) /* Only DISCOVER (1) & REQUEST (3) */
         return 1;
 
-    uint32_t yiaddr = hub_dhcp_alloc_ip(srv, chaddr, req_ip, now_ms);
+    uint32_t ciaddr     = rd32_be(bootp + 12);
+    uint32_t wanted_ip  = req_ip ? req_ip : ciaddr;
+    uint32_t yiaddr     = hub_dhcp_alloc_ip(srv, chaddr, now_ms);
     uint8_t  reply_type = (msg_type == 1u) ? 2u : 5u; /* OFFER or ACK */
+
+    /* RFC 2131: if a client sends DHCPREQUEST for a stale or conflicting IP
+       (e.g. cached 192.168.86.10 from a prior session or another subnet), send
+       DHCPNAK so it immediately drops the stale lease and runs DHCPDISCOVER. */
+    if (msg_type == 3u && wanted_ip != 0u && wanted_ip != yiaddr) {
+        reply_type = 6u; /* DHCPNAK */
+        yiaddr     = 0u;
+    }
 
     uint8_t  frame[600];
     memset(frame, 0, sizeof(frame));
 
     uint16_t bflags    = rd16_be(bootp + 10);
-    int      broadcast = !!(bflags & 0x8000u) || (rd32_be(bootp + 12) == 0u);
+    int      broadcast = (reply_type == 6u) || !!(bflags & 0x8000u) || (ciaddr == 0u);
 
     /* Ethernet header (14 bytes) */
     if (broadcast)
@@ -488,11 +628,11 @@ hub_try_handle_dhcp(net_hub_server_t *srv, hub_peer_t *sender,
     rb[0]       = 2u; /* BOOTREPLY */
     rb[1]       = 1u; /* Ethernet */
     rb[2]       = 6u; /* HLEN */
-    memcpy(rb + 4, bootp + 4, 4);   /* xid */
-    wr16_be(rb + 10, bflags);       /* flags */
-    wr32_be(rb + 16, yiaddr);       /* yiaddr */
-    wr32_be(rb + 20, HUB_SERVER_IP); /* siaddr */
-    memcpy(rb + 28, chaddr, 16);    /* chaddr */
+    memcpy(rb + 4, bootp + 4, 4);                                  /* xid */
+    wr16_be(rb + 10, bflags);                                      /* flags */
+    wr32_be(rb + 16, yiaddr);                                      /* yiaddr (0 for NAK) */
+    wr32_be(rb + 20, (reply_type == 6u) ? 0u : HUB_SERVER_IP);     /* siaddr */
+    memcpy(rb + 28, chaddr, 16);                                   /* chaddr */
     rb[236] = 99u;
     rb[237] = 130u;
     rb[238] = 83u;
@@ -503,13 +643,15 @@ hub_try_handle_dhcp(net_hub_server_t *srv, hub_peer_t *sender,
     rb[o++] = 53u; rb[o++] = 1u; rb[o++] = reply_type;
     /* Option 54: Server Identifier (192.168.86.1) */
     rb[o++] = 54u; rb[o++] = 4u; wr32_be(rb + o, HUB_SERVER_IP); o += 4u;
-    /* Option 51: Lease Time (3600s) */
-    rb[o++] = 51u; rb[o++] = 4u; wr32_be(rb + o, 3600u); o += 4u;
-    /* Option 1: Subnet Mask (255.255.255.0) */
-    rb[o++] = 1u;  rb[o++] = 4u; wr32_be(rb + o, 0xffffff00u); o += 4u;
-    /* Option 26: Interface MTU (1200 for clean Tailscale/WireGuard framing) */
-    rb[o++] = 26u; rb[o++] = 2u; wr16_be(rb + o, (uint16_t) HUB_DHCP_MTU); o += 2u;
-    /* Intentionally NO Option 3 (Router) or Option 6 (DNS) -> isolated private LAN */
+    if (reply_type != 6u) {
+        /* Option 51: Lease Time (3600s) */
+        rb[o++] = 51u; rb[o++] = 4u; wr32_be(rb + o, 3600u); o += 4u;
+        /* Option 1: Subnet Mask (255.255.255.0) */
+        rb[o++] = 1u;  rb[o++] = 4u; wr32_be(rb + o, 0xffffff00u); o += 4u;
+        /* Option 26: Interface MTU (1200 for clean Tailscale/WireGuard framing) */
+        rb[o++] = 26u; rb[o++] = 2u; wr16_be(rb + o, (uint16_t) HUB_DHCP_MTU); o += 2u;
+        /* Intentionally NO Option 3 (Router) or Option 6 (DNS) -> isolated private LAN */
+    }
     rb[o++] = 255u;
 
     /* Pad BOOTP to standard 300 bytes */
@@ -551,6 +693,18 @@ hub_try_handle_dhcp(net_hub_server_t *srv, hub_peer_t *sender,
             fflush(stdout);
         }
         hub_broadcast_status(srv);
+    } else if (reply_type == 6u) { /* NAK */
+        if (!srv->cfg.quiet) {
+            printf("[hub] DHCP NAK peer #%u (%s) rejected stale %u.%u.%u.%u\n",
+                   sender->peer_id, sender->nick,
+                   (wanted_ip >> 24) & 0xffu, (wanted_ip >> 16) & 0xffu,
+                   (wanted_ip >> 8) & 0xffu, wanted_ip & 0xffu);
+            fflush(stdout);
+        }
+        if (sender->dhcp_ip != 0u) {
+            sender->dhcp_ip = 0u;
+            hub_broadcast_status(srv);
+        }
     }
     return 1;
 }
@@ -605,8 +759,14 @@ hub_forward_frame(net_hub_server_t *srv, hub_peer_t *sender,
 
     hub_peer_learn_mac(sender, src_mac);
 
-    if (srv->cfg.dhcp_enabled && hub_try_handle_dhcp(srv, sender, eth, eth_len, now_ms))
-        return;
+    if (srv->cfg.dhcp_enabled) {
+        if (hub_try_handle_dhcp_arp(srv, sender, eth, eth_len, now_ms))
+            return;
+        if (hub_try_handle_dhcp(srv, sender, eth, eth_len, now_ms))
+            return;
+    }
+
+    hub_peer_observe_ip(srv, sender, eth, eth_len, now_ms);
 
     /* Unicast lookup first; flood if broadcast/multicast or unknown destination */
     if (!(dst_mac[0] & 1u)) {

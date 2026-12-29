@@ -151,7 +151,7 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
 
     spinPort       = new QSpinBox(grpHost);
     spinMaxPeers   = new QSpinBox(grpHost);
-    chkDhcp        = new QCheckBox(tr("Virtual DHCP (192.168.86.10-50, private LAN, MTU 1200)"), grpHost);
+    chkDhcp        = new QCheckBox(tr("Virtual DHCP (192.168.86.10-249, private LAN, MTU 1200)"), grpHost);
     chkKeepRunning = new QCheckBox(tr("Keep hub running after 86Box closes (stays in system tray)"), grpHost);
     chkKeepRunning->setChecked(false);
     lblAdvIp       = new QLabel(tr("Advertise IP / Host:"), grpHost);
@@ -222,9 +222,15 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     auto *grpStatus = new QGroupBox(tr("Live Status && Connected Peers"), this);
     auto *statLay   = new QVBoxLayout(grpStatus);
 
+    auto *statTopRow = new QHBoxLayout();
     lblStatus = new QLabel(liveMode ? tr("Checking status...") : tr("Live peer list is available once the VM is running with Remote Switch."), grpStatus);
     lblStatus->setWordWrap(true);
-    statLay->addWidget(lblStatus);
+    btnReplug = new QPushButton(tr("Replug Cable"), grpStatus);
+    btnReplug->setToolTip(tr("Briefly unplug and replug the virtual Ethernet cable (2.5 s) so Windows 2000/XP auto-renews DHCP."));
+    btnReplug->setEnabled(false);
+    statTopRow->addWidget(lblStatus, 1);
+    statTopRow->addWidget(btnReplug);
+    statLay->addLayout(statTopRow);
 
     peerTable = new QTableWidget(0, 6, grpStatus);
     peerTable->setHorizontalHeaderLabels({ tr("#"), tr("Nickname"), tr("Guest MAC"), tr("DHCP IP"), tr("RTT"), tr("Path / Status") });
@@ -256,6 +262,7 @@ VirtualHubDialog::VirtualHubDialog(int cardNum, bool liveMode, QWidget *parent)
     connect(btnLockRoom, &QPushButton::clicked, this, &VirtualHubDialog::onToggleLock);
     connect(btnKickPeer, &QPushButton::clicked, this, &VirtualHubDialog::onKickSelected);
     connect(btnStopHub, &QPushButton::clicked, this, &VirtualHubDialog::onStopHub);
+    connect(btnReplug, &QPushButton::clicked, this, &VirtualHubDialog::onReplugCable);
     connect(btnClose, &QPushButton::clicked, this, &QDialog::accept);
 
     onHostModeChanged(comboHostMode->currentIndex());
@@ -790,6 +797,15 @@ VirtualHubDialog::onStopHub()
 }
 
 void
+VirtualHubDialog::onReplugCable()
+{
+    if (net_hub_client_replug_cable(cardNum))
+        setFeedback(tr("Unplugging virtual Ethernet cable for 2.5 s to trigger guest DHCP renewal..."));
+    else
+        setFeedback(tr("Remote Switch client is not active."), true);
+}
+
+void
 VirtualHubDialog::refreshStatus()
 {
     hub_client_status_t st;
@@ -799,6 +815,7 @@ VirtualHubDialog::refreshStatus()
         btnLockRoom->setEnabled(false);
         btnKickPeer->setEnabled(false);
         btnStopHub->setEnabled(false);
+        btnReplug->setEnabled(false);
         return;
     }
 
@@ -847,6 +864,7 @@ VirtualHubDialog::refreshStatus()
     btnLockRoom->setText(isLocked ? tr("Unlock Room") : tr("Lock Room"));
     btnKickPeer->setEnabled(canAdmin);
     btnStopHub->setEnabled(canAdmin);
+    btnReplug->setEnabled(st.state == HUB_STATE_CONNECTED);
 
     peerTable->setRowCount(st.peer_count);
     for (int i = 0; i < st.peer_count; i++) {

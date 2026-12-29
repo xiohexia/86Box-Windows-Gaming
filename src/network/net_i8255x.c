@@ -2176,6 +2176,7 @@ eepro100_set_link_status(void *priv, uint32_t link_state)
     eepro100_t *s = priv;
 
     s->link_state = !(link_state & NET_LINK_DOWN);
+    eepro100_update_phy_link_status(s);
 
     return 0;
 }

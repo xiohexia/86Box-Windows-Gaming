@@ -300,6 +300,7 @@ uint16_t         net_hub_relay_ws_port(const net_hub_relay_t *rly);
 /* 86Box Remote Switch Client API (net_hub_client.c) */
 int  net_hub_client_get_status(int card_num, hub_client_status_t *out);
 int  net_hub_client_send_admin(int card_num, uint8_t cmd, uint8_t target_peer_id);
+int  net_hub_client_replug_cable(int card_num);
 int  net_hub_client_reconfigure(int card_num, const char *hostport, const char *secret,
                                 const char *admin_key, const char *nick, uint8_t encrypt);
 int  net_hub_client_reconfigure_ex(int card_num, const char *hostport, const char *secret,

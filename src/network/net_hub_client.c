@@ -92,7 +92,13 @@ typedef struct net_hub_client_t {
     char            room_id_hex[HUB_ROOM_ID_LEN * 2 + 1];
     uint8_t         want_encrypt;
     int             reconfig_pending;
+    int             replug_pending;
     hub_admin_req_t admin_req;
+
+    /* Virtual Ethernet cable link-pulse state (owned by poll thread) */
+    int             ever_connected;
+    uint64_t        link_down_since_ms;
+    uint64_t        link_up_at_ms;
 
     /* Connection, NAT hole-punching, relay & crypto state (owned by poll thread) */
     int                have_remote;
@@ -521,23 +527,53 @@ cli_handle_challenge(net_hub_client_t *c, const uint8_t *buf, size_t len)
 }
 
 static void
+cli_set_hub_link_down(net_hub_client_t *c, int down, uint64_t now_ms)
+{
+    if (!c || !c->card)
+        return;
+    if (down) {
+        if (!c->card->hub_link_down) {
+            c->card->hub_link_down = 1;
+            c->link_down_since_ms  = now_ms;
+        }
+    } else {
+        c->card->hub_link_down = 0;
+        c->link_up_at_ms       = 0ULL;
+    }
+}
+
+static void
 cli_handle_welcome(net_hub_client_t *c, const uint8_t *buf, size_t len, uint64_t now_ms)
 {
     /* [type(1), peer_id(1), hub_flags(1), is_admin(1), max_peers(1), res(3), dhcp_ip(4)] = 12 bytes */
     if (len < 12u)
         return;
-    c->peer_id       = buf[1];
-    c->hub_flags     = buf[2];
-    c->is_admin      = buf[3];
-    c->max_peers     = buf[4];
-    c->use_encrypt   = !!(c->hub_flags & HUB_FLAG_ENCRYPT);
-    c->dhcp_ip       = cli_rd32_le(buf + 8);
-    c->tx_seq        = 0;
+    c->peer_id           = buf[1];
+    c->hub_flags         = buf[2];
+    c->is_admin          = buf[3];
+    c->max_peers         = buf[4];
+    c->use_encrypt       = !!(c->hub_flags & HUB_FLAG_ENCRYPT);
+    c->dhcp_ip           = cli_rd32_le(buf + 8);
+    c->tx_seq            = 0;
     c->rx_replay.max_seq = 0;
     c->rx_replay.bitmap  = 0;
-    c->state         = HUB_STATE_CONNECTED;
-    c->reject_reason = 0;
-    c->last_rx_ms    = now_ms;
+    c->state             = HUB_STATE_CONNECTED;
+    c->reject_reason     = 0;
+    c->last_rx_ms        = now_ms;
+
+    /* Bring virtual cable up on connect so guest OS Media Sense (Win2000/XP)
+       automatically triggers DHCP renewal. On live reconnects/room switches,
+       ensure the cable stays down for at least 2.5s so the NIC driver's poll
+       timer reliably observes Link Down -> Link Up. */
+    if (!c->ever_connected) {
+        c->ever_connected = 1;
+        cli_set_hub_link_down(c, 0, now_ms);
+    } else if (c->card->hub_link_down) {
+        if ((now_ms - c->link_down_since_ms) >= 2500ULL)
+            cli_set_hub_link_down(c, 0, now_ms);
+        else
+            c->link_up_at_ms = c->link_down_since_ms + 2500ULL;
+    }
     cli_sync_status(c, 0);
     cli_send_ping(c, now_ms);
 }
@@ -551,6 +587,7 @@ cli_handle_reject(net_hub_client_t *c, const uint8_t *buf, size_t len)
     c->reject_reason = buf[1];
     c->peer_id       = 0;
     c->is_admin      = 0;
+    cli_set_hub_link_down(c, 1, cli_now_ms());
     cli_sync_status(c, 1);
 }
 
@@ -635,6 +672,7 @@ cli_handle_rx_packet(net_hub_client_t *c, const uint8_t *buf, size_t len, int fr
     switch (mtype) {
         case HUB_MSG_FRAME:
             if (plen >= 14 && plen <= NET_MAX_FRAME
+                && !c->card->hub_link_down
                 && !(net_cards_conf[c->card->card_num].link_state & NET_LINK_DOWN)) {
                 memcpy(c->pkt_rx.data, payload, (size_t) plen);
                 c->pkt_rx.len = plen;
@@ -748,6 +786,7 @@ net_hub_client_thread(void *priv)
 #endif
 
     uint64_t init_ms = cli_now_ms();
+    cli_set_hub_link_down(c, 1, init_ms);
     cli_setup_relay(c, init_ms);
     if (cli_resolve_remote(c))
         cli_send_hello(c, init_ms);
@@ -809,10 +848,13 @@ net_hub_client_thread(void *priv)
 
         if (do_ctrl) {
             int             reconf = 0;
+            int             replug = 0;
             hub_admin_req_t areq   = { 0, 0, 0 };
             thread_wait_mutex(c->lock);
             reconf               = c->reconfig_pending;
             c->reconfig_pending  = 0;
+            replug               = c->replug_pending;
+            c->replug_pending    = 0;
             areq                 = c->admin_req;
             c->admin_req.pending = 0;
             thread_release_mutex(c->lock);
@@ -826,11 +868,16 @@ net_hub_client_thread(void *priv)
                 c->is_admin      = 0;
                 c->dhcp_ip       = 0;
                 c->rtt_ms        = 0;
+                cli_set_hub_link_down(c, 1, now_ms);
                 cli_setup_relay(c, now_ms);
                 if (cli_resolve_remote(c))
                     cli_send_hello(c, now_ms);
                 else
                     cli_sync_status(c, 1);
+            } else if (replug && c->state == HUB_STATE_CONNECTED) {
+                c->card->hub_link_down = 1;
+                c->link_down_since_ms  = now_ms;
+                c->link_up_at_ms       = now_ms + 2500ULL;
             }
             if (areq.pending && c->state == HUB_STATE_CONNECTED && c->is_admin) {
                 uint8_t pl[4] = { areq.cmd, areq.target, 0, 0 };
@@ -838,10 +885,14 @@ net_hub_client_thread(void *priv)
             }
         }
 
+        if (c->state == HUB_STATE_CONNECTED && c->link_up_at_ms != 0ULL && now_ms >= c->link_up_at_ms)
+            cli_set_hub_link_down(c, 0, now_ms);
+
         if (do_tx) {
             c->during_tx = 1;
             int packets  = network_tx_popv(c->card, c->pkt_tx_v, HUB_CLI_TX_BATCH);
-            if (!(net_cards_conf[c->card->card_num].link_state & NET_LINK_DOWN)
+            if (!c->card->hub_link_down
+                && !(net_cards_conf[c->card->card_num].link_state & NET_LINK_DOWN)
                 && c->state == HUB_STATE_CONNECTED) {
                 for (int i = 0; i < packets; i++) {
                     if (c->pkt_tx_v[i].len >= 14 && c->pkt_tx_v[i].len <= (int) HUB_MAX_ETH_FRAME) {
@@ -959,6 +1010,7 @@ net_hub_client_thread(void *priv)
                 c->state    = HUB_STATE_CONNECTING;
                 c->peer_id  = 0;
                 c->is_admin = 0;
+                cli_set_hub_link_down(c, 1, now_ms);
                 cli_sync_status(c, 1);
                 cli_send_hello(c, now_ms);
             } else if ((now_ms - c->last_ping_ms) >= HUB_CLI_PING_MS) {
@@ -1067,6 +1119,8 @@ net_hub_client_close(void *priv)
         thread_wait(c->poll_tid);
         c->poll_tid = NULL;
     }
+    if (c->card)
+        c->card->hub_link_down = 0;
 
 #ifdef _WIN32
     if (c->sock_event)
@@ -1128,6 +1182,25 @@ net_hub_client_send_admin(int card_num, uint8_t cmd, uint8_t target_peer_id)
         c->admin_req.pending = 1;
         c->admin_req.cmd     = cmd;
         c->admin_req.target  = target_peer_id;
+        thread_release_mutex(c->lock);
+        net_event_set(&c->ctrl_event);
+        ok = 1;
+    }
+    hub_reg_lock_release();
+    return ok;
+}
+
+int
+net_hub_client_replug_cable(int card_num)
+{
+    if (card_num < 0 || card_num >= NET_CONF_MAX)
+        return 0;
+    int ok = 0;
+    hub_reg_lock_acquire();
+    net_hub_client_t *c = g_hub_clients[card_num];
+    if (c) {
+        thread_wait_mutex(c->lock);
+        c->replug_pending = 1;
         thread_release_mutex(c->lock);
         net_event_set(&c->ctrl_event);
         ok = 1;

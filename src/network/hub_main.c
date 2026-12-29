@@ -807,7 +807,7 @@ main(int argc, char **argv)
                (unsigned) net_hub_server_port(srv));
         printf("  Max peers : %u\n", (unsigned) cfg.max_peers);
         printf("  Security  : %s\n", cfg.encrypt ? "ChaCha20-Poly1305 AEAD (Encrypted + Auth)" : "SHA3-256 Auth-only (for Tailscale/VPN)");
-        printf("  DHCP      : %s\n", cfg.dhcp_enabled ? "192.168.86.10-50/24 (Private LAN, MTU 1200)" : "Disabled");
+        printf("  DHCP      : %s\n", cfg.dhcp_enabled ? "192.168.86.10-249/24 (Private LAN, MTU 1200)" : "Disabled");
         if (nat && nat->summary[0])
             printf("  NAT       : %s\n", nat->summary);
         if (cfg.relay_url[0])

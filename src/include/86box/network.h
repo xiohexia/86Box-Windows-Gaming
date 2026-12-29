@@ -179,6 +179,7 @@ struct _netcard_t {
     uint32_t        led_timer;
     uint32_t        led_state;
     uint32_t        link_state;
+    int             hub_link_down; /* runtime-only link override (never saved to cfg) */
     /* Effective SLIRP addresses, populated for SLIRP-backed cards. */
     uint32_t        slirp_host_ip;
     uint32_t        slirp_dhcp_ip;

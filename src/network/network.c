@@ -465,6 +465,8 @@ network_rx_queue(void *priv)
 
     uint32_t new_link_state = card->internal_modem
                             ? 0 : net_cards_conf[card->card_num].link_state;
+    if (!card->internal_modem && card->hub_link_down)
+        new_link_state |= NET_LINK_DOWN;
     if (new_link_state != card->link_state) {
         if (card->set_link_state)
             card->set_link_state(card->card_drv, new_link_state);
