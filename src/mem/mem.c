@@ -1164,12 +1164,15 @@ mem_ap_walked(const mem_ap_entry_t *e, uint32_t addr)
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
 extern void codegen_direct_unlink_xpage(void);
 extern void codegen_direct_unlink_xpage_vpage(uint32_t vpage);
-extern void codegen_direct_revalidate_xpage(const uint32_t *const *pde_pt, const uint8_t *pde_fl);
+extern void codegen_direct_revalidate_xpage(const uint32_t *const *pde_pt, const uint8_t *pde_fl, const uint32_t *pde_val);
 extern void codegen_ras_flush(void);
 extern void codegen_ras_flush_vpage(uint32_t vpage);
 extern uint64_t codegen_xpage_pidx_mask[16];
 extern int      codegen_xpage_new_since_cr3;
+static uint32_t mem_full_flush_gen = 1u;
 #endif
+
+static uint64_t mem_pse_pidx_mask[16];
 
 static void
 flush_read_lookup_body(int unlink_xpage)
@@ -1206,6 +1209,11 @@ flush_read_lookup_body(int unlink_xpage)
     readl_used[0] = 0;
     readlnext[0]  = 0;
     memset(mem_read_pidx_mask, 0, sizeof(mem_read_pidx_mask));
+    memset(mem_pse_pidx_mask, 0, sizeof(mem_pse_pidx_mask));
+#if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
+    if (unlink_xpage)
+        mem_full_flush_gen++;
+#endif
     if (UNLIKELY(readl_used[1] > 0)) {
         for (int c = MEM_LOOKUP_SIZE; c < (MEM_LOOKUP_SIZE + readl_used[1]); c++) {
             const int pg = readlookup[c];
@@ -1300,14 +1308,38 @@ void
 flushmmucache_page(uint32_t addr)
 {
     const uint32_t vpage = addr >> 12;
+    const uint32_t pidx  = vpage >> 10;
 
     if (!(cr0 >> 31))
         return;
-    /* Large pages (PSE/PAE) or held entries fall back to full flush. */
-    if ((cr4 & (CR4_PSE | CR4_PAE)) || mem_held_num) {
+    /* PAE or held entries fall back to full flush. Under CR4.PSE, fall back
+       only when the target PDE is (or cached) a 4 MB large page so 4 KB pages
+       under Windows 2000/XP still get O(1) single-page INVLPG. */
+    if ((cr4 & CR4_PAE) || mem_held_num) {
         flushmmucache_pc();
         flushmmucache_nopc();
         return;
+    }
+    if (cr4 & CR4_PSE) {
+        int is_pse = (int) ((mem_pse_pidx_mask[pidx >> 6] >> (pidx & 63)) & 1u);
+
+        if (!is_pse) {
+            const uint32_t pd_phys = cr3 & ~0xfffu;
+            uint8_t       *pd_base = mem_exec_ptr_fast(pd_phys);
+
+            if (pd_base == NULL) {
+                is_pse = 1;
+            } else {
+                const uint32_t *pd = (const uint32_t *) (pd_base + (pd_phys & (MEM_GRANULARITY_SIZE - 1)));
+                if ((pd[pidx] & 0x81u) == 0x81u)
+                    is_pse = 1;
+            }
+        }
+        if (is_pse) {
+            flushmmucache_pc();
+            flushmmucache_nopc();
+            return;
+        }
     }
 
     mmuflush++;
@@ -1340,24 +1372,28 @@ flushmmucache_page(uint32_t addr)
     }
     if ((readlookup2[vpage] != (uintptr_t) LOOKUP_INV)
         || (readlookup2[vpage | 1048576] != (uintptr_t) LOOKUP_INV)) {
+        const uint32_t rs = readlookup_slot[vpage];
+
         readlookup2_clear(vpage);
         readlookup2_clear(vpage | 1048576);
         readlookup_flags[vpage] = 0;
         codegen_link_epoch_move_cpu();
-        for (int set = 0; set < 2; set++) {
-            for (int c = set << MEM_LOOKUP_SHIFT; c < ((set << MEM_LOOKUP_SHIFT) + readl_used[set]); c++) {
+        if ((rs < (uint32_t) readl_used[0]) && (readlookup[rs] == (int) vpage))
+            readlookup[rs] = 0xffffffff;
+        if (UNLIKELY(readl_used[1] > 0)) {
+            for (int c = MEM_LOOKUP_SIZE; c < (MEM_LOOKUP_SIZE + readl_used[1]); c++) {
                 if (readlookup[c] == (int) vpage)
                     readlookup[c] = 0xffffffff;
             }
         }
     }
     if ((writelookup2[vpage] != (uintptr_t) LOOKUP_INV) || (page_lookup[vpage] != NULL)) {
+        const uint32_t ws = writelookup_slot[vpage];
+
         writelookup2_clear(vpage);
         page_lookup[vpage] = NULL;
-        for (int c = 0; c < writel_used; c++) {
-            if (writelookup[c] == (int) vpage)
-                writelookup[c] = 0xffffffff;
-        }
+        if ((ws < (uint32_t) writel_used) && (writelookup[ws] == (int) vpage))
+            writelookup[ws] = 0xffffffff;
     }
 }
 
@@ -1605,33 +1641,38 @@ rammap_backing_fast(uint32_t phys)
    Non-present / 4 MB / non-RAM PDEs point at mem_cr3_zero_pt so 16-ahead
    PTE prefetches are completely branchless with zero stamp/NULL checks.
    mem_cr3_fl[] bits:
-     0x01 = Present, non-4MB, RAM PT (xpage source presence)
+     0x01 = Present RAM PT or 4 MB PSE page (xpage source presence)
      0x02 = 0x01 + Accessed (mem.c valid / xpage sup exec)
      0x04 = 0x02 + User (mem.c ring3 / xpage user exec)
      0x08 = 0x02 + Writable (mem.c write)
-     0x10 = 0x01 + Supervisor-only (!User, xpage sup-only) */
+     0x10 = 0x01 + Supervisor-only (!User, xpage sup-only)
+     0x40 = 0x02 + Dirty (4 MB PSE write)
+     0x80 = 4 MB PSE large page (physical base in mem_cr3_prev_pd[idx]) */
 static const uint32_t  mem_cr3_zero_pt[1024] __attribute__((aligned(64)));
 static uint32_t        mem_cr3_prev_pd[1024] __attribute__((aligned(64)));
 static const uint32_t *mem_cr3_pt[1024] __attribute__((aligned(64)));
 static uint8_t         mem_cr3_fl[1024] __attribute__((aligned(64)));
 static uint32_t        mem_cr3_prev_exec_gen;
+static int             mem_cr3_prev_pse;
 static int             mem_cr3_cache_ready;
 
-/* Bit-exact 4 KB shadow page-table cache (128 slots = 512 KB, ~80-160 KB
-   active in L2). On CR3 writes, each active PDE's 4 KB PT is compared with
-   unrolled SSE2 against its shadow; bit-identical PTs skip the up-to-16384
-   entry readlookup/writelookup PTE loops and preserve Radeon LFB MMIO caches.
-   ABA-free: every TLB/MMIO insertion checks that the new mapping satisfies
-   the shadow PTE, invalidating the shadow slot if not. */
+/* Bit-exact 4 KB shadow page-table cache (512 slots) plus 1024-entry 4 MB PSE
+   shadow PDE table. On CR3 writes, each active 4 KB PT is compared with SSE2/
+   AVX2 against its shadow, and each active 4 MB PSE PDE is verified in a single
+   uint32_t compare. ABA-free: every TLB/MMIO insertion checks that the new
+   mapping satisfies the shadow PTE/PDE, invalidating the slot if not. */
 #define MEM_CR3_SHADOW_SLOTS 512u
 #define MEM_CR3_SHADOW_MASK  (MEM_CR3_SHADOW_SLOTS - 1u)
 static uint32_t mem_cr3_shadow_pt[MEM_CR3_SHADOW_SLOTS][1024] __attribute__((aligned(64)));
 static uint32_t mem_cr3_shadow_pde[MEM_CR3_SHADOW_SLOTS];
+static uint32_t mem_cr3_shadow_pse_pde[1024] __attribute__((aligned(64)));
 static uint16_t mem_cr3_pidx_to_slot[1024];
 static uint16_t mem_cr3_slot_pidx[MEM_CR3_SHADOW_SLOTS];
 static uint32_t mem_cr3_shadow_used;
 static uint32_t mem_cr3_shadow_exec_gen;
+static uint32_t mem_cr3_shadow_flush_gen;
 static int      mem_cr3_shadow_wp;
+static int      mem_cr3_shadow_pse;
 static int      mem_cr3_shadow_ready;
 static uint64_t mem_cr3_np_pidx_mask[16];
 static uint32_t mem_cr3_shadow_epoch = 1u;
@@ -1652,9 +1693,24 @@ mem_cr3_shadow_epoch_bump(void)
 static __inline void
 mem_cr3_shadow_note_insert(uint32_t pg, uint32_t phys, uint32_t need)
 {
-    if (mem_cr3_shadow_ready) {
+    if (mem_cr3_shadow_ready && (mem_cr3_shadow_flush_gen == mem_full_flush_gen)) {
         const uint32_t pidx = pg >> 10;
-        const uint32_t s    = mem_cr3_pidx_to_slot[pidx];
+        const uint32_t pse  = mem_cr3_shadow_pse_pde[pidx];
+
+        if (UNLIKELY(pse != 0u)) {
+            const uint32_t exp_pa = (pse & ~0x3fffffu) | ((pg & 0x3ffu) << 12);
+
+            if (UNLIKELY((((exp_pa ^ phys) & ~0xfffu) | (~pse & (need & 0x67u))) != 0u)) {
+                if ((((exp_pa ^ phys) & ~0xfffu) | (~pse & (need & ~0x60u))) == 0u)
+                    mem_cr3_shadow_pse_pde[pidx] = pse | (need & 0x60u);
+                else {
+                    mem_cr3_shadow_pse_pde[pidx] = 0u;
+                    mem_cr3_shadow_epoch_bump();
+                }
+            }
+            return;
+        }
+        const uint32_t s = mem_cr3_pidx_to_slot[pidx];
 
         if (s != 0xffffu) {
             const uint32_t spte = mem_cr3_shadow_pt[s][pg & 0x3ffu];
@@ -1936,7 +1992,7 @@ mem_cr3_clear_pidx_direct(uint32_t pidx, int clear_r, int clear_w, int *held_loc
 }
 
 static __inline void
-mem_cr3_decode_pde(uint32_t idx, uint32_t pde)
+mem_cr3_decode_pde(uint32_t idx, uint32_t pde, int pse_on)
 {
     uint8_t         fl = 0u;
     const uint32_t *pt = mem_cr3_zero_pt;
@@ -1958,6 +2014,20 @@ mem_cr3_decode_pde(uint32_t idx, uint32_t pde)
                     fl |= 0x08u;
             }
         }
+    } else if (pse_on && ((pde & 0x81u) == 0x81u)
+               && !((cpu_features & CPU_FEATURE_PSE36) && (pde & 0x1e000u))) {
+        fl = 0x81u;
+        if (!(pde & 0x04u))
+            fl |= 0x10u;
+        if (pde & 0x20u) {
+            fl |= 0x02u;
+            if (pde & 0x04u)
+                fl |= 0x04u;
+            if (pde & 0x02u)
+                fl |= 0x08u;
+            if (pde & 0x40u)
+                fl |= 0x40u;
+        }
     }
     mem_cr3_pt[idx] = pt;
     mem_cr3_fl[idx] = fl;
@@ -1968,6 +2038,7 @@ mem_cr3_pde_prepare(int *out_pde_changed)
 {
     const uint32_t pd_phys = cr3 & ~0xfffu;
     uint8_t       *pd_base = mem_exec_ptr_fast(pd_phys);
+    const int      pse_on  = !!(cr4 & CR4_PSE);
 
     *out_pde_changed = 1;
     if (UNLIKELY(pd_base == NULL)) {
@@ -1976,14 +2047,15 @@ mem_cr3_pde_prepare(int *out_pde_changed)
     }
 
     const uint32_t *const pd = (const uint32_t *) (pd_base + (pd_phys & (MEM_GRANULARITY_SIZE - 1)));
-    if (UNLIKELY(!mem_cr3_cache_ready || (mem_exec_gen != mem_cr3_prev_exec_gen))) {
+    if (UNLIKELY(!mem_cr3_cache_ready || (mem_exec_gen != mem_cr3_prev_exec_gen) || (pse_on != mem_cr3_prev_pse))) {
         for (uint32_t i = 0; i < 1024u; i++) {
             const uint32_t pde = pd[i];
 
             mem_cr3_prev_pd[i] = pde;
-            mem_cr3_decode_pde(i, pde);
+            mem_cr3_decode_pde(i, pde, pse_on);
         }
         mem_cr3_prev_exec_gen = mem_exec_gen;
+        mem_cr3_prev_pse      = pse_on;
         mem_cr3_cache_ready   = 1;
         return 1;
     }
@@ -2004,7 +2076,7 @@ mem_cr3_pde_prepare(int *out_pde_changed)
                     const uint32_t new_pde = pd[i + lane];
 
                     mem_cr3_prev_pd[i + lane] = new_pde;
-                    mem_cr3_decode_pde(i + lane, new_pde);
+                    mem_cr3_decode_pde(i + lane, new_pde, pse_on);
                     if ((xbits >> lane) & 1u)
                         changed = 1;
                 }
@@ -2034,35 +2106,39 @@ flushmmucache_cr3_revalidate(void)
     }
 
     const int      wp_on          = ((is486 || isibm486) && (cr0 & WP_FLAG));
+    const int      pse_on         = !!(cr4 & CR4_PSE);
     int            cr3_read_inval = (readl_used[1] > 0);
     int            xpage_dirty    = 0;
     int            held_locked    = 0;
     int            full_reset     = 0;
 
     if (UNLIKELY(!mem_cr3_shadow_ready || (mem_exec_gen != mem_cr3_shadow_exec_gen)
-                 || (wp_on != mem_cr3_shadow_wp))) {
+                 || (mem_full_flush_gen != mem_cr3_shadow_flush_gen)
+                 || (wp_on != mem_cr3_shadow_wp) || (pse_on != mem_cr3_shadow_pse))) {
 #ifdef MEM_CR3_HAVE_AVX2_DISPATCH
         if (UNLIKELY(mem_cr3_has_avx2 < 0))
             mem_cr3_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
 #endif
         memset(mem_cr3_pidx_to_slot, 0xff, sizeof(mem_cr3_pidx_to_slot));
+        memset(mem_cr3_shadow_pse_pde, 0, sizeof(mem_cr3_shadow_pse_pde));
         memset(mem_cr3_np_pidx_mask, 0, sizeof(mem_cr3_np_pidx_mask));
         memset(mem_mmio_prev_pde, 0xff, sizeof(mem_mmio_prev_pde));
-        mem_mmio_prev_re        = 0u;
-        mem_mmio_prev_we        = 0u;
+        mem_mmio_prev_re         = 0u;
+        mem_mmio_prev_we         = 0u;
         mem_pt_watch_mark_all_dirty();
-        mem_cr3_shadow_used     = 0u;
-        mem_cr3_shadow_exec_gen = mem_exec_gen;
-        mem_cr3_shadow_wp       = wp_on;
-        mem_cr3_shadow_ready    = 1;
+        mem_cr3_shadow_used      = 0u;
+        mem_cr3_shadow_exec_gen  = mem_exec_gen;
+        mem_cr3_shadow_flush_gen = mem_full_flush_gen;
+        mem_cr3_shadow_wp        = wp_on;
+        mem_cr3_shadow_pse       = pse_on;
+        mem_cr3_shadow_ready     = 1;
         cr3_read_inval          = 1;
         xpage_dirty             = 1;
         full_reset              = 1;
     }
 
     /* Check ONLY active PDEs (typically 15-40 of 1024) via collision-free shadow
-       PT pool and per-PTE SSE2 diff. Matching PDEs with partial PTE edits are
-       invalidated directly in O(changed_ptes) without 4 KB memcpy or 32K scans. */
+       PT pool, per-PTE SSE2/AVX2 diff, and O(1) 4 MB PSE PDE compare. */
     uint64_t unchanged_pidx[16];
     uint32_t arm_pfns[2048];
     uint32_t arm_cnt             = 0u;
@@ -2082,12 +2158,50 @@ flushmmucache_cr3_revalidate(void)
             const uint64_t bbit = 1ull << bit;
 
             active &= active - 1u;
-            if (mem_cr3_fl[pidx] & 0x02u) {
+            if (UNLIKELY((mem_cr3_fl[pidx] & 0x82u) == 0x82u)) {
+                /* 4 MB PSE large page: entire 4 MB mapping is defined by one PDE word. */
+                const uint32_t pde     = mem_cr3_prev_pd[pidx];
+                const uint32_t old_pse = mem_cr3_shadow_pse_pde[pidx];
+                const uint32_t s       = mem_cr3_pidx_to_slot[pidx];
+
+                mem_cr3_np_pidx_mask[w] &= ~bbit;
+                if (UNLIKELY(s != 0xffffu))
+                    mem_cr3_shadow_pde[s] = 0xffffffffu;
+                if (LIKELY((old_pse == pde)
+                           || (((old_pse & 0x81u) == 0x81u) && (((old_pse ^ pde) & ~0x60u) == 0u)
+                               && ((old_pse & ~pde) == 0u)))) {
+                    mem_cr3_shadow_pse_pde[pidx] = pde;
+                    unch |= bbit;
+                } else {
+                    mem_cr3_shadow_pse_pde[pidx] = pde;
+                    if (!full_reset) {
+                        const int clear_r = (rmask & bbit) != 0u;
+                        const int clear_w = (wmask & bbit) != 0u;
+
+                        if (clear_r || clear_w) {
+                            mem_cr3_clear_pidx_direct(pidx, clear_r, clear_w, &held_locked);
+                            mem_read_pidx_mask[w] &= ~bbit;
+                            mem_write_pidx_mask[w] &= ~bbit;
+                        }
+                        unch |= bbit;
+                    }
+                    if (rmask & bbit)
+                        cr3_read_inval = 1;
+                    if (xmask & bbit)
+                        xpage_dirty = 1;
+                }
+            } else if (mem_cr3_fl[pidx] & 0x02u) {
                 const uint32_t        pde = mem_cr3_prev_pd[pidx];
                 const uint32_t *const pt  = mem_cr3_pt[pidx];
                 uint32_t              s   = mem_cr3_pidx_to_slot[pidx];
 
                 mem_cr3_np_pidx_mask[w] &= ~bbit;
+                if (UNLIKELY(mem_cr3_shadow_pse_pde[pidx] != 0u)) {
+                    mem_cr3_shadow_pse_pde[pidx] = 0u;
+                    mem_pse_pidx_mask[w] &= ~bbit;
+                    if (s != 0xffffu)
+                        mem_cr3_shadow_pde[s] = 0xffffffffu;
+                }
                 if (LIKELY((s != 0xffffu) && (mem_cr3_shadow_pde[s] == pde))) {
                     const uint32_t pt_pfn = pde >> 12;
                     if (UNLIKELY(!mem_pt_is_watched(pt_pfn) || mem_pt_is_dirty(pt_pfn))) {
@@ -2170,6 +2284,10 @@ flushmmucache_cr3_revalidate(void)
                 const int clear_w = (wmask & bbit) != 0u;
                 const int is_np   = !(mem_cr3_prev_pd[pidx] & 0x01u);
 
+                if (UNLIKELY(mem_cr3_shadow_pse_pde[pidx] != 0u)) {
+                    mem_cr3_shadow_pse_pde[pidx] = 0u;
+                    mem_pse_pidx_mask[w] &= ~bbit;
+                }
                 if (LIKELY(is_np && ((mem_cr3_np_pidx_mask[w] & bbit) != 0u) && !clear_r && !clear_w)) {
                     unch |= bbit;
                     continue;
@@ -2237,9 +2355,11 @@ flushmmucache_cr3_revalidate(void)
                 const uint64_t bbit = 1ull << bit;
 
                 mm &= mm - 1u;
-                const uint32_t pde = mem_cr3_prev_pd[pidx];
-                if (!((mem_cr3_fl[pidx] & 0x02u) && (pde == mem_mmio_prev_pde[pidx])
-                      && mem_pt_is_watched(pde >> 12) && !mem_pt_is_dirty(pde >> 12))) {
+                const uint32_t pde   = mem_cr3_prev_pd[pidx];
+                const uint8_t  fl    = mem_cr3_fl[pidx];
+                const int      match = (fl & 0x02u) && (pde == mem_mmio_prev_pde[pidx])
+                                       && ((fl & 0x80u) || (mem_pt_is_watched(pde >> 12) && !mem_pt_is_dirty(pde >> 12)));
+                if (!match) {
                     if (mem_mmio_r_pidx_mask[w] & bbit)
                         mmio_r_clean = 0;
                     if (mem_mmio_w_pidx_mask[w] & bbit)
@@ -2271,11 +2391,17 @@ flushmmucache_cr3_revalidate(void)
 
                 bits &= bits - 1u;
                 if ((tag & MEM_MMIO_VALID) && (mr->epoch == re) && (mem_cr3_fl[pidx] & (2u << r3))) {
-                    const uint32_t pte  = mem_cr3_pt[pidx][pg & 0x3ffu];
-                    const uint32_t need = 0x21u | (r3 << 2);
+                    if (UNLIKELY(mem_cr3_fl[pidx] & 0x80u)) {
+                        const uint32_t pse_pa = (mem_cr3_prev_pd[pidx] & ~0x3fffffu) | ((pg & 0x3ffu) << 12);
+                        if (pse_pa == (mr->phys_base & ~0xfffu))
+                            ok = 1;
+                    } else {
+                        const uint32_t pte  = mem_cr3_pt[pidx][pg & 0x3ffu];
+                        const uint32_t need = 0x21u | (r3 << 2);
 
-                    if ((((pte ^ mr->phys_base) & ~0xfffu) | (~pte & need)) == 0u)
-                        ok = 1;
+                        if ((((pte ^ mr->phys_base) & ~0xfffu) | (~pte & need)) == 0u)
+                            ok = 1;
+                    }
                 }
                 if (!ok) {
                     mr->tag = 0;
@@ -2310,10 +2436,16 @@ flushmmucache_cr3_revalidate(void)
 
                 bits &= bits - 1u;
                 if ((tag & MEM_MMIO_VALID) && (mw->epoch == we) && ((mem_cr3_fl[pidx] & w_fl[r3]) == w_fl[r3])) {
-                    const uint32_t pte = mem_cr3_pt[pidx][pg & 0x3ffu];
+                    if (UNLIKELY(mem_cr3_fl[pidx] & 0x80u)) {
+                        const uint32_t pse_pa = (mem_cr3_prev_pd[pidx] & ~0x3fffffu) | ((pg & 0x3ffu) << 12);
+                        if ((mem_cr3_fl[pidx] & 0x40u) && (pse_pa == (mw->phys_base & ~0xfffu)))
+                            ok = 1;
+                    } else {
+                        const uint32_t pte = mem_cr3_pt[pidx][pg & 0x3ffu];
 
-                    if ((((pte ^ mw->phys_base) & ~0xfffu) | (~pte & w_pte[r3])) == 0u)
-                        ok = 1;
+                        if ((((pte ^ mw->phys_base) & ~0xfffu) | (~pte & w_pte[r3])) == 0u)
+                            ok = 1;
+                    }
                 }
                 if (!ok) {
                     mw->tag = 0;
@@ -2336,9 +2468,9 @@ flushmmucache_cr3_revalidate(void)
 
                 mm &= mm - 1u;
                 if (mem_cr3_fl[pidx] & 0x02u) {
-                    const uint32_t pde = mem_cr3_prev_pd[pidx];
+                    const uint32_t pde      = mem_cr3_prev_pd[pidx];
                     mem_mmio_prev_pde[pidx] = pde;
-                    if (arm_cnt < 2048u)
+                    if (!(mem_cr3_fl[pidx] & 0x80u) && (arm_cnt < 2048u))
                         arm_pfns[arm_cnt++] = pde >> 12;
                 } else {
                     mem_mmio_prev_pde[pidx] = 0xffffffffu;
@@ -2442,10 +2574,17 @@ flushmmucache_cr3_revalidate(void)
                 continue;
             }
             if (LIKELY(mem_cr3_fl[pidx] & (2u << r3))) {
-                const uint32_t pte  = mem_cr3_pt[pidx][(uint32_t) pg & 0x3ffu];
-                const uint32_t need = 0x21u | (r3 << 2);
+                int r_ok = 0;
 
-                if (LIKELY((((pte ^ meta) & ~0xfffu) | (~pte & need)) == 0u)) {
+                if (UNLIKELY(mem_cr3_fl[pidx] & 0x80u)) {
+                    const uint32_t pse_pa = (mem_cr3_prev_pd[pidx] & ~0x3fffffu) | (((uint32_t) pg & 0x3ffu) << 12);
+                    r_ok                  = (((pse_pa ^ meta) & ~0xfffu) == 0u);
+                } else {
+                    const uint32_t pte  = mem_cr3_pt[pidx][(uint32_t) pg & 0x3ffu];
+                    const uint32_t need = 0x21u | (r3 << 2);
+                    r_ok                = ((((pte ^ meta) & ~0xfffu) | (~pte & need)) == 0u);
+                }
+                if (LIKELY(r_ok)) {
                     mem_read_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
                     if (UNLIKELY(!r3) && (readlookup_ring0_num < MEM_READLOOKUP_SIZE))
                         readlookup_ring0[readlookup_ring0_num++] = (uint32_t) c;
@@ -2525,9 +2664,16 @@ flushmmucache_cr3_revalidate(void)
                 continue;
             }
             if (LIKELY((mem_cr3_fl[pidx] & w_fl[r3]) == w_fl[r3])) {
-                const uint32_t pte = mem_cr3_pt[pidx][(uint32_t) pg & 0x3ffu];
+                int w_ok = 0;
 
-                if (LIKELY((((pte ^ meta) & ~0xfffu) | (~pte & w_pte[r3])) == 0u)) {
+                if (UNLIKELY(mem_cr3_fl[pidx] & 0x80u)) {
+                    const uint32_t pse_pa = (mem_cr3_prev_pd[pidx] & ~0x3fffffu) | (((uint32_t) pg & 0x3ffu) << 12);
+                    w_ok                  = ((mem_cr3_fl[pidx] & 0x40u) && (((pse_pa ^ meta) & ~0xfffu) == 0u));
+                } else {
+                    const uint32_t pte = mem_cr3_pt[pidx][(uint32_t) pg & 0x3ffu];
+                    w_ok               = ((((pte ^ meta) & ~0xfffu) | (~pte & w_pte[r3])) == 0u);
+                }
+                if (LIKELY(w_ok)) {
                     mem_write_pidx_mask[pidx >> 6] |= (1ull << (pidx & 63));
                     if (UNLIKELY(!r3) && (writelookup_ring0_num < MEM_LOOKUP_SIZE))
                         writelookup_ring0[writelookup_ring0_num++] = (uint32_t) c;
@@ -2558,7 +2704,7 @@ flushmmucache_cr3(void)
 {
 #if defined(USE_DYNAREC) && (defined(__amd64__) || defined(_M_X64)) && !defined(USE_GDBSTUB)
     int       pde_changed = 1;
-    const int can_reval   = ((cr0 >> 31) && !(cr4 & (CR4_PSE | CR4_PAE)) && !mem_held_num);
+    const int can_reval   = ((cr0 >> 31) && !(cr4 & CR4_PAE) && !mem_held_num);
     const int pde_ok      = can_reval ? mem_cr3_pde_prepare(&pde_changed) : 0;
     int       xpage_dirty = 1;
 
@@ -2578,7 +2724,7 @@ flushmmucache_cr3(void)
     if (can_reval) {
         if (LIKELY(pde_ok)) {
             if (UNLIKELY(pde_changed || xpage_dirty || codegen_xpage_new_since_cr3)) {
-                codegen_direct_revalidate_xpage(mem_cr3_pt, mem_cr3_fl);
+                codegen_direct_revalidate_xpage(mem_cr3_pt, mem_cr3_fl, mem_cr3_prev_pd);
                 codegen_xpage_new_since_cr3 = 0;
             }
         } else {
@@ -2704,6 +2850,10 @@ mmutranslatereal_normal(uint32_t addr, int rw)
             return mmu_walk_fault(addr, rw, 1);
 
         mmu_walk_mark32(pde_p, rw ? 0x60u : 0x20u);
+        {
+            const uint32_t pse_pidx = addr >> 22;
+            mem_pse_pidx_mask[pse_pidx >> 6] |= (1ull << (pse_pidx & 63));
+        }
         mmu_walk_prev_page  = mmu_walk_page;
         mmu_walk_prev_flags = mmu_walk_flags;
         mmu_walk_prev_frame = mmu_walk_frame;

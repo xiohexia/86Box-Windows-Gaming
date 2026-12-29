@@ -195,6 +195,11 @@ static codegen_xpage_hot_t      codegen_xpage_hot[CODEGEN_XPAGE_MAX_PAGES] __att
 static uint16_t                 codegen_xpage_active_cnt = 0;
 uint64_t                        codegen_xpage_pidx_mask[16];
 int                             codegen_xpage_new_since_cr3 = 0;
+static uint64_t                 codegen_xpage_last_unlink_tsc    = 0;
+static uint64_t                 codegen_xpage_suppress_until_tsc = 0;
+static int                      codegen_xpage_suppressed_dirty   = 0;
+static int                      codegen_xpage_rm_any             = 0;
+static uint32_t                 codegen_xpage_rm_exec_gen        = 0;
 static codegen_xpage_page_t     codegen_xpage_pages[CODEGEN_XPAGE_MAX_PAGES];
 static codegen_xpage_src_node_t codegen_xpage_src_pool[CODEGEN_XPAGE_SRC_POOL];
 static uint16_t                 codegen_xpage_src_free_head = CODEGEN_XPAGE_SRC_NONE;
@@ -5002,8 +5007,13 @@ codegen_direct_init(void)
         codegen_ras[i].call_nr = CODEGEN_DIRECT_NONE;
         codegen_ras[i].pad     = 0;
     }
-    codegen_xpage_active_cnt    = 0;
-    codegen_xpage_new_since_cr3 = 0;
+    codegen_xpage_active_cnt         = 0;
+    codegen_xpage_new_since_cr3      = 0;
+    codegen_xpage_last_unlink_tsc    = 0;
+    codegen_xpage_suppress_until_tsc = 0;
+    codegen_xpage_suppressed_dirty   = 0;
+    codegen_xpage_rm_any             = 0;
+    codegen_xpage_rm_exec_gen        = mem_exec_gen;
     memset(codegen_xpage_pidx_mask, 0, sizeof(codegen_xpage_pidx_mask));
     codegen_xpage_free_head     = 0;
     codegen_xpage_src_free_head = 0;
@@ -5273,9 +5283,47 @@ codegen_direct_unlink_target(uint32_t dst_nr)
     codegen_ras_unlink_target(dst_nr);
 }
 
+static void
+codegen_xpage_restore_suppressed_need(void)
+{
+    const uint32_t nw = (uint32_t) (sizeof(codegen_direct_eligible) / sizeof(codegen_direct_eligible[0]));
+
+    codegen_xpage_suppressed_dirty = 0;
+    for (uint32_t w = 0; w < nw; w++) {
+        uint64_t bits = codegen_direct_eligible[w] & ~codegen_direct_full[w];
+
+        while (bits) {
+            const uint32_t       bit   = (uint32_t) __builtin_ctzll(bits);
+            const uint32_t       psite = (w << 6) | bit;
+            codegen_link_slot_t *pslot = &(&codegen_link_slots[0][0])[psite];
+
+            bits &= bits - 1u;
+            if (pslot->direct_need == 0) {
+                const uint64_t m = 1ull << bit;
+                pslot->direct_need = (codegen_direct_patched[w] & m) ? 2u : 1u;
+            }
+        }
+    }
+}
+
 void
 codegen_direct_unlink_xpage(void)
 {
+    const uint64_t now = tsc;
+
+    if (UNLIKELY(codegen_xpage_rm_any && (mem_exec_gen != codegen_xpage_rm_exec_gen))) {
+        codegen_direct_unlink_all();
+        codegen_xpage_rm_any      = 0;
+        codegen_xpage_rm_exec_gen = mem_exec_gen;
+    }
+    if (codegen_xpage_last_unlink_tsc && (now >= codegen_xpage_last_unlink_tsc)
+        && ((now - codegen_xpage_last_unlink_tsc) < 5000000ull)) {
+        /* Full TLB flushes happening < 5M guest cycles apart (e.g. NTLDR/SETUPLDR
+           toggling CR0.PG/PE for BIOS calls): suppress xpage SMC patching until
+           flushes settle so link_rout avoids self-modifying-code pipeline clears. */
+        codegen_xpage_suppress_until_tsc = now + 5000000ull;
+    }
+    codegen_xpage_last_unlink_tsc = now;
     while (codegen_xpage_active_cnt > 0)
         codegen_xpage_unlink_page_idx(codegen_xpage_hot[codegen_xpage_active_cnt - 1].page_idx & CODEGEN_XPAGE_IDX_MASK);
     memset(codegen_xpage_pidx_mask, 0, sizeof(codegen_xpage_pidx_mask));
@@ -5357,15 +5405,19 @@ codegen_xpage_record_src(codegen_xpage_page_t *p, uint32_t src_vp, uint32_t src_
 }
 
 void
-codegen_direct_revalidate_xpage(const uint32_t *const *pde_pt, const uint8_t *pde_fl)
+codegen_direct_revalidate_xpage(const uint32_t *const *pde_pt, const uint8_t *pde_fl, const uint32_t *pde_val)
 {
+    if (UNLIKELY(codegen_xpage_suppressed_dirty
+                 && ((tsc >= codegen_xpage_suppress_until_tsc)
+                     || ((codegen_xpage_suppress_until_tsc - tsc) > 5000000ull))))
+        codegen_xpage_restore_suppressed_need();
     if (codegen_xpage_active_cnt == 0)
         return;
 
     /* Scan the compact 12-byte dense hot array backwards so O(1) swap-delete
        in codegen_xpage_page_free() only moves already-processed tail entries.
-       Uses the shared precomputed pde_pt[]/pde_fl[] prepared by mem.c (zero
-       stamp checks, branchless 12-ahead PTE prefetch). */
+       Uses the shared precomputed pde_pt[]/pde_fl[]/pde_val[] prepared by mem.c
+       (zero stamp checks, branchless 12-ahead PTE prefetch, 4 MB PSE support). */
     for (int k = (int) codegen_xpage_active_cnt - 1; k >= 0; k--) {
 #if defined(__GNUC__) || defined(__clang__)
         if (k >= 12) {
@@ -5382,18 +5434,28 @@ codegen_direct_revalidate_xpage(const uint32_t *const *pde_pt, const uint8_t *pd
         const uint32_t  pidx      = vp >> 10;
         const uint8_t   dfl       = pde_fl[pidx];
         const uint32_t *dpt       = pde_pt[pidx];
+        int             dst_ok    = 0;
 
         if (LIKELY(!sup_only)) {
             if (LIKELY(dfl & 0x04u)) {
-                const uint32_t dpte = dpt[vp & 0x3ffu];
+                if (UNLIKELY(dfl & 0x80u)) {
+                    if (LIKELY(((pde_val[pidx] & ~0x3fffffu) | ((vp & 0x3ffu) << 12)) == pp))
+                        continue;
+                } else {
+                    const uint32_t dpte = dpt[vp & 0x3ffu];
 
-                if (LIKELY(((dpte & 0x25u) == 0x25u) && ((dpte & ~0xfffu) == pp)))
-                    continue;
+                    if (LIKELY(((dpte & 0x25u) == 0x25u) && ((dpte & ~0xfffu) == pp)))
+                        continue;
+                }
             }
         } else if (LIKELY(dfl & 0x02u)) {
-            const uint32_t dpte = dpt[vp & 0x3ffu];
-
-            if (LIKELY(((dpte & 0x21u) == 0x21u) && ((dpte & ~0xfffu) == pp))) {
+            if (UNLIKELY(dfl & 0x80u)) {
+                dst_ok = (((pde_val[pidx] & ~0x3fffffu) | ((vp & 0x3ffu) << 12)) == pp);
+            } else {
+                const uint32_t dpte = dpt[vp & 0x3ffu];
+                dst_ok              = (((dpte & 0x21u) == 0x21u) && ((dpte & ~0xfffu) == pp));
+            }
+            if (LIKELY(dst_ok)) {
                 const uint16_t sole = codegen_xpage_hot[k].sole_src_pde;
 
                 if (LIKELY(sole == pidx)) {
@@ -5462,11 +5524,18 @@ codegen_direct_revalidate_xpage(const uint32_t *const *pde_pt, const uint8_t *pd
                 const uint32_t spidx = svp >> 10;
 
                 if (pde_fl[spidx] & 0x01u) {
-                    const uint32_t spte = pde_pt[spidx][svp & 0x3ffu];
+                    if (pde_fl[spidx] & 0x80u) {
+                        if (((pde_val[spidx] & ~0x3fffffu) | ((svp & 0x3ffu) << 12)) == p->src_pp[i]) {
+                            any_src = 1;
+                            break;
+                        }
+                    } else {
+                        const uint32_t spte = pde_pt[spidx][svp & 0x3ffu];
 
-                    if ((spte & 0x01u) && ((spte & ~0xfffu) == p->src_pp[i])) {
-                        any_src = 1;
-                        break;
+                        if ((spte & 0x01u) && ((spte & ~0xfffu) == p->src_pp[i])) {
+                            any_src = 1;
+                            break;
+                        }
                     }
                 }
             }
@@ -5476,11 +5545,18 @@ codegen_direct_revalidate_xpage(const uint32_t *const *pde_pt, const uint8_t *pd
                     const uint32_t spidx = svp >> 10;
 
                     if (pde_fl[spidx] & 0x01u) {
-                        const uint32_t spte = pde_pt[spidx][svp & 0x3ffu];
+                        if (pde_fl[spidx] & 0x80u) {
+                            if (((pde_val[spidx] & ~0x3fffffu) | ((svp & 0x3ffu) << 12)) == codegen_xpage_src_pool[sn].phys_page) {
+                                any_src = 1;
+                                break;
+                            }
+                        } else {
+                            const uint32_t spte = pde_pt[spidx][svp & 0x3ffu];
 
-                        if ((spte & 0x01u) && ((spte & ~0xfffu) == codegen_xpage_src_pool[sn].phys_page)) {
-                            any_src = 1;
-                            break;
+                            if ((spte & 0x01u) && ((spte & ~0xfffu) == codegen_xpage_src_pool[sn].phys_page)) {
+                                any_src = 1;
+                                break;
+                            }
                         }
                     }
                 }
@@ -5518,9 +5594,15 @@ codegen_direct_revalidate_xpage(const uint32_t *const *pde_pt, const uint8_t *pd
             int                unlinked  = 0;
 
             if (pde_fl[spidx] & 0x01u) {
-                const uint32_t spte = pde_pt[spidx][src_vp & 0x3ffu];
+                int src_hit = 0;
 
-                if ((spte & 0x01u) && ((spte & ~0xfffu) == src_pp)) {
+                if (pde_fl[spidx] & 0x80u) {
+                    src_hit = (((pde_val[spidx] & ~0x3fffffu) | ((src_vp & 0x3ffu) << 12)) == src_pp);
+                } else {
+                    const uint32_t spte = pde_pt[spidx][src_vp & 0x3ffu];
+                    src_hit             = ((spte & 0x01u) && ((spte & ~0xfffu) == src_pp));
+                }
+                if (src_hit) {
                     const uint32_t psite = codegen_direct_sites[site].primary_site;
 
                     CPUPROF_COUNT(direct_unlinks_xpage, 1);
@@ -5606,6 +5688,11 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     int                    xpage;
     uint32_t               xp_vp;
     uint32_t               xp_pp;
+
+    const int xpage_suppressed = (tsc < codegen_xpage_suppress_until_tsc)
+                                 && ((codegen_xpage_suppress_until_tsc - tsc) <= 5000000ull);
+    if (UNLIKELY(codegen_xpage_suppressed_dirty && !xpage_suppressed))
+        codegen_xpage_restore_suppressed_need();
 
     /* Fast L2-resident bitmap filter: skip ineligible sites and sites already
        full (direct target patched, or all ways of a 4-way indirect cache full)
@@ -5728,6 +5815,25 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
             }
         }
     }
+    if (xpage && !(src->status & CPU_STATUS_PMODE)) {
+        /* Real-mode blocks cannot execute with paging enabled, and addresses
+           below 1 MB are invariant across A20 and CR0.PE/PG toggles (invalidated
+           only on mem_exec_gen changes). Keep BIOS/NTLDR real-mode chains live
+           across CR0 toggle storms without xpage SMC thrashing. */
+        const uint32_t blk_p2_va = (block->pc + ((block->flags & CODEBLOCK_BYTE_MASK) ? 0x40u : 0x400u)) & ~0xfffu;
+        if ((src->pc < 0x100000u) && (block->pc < 0x100000u) && (block->phys == block->pc)
+            && (!block->page_mask2 || ((blk_p2_va < 0x100000u) && ((block->phys_2 & ~0xfffu) == blk_p2_va)))) {
+            xpage = 0;
+            if (!codegen_xpage_rm_any)
+                codegen_xpage_rm_exec_gen = mem_exec_gen;
+            codegen_xpage_rm_any = 1;
+        }
+    }
+    if (xpage && UNLIKELY(xpage_suppressed)) {
+        from->direct_need              = 0;
+        codegen_xpage_suppressed_dirty = 1;
+        return;
+    }
     int xp_sup = 0;
     if (xpage && (cr0 >> 31) && (CPL != 3)) {
         const uint32_t pd_phys = cr3 & ~0xfffu;
@@ -5737,6 +5843,9 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
         if (pd_base != NULL) {
             const uint32_t *pd      = (const uint32_t *) (pd_base + (pd_phys & (MEM_GRANULARITY_SIZE - 1)));
             const uint32_t  dst_pde = pd[xp_vp >> 10];
+            const uint32_t  src_pde = pd[src->pc >> 22];
+            const int       src_sup = ((src_pde & 0x85u) == 0x01u)
+                                      || ((cr4 & CR4_PSE) && ((src_pde & 0x85u) == 0x81u));
 
             if ((dst_pde & 0x81u) == 0x01u) {
                 const uint32_t pt_phys = dst_pde & ~0xfffu;
@@ -5749,11 +5858,22 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
                     if ((dst_pte & ~0xfffu) == xp_pp) {
                         if (((dst_pde & 0x25u) == 0x25u) && ((dst_pte & 0x25u) == 0x25u)) {
                             ok = 1;
-                        } else if (((dst_pde & 0x21u) == 0x21u) && ((dst_pte & 0x21u) == 0x21u)
-                                   && ((pd[src->pc >> 22] & 0x85u) == 0x01u)) {
+                        } else if (((dst_pde & 0x21u) == 0x21u) && ((dst_pte & 0x21u) == 0x21u) && src_sup) {
                             xp_sup = 1;
                             ok     = 1;
                         }
+                    }
+                }
+            } else if ((cr4 & CR4_PSE) && ((dst_pde & 0x81u) == 0x81u)
+                       && !((cpu_features & CPU_FEATURE_PSE36) && (dst_pde & 0x1e000u))) {
+                const uint32_t pse_pp = (dst_pde & ~0x3fffffu) | ((xp_vp & 0x3ffu) << 12);
+
+                if (pse_pp == xp_pp) {
+                    if ((dst_pde & 0x25u) == 0x25u) {
+                        ok = 1;
+                    } else if (((dst_pde & 0x21u) == 0x21u) && src_sup) {
+                        xp_sup = 1;
+                        ok     = 1;
                     }
                 }
             }

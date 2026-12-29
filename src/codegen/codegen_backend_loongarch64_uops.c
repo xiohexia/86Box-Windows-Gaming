@@ -673,6 +673,8 @@ codegen_LOAD_FUNC_ARG0(codeblock_t *block, uop_t *uop)
 
     if (REG_IS_W(src_size)) {
         host_loong64_UBFX_D(block, REG_ARG0, src_reg, 0, 16);
+    } else if (REG_IS_L(src_size)) {
+        host_loong64_UBFX_D(block, REG_ARG0, src_reg, 0, 32);
     } else
         fatal("codegen_LOAD_FUNC_ARG0 %02x\n", uop->src_reg_a_real);
 
