@@ -45,7 +45,7 @@ Tested Games (Windows 98 SE, Pentium III 1400 MHz + Radeon 8500 AGP)
 Requirements & Notes
 --------------------
 
-* **Host OS & Prebuilt Releases:** Developed and tested primarily on **64-bit Windows (MSYS2 UCRT64)** with a Vulkan-capable GPU. Prebuilt **Windows x64** and **Linux x86_64** binaries are published on the [Releases](https://github.com/xiohexia/86Box-Windows-Gaming/releases) page (POSIX codepaths are implemented for Vulkan and `86Box-hub`, though Linux builds have had lighter runtime testing and macOS is currently unsupported).
+* **Host OS & Prebuilt Releases:** Developed and tested primarily on **64-bit Windows (MSYS2 UCRT64)** with a Vulkan-capable GPU. Prebuilt **Windows x64**, **Linux x86_64**, and experimental **Windows ARM64** / **Linux ARM64** binaries are published on the [Releases](https://github.com/xiohexia/86Box-Windows-Gaming/releases) page (ARM64 builds use upstream's ARM64 dynarec + Radeon Vulkan + `86Box-hub` without the x86-64-only JIT passes; macOS is currently unsupported).
 * **ROMs:** Standard 86Box ROMs are required from the [86Box ROMs repository](https://github.com/86Box/roms). Copyrighted ATI Radeon VBIOS dumps are **not** included in this repository — place your own dumps under `roms/video/ati_radeon/` matching the exact filenames expected by the implemented cards:
   * **ATI Radeon 7200 PCI (R100)** (`ati_radeon_7200_pci`) / **ATI Radeon 7200 AGP (R100)** (`ati_radeon_7200_agp`):
     * `roms/video/ati_radeon/radeon7200_155-155mhz.VBI`

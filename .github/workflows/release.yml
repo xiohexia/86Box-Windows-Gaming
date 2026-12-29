@@ -1,4 +1,4 @@
-name: Release (Windows x64 & Linux x86_64)
+name: Release (Windows & Linux — x64 & ARM64)
 
 on:
   push:
@@ -128,6 +128,96 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-windows-arm64:
+    name: Windows ARM64 (Static Qt 6, experimental)
+    runs-on: windows-11-arm
+    continue-on-error: true
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up MSYS2 (CLANGARM64)
+        uses: ./.github/actions/setup-msys2
+        with:
+          msystem: CLANGARM64
+          qt5: false
+
+      - name: Configure CMake (regular, static Qt 6)
+        shell: msys2 {0}
+        run: >-
+          cmake -S . -B build/regular --preset regular
+          -DQT=ON
+          -DUSE_QT6=ON
+          -DSTATIC_BUILD=ON
+
+      - name: Build 86Box and 86Box-hub
+        shell: msys2 {0}
+        run: cmake --build build/regular
+
+      - name: Stage and verify static binaries
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          rm -rf build/stage dist
+          mkdir -p build/stage dist
+          cmake --install build/regular --prefix build/stage
+
+          test -f build/stage/86Box.exe
+          test -f build/stage/86Box-hub.exe
+
+          echo "=== Staged files ==="
+          ls -lh build/stage/
+
+          OBJDUMP=$(command -v objdump || command -v llvm-objdump)
+          for bin in build/stage/86Box.exe build/stage/86Box-hub.exe; do
+            echo "=== DLL imports: $bin ==="
+            deps=$("$OBJDUMP" -p "$bin" | awk '/DLL Name:/ {print $NF}')
+            echo "$deps"
+            if echo "$deps" | grep -iE '(libgcc|libstdc\+\+|libc\+\+|libwinpthread|Qt6|SDL3|zlib|libpng|zstd)'; then
+              echo "ERROR: Unexpected non-system DLL dependency in $bin"
+              exit 1
+            fi
+          done
+
+          cp README.md COPYING build/stage/
+
+      - name: Package portable ZIP
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $version = $env:GITHUB_REF_NAME
+          } else {
+            $version = "dev-" + $env:GITHUB_SHA.Substring(0, 7)
+          }
+          $zipName = "86Box-Windows-Gaming-$version-win-arm64.zip"
+          $zipPath = Join-Path (Resolve-Path dist) $zipName
+
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            Push-Location build/stage
+            7z a -tzip -mx=5 "$zipPath" *
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Pop-Location
+          } else {
+            Compress-Archive -Path build/stage/* -DestinationPath "$zipPath" -CompressionLevel Optimal
+          }
+
+          echo "zip_path=dist/$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload Windows ARM64 artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-windows-arm64
+          path: ${{ steps.package.outputs.zip_path }}
+          if-no-files-found: error
+          retention-days: 14
+
   build-linux-x86_64:
     name: Linux x86_64 (Qt 6 AppImage + 86Box-hub)
     runs-on: ubuntu-26.04
@@ -245,9 +335,127 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-linux-arm64:
+    name: Linux ARM64 (Qt 6 AppImage + 86Box-hub, experimental)
+    runs-on: ubuntu-26.04-arm
+    continue-on-error: true
+    timeout-minutes: 60
+
+    steps:
+      - name: Install dependencies
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          build-essential
+          ninja-build
+          cmake
+          pkg-config
+          libfreetype-dev
+          libgles2-mesa-dev
+          libsdl3-dev
+          libpng-dev
+          libsndfile1-dev
+          libc6-dev
+          librtmidi-dev
+          libopenal-dev
+          libslirp-dev
+          libfluidsynth-dev
+          libvdeplug-dev
+          libserialport-dev
+          libzstd-dev
+          libarchive-dev
+          libvulkan-dev
+          qt6-base-dev
+          qt6-base-private-dev
+          qt6-tools-dev
+          qt6-tools-dev-tools
+          qt6-l10n-tools
+          qt6-translations-l10n
+          libevdev-dev
+          libxkbcommon-x11-dev
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Configure CMake (regular, Qt 6 + Vulkan)
+        run: >-
+          cmake -S . -B build/regular --preset regular
+          -DQT=ON
+          -DUSE_QT6=ON
+          -DSDL2=OFF
+          -DUSE_SDL_SHADER=OFF
+
+      - name: Build 86Box and 86Box-hub
+        run: cmake --build build/regular
+
+      - name: Download linuxdeploy
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/linuxdeploy"
+          cd "$RUNNER_TEMP/linuxdeploy"
+          curl -fsSLO "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-aarch64.AppImage"
+          curl -fsSLO "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-qt-aarch64.AppImage"
+          sha256sum --check <<'EOF'
+          620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff  linuxdeploy-aarch64.AppImage
+          bf1c24aff6d749b5cf423afad6f15abd4440f81dec1aab95706b25f6667cdcf1  linuxdeploy-plugin-qt-aarch64.AppImage
+          EOF
+          chmod +x *.AppImage
+          echo "$RUNNER_TEMP/linuxdeploy" >> "$GITHUB_PATH"
+
+      - name: Build AppImage and package Linux ARM64 tarball
+        id: package
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          ARCH: aarch64
+          QMAKE: /usr/lib/qt6/bin/qmake
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            VERSION="$GITHUB_REF_NAME"
+          else
+            VERSION="dev-${GITHUB_SHA:0:7}"
+          fi
+
+          rm -rf AppDir dist
+          mkdir -p dist/stage
+
+          DESTDIR="$PWD/AppDir" cmake --install build/regular --prefix /usr
+          test -x AppDir/usr/bin/86Box
+          test -x AppDir/usr/bin/86Box-hub
+
+          libdir=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+          mkdir -p AppDir/usr/lib
+          cp -L "/usr/lib/$libdir/libvdeplug.so" "/usr/lib/$libdir/libpng16.so" AppDir/usr/lib/
+
+          APPIMAGE_NAME="86Box-Windows-Gaming-${VERSION}-aarch64.AppImage"
+          LDAI_OUTPUT="${APPIMAGE_NAME}" linuxdeploy-aarch64.AppImage \
+            --appdir AppDir --plugin qt --output appimage \
+            --desktop-file AppDir/usr/share/applications/net.86box.86Box.desktop \
+            --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/net.86box.86Box.png
+          mv "${APPIMAGE_NAME}" "dist/stage/${APPIMAGE_NAME}"
+
+          cp build/regular/src/86Box-hub dist/stage/86Box-hub
+          chmod +x dist/stage/86Box-hub "dist/stage/${APPIMAGE_NAME}"
+          cp README.md COPYING dist/stage/
+
+          TAR_NAME="86Box-Windows-Gaming-${VERSION}-linux-arm64.tar.gz"
+          tar -czf "dist/${TAR_NAME}" -C dist/stage .
+          ls -lh dist/stage dist/
+
+          echo "tar_path=dist/${TAR_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Linux ARM64 artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-linux-arm64
+          path: ${{ steps.package.outputs.tar_path }}
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: Attest & Publish Release
-    needs: [build-windows-x64, build-linux-x86_64]
+    needs: [build-windows-x64, build-linux-x86_64, build-windows-arm64, build-linux-arm64]
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
