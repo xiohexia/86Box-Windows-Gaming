@@ -618,6 +618,15 @@ typedef struct radeon_vk_t {
     uint32_t       gpu_depth_pitch;
     uint32_t       gpu_depth_fmt;
 
+    /* Per-Z-buffer pending depth/stencil fast-clear table (survives intervening offscreen/cubemap passes) */
+    struct {
+        uint32_t zb_off;
+        int      mode;
+        uint32_t val;
+        float    z;
+        uint32_t stencil;
+    } pending_zb[16];
+
     /* 1x1 White Dummy 2D & Cube Textures */
     VkImage        dummy_img;
     VkDeviceMemory dummy_mem;
@@ -846,6 +855,8 @@ rvk_align_vb(uint32_t val, uint32_t stride)
 {
     if (stride == 24u || stride == 48u)
         return ((val + 47u) / 48u) * 48u; /* lcm(16, 24/48) = 48: 16B SSE + 24B/48B stride aligned */
+    if (stride == 36u)
+        return ((val + 143u) / 144u) * 144u; /* lcm(16, 36) = 144: 16B SSE + 36B stride aligned */
     if (stride == 40u)
         return ((val + 79u) / 80u) * 80u; /* lcm(16, 40) = 80: 16B SSE + 40B stride aligned */
     return rvk_align_up(val, stride);
@@ -1635,7 +1646,7 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
         vattrs[12].offset  = 48u; /* WEIGHTS = (1, 0, 0, 0) */
         vattrs[14].offset  = 48u; /* PTSZ/SHIN/PVMS = (1, 0, 0, 0) */
         vattrs[15].offset  = 64u; /* DISCRETE_FOG = (1, 0, 0, 1) */
-    } else if (key->compact_vtx >= 8u && key->compact_vtx <= 15u) {
+    } else if (key->compact_vtx >= 8u && key->compact_vtx <= 16u) {
         /* R200 compact native vertex layouts (zero-copy eligible with vram_buf):
            - 8  (32B): D3D8 PVS attr0=POS3f, attr1=BGRA8, attr2=TC0_2f, attr3=TC1_2f
            - 9  (24B): D3D8 PVS attr0=POS3f, attr1=BGRA8, attr2=TC0_2f
@@ -1644,12 +1655,14 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
            - 12 (24B): FF TCL   attr0=POS3f@0, attr2=BGRA8@12, attr6=TC0_2f@16
            - 13 (40B): D3D8 PVS attr0=POS3f, attr1=BGRA8, attr2=TC0_2f, attr3=TC1_2f, attr4=TC2_2f
            - 14 (48B): D3D8 PVS attr0=POS3f, attr1=BGRA8, attr2=TC0_2f, attr3=TC1_2f, attr4=TC2_2f, attr5=TC3_2f
-           - 15 (40B): D3D8 PVS attr0=POS3f@0, [skip 16B], attr3=BGRA8@28, attr4=TC0_2f@32 */
+           - 15 (40B): D3D8 PVS attr0=POS3f@0, [skip 16B], attr3=BGRA8@28, attr4=TC0_2f@32
+           - 16 (36B): D3D9 PVS attr0=POS3f@0, attr1=NORM3f@12, [skip 4B], attr2=TC0_2f@28 */
         VkFormat cfmt       = vk->bgra_vtx_supported ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
         vbinds[0].stride    = (key->compact_vtx == 10u) ? 16u
                             : ((key->compact_vtx == 9u || key->compact_vtx == 12u) ? 24u
-                               : ((key->compact_vtx == 11u || key->compact_vtx == 13u || key->compact_vtx == 15u) ? 40u
-                                  : ((key->compact_vtx == 14u) ? 48u : (uint32_t) sizeof(radeon_vk_vtx32_t))));
+                               : ((key->compact_vtx == 16u) ? 36u
+                                  : ((key->compact_vtx == 11u || key->compact_vtx == 13u || key->compact_vtx == 15u) ? 40u
+                                     : ((key->compact_vtx == 14u) ? 48u : (uint32_t) sizeof(radeon_vk_vtx32_t)))));
         vbinds[1].binding   = 1;
         vbinds[1].stride    = 0;
         vbinds[1].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
@@ -1664,7 +1677,14 @@ rvk_get_pipeline(radeon_vk_t *vk, const rvk_pipe_key_t *key)
         vattrs[0].binding  = 0u;
         vattrs[0].format   = VK_FORMAT_R32G32B32_SFLOAT;
         vattrs[0].offset   = 0u;
-        if (key->compact_vtx == 11u || key->compact_vtx == 15u) {
+        if (key->compact_vtx == 16u) {
+            vattrs[1].binding = 0u;
+            vattrs[1].format  = VK_FORMAT_R32G32B32_SFLOAT;
+            vattrs[1].offset  = 12u;
+            vattrs[2].binding = 0u;
+            vattrs[2].format  = VK_FORMAT_R32G32_SFLOAT;
+            vattrs[2].offset  = 28u;
+        } else if (key->compact_vtx == 11u || key->compact_vtx == 15u) {
             vattrs[1].offset  = 80u; /* R200 NORM0 default = (0, 0, 1, 1) */
             if (key->compact_vtx == 11u) {
                 vattrs[2].binding = 0u;
@@ -2950,10 +2970,15 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     radeon_vk_t *vk      = dev->r3d.vk;
     uint32_t     raw_off = dev->r200.tex[unit].offset;
     uint32_t     txfmt   = dev->r200.tex[unit].format;
+    uint32_t     txfmtx  = dev->r200.tex[unit].format_x;
     uint32_t     txfilt  = dev->r200.tex[unit].filter;
     uint32_t     txsize  = dev->r200.tex[unit].size;
     uint32_t     txpitch = dev->r200.tex[unit].pitch;
-    int          is_cube = !!(txfmt & RADEON_TXFORMAT_CUBIC_MAP_ENABLE);
+    int          mp_en   = !!(dev->r3d.pp_cntl & R200_PP_CNTL_MULTI_PASS_ENABLE);
+    int          p2_cube = !!((dev->r3d.pp_cntl >> (4 + unit)) & 1u) && (((txfmtx >> 16) & 7u) == 1u);
+    int          p1_cube = mp_en && !!((dev->r200.pp_cntl_x >> unit) & 1u)
+        && (((dev->r200.tex[unit].multi_ctl >> 1) & 7u) == 1u);
+    int          is_cube = !!(txfmt & RADEON_TXFORMAT_CUBIC_MAP_ENABLE) || p2_cube || p1_cube;
     *out_is_cube         = is_cube;
 
     /* Per-unit static VRAM / same-CP-drain AGP fast path (2D) — check BEFORE decoding dims/mips */
@@ -4039,11 +4064,12 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     uint32_t vtx_stride = (compact_vtx == 6) ? (uint32_t) sizeof(radeon_r200_vertex_t)
         : ((compact_vtx == 10) ? 16u
            : ((compact_vtx == 3 || compact_vtx == 9 || compact_vtx == 12) ? 24u
-              : ((compact_vtx == 5 || compact_vtx == 11 || compact_vtx == 13 || compact_vtx == 15) ? 40u
-                 : ((compact_vtx == 14) ? 48u
-                    : ((compact_vtx == 2 || compact_vtx == 4 || compact_vtx == 7 || compact_vtx == 8) ? (uint32_t) sizeof(radeon_vk_vtx32_t)
-                       : ((compact_vtx == 1) ? (uint32_t) sizeof(radeon_vk_vtx64_t)
-                          : (uint32_t) sizeof(radeon_vk_vertex_t)))))));
+              : ((compact_vtx == 16) ? 36u
+                 : ((compact_vtx == 5 || compact_vtx == 11 || compact_vtx == 13 || compact_vtx == 15) ? 40u
+                    : ((compact_vtx == 14) ? 48u
+                       : ((compact_vtx == 2 || compact_vtx == 4 || compact_vtx == 7 || compact_vtx == 8) ? (uint32_t) sizeof(radeon_vk_vtx32_t)
+                          : ((compact_vtx == 1) ? (uint32_t) sizeof(radeon_vk_vtx64_t)
+                             : (uint32_t) sizeof(radeon_vk_vertex_t))))))));
     uint32_t vb_bytes   = num_verts * vtx_stride;
     uint32_t ib_bytes   = num_indices * (uint32_t) sizeof(uint16_t);
     uint32_t ib_alloc   = rvk_align_up(ib_bytes, 16u);
@@ -4054,7 +4080,7 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     } else if (vk->num_draws >= RVK_MAX_DRAWS) {
         radeon_vk_flush_ex(dev, 0, 0, 0);
     }
-    if (RVK_VB_DEF_BYTES + 80u + vb_bytes > (vk->vb.size >> 1) || ib_alloc > (vk->ib.size >> 1))
+    if (RVK_VB_DEF_BYTES + 144u + vb_bytes > (vk->vb.size >> 1) || ib_alloc > (vk->ib.size >> 1))
         return;
 
     if (vk->num_draws == 0u) {
@@ -4668,14 +4694,17 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                 for (uint32_t b = b0; b <= b1; b++)
                     vk->vram_block_used_batch[b] = vk->batch_id;
                 uint32_t boff = (vtx_stride == 24u) ? (vram_off % 24u)
-                    : ((vtx_stride == 40u) ? (vram_off % 40u)
-                       : ((vtx_stride == 48u) ? (vram_off % 48u) : (vram_off & (vtx_stride - 1u))));
+                    : ((vtx_stride == 36u) ? (vram_off % 36u)
+                       : ((vtx_stride == 40u) ? (vram_off % 40u)
+                          : ((vtx_stride == 48u) ? (vram_off % 48u) : (vram_off & (vtx_stride - 1u)))));
                 base_vtx      = (vtx_stride == 24u) ? ((vram_off - boff) / 24u)
-                    : ((vtx_stride == 40u) ? ((vram_off - boff) / 40u)
-                       : ((vtx_stride == 48u) ? ((vram_off - boff) / 48u)
-                          : ((vtx_stride == 16u) ? (vram_off >> 4)
-                             : ((vtx_stride == 32u) ? (vram_off >> 5)
-                                : ((vtx_stride == 64u) ? (vram_off >> 6) : (vram_off >> 7))))));
+                    : ((vtx_stride == 36u) ? ((vram_off - boff) / 36u)
+                       : ((vtx_stride == 40u) ? ((vram_off - boff) / 40u)
+                          : ((vtx_stride == 48u) ? ((vram_off - boff) / 48u)
+                             : ((vtx_stride == 16u) ? (vram_off >> 4)
+                                : ((vtx_stride == 32u) ? (vram_off >> 5)
+                                   : ((vtx_stride == 64u) ? (vram_off >> 6)
+                                      : ((vtx_stride == 256u) ? (vram_off >> 8) : (vram_off >> 7))))))));
                 use_vram_vb   = 1u;
                 vb_bind_off   = (uint8_t) boff;
                 vk->perf_vb_hits++;
@@ -4690,11 +4719,12 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         vk->vb_used = vb_off + vb_bytes;
         base_vtx    = (vtx_stride == 256u) ? (vb_off >> 8)
             : ((vtx_stride == 24u) ? (vb_off / 24u)
-               : ((vtx_stride == 40u) ? (vb_off / 40u)
-                  : ((vtx_stride == 48u) ? (vb_off / 48u)
-                     : ((vtx_stride == 16u) ? (vb_off >> 4)
-                        : ((vtx_stride == 32u) ? (vb_off >> 5)
-                           : ((vtx_stride == 64u) ? (vb_off >> 6) : (vb_off >> 7)))))));
+               : ((vtx_stride == 36u) ? (vb_off / 36u)
+                  : ((vtx_stride == 40u) ? (vb_off / 40u)
+                     : ((vtx_stride == 48u) ? (vb_off / 48u)
+                        : ((vtx_stride == 16u) ? (vb_off >> 4)
+                           : ((vtx_stride == 32u) ? (vb_off >> 5)
+                              : ((vtx_stride == 64u) ? (vb_off >> 6) : (vb_off >> 7))))))));
     }
 
     uint32_t ib_off = vk->ib_used;
@@ -5929,9 +5959,33 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
         }
     }
 
-    int use_fc_depth = vk->batch_uses_depth
-        && dev->r3d.zb_fast_clear
-        && (dev->r3d.zb_fast_clear_off == vk->batch_depth_offset || dev->r3d.zb_fast_clear_off == 0u);
+    int      use_fc_depth  = 0;
+    int      fc_zb_mode    = 0;
+    uint32_t fc_zb_val     = 0u;
+    float    fc_zb_z       = 1.0f;
+    uint32_t fc_zb_stencil = 0u;
+    if (vk->batch_uses_depth) {
+        for (int k = 0; k < 16; k++) {
+            if (vk->pending_zb[k].mode != 0
+                && (vk->pending_zb[k].zb_off == vk->batch_depth_offset || vk->pending_zb[k].zb_off == 0u)) {
+                use_fc_depth         = 1;
+                fc_zb_mode           = vk->pending_zb[k].mode;
+                fc_zb_val            = vk->pending_zb[k].val;
+                fc_zb_z              = vk->pending_zb[k].z;
+                fc_zb_stencil        = vk->pending_zb[k].stencil;
+                vk->pending_zb[k].mode = 0;
+                break;
+            }
+        }
+        if (!use_fc_depth && dev->r3d.zb_fast_clear
+            && (dev->r3d.zb_fast_clear_off == vk->batch_depth_offset || dev->r3d.zb_fast_clear_off == 0u)) {
+            use_fc_depth  = 1;
+            fc_zb_mode    = dev->r3d.zb_fast_clear;
+            fc_zb_val     = dev->r3d.zb_fast_clear_val;
+            fc_zb_z       = dev->r3d.zb_fast_clear_z;
+            fc_zb_stencil = dev->r3d.zb_fast_clear_stencil;
+        }
+    }
 
     int need_color_upload = !use_fc_color
         && (!vk->gpu_color_valid
@@ -6076,14 +6130,14 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
     }
 
     if (use_fc_depth) {
-        if (dev->r3d.zb_fast_clear == 2) {
+        if (fc_zb_mode == 2) {
             job.clear_ds.depth   = 1.0f;
             job.clear_ds.stencil = 0u;
-        } else if (dev->r3d.zb_fast_clear == 3) {
-            job.clear_ds.depth   = dev->r3d.zb_fast_clear_z;
-            job.clear_ds.stencil = dev->r3d.zb_fast_clear_stencil;
+        } else if (fc_zb_mode == 3) {
+            job.clear_ds.depth   = fc_zb_z;
+            job.clear_ds.stencil = fc_zb_stencil;
         } else {
-            uint32_t zv = dev->r3d.zb_fast_clear_val;
+            uint32_t zv = fc_zb_val;
             if (vk->batch_depth_fmt == RADEON_DEPTH_FORMAT_16BIT_INT_Z) {
                 job.clear_ds.depth   = (float) (zv & 0xffffu) * (1.0f / 65535.0f);
                 job.clear_ds.stencil = 0u;
@@ -6099,7 +6153,8 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
             }
         }
         vk->depth_layout_ready = 1;
-        dev->r3d.zb_fast_clear = 0;
+        if (dev->r3d.zb_fast_clear_off == vk->batch_depth_offset || dev->r3d.zb_fast_clear_off == 0u)
+            dev->r3d.zb_fast_clear = 0;
     } else if (need_depth_upload || depth_copy_src != VK_NULL_HANDLE || job.clear_depth_init) {
         vk->depth_layout_ready = 1;
     }
@@ -6465,6 +6520,10 @@ radeon_vk_invalidate_mc(radeon_t *dev, uint32_t mc_start, uint32_t mc_end)
                 s->gpu_depth_valid = 0;
         }
     }
+    for (int k = 0; k < 16; k++) {
+        if (vk->pending_zb[k].mode != 0 && vk->pending_zb[k].zb_off >= mc_start && vk->pending_zb[k].zb_off < mc_end)
+            vk->pending_zb[k].mode = 0;
+    }
     if (vk->cur_rt_idx >= 0 && vk->cur_rt_idx < (int) RVK_MAX_RT_SLOTS) {
         vk->gpu_color_valid = vk->rt_slots[vk->cur_rt_idx].gpu_color_valid;
         vk->vram_dirty      = vk->rt_slots[vk->cur_rt_idx].vram_dirty;
@@ -6753,6 +6812,46 @@ radeon_vk_prepare_depth_fast_clear(radeon_t *dev)
        of the earlier draws in this pass read or wrote the depth/stencil buffer
        (e.g. 2D menu/skybox backdrop quads drawn with Z_ENABLE=0). */
     return !vk->batch_uses_depth;
+}
+
+void
+radeon_vk_arm_depth_fast_clear(radeon_t *dev, uint32_t zb_off, int mode,
+                               uint32_t val, float z, uint32_t stencil)
+{
+    radeon_vk_t *vk = dev->r3d.vk;
+    if (!vk || !vk->ready || mode == 0)
+        return;
+
+    rvk_save_cur_rt(vk);
+    uint32_t rt_hi = vk->rt_slots_hi <= RVK_MAX_RT_SLOTS ? vk->rt_slots_hi : RVK_MAX_RT_SLOTS;
+    for (uint32_t i = 0; i < rt_hi; i++) {
+        if (vk->rt_slots[i].gpu_depth_valid && vk->rt_slots[i].gpu_depth_off == zb_off)
+            vk->rt_slots[i].gpu_depth_valid = 0;
+    }
+    if (vk->gpu_depth_valid && vk->gpu_depth_off == zb_off)
+        vk->gpu_depth_valid = 0;
+
+    int free_idx = -1;
+    for (int k = 0; k < 16; k++) {
+        if (vk->pending_zb[k].mode != 0 && vk->pending_zb[k].zb_off == zb_off) {
+            vk->pending_zb[k].mode    = mode;
+            vk->pending_zb[k].val     = val;
+            vk->pending_zb[k].z       = z;
+            vk->pending_zb[k].stencil = stencil;
+            return;
+        }
+        if (vk->pending_zb[k].mode == 0 && free_idx < 0)
+            free_idx = k;
+    }
+    if (free_idx < 0) {
+        memmove(&vk->pending_zb[0], &vk->pending_zb[1], 15u * sizeof(vk->pending_zb[0]));
+        free_idx = 15;
+    }
+    vk->pending_zb[free_idx].zb_off  = zb_off;
+    vk->pending_zb[free_idx].mode    = mode;
+    vk->pending_zb[free_idx].val     = val;
+    vk->pending_zb[free_idx].z       = z;
+    vk->pending_zb[free_idx].stencil = stencil;
 }
 
 void
@@ -7577,6 +7676,7 @@ radeon_vk_reset(radeon_vk_t *vk)
         vk->rt_slots[i].pending_fc         = 0;
         vk->rt_slots[i].render_gen         = 0u;
     }
+    memset(vk->pending_zb, 0, sizeof(vk->pending_zb));
     for (uint32_t i = 0; i < RVK_MAX_GPU_CUBES; i++)
         rvk_destroy_gpu_cube(vk, &vk->gpu_cubes[i]);
     vk->pvs_scan_gen = UINT32_MAX;
@@ -7830,6 +7930,12 @@ int
 radeon_vk_prepare_depth_fast_clear(UNUSED(radeon_t *dev))
 {
     return 0;
+}
+
+void
+radeon_vk_arm_depth_fast_clear(UNUSED(radeon_t *dev), UNUSED(uint32_t zb_off), UNUSED(int mode),
+                               UNUSED(uint32_t val), UNUSED(float z), UNUSED(uint32_t stencil))
+{
 }
 
 void

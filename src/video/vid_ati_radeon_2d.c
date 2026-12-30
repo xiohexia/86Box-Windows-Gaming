@@ -454,6 +454,7 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
                     dev->r3d.zb_fast_clear_off  = zb_off;
                     dev->r3d.zb_fast_clear_val  = clr;
                     dev->r3d.zb_dirty_from_vram = 0;
+                    radeon_vk_arm_depth_fast_clear(dev, zb_off, 1, clr, 1.0f, 0u);
                     return;
                 }
                 if (dev->r3d.draw_count > 0u

@@ -1053,6 +1053,12 @@ radeon_cp_read(radeon_t *dev, uint32_t addr, int *handled)
             return dev->cp_rb_wptr_delay;
         case RADEON_CP_IB_BASE:
             return dev->cp_ib_base;
+        case RADEON_CP_DMA_SRC:
+            return dev->cp_dma_src;
+        case RADEON_CP_DMA_DST:
+            return dev->cp_dma_dst;
+        case RADEON_CP_DMA_CMD:
+            return 0;
         case RADEON_CP_IB_BUFSZ:
             return dev->cp_ib_bufsz;
         case RADEON_CP_CSQ_CNTL:
@@ -1156,6 +1162,15 @@ radeon_cp_write(radeon_t *dev, uint32_t addr, uint32_t val)
             return 1;
         case RADEON_CP_RB_WPTR_DELAY:
             dev->cp_rb_wptr_delay = val;
+            return 1;
+        case RADEON_CP_DMA_SRC:
+            dev->cp_dma_src = val;
+            return 1;
+        case RADEON_CP_DMA_DST:
+            dev->cp_dma_dst = val;
+            return 1;
+        case RADEON_CP_DMA_CMD:
+            radeon_3d_cp_dma_exec(dev, dev->cp_dma_src, dev->cp_dma_dst, val);
             return 1;
         case RADEON_CP_IB_BASE:
             dev->cp_ib_base = val;

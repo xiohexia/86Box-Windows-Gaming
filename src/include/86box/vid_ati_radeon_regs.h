@@ -306,6 +306,9 @@
 #define RADEON_CP_RB_WPTR           0x0714
 #define RADEON_CP_RB_WPTR_DELAY     0x0718
 #define RADEON_CP_RB_RPTR_WR        0x071c
+#define RADEON_CP_DMA_SRC           0x0720
+#define RADEON_CP_DMA_DST           0x0724
+#define RADEON_CP_DMA_CMD           0x0728
 #define RADEON_CP_IB_BASE           0x0738
 #define RADEON_CP_IB_BUFSZ          0x073c
 #define RADEON_CP_CSQ_CNTL          0x0740

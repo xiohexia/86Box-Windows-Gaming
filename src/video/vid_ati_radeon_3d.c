@@ -904,8 +904,18 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             return 1;
         case RADEON_RE_WIDTH_HEIGHT:
             /* RE_WIDTH_HEIGHT is a dynamic hardware viewport clip rect (bottom-right),
-               not the RT dimensions; changing it never flushes or reallocates the RT. */
-            dev->r3d.re_width_height = val;
+               not the RT dimensions; changing it never flushes or reallocates the RT.
+               Refresh LFB RT bounds on display-pitched targets so switching from a
+               2x vertical FSAA RT (e.g. 1280x2048) back to the 1280x1024 backbuffer
+               shrinks col_vram_end instead of triggering spurious readbacks on nearby
+               VRAM vertex/index buffers. */
+            if (dev->r3d.re_width_height != val) {
+                dev->r3d.re_width_height = val;
+                uint32_t cp     = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
+                uint32_t disp_w = (dev->svga.hdisp >= 320) ? (uint32_t) dev->svga.hdisp : 0u;
+                if (disp_w > 0u && cp >= disp_w && cp <= disp_w + 128u)
+                    radeon_3d_update_rt_bounds(dev);
+            }
             return 1;
         case RADEON_RB3D_COLORPITCH:
             if (dev->r3d.rb3d_colorpitch != val) {
@@ -3658,11 +3668,14 @@ r200_3d_submit_verts(radeon_t *dev, uint32_t op, uint32_t vf_cntl,
                 if (z_eq && c00 && c10 && c01 && c11
                     && min_x <= 0.5f && min_y <= 0.5f
                     && max_x >= req_x && max_y >= req_y) {
+                    uint32_t zb_off = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
+                    uint32_t s_val  = s_en ? (dev->r3d.rb3d_stencilrefmask & 0xffu) : 0u;
                     dev->r3d.zb_fast_clear         = 3;
-                    dev->r3d.zb_fast_clear_off     = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
+                    dev->r3d.zb_fast_clear_off     = zb_off;
                     dev->r3d.zb_fast_clear_z       = z0;
-                    dev->r3d.zb_fast_clear_stencil = s_en ? (dev->r3d.rb3d_stencilrefmask & 0xffu) : 0u;
+                    dev->r3d.zb_fast_clear_stencil = s_val;
                     dev->r3d.zb_dirty_from_vram    = 0;
+                    radeon_vk_arm_depth_fast_clear(dev, zb_off, 3, 0u, z0, s_val);
                     dev->r3d.draw_count++;
                     return;
                 }
@@ -4607,7 +4620,8 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                - Mode 7  (compact=12, 24B): FF TCL     POS3f + BGRA8 + TC0 (non-PSC)
                - Mode 8  (compact=13, 40B): D3D8 PVS   POS3f + BGRA8 + TC0 + TC1 + TC2
                - Mode 9  (compact=14, 48B): D3D8 PVS   POS3f + BGRA8 + TC0 + TC1 + TC2 + TC3
-               - Mode 10 (compact=15, 40B): D3D8 PVS   POS3f + skip16 + BGRA8 + TC0 */
+               - Mode 10 (compact=15, 40B): D3D8 PVS   POS3f + skip16 + BGRA8 + TC0
+               - Mode 11 (compact=16, 36B): D3D9 PVS   POS3f + NORM3f + skip4 + TC0 */
             uint32_t vtx_dw      = use_gen_vb ? r200_get_vtx_dw(dev, fmt0, fmt1, vf_cntl) : 0u;
             int      r2_vtx_mode = 0;
             if ((vf_cntl & R200_VF_PROG_STREAM_ENA)
@@ -4643,6 +4657,9 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
                     } else if ((psc0 & 0x3fff3fffu) == 0x03050042u
                                && (psc1 & 0x3fffu) == 0x2401u) {
                         r2_vtx_mode = 10;
+                    } else if ((psc0 & 0x3fff3fffu) == 0x01120002u
+                               && (psc1 & 0x3fffu) == 0x2201u) {
+                        r2_vtx_mode = 11;
                     }
                 }
             } else if (!(vf_cntl & R200_VF_PROG_STREAM_ENA)
@@ -4654,15 +4671,15 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
             }
 
             if (r2_vtx_mode != 0) {
-                static const uint8_t  mode_compact[11] = { 0, 7, 7, 9, 8, 10, 11, 12, 13, 14, 15 };
-                static const uint8_t  mode_max_dw[11]  = { 0, 6, 8, 6, 8, 4, 10, 6, 10, 12, 10 };
-                static const uint8_t  mode_out_dw[11]  = { 0, 8, 8, 6, 8, 4, 10, 6, 10, 12, 10 };
+                static const uint8_t  mode_compact[12] = { 0, 7, 7, 9, 8, 10, 11, 12, 13, 14, 15, 16 };
+                static const uint8_t  mode_max_dw[12]  = { 0, 6, 8, 6, 8, 4, 10, 6, 10, 12, 10, 9 };
+                static const uint8_t  mode_out_dw[12]  = { 0, 8, 8, 6, 8, 4, 10, 6, 10, 12, 10, 9 };
                 int      c_vtx      = (int) mode_compact[r2_vtx_mode];
                 uint32_t max_dw     = (uint32_t) mode_max_dw[r2_vtx_mode];
                 uint32_t out_dw     = (uint32_t) mode_out_dw[r2_vtx_mode];
                 uint32_t out_sbytes = out_dw * 4u;
                 uint32_t arr0_bytes = max_dw * 4u;
-                int      swap_bgra  = (r2_vtx_mode >= 3 && !dev->r3d.vk_bgra_vtx);
+                int      swap_bgra  = (r2_vtx_mode >= 3 && r2_vtx_mode != 11 && !dev->r3d.vk_bgra_vtx);
                 int      fast_1arr  = (!use_gen_vb && dev->r3d.num_vb_arrays == 1u
                                        && dev->r3d.vb_arrays[0].asize == max_dw);
                 uint32_t arr0_base  = fast_1arr ? dev->r3d.vb_arrays[0].addr : 0u;
@@ -5253,6 +5270,7 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
                 dev->r3d.zb_fast_clear_off  = zb_off;
                 dev->r3d.zb_fast_clear_val  = 0x00ffffffu;
                 dev->r3d.zb_dirty_from_vram = 0;
+                radeon_vk_arm_depth_fast_clear(dev, zb_off, 2, 0x00ffffffu, 1.0f, 0u);
                 if (radeon_do_log) {
                     static uint32_t zm_logs = 0;
                     if (zm_logs < 16u) {
@@ -5270,5 +5288,75 @@ radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count)
 
         default:
             return 0;
+    }
+}
+
+/* CP DMA engine (0x0720=SRC, 0x0724=DST, 0x0728=CMD): used by Catalyst R200 D3D9
+   to stream 2-byte-aligned 16-bit index buffers into SE_PORT_DATA0 (0x2040) after
+   PKT3_3D_DRAW_INDX_2 (0x36), followed by a 4-byte sync write to SCRATCH_REG6 (0x15f8). */
+void
+radeon_3d_cp_dma_exec(radeon_t *dev, uint32_t src, uint32_t dst, uint32_t cmd)
+{
+    uint32_t nbytes = cmd & 0x001fffffu;
+    if (nbytes == 0u)
+        return;
+
+    if (dst == 0x2040u) {
+        uint32_t sz = (nbytes + 3u) >> 2;
+        dev->r3d.indx_buf_addr = src;
+        dev->r3d.indx_buf_size = sz;
+        dev->r3d.indx_buf_skip = 0u;
+
+        if (dev->r3d.pending_indx_draw) {
+            uint32_t pop   = dev->r3d.pending_indx_op;
+            uint32_t pfmt  = dev->r3d.pending_indx_vtx_fmt;
+            uint32_t pvfc  = dev->r3d.pending_indx_vf_cntl;
+            uint32_t pwalk = (pvfc >> RADEON_VF_PRIM_WALK_SHIFT) & 3u;
+            dev->r3d.pending_indx_draw = 0;
+
+            if (pwalk == RADEON_VF_PRIM_WALK_RING && sz > 0u) {
+                if (sz > dev->r3d.scratch_ib_cap) {
+                    uint32_t *nb = realloc(dev->r3d.scratch_ib_dw, sz * sizeof(uint32_t));
+                    if (!nb)
+                        return;
+                    dev->r3d.scratch_ib_dw  = nb;
+                    dev->r3d.scratch_ib_cap = sz;
+                }
+                radeon_mc_read_bytes(dev, src, (uint8_t *) dev->r3d.scratch_ib_dw, nbytes);
+                if (dev->is_r200)
+                    r200_3d_draw(dev, pop, pfmt, dev->r200.se_vtx_fmt_1, pvfc, dev->r3d.scratch_ib_dw, sz, 0, 0);
+                else
+                    r100_3d_draw(dev, pop, pfmt, pvfc, dev->r3d.scratch_ib_dw, sz, 0, 0);
+            } else {
+                if (dev->is_r200)
+                    r200_3d_draw(dev, pop, pfmt, dev->r200.se_vtx_fmt_1, pvfc, NULL, 0u, 0, 0);
+                else
+                    r100_3d_draw(dev, pop, pfmt, pvfc, NULL, 0u, 0, 0);
+            }
+        }
+        return;
+    }
+
+    /* MMIO register destination (e.g. 0x15f8 SCRATCH_REG6 sync write) */
+    if (dst < 0x4000u) {
+        uint32_t ndw = nbytes >> 2;
+        if (ndw == 0u)
+            return;
+        if (dst >= RADEON_SCRATCH_REG0 && dst <= RADEON_SCRATCH_REG7) {
+            uint32_t dw = 0u;
+            radeon_mc_read_bytes(dev, src + (ndw - 1u) * 4u, (uint8_t *) &dw, 4u);
+            radeon_cp_write(dev, dst, dw);
+            return;
+        }
+        if (ndw > dev->r3d.scratch_ib_cap) {
+            uint32_t *nb = realloc(dev->r3d.scratch_ib_dw, ndw * sizeof(uint32_t));
+            if (!nb)
+                return;
+            dev->r3d.scratch_ib_dw  = nb;
+            dev->r3d.scratch_ib_cap = ndw;
+        }
+        radeon_mc_read_bytes(dev, src, (uint8_t *) dev->r3d.scratch_ib_dw, ndw * 4u);
+        for (uint32_t i = 0; i < ndw; i++)
+            radeon_3d_write(dev, dst, dev->r3d.scratch_ib_dw[i]);
     }
 }

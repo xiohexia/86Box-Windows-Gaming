@@ -597,6 +597,10 @@ typedef struct radeon_t {
         uint32_t                     cap;
         struct radeon_r200_vertex_t *verts;
     } r200_imm;
+
+    /* Ephemeral CP DMA staging registers (0x0720/0x0724, outside snapshotted POD) */
+    uint32_t cp_dma_src;
+    uint32_t cp_dma_dst;
 } radeon_t;
 
 /* R200 full 16-attribute vertex (256 bytes, matches PVS 1.1 attr[0..15] 1:1) */
@@ -810,6 +814,9 @@ int                 radeon_vk_try_gpu_blit(radeon_t *dev, uint32_t src_mc, uint3
                                            int dx, int dy, int w, int h, int bpp);
 int                 radeon_vk_has_pending_draws(const radeon_t *dev);
 int                 radeon_vk_prepare_depth_fast_clear(radeon_t *dev);
+void                radeon_vk_arm_depth_fast_clear(radeon_t *dev, uint32_t zb_off, int mode,
+                                                   uint32_t val, float z, uint32_t stencil);
+void                radeon_3d_cp_dma_exec(radeon_t *dev, uint32_t src, uint32_t dst, uint32_t cmd);
 void                radeon_vk_perf_pflip(radeon_t *dev);
 void                radeon_vk_perf_vsync(radeon_t *dev);
 
