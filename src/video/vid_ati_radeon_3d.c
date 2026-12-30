@@ -295,8 +295,13 @@ radeon_3d_rt_dims(const radeon_t *dev, uint32_t *out_w, uint32_t *out_h)
                 h = disp_h * 2u;
         }
     } else {
-        /* Offscreen render target or windowed surface */
-        w = cp ? cp : (re_w ? re_w : disp_w);
+        /* Offscreen render target or windowed surface: Catalyst pads non-64-aligned
+           widths (e.g. 800 -> 832 at 1600x1200 half-res) in RB3D_COLORPITCH while
+           setting RE_WIDTH_HEIGHT to the true logical RT width. */
+        if (re_w > 0u && cp > re_w && (cp - re_w) < 64u && (cp & 31u) == 0u)
+            w = re_w;
+        else
+            w = cp ? cp : (re_w ? re_w : disp_w);
         h = re_h ? re_h : disp_h;
     }
 

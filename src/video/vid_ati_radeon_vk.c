@@ -2539,7 +2539,10 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
 
     uint32_t     mc_addr = raw_off & RADEON_TXO_OFFSET_MASK;
     uint32_t     fmt     = txfmt & RADEON_TXFORMAT_FORMAT_MASK;
-    int          npot    = !!(txfmt & RADEON_TXFORMAT_NON_POWER2);
+    uint32_t     minf    = (txfilt >> 1) & 15u;
+    uint32_t     max_mip = (txfilt >> 16) & 15u;
+    int          has_mip = (max_mip > 0u && minf >= 2u && minf != 8u && minf != 9u);
+    int          npot    = !!(txfmt & RADEON_TXFORMAT_NON_POWER2) && !has_mip;
     uint32_t     w, h, pitch, num_mips;
 
     if (npot) {
@@ -2557,8 +2560,6 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
         w        = 1u << lw;
         h        = 1u << lh;
         pitch    = 0u;
-        uint32_t minf    = (txfilt >> 1) & 15u;
-        uint32_t max_mip = (txfilt >> 16) & 15u;
         if (minf >= 2u && minf != 8u && minf != 9u) {
             num_mips     = max_mip + 1u;
             uint32_t lim = 1u;
@@ -3007,7 +3008,14 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
 
     uint32_t mc_addr = raw_off & RADEON_TXO_OFFSET_MASK;
     uint32_t fmt     = txfmt & RADEON_TXFORMAT_FORMAT_MASK;
-    int      npot    = !!(txfmt & RADEON_TXFORMAT_NON_POWER2) && !is_cube;
+    uint32_t minf    = (txfilt >> 1) & 15u;
+    uint32_t max_mip = (txfilt >> 16) & 15u;
+    /* R200 hardware NPOT (NON_POWER2 / TXSIZE) textures cannot be cubemaps or
+       mipmapped; mipmapped POT textures always use PP_TXFORMAT log2 width/height
+       (also avoids Catalyst 6.2 leaving stale NON_POWER2 set on mipmapped POT
+       textures after binding an NPOT RT on the same unit). */
+    int      has_mip = (max_mip > 0u && minf >= 2u && minf != 8u && minf != 9u);
+    int      npot    = !!(txfmt & RADEON_TXFORMAT_NON_POWER2) && !is_cube && !has_mip;
     uint32_t w, h, pitch, num_mips;
 
     if (npot) {
@@ -3025,8 +3033,6 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
         if (is_cube)
             h = w;
         pitch    = 0u;
-        uint32_t minf    = (txfilt >> 1) & 15u;
-        uint32_t max_mip = (txfilt >> 16) & 15u;
         if (minf >= 2u && minf != 8u && minf != 9u) {
             num_mips     = max_mip + 1u;
             uint32_t lim = 1u;
@@ -4355,10 +4361,15 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                 tmp.in_vtx_addr[i] = dev->r200.tcl_input_vtx_vec_addr[i];
             }
             for (int s = 0; s < 6; s++) {
-                tmp.txformat[s]    = dev->r200.tex[s].format;
+                uint32_t tfmt = dev->r200.tex[s].format;
+                uint32_t tflt = dev->r200.tex[s].filter;
+                uint32_t minf = (tflt >> 1) & 15u;
+                if (((tflt >> 16) & 15u) > 0u && minf >= 2u && minf != 8u && minf != 9u)
+                    tfmt &= ~RADEON_TXFORMAT_NON_POWER2;
+                tmp.txformat[s]    = tfmt;
                 tmp.txformat_x[s]  = dev->r200.tex[s].format_x;
                 tmp.txmulti_ctl[s] = dev->r200.tex[s].multi_ctl;
-                tmp.txfilter[s]    = dev->r200.tex[s].filter;
+                tmp.txfilter[s]    = tflt;
                 if (tex_w[s] == 1u && tex_h[s] == 1u) {
                     tmp.tex_dims[s][0] = 1.0f;
                     tmp.tex_dims[s][1] = 1.0f;
