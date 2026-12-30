@@ -47,6 +47,9 @@ extern "C" {
 #include "qt_models_common.hpp"
 
 #include "qt_defs.hpp"
+#include "qt_mainwindow.hpp"
+
+extern MainWindow *main_window;
 
 SettingsMachine::SettingsMachine(QWidget *parent)
     : QWidget(parent)
@@ -181,6 +184,15 @@ SettingsMachine::SettingsMachine(QWidget *parent)
 #endif
     ui->checkBoxAccurateFPUEnvironment->setChecked(cpu_dyn_accurate_fpu_env);
 
+    ui->checkBoxDynamicThrottle->setChecked(cpu_dynamic_throttle != 0);
+    ui->spinBoxDynamicThrottleMin->setValue(qBound(10, cpu_dynamic_throttle_min, 90));
+    ui->labelDynamicThrottleMin->setEnabled(cpu_dynamic_throttle != 0);
+    ui->spinBoxDynamicThrottleMin->setEnabled(cpu_dynamic_throttle != 0);
+    connect(ui->checkBoxDynamicThrottle, &QCheckBox::toggled, this, [this](bool checked) {
+        ui->labelDynamicThrottleMin->setEnabled(checked);
+        ui->spinBoxDynamicThrottleMin->setEnabled(checked);
+    });
+
     ui->comboBoxMachineType->setCurrentIndex(-1);
     machineTypeSignals.unblock();
     ui->comboBoxMachineType->setCurrentIndex(selectedMachineType);
@@ -208,7 +220,8 @@ SettingsMachine::~SettingsMachine()
 int
 SettingsMachine::changed()
 {
-    int has_changed = 0;
+    int has_changed  = 0;
+    int soft_changed = 0;
     int temp;
 
     has_changed |= (machine                    != ui->comboBoxMachine->currentData().toInt());
@@ -224,6 +237,8 @@ SettingsMachine::changed()
     has_changed |= (cpu_use_dynarec            != (ui->checkBoxDynamicRecompiler->isChecked() ? 1 : 0));
     has_changed |= (cpu_dyn_accurate_fpu_env   != (ui->checkBoxAccurateFPUEnvironment->isChecked() ? 1 : 0));
 #endif
+    soft_changed |= (cpu_dynamic_throttle      != (ui->checkBoxDynamicThrottle->isChecked() ? 1 : 0));
+    soft_changed |= (cpu_dynamic_throttle_min  != ui->spinBoxDynamicThrottleMin->value());
     has_changed |= (fpu_softfloat              != (ui->checkBoxFPUSoftfloat->isChecked() ? 1 : 0));
 
     has_changed |= (mem_size                   != selectedRamKiB());
@@ -248,7 +263,9 @@ SettingsMachine::changed()
     has_changed |= (time_fixed_year   != fixed_year);
     has_changed |= (time_keep_date    != keep_date);
 
-    return has_changed ? (SETTINGS_CHANGED | SETTINGS_REQUIRE_HARD_RESET) : 0;
+    if (has_changed)
+        return SETTINGS_CHANGED | SETTINGS_REQUIRE_HARD_RESET;
+    return soft_changed ? SETTINGS_CHANGED : 0;
 }
 
 void
@@ -303,6 +320,11 @@ SettingsMachine::updateEccControls(int machineId)
 void
 SettingsMachine::save(int soft)
 {
+    cpu_dynamic_throttle     = ui->checkBoxDynamicThrottle->isChecked() ? 1 : 0;
+    cpu_dynamic_throttle_min = qBound(10, ui->spinBoxDynamicThrottleMin->value(), 90);
+    if (main_window)
+        main_window->syncDynamicClockAction();
+
     if (soft)
         return;
 

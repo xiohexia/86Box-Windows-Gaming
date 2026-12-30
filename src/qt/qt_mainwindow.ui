@@ -91,6 +91,7 @@
     <addaction name="actionTurbo"/>
     <addaction name="actionFast_forward"/>
     <addaction name="actionForce_interpretation"/>
+    <addaction name="actionDynamic_clock_scaling"/>
     <addaction name="separator"/>
     <addaction name="actionHard_Reset"/>
     <addaction name="actionHard_reset_into_setup"/>
@@ -344,6 +345,17 @@
    </property>
    <property name="text">
     <string>&amp;Force interpretation</string>
+   </property>
+  </action>
+  <action name="actionDynamic_clock_scaling">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>&amp;Dynamic CPU clock scaling</string>
+   </property>
+   <property name="toolTip">
+    <string>Automatically modulate emulated CPU duty cycle (virtual STPCLK#) under heavy host load to maintain 100% real-time speed and crackle-free audio.</string>
    </property>
   </action>
   <action name="actionUpdate_mouse_every_CPU_frame">

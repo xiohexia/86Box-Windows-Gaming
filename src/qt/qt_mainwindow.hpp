@@ -99,8 +99,10 @@ public slots:
     void updateStatusEmptyIcons();
     void updateUiPauseState();
     void updateUiFastForwardState();
+    void syncDynamicClockAction();
 private slots:
     void on_actionForce_interpretation_triggered();
+    void on_actionDynamic_clock_scaling_triggered();
     void on_actionFullscreen_triggered();
     void on_actionSettings_triggered();
     void on_actionExit_triggered();

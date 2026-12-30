@@ -43,6 +43,7 @@
 #include <86box/mouse.h>
 #include <86box/network.h>
 #include <86box/plat.h>
+#include <86box/runctl.h>
 #include <86box/thread.h>
 #include <86box/cpu_events.h>
 #include <86box/cpu_profile.h>
@@ -56,6 +57,7 @@
 typedef struct {
     int elapsed_ms;
     int cpu_pct;
+    int duty_pm;
     int fps;
     int res_w;
     int res_h;
@@ -544,6 +546,15 @@ write_perf_report(const char *path, double wall_s)
     }
     fprintf(f, "  Dynarec     : %s (force_interpreter=%d)\n",
             cpu_use_dynarec ? "ON" : "OFF", cpu_force_interpreter ? 1 : 0);
+    if (cpu_dynamic_throttle) {
+        const int duty = runctl_cpu_duty_avg_permille();
+        fprintf(f, "  Dynamic Clk : ON (floor=%d%%, duty=%.1f%%, ~%.0f MHz)\n",
+                cpu_dynamic_throttle_min,
+                (double) duty / 10.0,
+                cpu_s ? (((double) cpu_s->rspeed / 1e6) * ((double) duty / 1000.0)) : 0.0);
+    } else {
+        fprintf(f, "  Dynamic Clk : OFF\n");
+    }
     fprintf(f, "  Guest RAM   : %u MB (%u KB)\n", (unsigned) (mem_size / 1024u), (unsigned) mem_size);
     {
         char vname[128] = "";
@@ -603,9 +614,22 @@ write_perf_report(const char *path, double wall_s)
                 g_timeline_cnt, (double) sum / (double) g_timeline_cnt,
                 sorted[0], p10, p50, p95, sorted[g_timeline_cnt - 1]);
         for (int i = 0; i < g_timeline_cnt; i++) {
-            fprintf(f, "    t=%5.1fs  cpu=%3d%%  fps=%3d  res=%dx%d\n",
-                    (double) g_timeline[i].elapsed_ms / 1000.0, g_timeline[i].cpu_pct,
-                    g_timeline[i].fps, g_timeline[i].res_w, g_timeline[i].res_h);
+            const int dpm = g_timeline[i].duty_pm;
+            if (cpu_dynamic_throttle || (dpm > 0 && dpm < 1000)) {
+                const double base_mhz = cpu_s ? ((double) cpu_s->rspeed / 1e6) : 0.0;
+                const double rate     = ((g_timeline[i].cpu_pct >= 98) && (g_timeline[i].cpu_pct <= 102))
+                                            ? 1.0
+                                            : ((double) g_timeline[i].cpu_pct / 100.0);
+                const double eff_mhz  = base_mhz * ((double) dpm / 1000.0) * rate;
+                fprintf(f, "    t=%5.1fs  cpu=%3d%%  clk=%4.0fMHz(%3d%%)  fps=%3d  res=%dx%d\n",
+                        (double) g_timeline[i].elapsed_ms / 1000.0, g_timeline[i].cpu_pct,
+                        eff_mhz, (dpm + 5) / 10,
+                        g_timeline[i].fps, g_timeline[i].res_w, g_timeline[i].res_h);
+            } else {
+                fprintf(f, "    t=%5.1fs  cpu=%3d%%  fps=%3d  res=%dx%d\n",
+                        (double) g_timeline[i].elapsed_ms / 1000.0, g_timeline[i].cpu_pct,
+                        g_timeline[i].fps, g_timeline[i].res_w, g_timeline[i].res_h);
+            }
         }
     } else {
         fprintf(f, "  (No 1-second speed ticks recorded yet.)\n");
@@ -742,6 +766,7 @@ perf_capture_on_speed_sample(int speed_percent)
             perf_tick_t     *tk   = &g_timeline[g_timeline_cnt++];
             tk->elapsed_ms        = elapsed_ms;
             tk->cpu_pct           = speed_percent;
+            tk->duty_pm           = runctl_cpu_duty_avg_permille();
             tk->fps               = fps;
             tk->res_w             = mon0 ? mon0->mon_unscaled_size_x : 0;
             tk->res_h             = mon0 ? mon0->mon_unscaled_size_y : 0;

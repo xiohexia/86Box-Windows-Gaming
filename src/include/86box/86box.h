@@ -229,6 +229,8 @@ extern int      mem_ecc;                    /* (C) ECC memory modules installed 
 extern uint32_t mem_ecc_rate;               /* (C) simulated correctable memory errors per hour */
 extern int      cpu;                        /* (C) cpu type */
 extern int      cpu_use_dynarec;            /* (C) cpu uses/needs Dyna */
+extern int      cpu_dynamic_throttle;       /* (C) dynamic virtual STPCLK# clock scaling */
+extern int      cpu_dynamic_throttle_min;   /* (C) minimum duty cycle % (10..90, default 25) */
 extern int      fpu_type;                   /* (C) fpu type */
 extern int      fpu_softfloat;              /* (C) fpu uses softfloat */
 extern int      time_sync;                  /* (C) enable time sync */

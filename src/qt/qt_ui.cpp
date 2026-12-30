@@ -85,13 +85,15 @@ plat_delay_ms(uint32_t count)
 void
 ui_emu_status(int speed_percent)
 {
-    QString str = QString::number(speed_percent);
-    if (((mouse_type == MOUSE_TYPE_NONE) && !kbd_req_capture) || (mouse_input_mode >= 1))
-        str += QStringLiteral("%");
-    else if (mouse_capture == 1)
-        str += QStringLiteral("% - ") % ((mouse_type == MOUSE_TYPE_NONE) ? main_window->inputStringCaptured : main_window->mouseStringCaptured);
+    char spd[48];
+    runctl_format_speed_mhz(speed_percent, spd, sizeof(spd));
+    QString str = QString::fromLatin1(spd);
+    if (((mouse_type == MOUSE_TYPE_NONE) && !kbd_req_capture) || (mouse_input_mode >= 1)) {
+        /* Speed + clock only */
+    } else if (mouse_capture == 1)
+        str += QStringLiteral(" - ") % ((mouse_type == MOUSE_TYPE_NONE) ? main_window->inputStringCaptured : main_window->mouseStringCaptured);
     else
-        str += QStringLiteral("% - ") % ((mouse_type == MOUSE_TYPE_NONE) ? main_window->inputStringUncaptured : main_window->mouseStringUncaptured);
+        str += QStringLiteral(" - ") % ((mouse_type == MOUSE_TYPE_NONE) ? main_window->inputStringUncaptured : main_window->mouseStringUncaptured);
     /* A sample taken just before a pause may arrive after it. */
     if (runctl_state() == RUN_PAUSED)
         str += QObject::tr(" - PAUSED");

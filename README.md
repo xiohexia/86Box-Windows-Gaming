@@ -13,6 +13,7 @@ What This Fork Adds Over Upstream 86Box
 * **Pentium III up to 1400 MHz (Katmai, Coppermine, Tualatin & Tualatin-S):**
   * Native x86-64 **SSE1** dynamic recompiler support (`src/codegen/codegen_ops_sse.c`).
   * Extensive x86-64 dynarec, direct block chaining, L0 TLB, and MMU optimizations capable of running a 1400 MHz Pentium III near 100% real-time on modern desktop CPUs (including two simultaneous VMs for local multiplayer testing).
+  * **Dynamic CPU Clock Scaling (Auto-Throttle, ON by default):** Closed-loop virtual `STPCLK#` duty-cycle scaling that automatically modulates guest CPU throughput under heavy host load to keep emulation pinned at **100% real-time** with crackle-free audio and invariant `RDTSC`/PIT/ACPI/VSync clocks, then smoothly boosts back up to full speed once headroom returns (shows a live effective `MHz` estimate next to `%` in the title bar; toggleable live in **Action → Dynamic CPU clock scaling** or **Settings → Machine → Performance**).
   * Realistic Pentium III `EMMS` cycle timing.
 * **ATI Radeon R100 (Radeon 7200) & R200 (Radeon 8500) AGP with Native Vulkan 3D:**
   * Runtime-loaded **Vulkan** backend (no link-time Vulkan SDK dependency) supporting Hardware TCL, R200 **PVS 1.1** programmable vertex shaders, and multi-stage ATI fragment shaders.
@@ -40,6 +41,7 @@ Tested Games (Windows 98 SE, Pentium III 1400 MHz + Radeon 8500 AGP)
 | *Star Wars Jedi Knight: Jedi Academy* | OpenGL | 2048×1536 | Full playthrough completed; ~60 FPS locked with refractive cloak shaders & 100% median CPU rate |
 | *Return to Castle Wolfenstein* | OpenGL | 1600×1200 / 2048×1536 | Playable near full speed; multiplayer verified over `86Box-hub` LAN |
 | *Need for Speed: Hot Pursuit 2* | Direct3D 8 | 1280×960 / 1600×1200 | Smooth gameplay with cubemap reflections, multi-RT passes, and persistent VRAM vertex buffers |
+| *Need for Speed: Underground 2* | Direct3D 9 | 1280×1024 | Playable with R200 PVS 1.1 car/world shaders, CP DMA index streaming, dynamic cubemaps & zero-copy 36B vertex buffers (tip: disable in-game AA when using Light Trails) |
 | *Quake II* | OpenGL | 1600×1200 | Full speed; LAN multiplayer verified over `86Box-hub` |
 
 Requirements & Notes

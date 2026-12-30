@@ -403,7 +403,9 @@ MainWindow::MainWindow(QWidget *parent)
     });
     dynarecMenu = new QMenu(this);
     dynarecMenu->addAction(ui->actionForce_interpretation);
+    dynarecMenu->addAction(ui->actionDynamic_clock_scaling);
     status->setDynarecMenu(dynarecMenu);
+    syncDynamicClockAction();
     pcCardMenu = new PcCardMenu(this);
     status->setPcCardMenu(pcCardMenu);
     ui->actionMute_Unmute->setText(sound_muted ? tr("&Unmute") : tr("&Mute"));
@@ -574,6 +576,7 @@ MainWindow::MainWindow(QWidget *parent)
         if (softKeyboard)
             softKeyboard->syncMachine();
         ui_update_force_interpreter();
+        syncDynamicClockAction();
         num_label->setVisible(hasLockLeds());
         scroll_label->setVisible(machine_has_bus(machine, MACHINE_BUS_PS2_PORTS | MACHINE_BUS_AT_KBD));
         caps_label->setVisible(hasLockLeds());
@@ -2645,10 +2648,25 @@ video_toggle_option(QAction *action, int *val)
 }
 
 void
+MainWindow::syncDynamicClockAction()
+{
+    if (ui && ui->actionDynamic_clock_scaling)
+        ui->actionDynamic_clock_scaling->setChecked(cpu_dynamic_throttle != 0);
+}
+
+void
 MainWindow::on_actionForce_interpretation_triggered()
 {
     cpu_force_interpreter ^= 1;
     ui_update_force_interpreter();
+}
+
+void
+MainWindow::on_actionDynamic_clock_scaling_triggered()
+{
+    cpu_dynamic_throttle = ui->actionDynamic_clock_scaling->isChecked() ? 1 : 0;
+    config_save();
+    syncDynamicClockAction();
 }
 
 static void

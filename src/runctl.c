@@ -30,8 +30,10 @@
 #include <86box/cpu_profile.h>
 #include <86box/perf_capture.h>
 #include <86box/io.h>
+#include <86box/device.h>
 #include <86box/timer.h>
 #include <86box/nvr.h>
+#include <86box/acpi.h>
 #include <86box/vid_video_input.h>
 #include <86box/plat.h>
 #include <86box/thread.h>
@@ -68,10 +70,13 @@ static int         user_mode = RUN_MODE_REALTIME; /* shared by the user and auto
 static int         step_fast;                     /* automation's step override */
 static uint32_t    epoch;
 static uint64_t    emu_us;
+static uint64_t    emu_active_milli_us;
 static uint64_t    host_us;
 
 static atomic_int mode = RUN_MODE_REALTIME; /* effective; written under the lock */
 static atomic_int fast_forwarding;          /* user_mode is fast and no step override; under the lock */
+static atomic_int dyn_duty_permille  = 1000; /* live virtual STPCLK# duty (100..1000) */
+static atomic_int dyn_duty_published = 1000; /* 1s window average duty (100..1000) */
 
 /* What each claim ignores and owns (see runctl.h). */
 #define AUTOMATION_IGNORES (RUN_PAUSE_USER | RUN_PAUSE_FOCUS | RUN_PAUSE_REMOTE | RUN_PAUSE_DIALOG | RUN_PAUSE_MESSAGE)
@@ -608,10 +613,13 @@ runctl_call_wait(void (*fn)(void *arg), void *arg)
 void
 runctl_thread_quantum_done(uint32_t us)
 {
+    const int duty = atomic_load_explicit(&dyn_duty_permille, memory_order_relaxed);
+
     lock_acquire();
     write_begin();
-    emu_us += us;
-    host_us = host_now_us();
+    emu_us              += us;
+    emu_active_milli_us += (uint64_t) us * (uint64_t) duty;
+    host_us              = host_now_us();
     write_end();
     lock_release();
 }
@@ -636,10 +644,18 @@ idle_hard_reset(void)
 void
 runctl_thread_run_loop(void (*pass)(void))
 {
-    int64_t old_ns          = (int64_t) plat_get_ns();
-    int64_t debt_ns         = 0;
-    int     turbo_ok_passes = 0;
-    int     nvr_elapsed_ms  = 0;
+    int64_t old_ns              = (int64_t) plat_get_ns();
+    int64_t debt_ns             = 0;
+    int     turbo_ok_passes     = 0;
+    int     nvr_elapsed_ms      = 0;
+    int64_t dyn_exec_ema_ns     = 0;
+    int     dyn_step_ms         = 0;
+    int     dyn_headroom_ms     = 0;
+    int     dyn_resume_grace_ms = 0;
+    int     was_paused          = 0;
+
+    atomic_store_explicit(&dyn_duty_permille, 1000, memory_order_relaxed);
+    atomic_store_explicit(&dyn_duty_published, 1000, memory_order_relaxed);
 
     is_cpu_thread = 1;
     framecountx   = 0;
@@ -664,18 +680,21 @@ runctl_thread_run_loop(void (*pass)(void))
 
         const int fast_mode = (runctl_mode() == RUN_MODE_FAST) || cpuprof_unthrottle();
         if (quantum_ms && ((debt_ns >= quantum_ns) || fast_mode)) {
+            if (was_paused) {
+                was_paused          = 0;
+                dyn_resume_grace_ms = 60;
+            }
             /* One pc_run() per pass. No burst catch-up (a loop of quanta): it
                overshoots after dips and amplifies <100/>100 speed oscillation. */
-#ifdef USE_INSTRUMENT
-            const uint64_t start_ns = plat_get_ns();
-#endif
+            const int64_t q_start_ns = (int64_t) plat_get_ns();
             pc_run();
+            const int64_t q_exec_ns  = (int64_t) plat_get_ns() - q_start_ns;
             automation_quantum();
             runctl_thread_safe_point(); /* fast forward never idles */
 
 #ifdef USE_INSTRUMENT
             if (instru_enabled) {
-                uint64_t elapsed_us       = (plat_get_ns() - start_ns) / 1000;
+                uint64_t elapsed_us       = (uint64_t) (q_exec_ns > 0 ? (q_exec_ns / 1000) : 0);
                 uint64_t total_elapsed_ms = (uint64_t) ((double) tsc / cpu_s->rspeed * 1000);
                 printf("[instrument] %llu, %llu\n", total_elapsed_ms, elapsed_us);
                 if (instru_run_ms && total_elapsed_ms >= instru_run_ms)
@@ -696,6 +715,105 @@ runctl_thread_run_loop(void (*pass)(void))
             else
                 debt_ns = 0; /* fast forward, including unpaced automation steps, must not cause catch-up later */
 
+            /* Closed-loop virtual STPCLK# dynamic clock scaling: when enabled,
+               smoothly lower active duty cycle before host debt causes audio
+               underruns or slo-mo, then ramp back up with hysteresis once
+               headroom returns. Keeps RDTSC/PIT/audio/VSync clocks invariant. */
+            if (!cpu_dynamic_throttle || fast_mode || debugger_attached || acpi_sleeping) {
+                if (atomic_load_explicit(&dyn_duty_permille, memory_order_relaxed) != 1000)
+                    atomic_store_explicit(&dyn_duty_permille, 1000, memory_order_relaxed);
+                dyn_exec_ema_ns = 0;
+                dyn_step_ms     = 0;
+                dyn_headroom_ms = 0;
+            } else {
+                int64_t clamped_ns = q_exec_ns;
+                if (clamped_ns < 0)
+                    clamped_ns = 0;
+                if (clamped_ns > (quantum_ns * 3))
+                    clamped_ns = quantum_ns * 3;
+
+                if (dyn_exec_ema_ns == 0)
+                    dyn_exec_ema_ns = clamped_ns;
+                else {
+                    /* ~64 ms time constant (~4 full 60 Hz frames) so periodic
+                       VSync/GPU drain bursts average out instead of ratcheting
+                       the clock down below true sustainable capacity. */
+                    const int shift = force_10ms ? 3 : 6;
+                    dyn_exec_ema_ns += (clamped_ns - dyn_exec_ema_ns) >> shift;
+                }
+
+                if (dyn_resume_grace_ms > 0) {
+                    dyn_resume_grace_ms -= quantum_ms;
+                    if (dyn_resume_grace_ms < 0)
+                        dyn_resume_grace_ms = 0;
+                }
+
+                dyn_step_ms += quantum_ms;
+                if (dyn_step_ms >= 10) {
+                    int floor_pm = cpu_dynamic_throttle_min * 10;
+                    if (floor_pm < 100)
+                        floor_pm = 100;
+                    if (floor_pm > 900)
+                        floor_pm = 900;
+
+                    int           cur_duty  = atomic_load_explicit(&dyn_duty_permille, memory_order_relaxed);
+                    const int64_t eff_debt  = (dyn_resume_grace_ms > 0) ? 0 : debt_ns;
+                    const int64_t hi_thresh = (quantum_ns * 99) / 100;
+                    const int64_t lo_thresh = (quantum_ns * 94) / 100;
+
+                    if ((eff_debt >= 12000000LL) || (dyn_exec_ema_ns > hi_thresh)) {
+                        int64_t target_ns = (quantum_ns * 96) / 100;
+                        int     max_drop  = 15;
+                        int     min_drop  = 4;
+                        if (eff_debt >= 22000000LL) {
+                            target_ns = (quantum_ns * 88) / 100;
+                            max_drop  = 45;
+                            min_drop  = 10;
+                        } else if (eff_debt >= 12000000LL) {
+                            target_ns = (quantum_ns * 94) / 100;
+                            max_drop  = 22;
+                            min_drop  = 5;
+                        }
+
+                        const int64_t denom = (dyn_exec_ema_ns > target_ns) ? dyn_exec_ema_ns : quantum_ns;
+                        int           want  = (int) (((int64_t) cur_duty * target_ns) / denom);
+                        if (want >= cur_duty)
+                            want = cur_duty - min_drop;
+
+                        int drop = ((cur_duty - want) * 30 + 99) / 100;
+                        if (drop < min_drop)
+                            drop = min_drop;
+                        if (drop > max_drop)
+                            drop = max_drop;
+                        cur_duty -= drop;
+                        dyn_headroom_ms = 0;
+                    } else if ((eff_debt < 6000000LL) && (dyn_exec_ema_ns < lo_thresh) && (cur_duty < 1000)) {
+                        dyn_headroom_ms += dyn_step_ms;
+                        if (dyn_headroom_ms >= 60) {
+                            int boost = 4;
+                            if (dyn_exec_ema_ns < ((quantum_ns * 65) / 100))
+                                boost = 20;
+                            else if (dyn_exec_ema_ns < ((quantum_ns * 85) / 100))
+                                boost = 10;
+                            cur_duty += boost;
+                        }
+                    } else if (dyn_headroom_ms > 0) {
+                        /* Leaky decay in deadband so a single VSync tick doesn't
+                           wipe out sustained recovery headroom. */
+                        dyn_headroom_ms -= dyn_step_ms;
+                        if (dyn_headroom_ms < 0)
+                            dyn_headroom_ms = 0;
+                    }
+
+                    if (cur_duty < floor_pm)
+                        cur_duty = floor_pm;
+                    if (cur_duty > 1000)
+                        cur_duty = 1000;
+                    atomic_store_explicit(&dyn_duty_permille, cur_duty, memory_order_relaxed);
+                    dyn_step_ms = 0;
+                }
+            }
+
             /* Drop the Turbo IDE string-I/O shortcut while the host is behind, and bring it
                back only after it has kept up for a while, so it cannot flap every frame. */
             if (debt_ns >= (MAX_DEBT_NS / 2)) {
@@ -706,6 +824,14 @@ runctl_thread_run_loop(void (*pass)(void))
                     io_turbo_throttle = 0;
             }
         } else {
+            if (!quantum_ms) {
+                was_paused      = 1;
+                dyn_exec_ema_ns = 0;
+                dyn_step_ms     = 0;
+                dyn_headroom_ms = 0;
+                if (atomic_load_explicit(&dyn_duty_permille, memory_order_relaxed) != 1000)
+                    atomic_store_explicit(&dyn_duty_permille, 1000, memory_order_relaxed);
+            }
             idle_hard_reset();
             runctl_thread_safe_point();
 
@@ -736,9 +862,10 @@ runctl_status(run_status_t *out)
         out->pause_reasons = reasons;
         out->claims        = claims;
         out->mode          = (run_mode_t) atomic_load_explicit(&mode, memory_order_relaxed);
-        out->epoch         = epoch;
-        out->emu_us        = emu_us;
-        out->host_us       = host_us;
+        out->epoch               = epoch;
+        out->emu_us              = emu_us;
+        out->emu_active_milli_us = emu_active_milli_us;
+        out->host_us             = host_us;
         atomic_thread_fence(memory_order_acquire);
     } while (atomic_load_explicit(&seq, memory_order_relaxed) != s);
 
@@ -795,6 +922,16 @@ runctl_speed_update(void)
     if (now.host_us < (speed_base.host_us + SPEED_TICKS_US(ticks)))
         return;
 
+    const uint64_t d_emu = now.emu_us - speed_base.emu_us;
+    int            avg_duty = 1000;
+    if (d_emu > 0) {
+        avg_duty = (int) (((now.emu_active_milli_us - speed_base.emu_active_milli_us) + (d_emu / 2)) / d_emu);
+        if (avg_duty < 100)
+            avg_duty = 100;
+        if (avg_duty > 1000)
+            avg_duty = 1000;
+    }
+
     int pct    = runctl_speed_between(&speed_base, &now);
     speed_base = now;
     if (pct < 0)
@@ -804,6 +941,7 @@ runctl_speed_update(void)
     pct = ((pct + 2) / 5) * 5;
 #endif
 
+    atomic_store_explicit(&dyn_duty_published, avg_duty, memory_order_relaxed);
     atomic_store_explicit(&speed, pct, memory_order_relaxed);
     perf_capture_on_speed_sample(pct);
     ui_notify(UI_NOTIFY_SPEED);
@@ -813,4 +951,57 @@ int
 runctl_speed(void)
 {
     return atomic_load_explicit(&speed, memory_order_relaxed);
+}
+
+int
+runctl_cpu_duty_permille(void)
+{
+    return atomic_load_explicit(&dyn_duty_permille, memory_order_relaxed);
+}
+
+int
+runctl_cpu_duty_avg_permille(void)
+{
+    return atomic_load_explicit(&dyn_duty_published, memory_order_relaxed);
+}
+
+double
+runctl_effective_mhz(int speed_pct)
+{
+    if ((cpu_s == NULL) || (cpu_s->rspeed == 0) || (speed_pct < 0))
+        return 0.0;
+
+    const double base_mhz = (double) cpu_s->rspeed / 1000000.0;
+    const int    duty     = runctl_cpu_duty_avg_permille();
+    double       rate     = (double) speed_pct / 100.0;
+    if ((speed_pct >= 98) && (speed_pct <= 102) && (runctl_mode() == RUN_MODE_REALTIME))
+        rate = 1.0;
+
+    return base_mhz * ((double) duty / 1000.0) * rate;
+}
+
+void
+runctl_format_speed_mhz(int speed_pct, char *buf, size_t cap)
+{
+    if (!buf || cap == 0)
+        return;
+
+    if ((cpu_s == NULL) || (cpu_s->rspeed == 0) || (speed_pct < 0)) {
+        snprintf(buf, cap, "%d%%", speed_pct);
+        return;
+    }
+
+    const int    duty   = runctl_cpu_duty_avg_permille();
+    const double eff    = runctl_effective_mhz(speed_pct);
+    const int    approx = (duty < 995) || (speed_pct < 98) || (speed_pct > 102);
+    const char  *tilde  = approx ? "~" : "";
+
+    if (eff >= 100.0) {
+        int mhz = approx ? (((int) (eff + 2.5) / 5) * 5) : (int) (eff + 0.5);
+        snprintf(buf, cap, "%d%% (%s%d MHz)", speed_pct, tilde, mhz);
+    } else if (eff >= 10.0) {
+        snprintf(buf, cap, "%d%% (%s%d MHz)", speed_pct, tilde, (int) (eff + 0.5));
+    } else {
+        snprintf(buf, cap, "%d%% (%s%.2f MHz)", speed_pct, tilde, eff);
+    }
 }

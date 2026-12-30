@@ -15,6 +15,7 @@
 #include <86box/plat_dynld.h>
 #include <86box/video.h>
 #include <86box/mouse.h>
+#include <86box/runctl.h>
 #include <86box/ui.h>
 #include <86box/version.h>
 #include <86box/ini.h>
@@ -797,13 +798,13 @@ update_mouse_msg(void)
     cp = strchr(cpufamily, '(');
     if (cp) /* remove parentheses */
         *(cp - 1) = '\0';
-    snprintf(mouse_msg[0], sizeof(mouse_msg[0]), "%s v%s - %%i%%%% - %s - %s/%s - %s",
+    snprintf(mouse_msg[0], sizeof(mouse_msg[0]), "%s v%s - %%s - %s - %s/%s - %s",
              EMU_NAME, EMU_VERSION_FULL, machine_getname(machine), cpufamily, cpu_s->name,
              "Click to capture mouse");
-    snprintf(mouse_msg[1], sizeof(mouse_msg[1]), "%s v%s - %%i%%%% - %s - %s/%s - %s",
+    snprintf(mouse_msg[1], sizeof(mouse_msg[1]), "%s v%s - %%s - %s - %s/%s - %s",
              EMU_NAME, EMU_VERSION_FULL, machine_getname(machine), cpufamily, cpu_s->name,
              release_msg);
-    snprintf(mouse_msg[2], sizeof(mouse_msg[2]), "%s v%s - %%i%%%% - %s - %s/%s",
+    snprintf(mouse_msg[2], sizeof(mouse_msg[2]), "%s v%s - %%s - %s - %s/%s",
              EMU_NAME, EMU_VERSION_FULL, machine_getname(machine), cpufamily, cpu_s->name);
 }
 
@@ -852,9 +853,11 @@ ui_window_title(char *str)
 void
 ui_emu_status(int speed_percent)
 {
-    int mouse_msg_idx = ((mouse_type == MOUSE_TYPE_NONE) || (mouse_input_mode >= 1)) ? 2 : !!mouse_capture;
-    char temp[200];
-    snprintf(temp, sizeof(temp), mouse_msg[mouse_msg_idx], speed_percent);
+    int  mouse_msg_idx = ((mouse_type == MOUSE_TYPE_NONE) || (mouse_input_mode >= 1)) ? 2 : !!mouse_capture;
+    char spd[48];
+    char temp[256];
+    runctl_format_speed_mhz(speed_percent, spd, sizeof(spd));
+    snprintf(temp, sizeof(temp), mouse_msg[mouse_msg_idx], spd);
     ui_window_title(temp);
 #ifdef USE_SDL_IMGUI_UI
     sdl_ui_sbar_set_speed(speed_percent);

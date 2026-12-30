@@ -974,7 +974,13 @@ load_machine(void)
     mem_ecc      = machine_has_flags_64(machine, MACHINE_ECC) && ini_section_get_int(cat, "mem_ecc", 0);
     mem_ecc_rate = ini_section_get_int(cat, "mem_ecc_rate", 0);
 
-    cpu_use_dynarec = !!ini_section_get_int(cat, "cpu_use_dynarec", 0);
+    cpu_use_dynarec          = !!ini_section_get_int(cat, "cpu_use_dynarec", 0);
+    cpu_dynamic_throttle     = !!ini_section_get_int(cat, "cpu_dynamic_throttle", 1);
+    cpu_dynamic_throttle_min = ini_section_get_int(cat, "cpu_dynamic_throttle_min", 25);
+    if (cpu_dynamic_throttle_min < 10)
+        cpu_dynamic_throttle_min = 10;
+    if (cpu_dynamic_throttle_min > 90)
+        cpu_dynamic_throttle_min = 90;
     fpu_softfloat = !!ini_section_get_int(cat, "fpu_softfloat", 0);
     if ((fpu_type != FPU_NONE) && machine_has_flags(machine, MACHINE_SOFTFLOAT_ONLY))
         fpu_softfloat = 1;
@@ -4596,6 +4602,16 @@ save_machine(void)
         ini_section_set_int(cat, "mem_ecc_rate", mem_ecc_rate);
 
     ini_section_set_int(cat, "cpu_use_dynarec", cpu_use_dynarec);
+
+    if (cpu_dynamic_throttle == 1)
+        ini_section_delete_var(cat, "cpu_dynamic_throttle");
+    else
+        ini_section_set_int(cat, "cpu_dynamic_throttle", cpu_dynamic_throttle);
+
+    if (cpu_dynamic_throttle_min == 25)
+        ini_section_delete_var(cat, "cpu_dynamic_throttle_min");
+    else
+        ini_section_set_int(cat, "cpu_dynamic_throttle_min", cpu_dynamic_throttle_min);
 
     if (fpu_softfloat == 0)
         ini_section_delete_var(cat, "fpu_softfloat");

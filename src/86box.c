@@ -224,6 +224,9 @@ int      mem_ecc                                = 0;              /* (C) ECC mem
 uint32_t mem_ecc_rate                           = 0;              /* (C) simulated correctable memory
                                                                          errors per hour */
 int      cpu_use_dynarec                        = 0;              /* (C) cpu uses/needs Dyna */
+int      cpu_dynamic_throttle                   = 1;              /* (C) dynamic virtual STPCLK# clock scaling */
+int      cpu_dynamic_throttle_min               = 25;             /* (C) minimum duty cycle % (10..90) */
+static int cli_dynamic_throttle                 = -1;             /* (O) CLI override: -1=cfg, 0=off, 1=on */
 int      cpu                                    = 0;              /* (C) cpu type */
 int      fpu_type                               = 0;              /* (C) fpu type */
 int      fpu_softfloat                          = 0;              /* (C) fpu uses softfloat */
@@ -831,6 +834,8 @@ pc_show_usage(void)
             "\t\t\t\t  or with --automation-allow-remote anyone, controls the machine)\n"
 #endif
             "--fast-forward\t\t- start with fast forward enabled\n"
+            "--dynamic-clock\t\t- enable dynamic CPU clock scaling (auto-throttle)\n"
+            "--no-dynamic-clock\t\t- disable dynamic CPU clock scaling\n"
             "--paused\t\t\t- start with the machine paused\n"
             "-A or --assetpath path\t\t- set 'path' to be asset path\n"
 #ifdef SHOW_EXTRA_PARAMS
@@ -1097,6 +1102,10 @@ usage:
             perf_capture_set_startup(15, argv[++c]);
         } else if (!strcasecmp(argv[c], "--fast-forward")) {
             start_fast_forward = 1;
+        } else if (!strcasecmp(argv[c], "--dynamic-clock")) {
+            cli_dynamic_throttle = 1;
+        } else if (!strcasecmp(argv[c], "--no-dynamic-clock")) {
+            cli_dynamic_throttle = 0;
         } else if (!strcasecmp(argv[c], "--paused")) {
             start_paused = 1;
         } else if (!strcasecmp(argv[c], "--fullscreen") || !strcasecmp(argv[c], "-F")) {
@@ -1499,6 +1508,9 @@ usage:
          */
         if (!config_load())
             return 0;
+
+        if (cli_dynamic_throttle >= 0)
+            cpu_dynamic_throttle = cli_dynamic_throttle;
 
         /*
            Clear the CMOS and/or BIOS flash file, if we were started with
@@ -2250,6 +2262,85 @@ pc_close(UNUSED(thread_t *ptr))
     automation_close();
 }
 
+/* Virtual STPCLK# stall: advance TSC and fire all hardware timers on schedule
+   without executing guest CPU instructions. Keeps RDTSC, PIT, RTC, ACPI PM
+   timer, sound DMA, and video VSync completely invariant. */
+static void
+pc_virtual_stpclk_stall(int32_t stall_cycs)
+{
+    int64_t rem = stall_cycs;
+
+    while (rem > 0) {
+        const uint64_t cur_tsc = (uint64_t) tsc;
+        const int64_t  to_next = (int64_t) (timer_target - cur_tsc);
+
+        if (to_next <= 0) {
+            timer_process();
+            if (acpi_sleeping || x86_was_reset)
+                break;
+            if ((int64_t) (timer_target - (uint64_t) tsc) <= 0) {
+                tsc += (uint64_t) rem;
+                break;
+            }
+            continue;
+        }
+
+        if (to_next <= rem) {
+            tsc += (uint64_t) to_next;
+            rem -= to_next;
+            timer_process();
+            if (acpi_sleeping || x86_was_reset)
+                break;
+        } else {
+            tsc += (uint64_t) rem;
+            break;
+        }
+    }
+}
+
+/* Execute one quantum of emulated time with coarse duty-cycle slicing so direct
+   JIT block chaining stays intact during active slices while timers advance
+   smoothly during stall slices. */
+static void
+pc_exec_throttled(int32_t total_cycs, int duty_permille)
+{
+    const int slices = force_10ms ? 10 : ((total_cycs >= 400) ? 4 : 1);
+    int32_t   rem    = total_cycs;
+
+    for (int s = 0; s < slices && rem > 0; s++) {
+        const int     left       = slices - s;
+        const int32_t slice_cycs = rem / left;
+        rem -= slice_cycs;
+
+        int32_t run_cycs = (int32_t) (((int64_t) slice_cycs * duty_permille) / 1000);
+        if (run_cycs < 1)
+            run_cycs = 1;
+        if (run_cycs > slice_cycs)
+            run_cycs = slice_cycs;
+        const int32_t stall_cycs = slice_cycs - run_cycs;
+
+        debugger_cpu_exec(run_cycs);
+        if (x86_was_reset || debugger_stopped())
+            return;
+        if (acpi_sleeping) {
+            acpi_sleep_run(stall_cycs + rem);
+            return;
+        }
+        if (stall_cycs > 0) {
+            pc_virtual_stpclk_stall(stall_cycs);
+            if (x86_was_reset)
+                return;
+            if (acpi_sleeping) {
+                if (rem > 0)
+                    acpi_sleep_run(rem);
+                return;
+            }
+        }
+    }
+}
+
+/* Run a block of code: a millisecond (or ten) of the CPU's cycles, the
+   remainder carried over (pc_block.h). */
 void
 pc_run(void)
 {
@@ -2281,10 +2372,16 @@ pc_run(void)
     CPUPROF_SET(target_hz, (uint64_t) cpu_s->rspeed);
     /* In an ACPI sleeping state the CPU stays stopped and only the timers
        run, until a wake event. */
+    const int32_t q_cycs = pc_block_cycles(&pc_block, cpu_s->rspeed, force_10ms ? 100 : 1000);
     if (acpi_sleeping && !debugger_stopped())
-        acpi_sleep_run(pc_block_cycles(&pc_block, cpu_s->rspeed, force_10ms ? 100 : 1000));
-    else
-        debugger_cpu_exec(pc_block_cycles(&pc_block, cpu_s->rspeed, force_10ms ? 100 : 1000));
+        acpi_sleep_run(q_cycs);
+    else {
+        const int duty = cpu_dynamic_throttle ? runctl_cpu_duty_permille() : 1000;
+        if ((duty < 1000) && !debugger_attached && (runctl_mode() == RUN_MODE_REALTIME))
+            pc_exec_throttled(q_cycs, duty);
+        else
+            debugger_cpu_exec(q_cycs);
+    }
     runctl_thread_quantum_done(force_10ms ? 10000 : 1000);
     /* Start or stop the emulated keyboard's repeat for keys the UI thread
        pressed or released during the block. */

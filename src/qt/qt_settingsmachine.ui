@@ -654,6 +654,63 @@ Fast: Only updates the counters on demand, which may break timing-sensitive soft
        </item>
 
        <item>
+        <layout class="QHBoxLayout" name="dynamicThrottleRowLayout">
+         <item>
+          <widget class="QCheckBox" name="checkBoxDynamicThrottle">
+           <property name="toolTip">
+            <string>Automatically scales down emulated CPU throughput (via virtual STPCLK# clock modulation) whenever the host falls behind, keeping emulation at 100% real-time with smooth audio and invariant timers/RDTSC, then boosts back up when headroom returns.</string>
+           </property>
+           <property name="text">
+            <string>Dynamic CPU clock scaling (auto-throttle)</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QLabel" name="labelDynamicThrottleMin">
+           <property name="text">
+            <string>Min:</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QSpinBox" name="spinBoxDynamicThrottleMin">
+           <property name="toolTip">
+            <string>Minimum emulated CPU duty cycle floor when auto-throttling (percentage of nominal clock speed).</string>
+           </property>
+           <property name="suffix">
+            <string>%</string>
+           </property>
+           <property name="minimum">
+            <number>10</number>
+           </property>
+           <property name="maximum">
+            <number>90</number>
+           </property>
+           <property name="singleStep">
+            <number>5</number>
+           </property>
+           <property name="value">
+            <number>25</number>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <spacer name="dynamicThrottleHorizontalSpacer">
+           <property name="orientation">
+            <enum>Qt::Horizontal</enum>
+           </property>
+           <property name="sizeHint" stdset="0">
+            <size>
+             <width>20</width>
+             <height>20</height>
+            </size>
+           </property>
+          </spacer>
+         </item>
+        </layout>
+       </item>
+
+       <item>
         <widget class="QCheckBox" name="checkBoxOverrideInterpreter">
          <property name="toolTip">
           <string>Runs these processors on the faster interpreter used for the 486 instead of their own, more accurate one. Has no effect while the dynamic recompiler is on.</string>
@@ -779,6 +836,8 @@ Fast: Only updates the counters on demand, which may break timing-sensitive soft
   <tabstop>radioButtonPitModeAccurate</tabstop>
   <tabstop>radioButtonPitModeFast</tabstop>
   <tabstop>checkBoxDynamicRecompiler</tabstop>
+  <tabstop>checkBoxDynamicThrottle</tabstop>
+  <tabstop>spinBoxDynamicThrottleMin</tabstop>
   <tabstop>checkBoxOverrideInterpreter</tabstop>
   <tabstop>checkBoxLegacy808x</tabstop>
   <tabstop>checkBoxFPUSoftfloat</tabstop>

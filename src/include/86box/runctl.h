@@ -25,6 +25,7 @@
 #ifndef EMU_RUNCTL_H
 #define EMU_RUNCTL_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -85,8 +86,9 @@ typedef struct {
     uint32_t    claims;        /* opaque; see runctl_can_toggle_*() */
     run_mode_t  mode;          /* effective, including the step override */
     uint32_t    epoch;         /* bumps on every run state or effective mode change */
-    uint64_t    emu_us;        /* emulated time executed since startup */
-    uint64_t    host_us;       /* host monotonic time when emu_us was sampled, or of the last epoch bump */
+    uint64_t    emu_us;              /* emulated time executed since startup */
+    uint64_t    emu_active_milli_us; /* sum of (emu_us * duty_permille) for avg clock */
+    uint64_t    host_us;             /* host monotonic time when emu_us was sampled, or of the last epoch bump */
     uint32_t    seq;           /* snapshot sequence number */
 } run_status_t;
 
@@ -196,8 +198,12 @@ extern int runctl_speed_between(const run_status_t *older, const run_status_t *n
    runctl_speed() returns it as a percentage of real time, or -1 before the
    first value; any thread, lock-free. */
 #define RUNCTL_SPEED_TICK_MS 250
-extern void runctl_speed_update(void);
-extern int  runctl_speed(void);
+extern void   runctl_speed_update(void);
+extern int    runctl_speed(void);
+extern int    runctl_cpu_duty_permille(void);
+extern int    runctl_cpu_duty_avg_permille(void);
+extern double runctl_effective_mhz(int speed_pct);
+extern void   runctl_format_speed_mhz(int speed_pct, char *buf, size_t cap);
 
 #ifdef __cplusplus
 }
