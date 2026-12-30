@@ -241,6 +241,7 @@ static struct {
     int      kept;
     int      removed;
     uint16_t written;
+    uint8_t  writes_op;
 } flags_site[FLAGS_SITE_MAX];
 static int     flags_site_nr;
 /*Per uop: 1 + the site it belongs to*/
@@ -372,7 +373,7 @@ flags_site_is_dead(ir_data_t *ir, int s)
 {
     uint16_t vis    = flags_site[s].written;
     uint16_t shadow = 0;
-    int      op     = (flags_site[s].kind == FLAGS_SITE_CALL_C) || ((flags_site[s].kind == FLAGS_SITE_INLINE) && (flags_site[s].written == C_FLAG)) ? -1 : FLAGS_UNKNOWN;
+    int      op     = flags_site[s].writes_op ? FLAGS_UNKNOWN : -1;
     int      pend   = -1;
     /*Until flags_op is written on every path*/
     int      op_pending = (op == FLAGS_UNKNOWN);
@@ -412,7 +413,7 @@ flags_site_is_dead(ir_data_t *ir, int s)
             if (k2 == FLAGS_SITE_INLINE) {
                 /*Its bits come from the op it was compiled for*/
                 w    = flags_site[s2].written;
-                sets = (w != C_FLAG);
+                sets = flags_site[s2].writes_op;
             } else if ((op >= 0) && (op != FLAGS_UNKNOWN)) {
                 /*Only the bits the op computes are new: the rest are
                   read from flags and written back as they were*/
@@ -530,14 +531,15 @@ flags_site_is_dead(ir_data_t *ir, int s)
 }
 
 static void
-flags_site_add(int start, int end, int kind, uint16_t written)
+flags_site_add(int start, int end, int kind, uint16_t written, int writes_op)
 {
     if (flags_site_nr == FLAGS_SITE_MAX)
         return;
-    flags_site[flags_site_nr].start   = start;
-    flags_site[flags_site_nr].end     = end;
-    flags_site[flags_site_nr].kind    = kind;
-    flags_site[flags_site_nr].written = written;
+    flags_site[flags_site_nr].start     = start;
+    flags_site[flags_site_nr].end       = end;
+    flags_site[flags_site_nr].kind      = kind;
+    flags_site[flags_site_nr].written   = written;
+    flags_site[flags_site_nr].writes_op = (uint8_t) (writes_op != 0);
     flags_site_nr++;
 }
 
@@ -661,14 +663,14 @@ codegen_flags_dead_pass(ir_data_t *ir, int unroll_start, int unroll_end)
         uint32_t     t   = uop->type & UOP_MASK;
 
         if (flags_site_of[c] < 0) {
-            flags_site_add(c, c + 1, FLAGS_SITE_READ, rd[-flags_site_of[c] - 1].read);
+            flags_site_add(c, c + 1, FLAGS_SITE_READ, rd[-flags_site_of[c] - 1].read, 0);
             continue;
         }
         if (flags_site_of[c]) {
             const codegen_flags_inline_t *site = &inl[flags_site_of[c] - 1];
             int                           end  = c + site->end - site->start;
 
-            flags_site_add(c, end, FLAGS_SITE_INLINE, site->written);
+            flags_site_add(c, end, FLAGS_SITE_INLINE, site->written, site->writes_op);
             c = end - 1;
             continue;
         }
@@ -694,7 +696,8 @@ codegen_flags_dead_pass(ir_data_t *ir, int unroll_start, int unroll_end)
             if ((end < ir->wr_pos) && (flags_op_write[end] == 1 + FLAGS_UNKNOWN))
                 end++;
             flags_site_add(c, end, kind,
-                           (kind == FLAGS_SITE_CALL_FULL) ? 0x8d5 : (kind == FLAGS_SITE_CALL_C) ? C_FLAG : (0x8d5 & ~(C_FLAG | V_FLAG)));
+                           (kind == FLAGS_SITE_CALL_FULL) ? 0x8d5 : (kind == FLAGS_SITE_CALL_C) ? C_FLAG : (0x8d5 & ~(C_FLAG | V_FLAG)),
+                           kind != FLAGS_SITE_CALL_C);
             c = end - 1;
         } else if ((t == (UOP_CALL_FUNC_RESULT & UOP_MASK)) || (t == (UOP_CALL_FUNC_RESULT_ORDERED & UOP_MASK))) {
             uint16_t bit;
@@ -717,7 +720,7 @@ codegen_flags_dead_pass(ir_data_t *ir, int unroll_start, int unroll_end)
                 bit = Z_FLAG | N_FLAG | V_FLAG;
             else
                 continue;
-            flags_site_add(c, c + 1, FLAGS_SITE_READ, bit);
+            flags_site_add(c, c + 1, FLAGS_SITE_READ, bit, 0);
         }
     }
 
@@ -1777,7 +1780,7 @@ codegen_direct_scan_uop(const uop_t *u, int *env_dirty, int *ras_flags_dirty, in
         }
         return 0;
     }
-    if ((t == (UOP_FP_CONTROL_SET & UOP_MASK)) || (t == (UOP_LOAD_SEG & UOP_MASK))) {
+    if (t == (UOP_LOAD_SEG & UOP_MASK)) {
         *env_dirty = 1;
         return 0;
     }
@@ -1785,10 +1788,6 @@ codegen_direct_scan_uop(const uop_t *u, int *env_dirty, int *ras_flags_dirty, in
         if (ir_reg_is(u->dest_reg_a, IREG_CS_base) || ir_reg_is(u->dest_reg_a, IREG_CS_seg)) {
             *env_dirty      = 1;
             *indirect_dirty = 1;
-            return 0;
-        }
-        if (ir_reg_is(u->dest_reg_a, IREG_NPXC)) {
-            *env_dirty = 1;
             return 0;
         }
         if (ir_reg_is(u->dest_reg_a, IREG_flags)) {

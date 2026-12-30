@@ -492,14 +492,15 @@ codegen_flags_inline_sites(const codegen_flags_inline_t **sites)
     return flags_inline_nr;
 }
 
-static void
-flags_inline_record(int start, int end, uint16_t written)
+void
+codegen_flags_inline_record(int start, int end, uint16_t written, int writes_op)
 {
     if (flags_inline_nr == FLAGS_INLINE_MAX)
         return;
-    flags_inline[flags_inline_nr].start   = start;
-    flags_inline[flags_inline_nr].end     = end;
-    flags_inline[flags_inline_nr].written = written;
+    flags_inline[flags_inline_nr].start     = start;
+    flags_inline[flags_inline_nr].end       = end;
+    flags_inline[flags_inline_nr].written   = written;
+    flags_inline[flags_inline_nr].writes_op = (uint8_t) (writes_op != 0);
     flags_inline_nr++;
 }
 
@@ -1005,7 +1006,7 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
         uop_AND_IMM(ir, IREG_flags, IREG_flags, (uint16_t) ~C_FLAG);
         if (is_add || is_sub || (cf_bit >= 0))
             uop_OR(ir, IREG_flags, IREG_flags, IREG_temp1_W);
-        flags_inline_record(start, ir->wr_pos, C_FLAG);
+        codegen_flags_inline_record(start, ir->wr_pos, C_FLAG, 0);
         return 1;
     }
 
@@ -1094,7 +1095,7 @@ codegen_flags_rebuild_known(ir_data_t *ir, int carry_only)
     }
 
     uop_MOV_IMM(ir, IREG_flags_op, FLAGS_UNKNOWN);
-    flags_inline_record(start, ir->wr_pos, is_incdec ? (0x8d5 & ~C_FLAG) : 0x8d5);
+    codegen_flags_inline_record(start, ir->wr_pos, is_incdec ? (0x8d5 & ~C_FLAG) : 0x8d5, 1);
     return 1;
 #else
     /*Other backends lack UOP_CMP_SET and UOP_TEST_SET*/
@@ -1226,7 +1227,7 @@ codegen_flags_rebuild_v_known(ir_data_t *ir)
             uop_OR(ir, IREG_flags, IREG_flags, IREG_temp1_W);
         }
     }
-    flags_inline_record(start, ir->wr_pos, V_FLAG);
+    codegen_flags_inline_record(start, ir->wr_pos, V_FLAG, 0);
     uop_MOV_IMM(ir, IREG_flags_op, FLAGS_UNKNOWN);
     return 1;
 #else

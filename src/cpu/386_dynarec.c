@@ -784,14 +784,19 @@ __attribute__((always_inline)) static inline int
 exec386_try_fast_link_slot(codegen_link_slot_t *slot, codegen_link_slot_t *primary,
                            codegen_link_set_t *promote_set, int promote_k, uintptr_t xval)
 {
-    uint64_t slot_key;
-    uint64_t cur_key = (uint64_t) cpu_state.pc | ((uint64_t) cs << 32);
+    uint64_t       slot_key;
+    uint64_t       cur_key = (uint64_t) cpu_state.pc | ((uint64_t) cs << 32);
+    const uint8_t  sflags  = slot->flags;
+    const uint16_t smask   = (sflags & LINK_SLOT_FLAG_NPXC_DEP)
+                                 ? 0xffffu
+                                 : (uint16_t) ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ);
 
     memcpy(&slot_key, &slot->exit_pc, sizeof(slot_key));
     if (slot->entry && (slot_key == cur_key)
-        && (slot->status == cpu_cur_status) && (slot->npxc == codegen_npxc_class(cpu_state.npxc))
+        && !((slot->status ^ cpu_cur_status) & smask)
+        && (!(sflags & LINK_SLOT_FLAG_NPXC_DEP) || (slot->npxc == codegen_npxc_class(cpu_state.npxc)))
         && (slot->cr0_top2 == (uint8_t) (cr0 >> 30)) && (slot->mem_exec_gen == mem_exec_gen)
-        && (slot->flags == 0) && !(slot->top_spec & LINK_SLOT_TOP_CHECKED) && (slot->xlat_val == xval)
+        && !(sflags & ~LINK_SLOT_FLAG_NPXC_DEP) && !(slot->top_spec & LINK_SLOT_TOP_CHECKED) && (slot->xlat_val == xval)
         && !((cpu_state.TOP ^ slot->top_spec) & ((slot->top_spec >> 4) & 7u))) {
         uint32_t       *hotp     = &codegen_block_hot[slot->block_nr];
         const uint32_t  hot      = *hotp;
@@ -1045,8 +1050,7 @@ exec386_dynarec_dyn(const int dbg)
             codeblock_t *fb = &codeblock[from->block_nr];
 
             if ((codeblock_pc_cs(fb) == key) && (fb->phys == phys_addr)
-                && !((fb->status ^ cpu_cur_status) & CPU_STATUS_FLAGS)
-                && ((fb->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK))) {
+                && codeblock_status_matches(fb, cpu_cur_status)) {
                 block       = fb;
                 valid_block = 1;
             }
@@ -1078,11 +1082,11 @@ exec386_dynarec_dyn(const int dbg)
 
             if (__builtin_expect(nr != BLOCK_INVALID, 1)) {
                 block       = &codeblock[nr];
-                valid_block = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
+                valid_block = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && codeblock_status_matches(block, cpu_cur_status);
                 if (__builtin_expect(!valid_block && nr0 && nr1, 0)) {
                     codeblock_t *block1 = &codeblock[nr1];
 
-                    valid_block = (codeblock_pc_cs(block1) == key) && (block1->phys == phys_addr) && !((block1->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block1->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
+                    valid_block = (codeblock_pc_cs(block1) == key) && (block1->phys == phys_addr) && codeblock_status_matches(block1, cpu_cur_status);
                     if (valid_block)
                         block = block1;
                 }
@@ -1090,7 +1094,7 @@ exec386_dynarec_dyn(const int dbg)
 #    else
             int hash = HASH(phys_addr);
             block    = &codeblock[codeblock_hash[hash]];
-            valid_block = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
+            valid_block = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && codeblock_status_matches(block, cpu_cur_status);
 #    endif
         }
         cpu_fetch_device = 0;
@@ -1103,7 +1107,7 @@ exec386_dynarec_dyn(const int dbg)
                slot. */
             codeblock_t *new_block = codeblock_tree_find(phys_addr, cs, cs + cpu_state.pc);
             if (new_block) {
-                valid_block = (codeblock_pc_cs(new_block) == key) && (new_block->phys == phys_addr) && !((new_block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((new_block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
+                valid_block = (codeblock_pc_cs(new_block) == key) && (new_block->phys == phys_addr) && codeblock_status_matches(new_block, cpu_cur_status);
                 if (valid_block) {
                     block = new_block;
                     codegen_hash_insert(phys_addr, cpu_cur_status, get_block_nr(block));

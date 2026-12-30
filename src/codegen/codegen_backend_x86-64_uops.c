@@ -2103,9 +2103,10 @@ codegen_FABS(codeblock_t *block, uop_t *uop)
     int src_size_a = IREG_GET_SIZE(uop->src_reg_a_real);
 
     if (REG_IS_D(dest_size) && REG_IS_D(src_size_a)) {
-        host_x86_MOVQ_XREG_XREG(block, dest_reg, src_reg_a);
-        host_x86_MOV64_REG_IMM(block, REG_RCX, 0x7fffffffffffffff);
-        host_x86_MOVQ_XREG_REG(block, REG_XMM_TEMP, REG_RCX);
+        if (dest_reg != src_reg_a)
+            host_x86_MOVQ_XREG_XREG(block, dest_reg, src_reg_a);
+        host_x86_PCMPEQD_XREG_XREG(block, REG_XMM_TEMP, REG_XMM_TEMP);
+        host_x86_PSRLQ_XREG_IMM(block, REG_XMM_TEMP, 1);
         host_x86_PAND_XREG_XREG(block, dest_reg, REG_XMM_TEMP);
     }
 #    ifdef RECOMPILER_DEBUG
@@ -2123,9 +2124,10 @@ codegen_FCHS(codeblock_t *block, uop_t *uop)
     int src_size_a = IREG_GET_SIZE(uop->src_reg_a_real);
 
     if (REG_IS_D(dest_size) && REG_IS_D(src_size_a)) {
-        host_x86_MOVQ_XREG_XREG(block, dest_reg, src_reg_a);
-        host_x86_MOV64_REG_IMM(block, REG_RCX, 0x8000000000000000);
-        host_x86_MOVQ_XREG_REG(block, REG_XMM_TEMP, REG_RCX);
+        if (dest_reg != src_reg_a)
+            host_x86_MOVQ_XREG_XREG(block, dest_reg, src_reg_a);
+        host_x86_PCMPEQD_XREG_XREG(block, REG_XMM_TEMP, REG_XMM_TEMP);
+        host_x86_PSLLQ_XREG_IMM(block, REG_XMM_TEMP, 63);
         host_x86_PXOR_XREG_XREG(block, dest_reg, REG_XMM_TEMP);
     }
 #    ifdef RECOMPILER_DEBUG
@@ -2151,18 +2153,16 @@ codegen_FP_CONTROL_SET(codeblock_t *block, uop_t *uop)
         host_x86_MOV32_ABS_REG(block, &cpu_state.new_fp_control, REG_ECX);
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
         host_x86_MOVZX_REG_32_16(block, REG_ECX, src_reg);
-        host_x86_SHR32_IMM(block, REG_ECX, 8);
         host_x86_MOV32_REG_REG(block, REG_ESI, REG_ECX);
         host_x86_SHR32_IMM(block, REG_ESI, 1);
         host_x86_OR32_REG_REG(block, REG_ECX, REG_ESI);
-        host_x86_AND32_REG_IMM(block, REG_ECX, 0x05);
-        host_x86_MOV8_ABS_REG(block, (uint8_t *) &codegen_ras_state.link_status + 3, REG_ECX);
+        host_x86_AND32_REG_IMM(block, REG_ECX, 0x0500);
+        host_x86_MOV32_ABS_REG(block, &codegen_ras_state.npxc_class, REG_ECX);
 #    endif
         host_x86_MOV32_ABS_IMM(block, &fpu_ferr, 0);
         host_x86_MOV32_ABS_IMM(block, &fpu_ignne, 0);
-        /* Note: FLDCW never raises events/IRQs/timers; env_dirty=1 already routes
-           non-RET exits through link_rout and ras_ret checks cpu_state.npxc & 0x0f00,
-           so keeping chain_stop armed lets _ftol's RET hit ras_ret directly. */
+        /* FLDCW updates npxc_class directly; link_status is unaffected and
+           every NPXC_DEP target guards npxc_class at codegen_direct_entry. */
     }
 #    ifdef RECOMPILER_DEBUG
     else

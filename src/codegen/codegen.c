@@ -1360,6 +1360,7 @@ codegen_fpu_guard_cw_unmasks(ir_data_t *ir, uint32_t next_pc, int cw_reg)
    takes the rounding when it runs. Returns 0 for RC other than nearest,
    left to the interpreter. */
 int             codegen_fpu_class_dirty;
+int             codegen_block_npxc_dep;
 static uint32_t codegen_instr_pc;
 int             codegen_instr_first_uop;
 
@@ -1368,6 +1369,7 @@ codegen_fpu_rc_nearest(ir_data_t *ir)
 {
     int jump_uop;
 
+    codegen_block_npxc_dep = 1;
     if ((cpu_state.npxc >> 10) & 3)
         return 0;
     if (!codegen_fpu_class_dirty)
@@ -1399,6 +1401,7 @@ codegen_fpu_rc_nearest(ir_data_t *ir)
 int
 codegen_fpu_rc_ready(ir_data_t *ir)
 {
+    codegen_block_npxc_dep = 1;
 #ifdef CODEGEN_BACKEND_HAS_FPU_RC
     int jump_uop;
 
@@ -1435,6 +1438,7 @@ codegen_fpu_rc_ready(ir_data_t *ir)
 int
 codegen_fpu_fdiv_ready(ir_data_t *ir)
 {
+    codegen_block_npxc_dep = 1;
 #ifdef CODEGEN_BACKEND_HAS_FPU_RC
     if (!(cpu_state.npxc & 0x300))
         return codegen_fpu_rc_ready(ir);
@@ -1457,6 +1461,7 @@ codegen_fpu_rc_any(ir_data_t *ir)
 {
     int jump_uop;
 
+    codegen_block_npxc_dep = 1;
     if (!((cpu_state.npxc >> 10) & 3))
         return codegen_fpu_rc_nearest(ir);
     if (!codegen_fpu_class_dirty)

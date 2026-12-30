@@ -889,10 +889,13 @@ ireg_mem_overlaps(int ireg_a, int ireg_b)
 
     if (a < 256 || b < 256)
         return 0;
-    /*IREG_tag0..7 can only be deferred in CODEBLOCK_STATIC_TOP blocks, where
-      each maps to a distinct byte cpu_state.tag[i].*/
-    if ((ireg_data[ireg_a].native_size == REG_FPU_ST_BYTE)
-        && (ireg_data[ireg_b].native_size == REG_FPU_ST_BYTE))
+    /*IREG_tag0..7 and IREG_ST0..7 map to 8 disjoint physical slots for a
+      block's fixed entry TOP_diff: (TOP_diff + i) & 7 == (TOP_diff + j) & 7
+      iff i == j, regardless of CODEBLOCK_STATIC_TOP.*/
+    if (((ireg_data[ireg_a].native_size == REG_FPU_ST_BYTE)
+         && (ireg_data[ireg_b].native_size == REG_FPU_ST_BYTE))
+        || ((ireg_data[ireg_a].native_size == REG_FPU_ST_DOUBLE)
+            && (ireg_data[ireg_b].native_size == REG_FPU_ST_DOUBLE)))
         return ireg_a == ireg_b;
     return (a < (b + ireg_mem_size(ireg_b))) && (b < (a + ireg_mem_size(ireg_a)));
 }
@@ -1028,7 +1031,10 @@ lazy_store_host(codeblock_t *block, int ireg, int host_reg)
             codegen_direct_write_8(block, p, host_reg);
             break;
         case REG_FPU_ST_BYTE:
-            codegen_direct_write_8(block, &cpu_state.tag[ireg - IREG_tag0], host_reg);
+            if (block->flags & CODEBLOCK_STATIC_TOP)
+                codegen_direct_write_8(block, &cpu_state.tag[ireg - IREG_tag0], host_reg);
+            else
+                codegen_direct_write_st_8(block, &cpu_state.tag[0], ireg - IREG_tag0, host_reg);
             break;
         case REG_WORD:
             codegen_direct_write_16(block, p, host_reg);
@@ -1040,7 +1046,10 @@ lazy_store_host(codeblock_t *block, int ireg, int host_reg)
             codegen_direct_write_ptr(block, p, host_reg);
             break;
         case REG_FPU_ST_DOUBLE:
-            codegen_direct_write_double(block, &cpu_state.ST[ireg - IREG_ST0], host_reg);
+            if (block->flags & CODEBLOCK_STATIC_TOP)
+                codegen_direct_write_double(block, &cpu_state.ST[ireg - IREG_ST0], host_reg);
+            else
+                codegen_direct_write_st_double(block, &cpu_state.ST[0], ireg - IREG_ST0, host_reg);
             break;
         default:
             fatal("lazy_store_host - native_size=%i\n", ireg_data[ireg].native_size);
@@ -1412,7 +1421,12 @@ ireg_can_defer(const codeblock_t *block, int ireg)
 {
     const uint8_t d = ireg_lazy_deferrable[ireg];
 
+#if defined(__amd64__) || defined(_M_X64)
+    (void) block;
+    return d != 0;
+#else
     return (d == 1) || ((d == 2) && (block->flags & CODEBLOCK_STATIC_TOP));
+#endif
 }
 
 void

@@ -160,10 +160,30 @@ extern uint8_t codegen_peekb(uint32_t addr);
   writes do not mark it and the check compares its bytes with memory on every
   entry instead (CODEGEN_BACKEND_HAS_ENTRY_CHECK)*/
 #define CODEBLOCK_CHECKED 0x200
+/*Code block's compiled code depends on the x87 precision/rounding class
+  (CPU_STATUS_FPU_PC24 / CPU_STATUS_FPU_RC_NZ). Blocks without this flag can
+  be shared and chained directly across FLDCW PC/RC transitions.*/
+#define CODEBLOCK_NPXC_DEP 0x0400
+
+extern int codegen_block_npxc_dep;
 
 #define BLOCK_PC_INVALID        0xffffffff
 
 #define BLOCK_INVALID           0
+
+static inline int
+codeblock_status_matches(const codeblock_t *block, uint16_t cur_status)
+{
+#ifdef CODEGEN_HASH_2WAY
+    const uint16_t fmask = (block->flags & CODEBLOCK_NPXC_DEP)
+                               ? CPU_STATUS_FLAGS
+                               : (uint16_t) (CPU_STATUS_FLAGS & ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ));
+#else
+    const uint16_t fmask = CPU_STATUS_FLAGS;
+#endif
+    return !((block->status ^ cur_status) & fmask)
+           && ((block->status & cur_status & CPU_STATUS_MASK) == (cur_status & CPU_STATUS_MASK));
+}
 
 static inline int
 get_block_nr(codeblock_t *block)
@@ -191,7 +211,7 @@ codeblock_tree_find(uint32_t phys, uint32_t _cs, uint32_t pc)
     while (block) {
         uint64_t block_cmp = block->_cs | ((uint64_t) block->phys << 32);
         if (a == block_cmp) {
-            if ((block->pc == pc) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK)))
+            if ((block->pc == pc) && codeblock_status_matches(block, cpu_cur_status))
                 break;
         }
         if (a < block_cmp)
@@ -572,14 +592,16 @@ extern uint32_t op_old_pc;
 extern int codegen_flags_changed;
 /*Forgets the block's inline flags rebuilds (codegen_ops_helpers.c)*/
 extern void codegen_flags_known_reset(void);
-/*An inline flags rebuild of the block: its uops start..end-1 and the bits of
-  flags it writes*/
+/*An inline flags rebuild or CF/OF update of the block: its uops start..end-1,
+  the bits of flags it writes, and whether it writes flags_op = FLAGS_UNKNOWN.*/
 typedef struct codegen_flags_inline_t {
     int      start;
     int      end;
     uint16_t written;
+    uint8_t  writes_op;
 } codegen_flags_inline_t;
-extern int codegen_flags_inline_sites(const codegen_flags_inline_t **sites);
+extern int  codegen_flags_inline_sites(const codegen_flags_inline_t **sites);
+extern void codegen_flags_inline_record(int start, int end, uint16_t written, int writes_op);
 /*A flag read compiled as one uop in place of the one uop calling func: the
   bits of flags the call reads as the dead flags pass sees it, and the uop
   that set the flags op it was compiled for when an unrolled copy whose loop

@@ -37,10 +37,11 @@ fpu_set_tag_valid(ir_data_t *ir, int st_idx)
    Rounding control: only FADD and FIADD of memory (fadd_mem) and the FDIV
    family honour it, as interpreted; both take a directed RC as it is when
    they run. The rest round to nearest whatever RC says. */
-#define uop_FROUND_PC(ir, reg)                \
-    do {                                      \
-        if (!(cpu_state.npxc & 0x300))        \
-            uop_FROUND_S(ir, reg, reg);       \
+#define uop_FROUND_PC(ir, reg)          \
+    do {                                \
+        codegen_block_npxc_dep = 1;     \
+        if (!(cpu_state.npxc & 0x300))  \
+            uop_FROUND_S(ir, reg, reg); \
     } while (0)
 
 /* The compare of FCOM, FCOMP and FCOMPP, x87_compare() in the interpreter.
@@ -96,6 +97,7 @@ fdiv_kind(char size, const x86seg *seg)
 static void
 fdiv_call(ir_data_t *ir, uint32_t next_pc, uint32_t imm)
 {
+    codegen_block_npxc_dep = 1;
     codegen_accumulate_flush(ir);
     uop_MOV_IMM(ir, IREG_pc, next_pc);
     /* The instruction's pointers whatever the divide does: the call can
@@ -130,6 +132,7 @@ fdiv_call(ir_data_t *ir, uint32_t next_pc, uint32_t imm)
 static void
 fdiv_rc(ir_data_t *ir)
 {
+    codegen_block_npxc_dep = 1;
     if (!(cpu_state.npxc & 0xc00))
         codegen_fpu_rc_nearest(ir);
 }
@@ -147,6 +150,7 @@ fdiv_rc(ir_data_t *ir)
 static void
 fdiv_divide(ir_data_t *ir, uint32_t next_pc, uint32_t imm)
 {
+    codegen_block_npxc_dep = 1;
 #if defined __aarch64__ || defined _M_ARM64 || defined __amd64__ || defined _M_X64
     const int dest       = imm & 7;
     const int num        = (imm & FDIV_MEM_NUM) ? IREG_x87_operand : IREG_ST((imm >> 3) & 7);
@@ -344,6 +348,7 @@ ropFDIVRr(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uin
 static void
 fdiv_pop(codeblock_t *block, ir_data_t *ir)
 {
+    codegen_block_npxc_dep = 1;
     if (cpu_state.npxc & 0xc00)
         return; /* x87_dyn_fdiv_rc has */
     if (codegen_fpu_tag_valid & (1 << (cpu_state.TOP & 7))) {
@@ -570,6 +575,7 @@ ropFUCOMPP(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t f
 static int
 fadd_mem_compiles(ir_data_t *ir)
 {
+    codegen_block_npxc_dep = 1;
 #ifdef CODEGEN_BACKEND_HAS_FADD_RC_S
     if ((cpu_state.npxc & 0xc00) && !(cpu_state.npxc & 0x300))
         return !codegen_fpu_class_dirty;
@@ -579,6 +585,7 @@ fadd_mem_compiles(ir_data_t *ir)
 static void
 fadd_mem(ir_data_t *ir)
 {
+    codegen_block_npxc_dep = 1;
 #ifdef CODEGEN_BACKEND_HAS_FADD_RC_S
     if (cpu_state.npxc & 0xc00) {
         uop_FADD_RC_S(ir, IREG_ST(0), IREG_ST(0), IREG_temp0_D);

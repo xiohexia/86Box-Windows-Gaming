@@ -21,15 +21,27 @@
 uint32_t
 ropFFREE(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, UNUSED(uint32_t op_32), uint32_t op_pc)
 {
-    int dest_reg = fetchdat & 7;
+    const int     dest_reg = fetchdat & 7;
+    const uint8_t bit      = (uint8_t) (1u << ((cpu_state.TOP + dest_reg) & 7));
 
     uop_FP_ENTER(ir);
     /*Tagged empty, the content unaffected (80387 PRM 1987, 4.8.13): an
-      extended denormal keeps TAG_DENORMAL (x87.h). A push into it later
-      fails its guard once and goes to the interpreter.*/
-    uop_MOV(ir, IREG_temp0, IREG_tag(dest_reg));
-    uop_AND_IMM(ir, IREG_temp0, IREG_temp0, TAG_DENORMAL);
-    uop_MOV(ir, IREG_tag(dest_reg), IREG_temp0);
+      extended denormal keeps TAG_DENORMAL (x87.h). When the slot is already
+      known valid (not TAG_DENORMAL) within this block, store 0 directly and
+      record the slot empty so subsequent pushes skip their empty check.*/
+    if (codegen_fpu_tag_valid & bit) {
+        uop_MOV_IMM(ir, IREG_tag(dest_reg), 0);
+        codegen_fpu_tag_valid   &= (uint8_t) ~bit;
+        codegen_fpu_tag_not_i64 &= (uint8_t) ~bit;
+        codegen_fpu_tag_empty   |= bit;
+    } else {
+        uop_MOV(ir, IREG_temp0, IREG_tag(dest_reg));
+        uop_AND_IMM(ir, IREG_temp0, IREG_temp0, TAG_DENORMAL);
+        uop_MOV(ir, IREG_tag(dest_reg), IREG_temp0);
+        codegen_fpu_tag_valid   &= (uint8_t) ~bit;
+        codegen_fpu_tag_not_i64 &= (uint8_t) ~bit;
+        codegen_fpu_tag_empty   &= (uint8_t) ~bit;
+    }
 
     return op_pc;
 }

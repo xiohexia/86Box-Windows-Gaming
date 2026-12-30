@@ -2338,9 +2338,11 @@ imul_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32
     return 0;
 #endif
     codegen_mark_code_present(block, cs + op_pc, 1);
-    /*As on the interpreter path, the cycles so far are charged before IMUL
-      can fault*/
-    codegen_accumulate_flush(ir);
+    if ((fetchdat & 0xc0) != 0xc0) {
+        /*As on the interpreter path, the cycles so far are charged before
+          a memory operand load can fault*/
+        codegen_accumulate_flush(ir);
+    }
     call_flags_rebuild(ir, jit_flags_rebuild);
 
     if ((fetchdat & 0xc0) == 0xc0)
@@ -2387,25 +2389,40 @@ imul_common(codeblock_t *block, ir_data_t *ir, uint32_t fetchdat, uint32_t op_32
     } else
         factor = size32 ? IREG_32(dest_reg) : IREG_16(dest_reg);
 
+    /*Compute CF/OF in a self-contained inline flags site BEFORE writing
+      dest_reg so dead-flags removal eliminates IMUL_OV + flag bit-twiddling
+      (and the preceding flags_rebuild on register IMULs) whenever a later op
+      overwrites CF/OF before any read.*/
+    {
+        const int cf_of_start = ir->wr_pos;
+
+        if (size32) {
+            uop_IMUL_OV(ir, IREG_temp2, factor, src);
+        } else {
+            /*Words sign extended always fit a 32-bit product; it overflows the
+              destination if it isn't its own low word sign extended*/
+            uop_MOVSX(ir, IREG_temp2, factor);
+            uop_MOVSX(ir, IREG_temp3, src);
+            uop_IMUL(ir, IREG_temp2, IREG_temp2, IREG_temp3);
+            uop_MOVSX(ir, IREG_temp3, IREG_temp2_W);
+            uop_CMP_SET(ir, IREG_temp2, IREG_temp2, IREG_temp3, UOP_CC_NZ);
+        }
+        /*CF and OF, bits 0 and 11, from the overflow bit in temp2*/
+        uop_SHL_IMM(ir, IREG_temp3, IREG_temp2, 11);
+        uop_OR(ir, IREG_temp3, IREG_temp3, IREG_temp2);
+        uop_AND_IMM(ir, IREG_flags, IREG_flags, (uint16_t) ~(C_FLAG | V_FLAG));
+        uop_OR(ir, IREG_flags, IREG_flags, IREG_temp3_W);
+        codegen_flags_inline_record(cf_of_start, ir->wr_pos, C_FLAG | V_FLAG, 0);
+    }
+
     if (size32) {
-        uop_IMUL_OV(ir, IREG_temp2, factor, src);
         uop_IMUL(ir, IREG_32(dest_reg), factor, src);
     } else {
-        /*Words sign extended always fit a 32-bit product; it overflows the
-          destination if it isn't its own low word sign extended*/
         uop_MOVSX(ir, IREG_temp2, factor);
         uop_MOVSX(ir, IREG_temp3, src);
         uop_IMUL(ir, IREG_temp2, IREG_temp2, IREG_temp3);
         uop_MOV(ir, IREG_16(dest_reg), IREG_temp2_W);
-        uop_MOVSX(ir, IREG_temp3, IREG_temp2_W);
-        uop_CMP_SET(ir, IREG_temp2, IREG_temp2, IREG_temp3, UOP_CC_NZ);
     }
-
-    /*CF and OF, bits 0 and 11, from the overflow bit in temp2*/
-    uop_SHL_IMM(ir, IREG_temp3, IREG_temp2, 11);
-    uop_OR(ir, IREG_temp3, IREG_temp3, IREG_temp2);
-    uop_AND_IMM(ir, IREG_flags, IREG_flags, (uint16_t) ~(C_FLAG | V_FLAG));
-    uop_OR(ir, IREG_flags, IREG_flags, IREG_temp3_W);
     codegen_flags_unknown_from(ir);
     codegen_flags_changed = 1;
 

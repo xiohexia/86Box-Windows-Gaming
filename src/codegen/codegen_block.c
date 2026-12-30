@@ -594,7 +594,7 @@ codegen_exec_cache_fill(codeblock_t *block, uint32_t phys)
     slot->page_mask    = block->page_mask;
     slot->dirty_bit    = codegen_slot_dirty_bit(block);
     slot->cr0_top2     = (uint8_t) (cr0 >> 30);
-    slot->flags        = 0;
+    slot->flags        = (block->flags & CODEBLOCK_NPXC_DEP) ? LINK_SLOT_FLAG_NPXC_DEP : 0u;
     slot->top_spec     = top_spec;
     slot->direct_need  = 0;
     slot->entry        = &block->data[BLOCK_START + CODEGEN_LINK_ENTRY_OFFSET];
@@ -720,19 +720,24 @@ codegen_link_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t phys)
         const uintptr_t xval       = (cr0 >> 31) ? readlookup2[virt >> 12] : (uintptr_t) rammask;
         const uint8_t   sflags     = (uint8_t) ((block->page_mask2 ? LINK_SLOT_FLAG_TWO_PAGE : 0u)
                                                 | (block->chk_dirty ? LINK_SLOT_FLAG_CHK_DIRTY : 0u)
-                                                | (((virt != block->pc) || (cs != block->_cs)) ? LINK_SLOT_FLAG_ALIAS : 0u));
+                                                | (((virt != block->pc) || (cs != block->_cs)) ? LINK_SLOT_FLAG_ALIAS : 0u)
+                                                | ((block->flags & CODEBLOCK_NPXC_DEP) ? LINK_SLOT_FLAG_NPXC_DEP : 0u));
         const uint8_t   top_spec   = (uint8_t) (((block->flags & CODEBLOCK_STATIC_TOP) ? (0x70u | (block->TOP & 7u)) : 0u)
                                                 | ((block->flags & CODEBLOCK_NO_IMMEDIATES) ? LINK_SLOT_TOP_NO_IMMED : 0u)
                                                 | ((block->flags & CODEBLOCK_CHECKED) ? LINK_SLOT_TOP_CHECKED : 0u));
         const int       prev_valid = (slot->entry != NULL);
         const uint32_t  prev_nr    = slot->block_nr;
         const uint32_t  prev_gen   = slot->gen;
+        const uint16_t  smask      = (sflags & LINK_SLOT_FLAG_NPXC_DEP)
+                                         ? 0xffffu
+                                         : (uint16_t) ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ);
 
         /*Fast return before any cold checks: slot->xlat_val is never (int)-1
           and slot->mem_exec_gen == mem_exec_gen already guarantees _mem_exec != NULL.*/
         if (prev_valid && (prev_nr == nr) && (prev_gen == gen)
             && (slot->exit_pc == cpu_state.pc) && (slot->exit_cs == cs)
-            && (slot->status == cpu_cur_status) && (slot->npxc == codegen_npxc_class(cpu_state.npxc))
+            && !((slot->status ^ cpu_cur_status) & smask)
+            && (!(sflags & LINK_SLOT_FLAG_NPXC_DEP) || (slot->npxc == codegen_npxc_class(cpu_state.npxc)))
             && (slot->cr0_top2 == cr0_top2) && (slot->xlat_val == xval)
             && (slot->mem_exec_gen == mem_exec_gen) && (slot->flags == sflags)
             && (slot->top_spec == top_spec)) {
@@ -2034,6 +2039,7 @@ codegen_block_start_recompile(codeblock_t *block)
     codegen_sse_entered   = 0;
     codegen_in_place_end  = 0;
     codegen_fpu_class_dirty = 0;
+    codegen_block_npxc_dep  = 0;
     codegen_fpu_c1_clear    = 0;
 
     codegen_fpu_loaded_iq[0] = codegen_fpu_loaded_iq[1] = codegen_fpu_loaded_iq[2] = codegen_fpu_loaded_iq[3] = codegen_fpu_loaded_iq[4] = codegen_fpu_loaded_iq[5] = codegen_fpu_loaded_iq[6] = codegen_fpu_loaded_iq[7] = 0;
@@ -2041,7 +2047,7 @@ codegen_block_start_recompile(codeblock_t *block)
     cpu_state.seg_ds.checked = cpu_state.seg_es.checked = cpu_state.seg_fs.checked = cpu_state.seg_gs.checked = (cr0 & 1) ? 0 : 1;
 
     block->TOP = cpu_state.TOP & 7;
-    block->flags |= CODEBLOCK_WAS_RECOMPILED;
+    block->flags = (block->flags & ~CODEBLOCK_NPXC_DEP) | CODEBLOCK_WAS_RECOMPILED;
     codegen_page2_walked     = 0;
     codegen_fetch_walk_off   = 0;
     codegen_fetch_walk_defer = 0;
@@ -2325,6 +2331,8 @@ codegen_block_end_recompile(codeblock_t *block)
 
     if (!(block->flags & CODEBLOCK_HAS_FPU))
         block->flags &= ~CODEBLOCK_STATIC_TOP;
+    if (codegen_block_npxc_dep)
+        block->flags |= CODEBLOCK_NPXC_DEP;
 
     /*The unrolled branch falls through when taken. Only its not-taken
       exit owes the drain and the branch credit.*/
@@ -2340,7 +2348,7 @@ codegen_block_end_recompile(codeblock_t *block)
         block_version_t *v = &block_versions[block_version_checked_nr];
 
         codegen_entry_check.nr                  = 0;
-        v->flags                                = block->flags & (CODEBLOCK_HAS_FPU | CODEBLOCK_STATIC_TOP);
+        v->flags                                = block->flags & (CODEBLOCK_HAS_FPU | CODEBLOCK_STATIC_TOP | CODEBLOCK_NPXC_DEP);
         v->state                                = BLOCK_VERSION_CURRENT;
         block_version_cur[get_block_nr(block)] = block_version_checked_nr;
         return;
@@ -2374,7 +2382,7 @@ codegen_block_end_recompile(codeblock_t *block)
                 v->phys_2                             = block->phys_2;
                 v->owner                              = get_block_nr(block);
                 v->status                             = block->status;
-                v->flags                              = block->flags & (CODEBLOCK_HAS_FPU | CODEBLOCK_STATIC_TOP);
+                v->flags                              = block->flags & (CODEBLOCK_HAS_FPU | CODEBLOCK_STATIC_TOP | CODEBLOCK_NPXC_DEP);
                 v->TOP                                = block->TOP;
                 v->checked                            = 0;
                 v->state                              = BLOCK_VERSION_CURRENT;
@@ -2397,8 +2405,15 @@ codegen_block_restore_version(codeblock_t *block)
     while (*link) {
         uint16_t         nr = *link;
         block_version_t *v  = &block_versions[nr];
+#ifdef CODEGEN_HASH_2WAY
+        const uint16_t   v_fmask = (v->flags & CODEBLOCK_NPXC_DEP)
+                                       ? CPU_STATUS_FLAGS
+                                       : (uint16_t) (CPU_STATUS_FLAGS & ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ));
+#else
+        const uint16_t   v_fmask = CPU_STATUS_FLAGS;
+#endif
 
-        if ((v->cs_sel != CS) || ((v->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) ||
+        if ((v->cs_sel != CS) || ((v->status ^ cpu_cur_status) & v_fmask) ||
             ((v->status & cpu_cur_status & CPU_STATUS_MASK) != (cpu_cur_status & CPU_STATUS_MASK)) ||
             ((v->flags & CODEBLOCK_STATIC_TOP) && (v->TOP != (cpu_state.TOP & 7))) ||
             !block_version_chunk_matches(block->phys, v->exec, v->page_mask, v->code)) {
@@ -2433,7 +2448,7 @@ codegen_block_restore_version(codeblock_t *block)
         block->dirty_mask     = &page->byte_dirty_mask[(block->phys >> PAGE_BYTE_MASK_SHIFT) & PAGE_BYTE_MASK_OFFSET_MASK];
         block_chk_dirty_sync(block);
         block->dirty_mask2    = NULL;
-        block->flags          = (block->flags & ~(CODEBLOCK_HAS_FPU | CODEBLOCK_STATIC_TOP)) | v->flags | CODEBLOCK_WAS_RECOMPILED;
+        block->flags          = (block->flags & ~(CODEBLOCK_HAS_FPU | CODEBLOCK_STATIC_TOP | CODEBLOCK_NPXC_DEP)) | v->flags | CODEBLOCK_WAS_RECOMPILED;
         /* Restoring a kept version is cheap (a few memcmp calls), unlike a
            real recompile: do not let it count as an SMC-thrash strike if
            it gets invalidated again before being run often from block->data. */
@@ -2498,8 +2513,15 @@ block_version_put_back(codeblock_t *block)
     while (*link) {
         uint16_t         nr = *link;
         block_version_t *v  = &block_versions[nr];
+#ifdef CODEGEN_HASH_2WAY
+        const uint16_t   v_fmask = (v->flags & CODEBLOCK_NPXC_DEP)
+                                       ? CPU_STATUS_FLAGS
+                                       : (uint16_t) (CPU_STATUS_FLAGS & ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ));
+#else
+        const uint16_t   v_fmask = CPU_STATUS_FLAGS;
+#endif
 
-        if ((v->cs_sel != CS) || ((v->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) ||
+        if ((v->cs_sel != CS) || ((v->status ^ cpu_cur_status) & v_fmask) ||
             ((v->status & cpu_cur_status & CPU_STATUS_MASK) != (cpu_cur_status & CPU_STATUS_MASK)) ||
             ((v->flags & CODEBLOCK_STATIC_TOP) && (v->TOP != (cpu_state.TOP & 7))) ||
             !block_version_chunk_matches(block->phys, v->exec, v->page_mask, v->code)) {
@@ -2531,7 +2553,7 @@ block_version_put_back(codeblock_t *block)
         block->status         = v->status;
         block->TOP            = v->TOP;
         block->dirty_mask2    = NULL;
-        block->flags          = (block->flags & ~(CODEBLOCK_HAS_FPU | CODEBLOCK_STATIC_TOP)) | v->flags | CODEBLOCK_WAS_RECOMPILED;
+        block->flags          = (block->flags & ~(CODEBLOCK_HAS_FPU | CODEBLOCK_STATIC_TOP | CODEBLOCK_NPXC_DEP)) | v->flags | CODEBLOCK_WAS_RECOMPILED;
         codegen_block_set_runs_left(block, 0);
         if (block == block_checked_cooldown_block) {
             block->smc_cooldown_until    = block_checked_cooldown;

@@ -3512,6 +3512,9 @@ build_link_routine(codeblock_t *block)
     int32_t *irq_ok;
     int32_t *no_paging_fast;
     int32_t *rare_flags;
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    int32_t *no_npxc;
+#        endif
     int32_t *no_top;
     int32_t *no_flags;
     int32_t *no_chk;
@@ -3594,11 +3597,12 @@ build_link_routine(codeblock_t *block)
       tracks slow-path commit from slow_check.*/
     rx_rr(block, 0, 0, 0x31, REG_R8, REG_R8); /*XOR R8D, R8D*/
 
-    /*Status and FPU rounding as when the slot was filled, compared as one word.*/
+    /*Status as when the slot was filled (NPXC class checked only in rare_flags
+      for blocks with LINK_SLOT_FLAG_NPXC_DEP).*/
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
     lx_abs(block, 0, 0, 0x8b, REG_R9, &codegen_ras_state.link_status);
     rx_rm(block, 0, 0, 0x33, REG_R9, REG_RBX, LINK_SLOT(status)); /*XOR R9D, status | npxc << 16*/
-    rx_test_ri(block, REG_R9, ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ | (0x60u << 16)));
+    rx_test_ri(block, REG_R9, 0x0000ffffu & ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ));
 #        else
     lx_abs(block, 0, 0, 0x0fb7, REG_R9, &cpu_cur_status);
     rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBP, rx_state(&cpu_state.npxc));
@@ -3651,7 +3655,11 @@ build_link_routine(codeblock_t *block)
       On ~90% of hits (non-FPU single-page non-chk_dirty blocks), (word & 0x7003)
       == 0 skips both cpu_state.TOP and 12.6 MB codeblock[] in 3 instructions.*/
     rx_rm(block, 0, 0, 0x0fb7, REG_RCX, REG_RBX, LINK_SLOT(flags));
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    rx_test_ri(block, REG_RCX, 0x700b);
+#        else
     rx_test_ri(block, REG_RCX, 0x7003);
+#        endif
     rare_flags      = rx_jcc(block, RX_CC_NZ);
     rare_flags_done = rx_here();
 
@@ -3752,21 +3760,21 @@ build_link_routine(codeblock_t *block)
     rx_rr(block, 0, 1, 0x85, REG_R9, REG_R9);
     miss[nr_miss++] = rx_jcc(block, LX_CC_LE);
 #        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
-    /*Refresh packed link_status before rejoining after_gate (covers any C call
-      that disarmed chain_stop and modified cpu_cur_status/npxc without exiting).*/
+    /*Refresh packed link_status and npxc_class before rejoining after_gate
+      (covers any C call that disarmed chain_stop and modified status/npxc).*/
     lx_abs(block, 0, 0, 0x0fb7, REG_RCX, &cpu_cur_status);
     rx_alu_ri(block, 0, 4, REG_RCX, 0xffff & ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ));
+    rx_rm(block, 0, 0, 0x0fb6, REG_R9, REG_RBP, rx_state(&cpu_state.seg_cs.access));
+    rx_alu_ri(block, 0, 4, REG_R9, 0x60);
+    rx_shift_ri(block, 4, REG_R9, 16);
+    rx_rr(block, 0, 0, 0x09, REG_R9, REG_RCX);
+    lx_abs(block, 0, 0, 0x89, REG_RCX, &codegen_ras_state.link_status);
     rx_rm(block, 0, 0, 0x0fb7, REG_RDX, REG_RBP, rx_state(&cpu_state.npxc));
     rx_rr(block, 0, 0, 0x89, REG_RDX, REG_R9);
     rx_shift_ri(block, 5, REG_R9, 1);
     rx_rr(block, 0, 0, 0x09, REG_R9, REG_RDX);
     rx_alu_ri(block, 0, 4, REG_RDX, 0x0500);
-    rx_rm(block, 0, 0, 0x0fb6, REG_R9, REG_RBP, rx_state(&cpu_state.seg_cs.access));
-    rx_alu_ri(block, 0, 4, REG_R9, 0x60);
-    rx_rr(block, 0, 0, 0x09, REG_R9, REG_RDX);
-    rx_shift_ri(block, 4, REG_RDX, 16);
-    rx_rr(block, 0, 0, 0x09, REG_RDX, REG_RCX);
-    lx_abs(block, 0, 0, 0x89, REG_RCX, &codegen_ras_state.link_status);
+    lx_abs(block, 0, 0, 0x89, REG_RDX, &codegen_ras_state.npxc_class);
 #        endif
     rx_patch(rx_jmp(block), after_gate);
 
@@ -3867,11 +3875,20 @@ build_link_routine(codeblock_t *block)
     miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
     rx_patch(rx_jmp(block), xlat_fast_done);
 
-    /*Static FPU TOP and/or rare target flags (two-page block or entry-check
-      dirty words): check static TOP first without touching codeblock[], then
-      only compute RSI = &codeblock[R13] if slot->flags != 0. Preserves RAX,
-      RBX, RDI, R8, R9, R10, R13, R14, R15.*/
+    /*NPXC class (when NPXC_DEP), static FPU TOP, and/or rare target flags
+      (two-page block or entry-check dirty words): check NPXC/TOP first without
+      touching codeblock[], then only compute RSI = &codeblock[R13] if
+      TWO_PAGE|CHK_DIRTY != 0. Preserves RAX, RBX, RDI, R8, R9, R10, R13, R14, R15.*/
     rx_patch(rare_flags, rx_here());
+#        ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    rx_test_ri(block, REG_RCX, LINK_SLOT_FLAG_NPXC_DEP);
+    no_npxc = rx_jcc(block, RX_CC_Z);
+    lx_abs(block, 0, 0, 0x8b, REG_RDX, &codegen_ras_state.npxc_class);
+    rx_rm(block, 0, 0, 0x0fb7, REG_R12, REG_RBX, LINK_SLOT(npxc));
+    rx_rr(block, 0, 0, 0x39, REG_R12, REG_RDX); /*CMP EDX, R12D*/
+    miss[nr_miss++] = rx_jcc(block, RX_CC_NZ);
+    rx_patch(no_npxc, rx_here());
+#        endif
     rx_test_ri(block, REG_RCX, 0x7000);
     no_top = rx_jcc(block, RX_CC_Z);
     rx_rr(block, 0, 0, 0x89, REG_RCX, REG_RDX); /*MOV EDX, ECX*/
@@ -4061,10 +4078,10 @@ build_link_routine(codeblock_t *block)
     rx_rm(block, 0, 0, 0x0fb7, REG_R12, REG_RBX, LINK_SLOT(dirty_bit));
     rx_rr(block, 0, 0, 0x85, REG_R12, REG_R12);
     ibtc_skip[nr_ibtc_skip++] = rx_jcc(block, RX_CC_Z);
-    /*90% of blocks have STATIC_TOP==0 so R15 (slot->entry) is directly usable
+    /*Blocks with STATIC_TOP==0 && NPXC_DEP==0 use R15 (slot->entry) directly
       without loading the 512 KB codegen_direct_entry[] table.*/
     rx_rr(block, 0, 1, 0x89, REG_R15, REG_R11); /*MOV R11, R15*/
-    rx_test_ri(block, REG_RCX, 0x7000);         /*STATIC_TOP?*/
+    rx_test_ri(block, REG_RCX, 0x7008);         /*STATIC_TOP | NPXC_DEP?*/
     ibtc_no_static_top = rx_jcc(block, RX_CC_Z);
     lx_abs_index(block, 0, 1, 0x8b, REG_R11, codegen_direct_entry, REG_R13, 3);
     rx_rr(block, 0, 1, 0x85, REG_R11, REG_R11);
@@ -4597,6 +4614,9 @@ void
 codegen_set_rounding_mode(int mode)
 {
     cpu_state.new_fp_control = (cpu_state.old_fp_control & ~0x6000) | (mode << 13);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    codegen_ras_state.npxc_class = codegen_npxc_class(cpu_state.npxc);
+#    endif
 }
 
 #    ifdef CODEGEN_BACKEND_HAS_ENTRY_CHECK
@@ -4764,18 +4784,25 @@ codegen_ibtc_insert_nr(uint32_t nr, uint16_t dirty_bit)
     codegen_ibtc_entry_t *e1      = e0 + 1;
     const uint32_t        cur_gen = codegen_ibtc_gen;
     const uint32_t        st      = ((uint32_t) cpu_cur_status & ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ))
-                                    | ((uint32_t) codegen_npxc_class(cpu_state.npxc) << 16)
                                     | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
+    const int             npxc_d  = (codeblock[nr].flags & CODEBLOCK_NPXC_DEP) != 0;
 
     /* Fast-return on already-cached (key, gen, status) in either way of the
-       64-byte set before touching the 512 KB codegen_direct_entry[] table. */
-    if (LIKELY(((e0->gen == cur_gen) && (e0->key == key) && (e0->status == st))
-               || ((e1->gen == cur_gen) && (e1->key == key) && (e1->status == st))))
+       64-byte set before touching the 512 KB codegen_direct_entry[] table.
+       For NPXC-dependent blocks, verify entry matches so switching PC24/PC64
+       variants updates the cached entry in place. */
+    if (LIKELY(!npxc_d
+               && (((e0->gen == cur_gen) && (e0->key == key) && (e0->status == st))
+                   || ((e1->gen == cur_gen) && (e1->key == key) && (e1->status == st)))))
         return;
 
     uint8_t *entry = codegen_direct_entry[nr];
 
     if (entry == NULL)
+        return;
+    if (npxc_d
+        && (((e0->gen == cur_gen) && (e0->key == key) && (e0->status == st) && (e0->entry == entry))
+            || ((e1->gen == cur_gen) && (e1->key == key) && (e1->status == st) && (e1->entry == entry))))
         return;
 
     if ((e0->gen == cur_gen) && (e0->key != key))
@@ -5776,7 +5803,7 @@ codegen_direct_patch(codegen_link_slot_t *from, codeblock_t *block, uint32_t dst
     }
     src = &codeblock[src_nr];
     if ((block->_cs != src->_cs)
-        || ((block->status ^ src->status) & CPU_STATUS_FLAGS)
+        || ((block->status ^ src->status) & CPU_STATUS_HASH_FLAGS)
         || ((src->status & CPU_STATUS_MASK) & ~block->status)) {
         if (s->cmp_imm_addr == NULL) {
             codegen_direct_eligible[site >> 6] &= ~mask;
@@ -5973,19 +6000,30 @@ codegen_direct_emit_entry(codeblock_t *block)
         const uint32_t vp = (block->pc >> 12) & 32767u;
         codegen_code_vpage_bloom[vp >> 6] |= (1ull << (vp & 63u));
     }
-    if (!(block->flags & CODEBLOCK_STATIC_TOP)) {
+    const int has_npxc = (block->flags & CODEBLOCK_NPXC_DEP) != 0;
+    const int has_top  = (block->flags & CODEBLOCK_STATIC_TOP) != 0;
+    if (!has_npxc && !has_top) {
         codegen_direct_entry[nr] = link_entry;
         return;
     }
-    /* Static-TOP target: verify (cpu_state.TOP & 7) == block->TOP before
-       entering link_entry. On mismatch (at most once in the block's life),
-       exit cleanly to C which recompiles it with dynamic TOP. */
-    codegen_alloc(block, 32);
+    /* NPXC-dependent and/or static-TOP target: verify runtime npxc_class and/or
+       (cpu_state.TOP & 7) before entering link_entry. On mismatch, exit cleanly
+       to C which dispatches the matching variant or recompiles dynamic TOP. */
+    codegen_alloc(block, 64);
     codegen_direct_entry[nr] = &block_write_data[block_pos];
-    host_x86_MOV32_REG_ABS(block, REG_EAX, &cpu_state.TOP);
-    host_x86_AND32_REG_IMM(block, REG_EAX, 7);
-    host_x86_CMP32_REG_IMM(block, REG_EAX, block->TOP);
-    rx_patch(rx_jcc(block, RX_CC_NZ), codegen_exit_rout);
+    if (has_npxc) {
+        const uint32_t exp_npxc = ((block->status & CPU_STATUS_FPU_PC24) ? 0u : 0x0100u)
+                                  | ((block->status & CPU_STATUS_FPU_RC_NZ) ? 0x0400u : 0u);
+        host_x86_MOV32_REG_ABS(block, REG_EAX, &codegen_ras_state.npxc_class);
+        host_x86_CMP32_REG_IMM(block, REG_EAX, exp_npxc);
+        rx_patch(rx_jcc(block, RX_CC_NZ), codegen_exit_rout);
+    }
+    if (has_top) {
+        host_x86_MOV32_REG_ABS(block, REG_EAX, &cpu_state.TOP);
+        host_x86_AND32_REG_IMM(block, REG_EAX, 7);
+        host_x86_CMP32_REG_IMM(block, REG_EAX, block->TOP);
+        rx_patch(rx_jcc(block, RX_CC_NZ), codegen_exit_rout);
+    }
     host_x86_JMP(block, link_entry);
 }
 #    endif

@@ -15,15 +15,19 @@
 
 /* Tagged two-way set-associative block hash (64K sets x 2 ways x 8 B = 1 MB,
    L2-resident): storing a phys+status tag beside nr picks way 0 vs way 1 from
-   the same 16-byte cache line without dereferencing 25 MB codeblock[]. */
+   the same 16-byte cache line without dereferencing 25 MB codeblock[].
+   PC24/RC_NZ are omitted from the hash key/tag so non-NPXC-dependent blocks
+   share a single cached entry across FLDCW PC/RC toggles while NPXC-dependent
+   pairs coexist cleanly across the 2 ways of the same set. */
+#define CPU_STATUS_HASH_FLAGS (CPU_STATUS_FLAGS & ~(CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ))
 #define HASH_BASE(phys, status)                                                                 \
     (((((uint32_t) (phys)) ^ (((uint32_t) (phys)) >> 16)                                        \
-       ^ (((uint32_t) ((status) & CPU_STATUS_FLAGS)) << 8)                                      \
-       ^ (((uint32_t) ((status) & CPU_STATUS_FLAGS)) >> 8))                                     \
+       ^ (((uint32_t) ((status) & CPU_STATUS_HASH_FLAGS)) << 8)                                 \
+       ^ (((uint32_t) ((status) & CPU_STATUS_HASH_FLAGS)) >> 8))                                \
       & HASH_SET_MASK)                                                                          \
      << 1)
 #define HASH_TAG(phys, status)                                                                  \
-    (((uint32_t) (phys)) ^ (((uint32_t) ((status) & CPU_STATUS_FLAGS)) << 16))
+    (((uint32_t) (phys)) ^ (((uint32_t) ((status) & CPU_STATUS_HASH_FLAGS)) << 16))
 #define HASH(l) (((l) ^ ((l) >> 16)) & 0xffff)
 
 #define BLOCK_MAX   0x3c0
@@ -153,15 +157,15 @@ void codegen_ibtc_insert_nr(uint32_t nr, uint16_t dirty_bit);
 typedef struct codegen_ras_entry_t {
     uint64_t key;     /* 0..7:   (cs_base << 32) | ret_pc */
     uint8_t *entry;   /* 8..15:  codegen_direct_entry[ret_nr], NULL, or CODEGEN_RAS_SKIP */
-    uint32_t status;  /* 16..19: expected cpu_cur_status | (npxc << 16) | (cpl << 21) */
+    uint32_t status;  /* 16..19: expected (cpu_cur_status & ~(PC24|RC_NZ)) | (cpl << 21) */
     uint32_t call_nr; /* 20..23: caller block_nr */
     uint64_t pad;     /* 24..31: pad to 32 bytes (2 entries per cache line, step 32) */
 } codegen_ras_entry_t;
 typedef struct codegen_ras_state_t {
     codegen_ras_entry_t entries[CODEGEN_RAS_SIZE];
     uint32_t            tos;         /* byte offset into entries[] (0..CODEGEN_RAS_BYTE_MASK, step 32) */
-    uint32_t            pad0;        /* align link_status + ibtc_gen pair to 8 bytes */
-    uint32_t            link_status; /* (cpu_cur_status & ~(PC24|RC_NZ)) | ((npxc & 0x0f00) << 16) | ((cpl) << 21) */
+    uint32_t            npxc_class;  /* ((npxc | (npxc >> 1)) & 0x0500u); aligns link_status + ibtc_gen to 8B */
+    uint32_t            link_status; /* (cpu_cur_status & ~(PC24|RC_NZ)) | ((cpl) << 21) */
     uint32_t            ibtc_gen;    /* codegen_ibtc_gen epoch (paired with link_status as 64-bit word) */
     uint32_t            pad[12];
 } codegen_ras_state_t;
@@ -187,8 +191,8 @@ static inline void
 codegen_prepare_chain_state(void)
 {
     codegen_ras_state.link_status = ((uint32_t) cpu_cur_status & ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ))
-                                    | ((uint32_t) ((cpu_state.npxc | (cpu_state.npxc >> 1)) & 0x0500u) << 16)
                                     | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
+    codegen_ras_state.npxc_class  = (uint32_t) ((cpu_state.npxc | (cpu_state.npxc >> 1)) & 0x0500u);
 }
 /* 0: blocks end with the plain return and the loop never links them. */
 extern int codegen_block_link;
