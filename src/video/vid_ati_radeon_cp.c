@@ -609,10 +609,29 @@ radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
                 st->idx    = 0;
                 /* Fall through to state == 3 bulk copy below. */
             } else if (type == 0u) {
+                uint32_t reg = (dw & 0x1fffu) << 2;
+                int      one = (int) ((dw >> 15) & 1u);
+                uint32_t cnt = ((dw >> 16) & 0x3fffu) + 1u;
+                /* Zero-roundtrip fast path for contiguous 3D Type-0 register packets. */
+                if (!one && cnt <= n - i && reg >= 0x1c00u && (reg + cnt * 4u) <= 0x3300u) {
+                    if (cnt == 1u) {
+                        uint32_t v = dws[i++];
+                        if (dev->is_r200 && reg == RADEON_SE_TCL_VECTOR_INDX_REG) {
+                            dev->r200.tcl_vec_indx = v;
+                            dev->r200.tcl_vec_comp = 0;
+                        } else if (!radeon_3d_write(dev, reg, v)) {
+                            radeon_reg_writel(dev, reg, v);
+                        }
+                    } else {
+                        radeon_3d_write_burst(dev, reg, &dws[i], cnt);
+                        i += cnt;
+                    }
+                    continue;
+                }
                 st->state   = 1;
-                st->reg     = (dw & 0x1fffu) << 2;
-                st->one_reg = (int) ((dw >> 15) & 1u);
-                st->remain  = ((dw >> 16) & 0x3fffu) + 1u;
+                st->reg     = reg;
+                st->one_reg = one;
+                st->remain  = cnt;
             } else {
                 st->state  = 2;
                 st->reg    = (dw & 0x7ffu) << 2;
@@ -826,8 +845,12 @@ radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
                     st->state = 0;
                 if (take == 1u) {
                     uint32_t v = dws[i++];
-                    if (!radeon_3d_write(dev, reg, v))
+                    if (dev->is_r200 && reg == RADEON_SE_TCL_VECTOR_INDX_REG) {
+                        dev->r200.tcl_vec_indx = v;
+                        dev->r200.tcl_vec_comp = 0;
+                    } else if (!radeon_3d_write(dev, reg, v)) {
                         radeon_reg_writel(dev, reg, v);
+                    }
                 } else {
                     radeon_3d_write_burst(dev, reg, &dws[i], take);
                     i += take;

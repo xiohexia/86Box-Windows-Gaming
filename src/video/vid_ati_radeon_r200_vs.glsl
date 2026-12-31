@@ -152,7 +152,7 @@ float pvs_swiz_comp(vec4 v, uint sel)
     return 1.0;
 }
 
-vec4 pvs_read_src(uint src_word, vec4 tmps[12], int a0, uint param_off)
+vec4 pvs_read_src(uint src_word, vec4 tmps[12], ivec4 a0, uint param_off)
 {
     uint reg_class = src_word & 0x0fu;
     bool rel = ((src_word & 0x10u) != 0u);
@@ -164,7 +164,12 @@ vec4 pvs_read_src(uint src_word, vec4 tmps[12], int a0, uint param_off)
     } else if (reg_class == 1u) {
         raw = get_attr(idx);
     } else if (reg_class == 2u) {
-        int pidx = int(param_off) + int(idx) + (rel ? a0 : 0);
+        int rel_off = 0;
+        if (rel) {
+            uint a0_sel = (src_word >> 29u) & 3u;
+            rel_off = (a0_sel == 0u) ? a0.x : (a0_sel == 1u) ? a0.y : (a0_sel == 2u) ? a0.z : a0.w;
+        }
+        int pidx = int(param_off) + int(idx) + rel_off;
         raw = (pidx >= 0 && pidx < 192) ? get_pvs_param(uint(pidx)) : vec4(0.0);
     } else {
         /* VSF_IN_CLASS_NONE (9) still applies swizzle (e.g. VSF_UNITY = ONE,ONE,ONE,ONE) and negate! */
@@ -334,7 +339,7 @@ void main()
         out_tc[5] = get_attr((ubo.in_vtx_addr.w >>  8u) & 15u);
         float out_fog = 1.0;
         float out_psz = gl_PointSize;
-        int   a0      = 0;
+        ivec4 a0      = ivec4(0);
 
         uint pvs1       = ubo.pp_regs2.y;
         uint pvs2       = ubo.pp_regs2.z;
@@ -389,9 +394,11 @@ void main()
                 case 10u: /* SLT */
                     res = vec4(lessThan(s0, s1));
                     break;
-                case 13u: /* ARL */
-                    a0  = int(floor(s0.x));
-                    res = vec4(float(a0));
+                case 13u: /* VE_FLT2FIX_DX (ARL) */
+                    res = floor(s0);
+                    break;
+                case 14u: /* VE_FLT2FIX_DX_RND */
+                    res = floor(s0 + 0.5);
                     break;
                 case 65u: /* ME_EXP_BASE2_DX (EXPP): reads s0.w on R200 */ {
                     float fl = floor(s0.w);
@@ -447,7 +454,10 @@ void main()
                 uint ti = min(didx, 11u);
                 tmps[ti] = apply_write_mask(tmps[ti], res, dmask);
             } else if (dcls == 3u) {
-                a0 = int(floor(res.x));
+                if ((dmask & 1u) != 0u) a0.x = int(floor(res.x));
+                if ((dmask & 2u) != 0u) a0.y = int(floor(res.y));
+                if ((dmask & 4u) != 0u) a0.z = int(floor(res.z));
+                if ((dmask & 8u) != 0u) a0.w = int(floor(res.w));
             } else if (dcls == 4u) {
                 out_pos = apply_write_mask(out_pos, res, dmask);
             } else if (dcls == 5u) {

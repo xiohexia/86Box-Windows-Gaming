@@ -703,7 +703,14 @@ typedef struct radeon_vk_t {
     uint32_t            last_tex_mips[6];
     uint32_t            last_tex_gen[6];
     uint8_t             last_tex_is_vram[6];
+    uint8_t             last_tex_is_cube[6];
     uint32_t            last_tex_cp_gen[6];
+    uint32_t            last_tex_cubic_off[6][5];
+    uint8_t             last_unit_samp_valid[6];
+    uint32_t            last_unit_samp_filt[6];
+    uint32_t            last_unit_samp_fmtx[6];
+    uint32_t            last_unit_samp_mips[6];
+    VkSampler           last_unit_samp[6];
     rvk_sampler_entry_t samplers[RVK_MAX_SAMPLERS];
     uint32_t            num_samplers;
     int                 has_last_sampler;
@@ -729,6 +736,8 @@ typedef struct radeon_vk_t {
     uint32_t last_ubo_rt_h;
     uint32_t last_ubo_tex_w[6];
     uint32_t last_ubo_tex_h[6];
+    uint32_t last_ubo_tex_img_w[6];
+    uint32_t last_ubo_tex_img_h[6];
     uint32_t last_ubo_off;
     int      has_tfactor_cache;
     uint32_t last_tfactor_raw[8];
@@ -2514,7 +2523,8 @@ rvk_detile_r100_mip(const uint8_t *src, uint8_t *dst,
 }
 
 static VkImageView
-rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint32_t *out_mips)
+rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
+                uint32_t *out_img_w, uint32_t *out_img_h, uint32_t *out_mips)
 {
     radeon_vk_t *vk      = dev->r3d.vk;
     uint32_t     raw_off = dev->r3d.tex[unit].offset;
@@ -2531,9 +2541,11 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
         && vk->last_tex_size[unit] == txsize
         && vk->last_tex_pitch[unit] == txpitch
         && rvk_vram_blocks_gen(dev, vk->last_tex_mc[unit], vk->last_tex_span[unit]) == vk->last_tex_bgen[unit]) {
-        *out_w    = vk->last_tex_w[unit];
-        *out_h    = vk->last_tex_h[unit];
-        *out_mips = vk->last_tex_mips[unit];
+        *out_w     = vk->last_tex_w[unit];
+        *out_h     = vk->last_tex_h[unit];
+        *out_img_w = vk->last_tex_w[unit];
+        *out_img_h = vk->last_tex_h[unit];
+        *out_mips  = vk->last_tex_mips[unit];
         return vk->last_tex_view[unit];
     }
 
@@ -2581,9 +2593,11 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
     if (h > 2048u)
         h = 2048u;
 
-    *out_w    = w;
-    *out_h    = h;
-    *out_mips = num_mips;
+    *out_w     = w;
+    *out_h     = h;
+    *out_img_w = w;
+    *out_img_h = h;
+    *out_mips  = num_mips;
 
     if (!mc_addr)
         return vk->dummy_view;
@@ -2614,8 +2628,7 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
                 if (s->gpu_color_off == mc_addr && num_mips == 1u
                     && ((s->w == w && s->h == h)
                         || (npot && s->w >= w && s->h >= h
-                            && ((s->w - w) <= 8u || (s->w == s->gpu_color_pitch && (s->w - w) <= 64u))
-                            && (s->h - h) <= 8u
+                            && (s->w - w) <= 64u && (s->h - h) <= 64u
                             && (pitch == 0u || pitch == s->gpu_color_pitch * rvk_color_cpp(s->gpu_color_fmt))))
                     && (int) i != vk->cur_rt_idx
                     && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)
@@ -2623,8 +2636,10 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
                         || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB1555 && fmt == RADEON_TXFORMAT_ARGB1555)
                         || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB4444 && fmt == RADEON_TXFORMAT_ARGB4444))) {
                     s->last_used = ++vk->rt_lru_tick;
-                    *out_w       = s->w;
-                    *out_h       = s->h;
+                    *out_w       = w;
+                    *out_h       = h;
+                    *out_img_w   = s->w;
+                    *out_img_h   = s->h;
                     return s->color_view;
                 }
             }
@@ -2966,6 +2981,7 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h, uint3
 
 static VkImageView
 rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
+                     uint32_t *out_img_w, uint32_t *out_img_h,
                      uint32_t *out_mips, int *out_is_cube)
 {
     radeon_vk_t *vk      = dev->r3d.vk;
@@ -2982,26 +2998,32 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     int          is_cube = !!(txfmt & RADEON_TXFORMAT_CUBIC_MAP_ENABLE) || p2_cube || p1_cube;
     *out_is_cube         = is_cube;
 
-    /* Per-unit static VRAM / same-CP-drain AGP fast path (2D) — check BEFORE decoding dims/mips */
-    if (!is_cube && vk->last_tex_valid[unit]
+    /* Per-unit static VRAM / same-CP-drain AGP fast path (2D + cubemaps) — check BEFORE decoding dims/mips */
+    if (vk->last_tex_valid[unit]
+        && vk->last_tex_is_cube[unit] == (uint8_t) is_cube
         && vk->last_tex_off[unit] == raw_off
         && vk->last_tex_fmt[unit] == txfmt
         && vk->last_tex_filt[unit] == txfilt
         && vk->last_tex_size[unit] == txsize
-        && vk->last_tex_pitch[unit] == txpitch) {
+        && vk->last_tex_pitch[unit] == txpitch
+        && (!is_cube || memcmp(vk->last_tex_cubic_off[unit], dev->r200.tex[unit].cubic_offset, 5 * sizeof(uint32_t)) == 0)) {
         if (vk->last_tex_is_vram[unit]) {
             if (vk->last_tex_gen[unit] == dev->r3d.tex_gen
-                || rvk_vram_blocks_gen(dev, vk->last_tex_mc[unit], vk->last_tex_span[unit]) == vk->last_tex_bgen[unit]) {
+                || (!is_cube && rvk_vram_blocks_gen(dev, vk->last_tex_mc[unit], vk->last_tex_span[unit]) == vk->last_tex_bgen[unit])) {
                 vk->last_tex_gen[unit] = dev->r3d.tex_gen;
                 *out_w                 = vk->last_tex_w[unit];
                 *out_h                 = vk->last_tex_h[unit];
+                *out_img_w             = vk->last_tex_w[unit];
+                *out_img_h             = vk->last_tex_h[unit];
                 *out_mips              = vk->last_tex_mips[unit];
                 return vk->last_tex_view[unit];
             }
         } else if (vk->last_tex_cp_gen[unit] == dev->r3d.cp_drain_gen && dev->r3d.cp_drain_gen != 0u) {
-            *out_w    = vk->last_tex_w[unit];
-            *out_h    = vk->last_tex_h[unit];
-            *out_mips = vk->last_tex_mips[unit];
+            *out_w     = vk->last_tex_w[unit];
+            *out_h     = vk->last_tex_h[unit];
+            *out_img_w = vk->last_tex_w[unit];
+            *out_img_h = vk->last_tex_h[unit];
+            *out_mips  = vk->last_tex_mips[unit];
             return vk->last_tex_view[unit];
         }
     }
@@ -3051,9 +3073,11 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
 
     if (w > 2048u) w = 2048u;
     if (h > 2048u) h = 2048u;
-    *out_w    = w;
-    *out_h    = h;
-    *out_mips = num_mips;
+    *out_w     = w;
+    *out_h     = h;
+    *out_img_w = w;
+    *out_img_h = h;
+    *out_mips  = num_mips;
 
     if (!mc_addr)
         return is_cube ? vk->dummy_cube_view : vk->dummy_view;
@@ -3293,8 +3317,7 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
                 if (!s->pending_fc && s->gpu_color_off == mc_addr && num_mips == 1u
                     && ((s->w == w && s->h == h)
                         || (npot && s->w >= w && s->h >= h
-                            && ((s->w - w) <= 8u || (s->w == s->gpu_color_pitch && (s->w - w) <= 64u))
-                            && (s->h - h) <= 8u
+                            && (s->w - w) <= 64u && (s->h - h) <= 64u
                             && (pitch == 0u || pitch == s->gpu_color_pitch * rvk_color_cpp(s->gpu_color_fmt))))
                     && (int) i != vk->cur_rt_idx
                     && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)
@@ -3326,8 +3349,10 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
                     }
                     if (rtt_view != VK_NULL_HANDLE) {
                         s->last_used = ++vk->rt_lru_tick;
-                        *out_w       = s->w;
-                        *out_h       = s->h;
+                        *out_w       = w;
+                        *out_h       = h;
+                        *out_img_w   = s->w;
+                        *out_img_h   = s->h;
                         return rtt_view;
                     }
                 }
@@ -3454,24 +3479,25 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
                 || (!is_vram && dev->r3d.cp_drain_gen != 0u && e->verified_cp_gen == dev->r3d.cp_drain_gen)) {
                 e->last_used     = ++vk->tex_lru_tick;
                 e->last_batch_id = vk->batch_id;
-                if (!is_cube) {
-                    vk->last_tex_valid[unit]   = 1;
-                    vk->last_tex_is_vram[unit] = (uint8_t) is_vram;
-                    vk->last_tex_off[unit]     = raw_off;
-                    vk->last_tex_fmt[unit]     = txfmt;
-                    vk->last_tex_filt[unit]    = txfilt;
-                    vk->last_tex_size[unit]    = txsize;
-                    vk->last_tex_pitch[unit]   = txpitch;
-                    vk->last_tex_mc[unit]      = mc_addr;
-                    vk->last_tex_span[unit]    = span_sz;
-                    vk->last_tex_bgen[unit]    = cur_block_gen;
-                    vk->last_tex_view[unit]    = e->view;
-                    vk->last_tex_w[unit]       = w;
-                    vk->last_tex_h[unit]       = h;
-                    vk->last_tex_mips[unit]    = num_mips;
-                    vk->last_tex_gen[unit]     = dev->r3d.tex_gen;
-                    vk->last_tex_cp_gen[unit]  = dev->r3d.cp_drain_gen;
-                }
+                vk->last_tex_valid[unit]   = 1;
+                vk->last_tex_is_vram[unit] = (uint8_t) is_vram;
+                vk->last_tex_is_cube[unit] = (uint8_t) is_cube;
+                vk->last_tex_off[unit]     = raw_off;
+                vk->last_tex_fmt[unit]     = txfmt;
+                vk->last_tex_filt[unit]    = txfilt;
+                vk->last_tex_size[unit]    = txsize;
+                vk->last_tex_pitch[unit]   = txpitch;
+                vk->last_tex_mc[unit]      = mc_addr;
+                vk->last_tex_span[unit]    = span_sz;
+                vk->last_tex_bgen[unit]    = cur_block_gen;
+                vk->last_tex_view[unit]    = e->view;
+                vk->last_tex_w[unit]       = w;
+                vk->last_tex_h[unit]       = h;
+                vk->last_tex_mips[unit]    = num_mips;
+                vk->last_tex_gen[unit]     = dev->r3d.tex_gen;
+                vk->last_tex_cp_gen[unit]  = dev->r3d.cp_drain_gen;
+                if (is_cube)
+                    memcpy(vk->last_tex_cubic_off[unit], dev->r200.tex[unit].cubic_offset, 5 * sizeof(uint32_t));
                 return e->view;
             }
             if (!have_hash) {
@@ -3488,24 +3514,25 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
                 e->verified_cp_gen    = dev->r3d.cp_drain_gen;
                 e->last_used          = ++vk->tex_lru_tick;
                 e->last_batch_id      = vk->batch_id;
-                if (!is_cube) {
-                    vk->last_tex_valid[unit]   = 1;
-                    vk->last_tex_is_vram[unit] = (uint8_t) is_vram;
-                    vk->last_tex_off[unit]     = raw_off;
-                    vk->last_tex_fmt[unit]     = txfmt;
-                    vk->last_tex_filt[unit]    = txfilt;
-                    vk->last_tex_size[unit]    = txsize;
-                    vk->last_tex_pitch[unit]   = txpitch;
-                    vk->last_tex_mc[unit]      = mc_addr;
-                    vk->last_tex_span[unit]    = span_sz;
-                    vk->last_tex_bgen[unit]    = cur_block_gen;
-                    vk->last_tex_view[unit]    = e->view;
-                    vk->last_tex_w[unit]       = w;
-                    vk->last_tex_h[unit]       = h;
-                    vk->last_tex_mips[unit]    = num_mips;
-                    vk->last_tex_gen[unit]     = dev->r3d.tex_gen;
-                    vk->last_tex_cp_gen[unit]  = dev->r3d.cp_drain_gen;
-                }
+                vk->last_tex_valid[unit]   = 1;
+                vk->last_tex_is_vram[unit] = (uint8_t) is_vram;
+                vk->last_tex_is_cube[unit] = (uint8_t) is_cube;
+                vk->last_tex_off[unit]     = raw_off;
+                vk->last_tex_fmt[unit]     = txfmt;
+                vk->last_tex_filt[unit]    = txfilt;
+                vk->last_tex_size[unit]    = txsize;
+                vk->last_tex_pitch[unit]   = txpitch;
+                vk->last_tex_mc[unit]      = mc_addr;
+                vk->last_tex_span[unit]    = span_sz;
+                vk->last_tex_bgen[unit]    = cur_block_gen;
+                vk->last_tex_view[unit]    = e->view;
+                vk->last_tex_w[unit]       = w;
+                vk->last_tex_h[unit]       = h;
+                vk->last_tex_mips[unit]    = num_mips;
+                vk->last_tex_gen[unit]     = dev->r3d.tex_gen;
+                vk->last_tex_cp_gen[unit]  = dev->r3d.cp_drain_gen;
+                if (is_cube)
+                    memcpy(vk->last_tex_cubic_off[unit], dev->r200.tex[unit].cubic_offset, 5 * sizeof(uint32_t));
                 return e->view;
             }
             reuse_slot = (int) slot;
@@ -4119,6 +4146,8 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     VkSampler   cube_samplers[6];
     uint32_t    tex_w[6];
     uint32_t    tex_h[6];
+    uint32_t    tex_img_w[6];
+    uint32_t    tex_img_h[6];
     for (int u = 0; u < 6; u++) {
         tex_views[u]     = vk->dummy_view;
         tex_samplers[u]  = vk->dummy_sampler;
@@ -4126,6 +4155,8 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         cube_samplers[u] = vk->dummy_sampler;
         tex_w[u]         = 1u;
         tex_h[u]         = 1u;
+        tex_img_w[u]     = 1u;
+        tex_img_h[u]     = 1u;
     }
 
     if (dev->is_r200) {
@@ -4145,8 +4176,48 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                 continue;
             uint32_t    mips    = 1u;
             int         is_cube = 0;
-            VkImageView view    = rvk_get_r200_texture(dev, u, &tex_w[u], &tex_h[u], &mips, &is_cube);
-            VkSampler   samp    = rvk_get_sampler_ex(vk, dev->r200.tex[u].filter, dev->r200.tex[u].format_x, mips, 1);
+            uint32_t    raw_off = dev->r200.tex[u].offset;
+            uint32_t    txfmt   = dev->r200.tex[u].format;
+            uint32_t    txfmtx  = dev->r200.tex[u].format_x;
+            uint32_t    txfilt  = dev->r200.tex[u].filter;
+            VkImageView view;
+            int         p2_cube = p2_en && (((txfmtx >> 16) & 7u) == 1u);
+            int         p1_cube = p1_en && (((dev->r200.tex[u].multi_ctl >> 1) & 7u) == 1u);
+            int         cube_q  = !!(txfmt & RADEON_TXFORMAT_CUBIC_MAP_ENABLE) || p2_cube || p1_cube;
+            if (vk->last_tex_valid[u]
+                && vk->last_tex_is_cube[u] == (uint8_t) cube_q
+                && vk->last_tex_off[u] == raw_off
+                && vk->last_tex_fmt[u] == txfmt
+                && vk->last_tex_filt[u] == txfilt
+                && vk->last_tex_size[u] == dev->r200.tex[u].size
+                && vk->last_tex_pitch[u] == dev->r200.tex[u].pitch
+                && (!cube_q || memcmp(vk->last_tex_cubic_off[u], dev->r200.tex[u].cubic_offset, 5 * sizeof(uint32_t)) == 0)
+                && ((vk->last_tex_is_vram[u] && vk->last_tex_gen[u] == dev->r3d.tex_gen)
+                    || (!vk->last_tex_is_vram[u] && vk->last_tex_cp_gen[u] == dev->r3d.cp_drain_gen && dev->r3d.cp_drain_gen != 0u))) {
+                is_cube      = cube_q;
+                tex_w[u]     = vk->last_tex_w[u];
+                tex_h[u]     = vk->last_tex_h[u];
+                tex_img_w[u] = vk->last_tex_w[u];
+                tex_img_h[u] = vk->last_tex_h[u];
+                mips         = vk->last_tex_mips[u];
+                view         = vk->last_tex_view[u];
+            } else {
+                view = rvk_get_r200_texture(dev, u, &tex_w[u], &tex_h[u], &tex_img_w[u], &tex_img_h[u], &mips, &is_cube);
+            }
+            VkSampler samp;
+            if (vk->last_unit_samp_valid[u]
+                && vk->last_unit_samp_filt[u] == txfilt
+                && vk->last_unit_samp_fmtx[u] == txfmtx
+                && vk->last_unit_samp_mips[u] == mips) {
+                samp = vk->last_unit_samp[u];
+            } else {
+                samp                       = rvk_get_sampler_ex(vk, txfilt, txfmtx, mips, 1);
+                vk->last_unit_samp_valid[u] = 1;
+                vk->last_unit_samp_filt[u]  = txfilt;
+                vk->last_unit_samp_fmtx[u]  = txfmtx;
+                vk->last_unit_samp_mips[u]  = mips;
+                vk->last_unit_samp[u]       = samp;
+            }
             if (is_cube) {
                 cube_views[u]    = view;
                 cube_samplers[u] = samp;
@@ -4159,7 +4230,7 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         for (int u = 0; u < 3; u++) {
             if (dev->r3d.pp_cntl & (RADEON_TEX_0_ENABLE << u)) {
                 uint32_t mips = 1u;
-                tex_views[u]    = rvk_get_texture(dev, u, &tex_w[u], &tex_h[u], &mips);
+                tex_views[u]    = rvk_get_texture(dev, u, &tex_w[u], &tex_h[u], &tex_img_w[u], &tex_img_h[u], &mips);
                 tex_samplers[u] = rvk_get_sampler(vk, dev->r3d.tex[u].filter, mips);
             }
         }
@@ -4303,7 +4374,8 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
     if (dev->is_r200) {
         int tex_same = 1;
         for (int s = 0; s < 6; s++) {
-            if (vk->last_ubo_tex_w[s] != tex_w[s] || vk->last_ubo_tex_h[s] != tex_h[s]) {
+            if (vk->last_ubo_tex_w[s] != tex_w[s] || vk->last_ubo_tex_h[s] != tex_h[s]
+                || vk->last_ubo_tex_img_w[s] != tex_img_w[s] || vk->last_ubo_tex_img_h[s] != tex_img_h[s]) {
                 tex_same = 0;
                 break;
             }
@@ -4370,16 +4442,16 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                 tmp.txformat_x[s]  = dev->r200.tex[s].format_x;
                 tmp.txmulti_ctl[s] = dev->r200.tex[s].multi_ctl;
                 tmp.txfilter[s]    = tflt;
-                if (tex_w[s] == 1u && tex_h[s] == 1u) {
+                if (tex_img_w[s] <= 1u && tex_img_h[s] <= 1u) {
                     tmp.tex_dims[s][0] = 1.0f;
                     tmp.tex_dims[s][1] = 1.0f;
                     tmp.tex_dims[s][2] = 1.0f;
                     tmp.tex_dims[s][3] = 1.0f;
                 } else {
-                    tmp.tex_dims[s][0] = (float) tex_w[s];
-                    tmp.tex_dims[s][1] = (float) tex_h[s];
-                    tmp.tex_dims[s][2] = 1.0f / (float) tex_w[s];
-                    tmp.tex_dims[s][3] = 1.0f / (float) tex_h[s];
+                    tmp.tex_dims[s][0] = (tex_w[s] < tex_img_w[s]) ? ((float) tex_w[s] / (float) tex_img_w[s]) : 1.0f;
+                    tmp.tex_dims[s][1] = (tex_h[s] < tex_img_h[s]) ? ((float) tex_h[s] / (float) tex_img_h[s]) : 1.0f;
+                    tmp.tex_dims[s][2] = 1.0f / (float) tex_img_w[s];
+                    tmp.tex_dims[s][3] = 1.0f / (float) tex_img_h[s];
                 }
             }
             tmp.txformat[6]    = 0u;
@@ -4536,8 +4608,10 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
             vk->last_ubo_rt_w    = vk->rt_w;
             vk->last_ubo_rt_h    = vk->rt_h;
             for (int s = 0; s < 6; s++) {
-                vk->last_ubo_tex_w[s] = tex_w[s];
-                vk->last_ubo_tex_h[s] = tex_h[s];
+                vk->last_ubo_tex_w[s]     = tex_w[s];
+                vk->last_ubo_tex_h[s]     = tex_h[s];
+                vk->last_ubo_tex_img_w[s] = tex_img_w[s];
+                vk->last_ubo_tex_img_h[s] = tex_img_h[s];
             }
             vk->last_ubo_off = ubo_off;
         }
@@ -4548,7 +4622,10 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         && vk->last_ubo_rt_h == vk->rt_h
         && vk->last_ubo_tex_w[0] == tex_w[0] && vk->last_ubo_tex_h[0] == tex_h[0]
         && vk->last_ubo_tex_w[1] == tex_w[1] && vk->last_ubo_tex_h[1] == tex_h[1]
-        && vk->last_ubo_tex_w[2] == tex_w[2] && vk->last_ubo_tex_h[2] == tex_h[2]) {
+        && vk->last_ubo_tex_w[2] == tex_w[2] && vk->last_ubo_tex_h[2] == tex_h[2]
+        && vk->last_ubo_tex_img_w[0] == tex_img_w[0] && vk->last_ubo_tex_img_h[0] == tex_img_h[0]
+        && vk->last_ubo_tex_img_w[1] == tex_img_w[1] && vk->last_ubo_tex_img_h[1] == tex_img_h[1]
+        && vk->last_ubo_tex_img_w[2] == tex_img_w[2] && vk->last_ubo_tex_img_h[2] == tex_img_h[2]) {
         ubo_off = vk->last_ubo_off;
     } else {
         ubo_off = vk->ubo_used;
@@ -4606,10 +4683,10 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
             u->tfactor[s][1]  = (float) ((tf >> 8) & 0xffu) * (1.0f / 255.0f);
             u->tfactor[s][2]  = (float) (tf & 0xffu) * (1.0f / 255.0f);
             u->tfactor[s][3]  = (float) ((tf >> 24) & 0xffu) * (1.0f / 255.0f);
-            u->tex_dims[s][0] = (float) tex_w[s];
-            u->tex_dims[s][1] = (float) tex_h[s];
-            u->tex_dims[s][2] = 1.0f / (float) tex_w[s];
-            u->tex_dims[s][3] = 1.0f / (float) tex_h[s];
+            u->tex_dims[s][0] = (tex_w[s] < tex_img_w[s]) ? ((float) tex_w[s] / (float) tex_img_w[s]) : 1.0f;
+            u->tex_dims[s][1] = (tex_h[s] < tex_img_h[s]) ? ((float) tex_h[s] / (float) tex_img_h[s]) : 1.0f;
+            u->tex_dims[s][2] = 1.0f / (float) tex_img_w[s];
+            u->tex_dims[s][3] = 1.0f / (float) tex_img_h[s];
         }
         u->txcblend[3] = 0u;
         u->txablend[3] = 0u;
@@ -4662,8 +4739,10 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         vk->last_ubo_rt_w     = vk->rt_w;
         vk->last_ubo_rt_h     = vk->rt_h;
         for (int s = 0; s < 3; s++) {
-            vk->last_ubo_tex_w[s] = tex_w[s];
-            vk->last_ubo_tex_h[s] = tex_h[s];
+            vk->last_ubo_tex_w[s]     = tex_w[s];
+            vk->last_ubo_tex_h[s]     = tex_h[s];
+            vk->last_ubo_tex_img_w[s] = tex_img_w[s];
+            vk->last_ubo_tex_img_h[s] = tex_img_h[s];
         }
         vk->last_ubo_off = ubo_off;
     }

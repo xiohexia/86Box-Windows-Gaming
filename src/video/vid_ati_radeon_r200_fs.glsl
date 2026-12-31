@@ -149,8 +149,19 @@ vec4 sample_unit(int u, vec4 tc, uint tcmode, bool is_lookup_disable, bool is_d3
             uv.y = 0.5;
         if (do_proj)
             uv /= q_div;
-        if (((txfmt & (1u << 7u)) != 0u) && ((vte_cntl & (1u << 12u)) != 0u))
-            uv *= ubo.tex_dims[u].zw;
+        vec4 td = ubo.tex_dims[u];
+        if (((txfmt & (1u << 7u)) != 0u) && ((vte_cntl & (1u << 12u)) != 0u)) {
+            uv *= td.zw;
+            if (td.x < 0.99999)
+                uv.x = clamp(uv.x, 0.0, td.x - 0.5 * td.z);
+            if (td.y < 0.99999)
+                uv.y = clamp(uv.y, 0.0, td.y - 0.5 * td.w);
+        } else {
+            if (td.x < 0.99999)
+                uv.x = clamp(uv.x * td.x, 0.0, td.x - 0.5 * td.z);
+            if (td.y < 0.99999)
+                uv.y = clamp(uv.y * td.y, 0.0, td.y - 0.5 * td.w);
+        }
         s = sample_tex2d(u, uv);
     }
 

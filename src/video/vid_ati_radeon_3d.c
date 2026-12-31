@@ -626,185 +626,265 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
 {
 #define SET_UBO(field, v) do { if ((field) != (v)) { (field) = (v); dev->r3d.ubo_gen++; } } while (0)
     if (dev->is_r200) {
-        /* Hot paths: TCL vector index, 6-TU texture registers/offsets, constants, and 16 combiner stages */
-        if (addr == RADEON_SE_TCL_VECTOR_INDX_REG) {
-            dev->r200.tcl_vec_indx = val;
-            dev->r200.tcl_vec_comp = 0;
-            return 1;
-        }
-        if (addr >= R200_PP_TXFILTER_0 && addr <= R200_PP_TXMULTI_CTL_5) {
-            uint32_t off  = addr - R200_PP_TXFILTER_0;
-            uint32_t unit = off >> 5;
-            uint32_t sub  = off & 0x1fu;
-            if (unit < 6u) {
-                switch (sub) {
-                    case 0x00: SET_UBO(dev->r200.tex[unit].filter, val); return 1;
-                    case 0x04: SET_UBO(dev->r200.tex[unit].format, val); return 1;
-                    case 0x08: SET_UBO(dev->r200.tex[unit].format_x, val); return 1;
-                    case 0x0c: dev->r200.tex[unit].size         = val; return 1;
-                    case 0x10: dev->r200.tex[unit].pitch        = val; return 1;
-                    case 0x14: dev->r200.tex[unit].border_color = val; return 1;
-                    case 0x18: dev->r200.tex[unit].cubic_faces  = val; return 1;
-                    case 0x1c: SET_UBO(dev->r200.tex[unit].multi_ctl, val); return 1;
-                }
-            }
-        }
-        if (addr >= R200_PP_TXOFFSET_0 && addr <= R200_PP_CUBIC_OFFSET_F5_5) {
-            uint32_t off  = addr - R200_PP_TXOFFSET_0;
-            uint32_t unit = off / 0x18u;
-            uint32_t sub  = off % 0x18u;
-            if (unit < 6u) {
-                if (sub == 0u)
-                    dev->r200.tex[unit].offset = val;
-                else
-                    dev->r200.tex[unit].cubic_offset[(sub >> 2) - 1u] = val;
-                return 1;
-            }
-        }
-        if (addr >= R200_PP_TFACTOR_0 && addr <= R200_PP_TFACTOR_7) {
-            SET_UBO(dev->r200.tfactor[(addr - R200_PP_TFACTOR_0) >> 2], val);
-            return 1;
-        }
-        if (addr >= R200_PP_TXCBLEND_0 && addr <= R200_PP_TXABLEND2_15) {
-            uint32_t off = addr - R200_PP_TXCBLEND_0;
-            uint32_t st  = off >> 4;
-            switch (off & 0x0fu) {
-                case 0x00: SET_UBO(dev->r200.stage[st].cblend, val); return 1;
-                case 0x04: SET_UBO(dev->r200.stage[st].cblend2, val); return 1;
-                case 0x08: SET_UBO(dev->r200.stage[st].ablend, val); return 1;
-                case 0x0c: SET_UBO(dev->r200.stage[st].ablend2, val); return 1;
-            }
-        }
-        if (addr >= R200_SE_VTX_AOS_ATTR01 && addr <= R200_SE_VTX_AOS_ADDR11) {
-            uint32_t off = addr - R200_SE_VTX_AOS_ATTR01;
-            uint32_t grp = off / 12u;
-            uint32_t sub = off % 12u;
-            uint32_t i0  = grp * 2u;
-            if (i0 + 1u < 16u) {
-                if (sub == 0u) {
-                    dev->r3d.vb_arrays[i0].asize       = val & 0xffu;
-                    dev->r3d.vb_arrays[i0].stride      = (val >> 8) & 0xffu;
-                    dev->r3d.vb_arrays[i0 + 1u].asize  = (val >> 16) & 0xffu;
-                    dev->r3d.vb_arrays[i0 + 1u].stride = (val >> 24) & 0xffu;
-                } else if (sub == 4u) {
-                    dev->r3d.vb_arrays[i0].addr = val;
-                } else if (sub == 8u) {
-                    dev->r3d.vb_arrays[i0 + 1u].addr = val;
-                }
-            }
-            return 1;
-        }
-        if (addr >= R200_VAP_PROG_STREAM_CNTL_0 && addr <= R200_VAP_PROG_STREAM_CNTL_7) {
-            dev->r200.vap_prog_stream_cntl[(addr - R200_VAP_PROG_STREAM_CNTL_0) >> 2] = val;
-            return 1;
-        }
-        if (addr >= R200_VAP_PROG_STREAM_CNTL_EXT_0 && addr <= R200_VAP_PROG_STREAM_CNTL_EXT_7) {
-            dev->r200.vap_prog_stream_cntl_ext[(addr - R200_VAP_PROG_STREAM_CNTL_EXT_0) >> 2] = val;
-            return 1;
-        }
-        if (addr >= 0x2300u && addr <= 0x249cu) {
-            r200_imm_write(dev, addr, val);
-            return 1;
-        }
-
-        switch (addr) {
-            case R200_RE_CNTL:                        SET_UBO(dev->r200.re_cntl, val); return 1;
-            case R200_RE_SCISSOR_TL_0:                dev->r200.re_scissor_tl[0] = val; dev->r3d.re_scissor_tl = val; return 1;
-            case R200_RE_SCISSOR_BR_0:                dev->r200.re_scissor_br[0] = val; dev->r3d.re_scissor_br = val; return 1;
-            case R200_RE_SCISSOR_TL_1:                dev->r200.re_scissor_tl[1] = val; return 1;
-            case R200_RE_SCISSOR_BR_1:                dev->r200.re_scissor_br[1] = val; return 1;
-            case R200_RE_SCISSOR_TL_2:                dev->r200.re_scissor_tl[2] = val; return 1;
-            case R200_RE_SCISSOR_BR_2:                dev->r200.re_scissor_br[2] = val; return 1;
-            case R200_RB3D_DEPTHXY_OFFSET:            dev->r3d.rb3d_depthxy_offset = val; return 1;
-            case R200_SE_VAP_CNTL:                    SET_UBO(dev->r200.se_vap_cntl, val); return 1;
-            case R200_SE_VTX_FMT_0:                   SET_UBO(dev->r200.se_vtx_fmt_0, val); return 1;
-            case R200_SE_VTX_FMT_1:                   SET_UBO(dev->r200.se_vtx_fmt_1, val); return 1;
-            case R200_SE_TCL_OUTPUT_VTX_FMT_0:        dev->r200.se_tcl_output_vtx_fmt_0 = val; return 1;
-            case R200_SE_TCL_OUTPUT_VTX_FMT_1:        dev->r200.se_tcl_output_vtx_fmt_1 = val; return 1;
-            case R200_SE_VTE_CNTL:                    SET_UBO(dev->r200.se_vte_cntl, val); return 1;
-            case R200_SE_VTX_NUM_ARRAYS:              dev->r3d.num_vb_arrays = ((val & 0x1fu) <= 16u) ? (val & 0x1fu) : 16u; return 1;
-            case R200_SE_VF_MAX_VTX_INDX:             dev->r200.se_vf_max_vtx_indx = val; return 1;
-            case R200_SE_VF_MIN_VTX_INDX:             dev->r200.se_vf_min_vtx_indx = val; return 1;
-            case R200_SE_VTX_STATE_CNTL:              SET_UBO(dev->r200.se_vtx_state_cntl, val); return 1;
-            case R200_VAP_VSM_VTX_ASSM:               dev->r200.vap_vsm_vtx_assm = val; return 1;
-            case R200_VAP_PSC_SGN_NORM_CNTL:          dev->r200.vap_psc_sgn_norm_cntl = val; return 1;
-            case R200_VAP_PVS_STATE_FLUSH_REG:        return 1;
-            case 0x2660:
-            case 0x2680:
-            case 0x3260:                              return 1;
-            case RADEON_SE_TCL_VECTOR_INDX_REG:
-                dev->r200.tcl_vec_indx = val;
-                dev->r200.tcl_vec_comp = 0;
-                return 1;
-            case RADEON_SE_TCL_VECTOR_DATA_REG: {
-                uint32_t idx    = dev->r200.tcl_vec_indx & 0x1ffu;
-                uint32_t stride = (dev->r200.tcl_vec_indx >> 16) & 0xffu;
-                uint32_t comp   = dev->r200.tcl_vec_comp & 3u;
-                if (idx < R200_VS_VEC_COUNT) {
-                    if (dev->r200.tcl_vec[idx][comp] != val) {
-                        dev->r200.tcl_vec[idx][comp] = val;
-                        dev->r3d.ubo_gen++;
-                        if ((idx >= 0x80u && idx < 0xc0u) || (idx >= 0x180u && idx < 0x1c0u))
-                            dev->r3d.pvs_code_gen++;
+        /* Single jump-table page dispatch: avoids cascading 8-11 range checks +
+           hardware integer divisions on every 3D register write. */
+        switch (addr >> 8) {
+            case 0x2cu:
+                if (addr <= R200_PP_TXMULTI_CTL_5) {
+                    uint32_t off  = addr - R200_PP_TXFILTER_0;
+                    uint32_t unit = off >> 5;
+                    if (unit < 6u) {
+                        switch (off & 0x1fu) {
+                            case 0x00: SET_UBO(dev->r200.tex[unit].filter, val); return 1;
+                            case 0x04: SET_UBO(dev->r200.tex[unit].format, val); return 1;
+                            case 0x08: SET_UBO(dev->r200.tex[unit].format_x, val); return 1;
+                            case 0x0c: dev->r200.tex[unit].size         = val; return 1;
+                            case 0x10: dev->r200.tex[unit].pitch        = val; return 1;
+                            case 0x14: dev->r200.tex[unit].border_color = val; return 1;
+                            case 0x18: dev->r200.tex[unit].cubic_faces  = val; return 1;
+                            case 0x1c: SET_UBO(dev->r200.tex[unit].multi_ctl, val); return 1;
+                        }
                     }
                 }
-                dev->r200.tcl_vec_comp++;
-                if (dev->r200.tcl_vec_comp >= 4u) {
-                    dev->r200.tcl_vec_comp = 0;
-                    idx                    = (idx + stride) & 0x1ffu;
-                    dev->r200.tcl_vec_indx = (dev->r200.tcl_vec_indx & ~0x1ffu) | idx;
+                break;
+            case 0x2du:
+                if (addr <= R200_PP_CUBIC_OFFSET_F5_5) {
+                    uint32_t off  = addr - R200_PP_TXOFFSET_0;
+                    uint32_t unit = (off * 0xaaabu) >> 20; /* exact off / 24 for off < 256 */
+                    uint32_t sub  = off - unit * 0x18u;
+                    if (unit < 6u) {
+                        if (sub == 0u)
+                            dev->r200.tex[unit].offset = val;
+                        else
+                            dev->r200.tex[unit].cubic_offset[(sub >> 2) - 1u] = val;
+                        return 1;
+                    }
+                }
+                break;
+            case 0x2eu:
+                if (addr >= R200_PP_TFACTOR_0 && addr <= R200_PP_TFACTOR_7) {
+                    SET_UBO(dev->r200.tfactor[(addr - R200_PP_TFACTOR_0) >> 2], val);
+                    return 1;
+                }
+                break;
+            case 0x2fu: {
+                uint32_t off = addr - R200_PP_TXCBLEND_0;
+                uint32_t st  = off >> 4;
+                switch (off & 0x0fu) {
+                    case 0x00: SET_UBO(dev->r200.stage[st].cblend, val); return 1;
+                    case 0x04: SET_UBO(dev->r200.stage[st].cblend2, val); return 1;
+                    case 0x08: SET_UBO(dev->r200.stage[st].ablend, val); return 1;
+                    case 0x0c: SET_UBO(dev->r200.stage[st].ablend2, val); return 1;
                 }
                 return 1;
             }
-            case RADEON_SE_TCL_SCALAR_INDX_REG:
-                dev->r200.tcl_scl_indx = val;
-                return 1;
-            case RADEON_SE_TCL_SCALAR_DATA_REG: {
-                uint32_t idx    = dev->r200.tcl_scl_indx & 0x1ffu;
-                uint32_t stride = (dev->r200.tcl_scl_indx >> 16) & 0xffu;
-                if (idx < R200_SS_SCL_COUNT) {
-                    float f = r100_u32_to_f32(val);
-                    SET_UBO(dev->r200.tcl_scl[idx], f);
+            case 0x20u:
+                if (addr >= R200_SE_VTX_AOS_ATTR01 && addr <= R200_SE_VTX_AOS_ADDR11) {
+                    uint32_t off = addr - R200_SE_VTX_AOS_ATTR01;
+                    uint32_t grp = (off * 0xaaabu) >> 19; /* exact off / 12 for off < 256 */
+                    uint32_t sub = off - grp * 12u;
+                    uint32_t i0  = grp * 2u;
+                    if (i0 + 1u < 16u) {
+                        if (sub == 0u) {
+                            dev->r3d.vb_arrays[i0].asize       = val & 0xffu;
+                            dev->r3d.vb_arrays[i0].stride      = (val >> 8) & 0xffu;
+                            dev->r3d.vb_arrays[i0 + 1u].asize  = (val >> 16) & 0xffu;
+                            dev->r3d.vb_arrays[i0 + 1u].stride = (val >> 24) & 0xffu;
+                        } else if (sub == 4u) {
+                            dev->r3d.vb_arrays[i0].addr = val;
+                        } else if (sub == 8u) {
+                            dev->r3d.vb_arrays[i0 + 1u].addr = val;
+                        }
+                    }
+                    return 1;
                 }
-                idx                    = (idx + stride) & 0x1ffu;
-                dev->r200.tcl_scl_indx = (dev->r200.tcl_scl_indx & ~0x1ffu) | idx;
-                return 1;
-            }
-            case R200_SE_TCL_MATRIX_SEL_0:            SET_UBO(dev->r200.tcl_matrix_sel[0], val); return 1;
-            case R200_SE_TCL_MATRIX_SEL_1:            SET_UBO(dev->r200.tcl_matrix_sel[1], val); return 1;
-            case R200_SE_TCL_MATRIX_SEL_2:            SET_UBO(dev->r200.tcl_matrix_sel[2], val); return 1;
-            case R200_SE_TCL_MATRIX_SEL_3:            SET_UBO(dev->r200.tcl_matrix_sel[3], val); return 1;
-            case R200_SE_TCL_MATRIX_SEL_4:            SET_UBO(dev->r200.tcl_matrix_sel[4], val); return 1;
-            case R200_SE_TCL_OUTPUT_VTX_COMP_SEL:     SET_UBO(dev->r200.tcl_output_vtx_comp_sel, val); return 1;
-            case R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_0: SET_UBO(dev->r200.tcl_input_vtx_vec_addr[0], val); return 1;
-            case R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_1: SET_UBO(dev->r200.tcl_input_vtx_vec_addr[1], val); return 1;
-            case R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_2: SET_UBO(dev->r200.tcl_input_vtx_vec_addr[2], val); return 1;
-            case R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_3: SET_UBO(dev->r200.tcl_input_vtx_vec_addr[3], val); return 1;
-            case R200_SE_TCL_LIGHT_MODEL_CTL_0:       SET_UBO(dev->r200.tcl_light_model_ctl[0], val); return 1;
-            case R200_SE_TCL_LIGHT_MODEL_CTL_1:       SET_UBO(dev->r200.tcl_light_model_ctl[1], val); return 1;
-            case R200_SE_TCL_PER_LIGHT_CTL_0:         SET_UBO(dev->r200.tcl_per_light_ctl[0], val); return 1;
-            case R200_SE_TCL_PER_LIGHT_CTL_1:         SET_UBO(dev->r200.tcl_per_light_ctl[1], val); return 1;
-            case R200_SE_TCL_PER_LIGHT_CTL_2:         SET_UBO(dev->r200.tcl_per_light_ctl[2], val); return 1;
-            case R200_SE_TCL_PER_LIGHT_CTL_3:         SET_UBO(dev->r200.tcl_per_light_ctl[3], val); return 1;
-            case R200_SE_TCL_TEX_PROC_CTL_0:          SET_UBO(dev->r200.tcl_tex_proc_ctl[0], val); return 1;
-            case R200_SE_TCL_TEX_PROC_CTL_1:          SET_UBO(dev->r200.tcl_tex_proc_ctl[1], val); return 1;
-            case R200_SE_TCL_TEX_PROC_CTL_2:          SET_UBO(dev->r200.tcl_tex_proc_ctl[2], val); return 1;
-            case R200_SE_TCL_TEX_PROC_CTL_3:          SET_UBO(dev->r200.tcl_tex_proc_ctl[3], val); return 1;
-            case R200_SE_TC_TEX_CYL_WRAP_CTL:         dev->r200.tc_tex_cyl_wrap_ctl = val; return 1;
-            case R200_SE_TCL_UCP_VERT_BLEND_CTL:      SET_UBO(dev->r200.tcl_ucp_vert_blend_ctl, val); return 1;
-            case R200_SE_TCL_POINT_SPRITE_CNTL:       SET_UBO(dev->r200.tcl_point_sprite_cntl, val); return 1;
-            case R200_VAP_PVS_CNTL_1:                 SET_UBO(dev->r200.vap_pvs_cntl_1, val); return 1;
-            case R200_VAP_PVS_CNTL_2:                 SET_UBO(dev->r200.vap_pvs_cntl_2, val); return 1;
-            case R200_RE_POINTSIZE:                   SET_UBO(dev->r200.re_pointsize, val); return 1;
-            case R200_RE_AUX_SCISSOR_CNTL:            dev->r200.re_aux_scissor_cntl = val; return 1;
-            case R200_PP_CNTL_X:                      SET_UBO(dev->r200.pp_cntl_x, val); return 1;
-            case R200_PP_TRI_PERF:                    dev->r200.pp_tri_perf = val; return 1;
-            case R200_PP_PERF_CNTL:                   dev->r200.pp_perf_cntl = val; return 1;
-            case R200_PP_TAM_DEBUG3:                  dev->r200.pp_tam_debug3 = val; return 1;
-            case R200_RB3D_BLENDCOLOR:                dev->r200.rb3d_blendcolor = val; return 1;
-            case R200_RB3D_ABLENDCNTL:                dev->r200.rb3d_ablendcntl = val; return 1;
-            case R200_RB3D_CBLENDCNTL:                dev->r200.rb3d_cblendcntl = val; dev->r3d.rb3d_blendcntl = val; return 1;
+                switch (addr) {
+                    case R200_SE_VAP_CNTL:             SET_UBO(dev->r200.se_vap_cntl, val); return 1;
+                    case R200_SE_VTX_FMT_0:            SET_UBO(dev->r200.se_vtx_fmt_0, val); return 1;
+                    case R200_SE_VTX_FMT_1:            SET_UBO(dev->r200.se_vtx_fmt_1, val); return 1;
+                    case R200_SE_VTE_CNTL:             SET_UBO(dev->r200.se_vte_cntl, val); return 1;
+                    case R200_SE_VTX_NUM_ARRAYS:       dev->r3d.num_vb_arrays = ((val & 0x1fu) <= 16u) ? (val & 0x1fu) : 16u; return 1;
+                    case R200_SE_VF_MAX_VTX_INDX:      dev->r200.se_vf_max_vtx_indx = val; return 1;
+                    case R200_SE_VF_MIN_VTX_INDX:      dev->r200.se_vf_min_vtx_indx = val; return 1;
+                    case R200_SE_VTX_STATE_CNTL:       SET_UBO(dev->r200.se_vtx_state_cntl, val); return 1;
+                    default:                           break;
+                }
+                break;
+            case 0x21u:
+                if (addr >= R200_VAP_PROG_STREAM_CNTL_0 && addr <= R200_VAP_PROG_STREAM_CNTL_7) {
+                    dev->r200.vap_prog_stream_cntl[(addr - R200_VAP_PROG_STREAM_CNTL_0) >> 2] = val;
+                    return 1;
+                }
+                if (addr >= R200_VAP_PROG_STREAM_CNTL_EXT_0 && addr <= R200_VAP_PROG_STREAM_CNTL_EXT_7) {
+                    dev->r200.vap_prog_stream_cntl_ext[(addr - R200_VAP_PROG_STREAM_CNTL_EXT_0) >> 2] = val;
+                    return 1;
+                }
+                if (addr >= R200_SE_VTX_AOS_ATTR01 && addr <= R200_SE_VTX_AOS_ADDR11) {
+                    uint32_t off = addr - R200_SE_VTX_AOS_ATTR01;
+                    uint32_t grp = (off * 0xaaabu) >> 19;
+                    uint32_t sub = off - grp * 12u;
+                    uint32_t i0  = grp * 2u;
+                    if (i0 + 1u < 16u) {
+                        if (sub == 0u) {
+                            dev->r3d.vb_arrays[i0].asize       = val & 0xffu;
+                            dev->r3d.vb_arrays[i0].stride      = (val >> 8) & 0xffu;
+                            dev->r3d.vb_arrays[i0 + 1u].asize  = (val >> 16) & 0xffu;
+                            dev->r3d.vb_arrays[i0 + 1u].stride = (val >> 24) & 0xffu;
+                        } else if (sub == 4u) {
+                            dev->r3d.vb_arrays[i0].addr = val;
+                        } else if (sub == 8u) {
+                            dev->r3d.vb_arrays[i0 + 1u].addr = val;
+                        }
+                    }
+                    return 1;
+                }
+                switch (addr) {
+                    case R200_SE_TCL_OUTPUT_VTX_FMT_0: dev->r200.se_tcl_output_vtx_fmt_0 = val; return 1;
+                    case R200_SE_TCL_OUTPUT_VTX_FMT_1: dev->r200.se_tcl_output_vtx_fmt_1 = val; return 1;
+                    case R200_VAP_VSM_VTX_ASSM:        dev->r200.vap_vsm_vtx_assm = val; return 1;
+                    case R200_VAP_PSC_SGN_NORM_CNTL:   dev->r200.vap_psc_sgn_norm_cntl = val; return 1;
+                    case R200_VAP_PVS_STATE_FLUSH_REG: return 1;
+                    default:                           break;
+                }
+                break;
+            case 0x22u:
+                switch (addr) {
+                    case RADEON_SE_TCL_VECTOR_INDX_REG:
+                        dev->r200.tcl_vec_indx = val;
+                        dev->r200.tcl_vec_comp = 0;
+                        return 1;
+                    case RADEON_SE_TCL_VECTOR_DATA_REG: {
+                        uint32_t idx    = dev->r200.tcl_vec_indx & 0x1ffu;
+                        uint32_t stride = (dev->r200.tcl_vec_indx >> 16) & 0xffu;
+                        uint32_t comp   = dev->r200.tcl_vec_comp & 3u;
+                        if (idx < R200_VS_VEC_COUNT) {
+                            if (dev->r200.tcl_vec[idx][comp] != val) {
+                                dev->r200.tcl_vec[idx][comp] = val;
+                                dev->r3d.ubo_gen++;
+                                if ((idx >= 0x80u && idx < 0xc0u) || (idx >= 0x180u && idx < 0x1c0u))
+                                    dev->r3d.pvs_code_gen++;
+                            }
+                        }
+                        dev->r200.tcl_vec_comp++;
+                        if (dev->r200.tcl_vec_comp >= 4u) {
+                            dev->r200.tcl_vec_comp = 0;
+                            idx                    = (idx + stride) & 0x1ffu;
+                            dev->r200.tcl_vec_indx = (dev->r200.tcl_vec_indx & ~0x1ffu) | idx;
+                        }
+                        return 1;
+                    }
+                    case RADEON_SE_TCL_SCALAR_INDX_REG:
+                        dev->r200.tcl_scl_indx = val;
+                        return 1;
+                    case RADEON_SE_TCL_SCALAR_DATA_REG: {
+                        uint32_t idx    = dev->r200.tcl_scl_indx & 0x1ffu;
+                        uint32_t stride = (dev->r200.tcl_scl_indx >> 16) & 0xffu;
+                        if (idx < R200_SS_SCL_COUNT) {
+                            float f = r100_u32_to_f32(val);
+                            SET_UBO(dev->r200.tcl_scl[idx], f);
+                        }
+                        idx                    = (idx + stride) & 0x1ffu;
+                        dev->r200.tcl_scl_indx = (dev->r200.tcl_scl_indx & ~0x1ffu) | idx;
+                        return 1;
+                    }
+                    case R200_SE_TCL_MATRIX_SEL_0:            SET_UBO(dev->r200.tcl_matrix_sel[0], val); return 1;
+                    case R200_SE_TCL_MATRIX_SEL_1:            SET_UBO(dev->r200.tcl_matrix_sel[1], val); return 1;
+                    case R200_SE_TCL_MATRIX_SEL_2:            SET_UBO(dev->r200.tcl_matrix_sel[2], val); return 1;
+                    case R200_SE_TCL_MATRIX_SEL_3:            SET_UBO(dev->r200.tcl_matrix_sel[3], val); return 1;
+                    case R200_SE_TCL_MATRIX_SEL_4:            SET_UBO(dev->r200.tcl_matrix_sel[4], val); return 1;
+                    case R200_SE_TCL_OUTPUT_VTX_COMP_SEL:     SET_UBO(dev->r200.tcl_output_vtx_comp_sel, val); return 1;
+                    case R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_0: SET_UBO(dev->r200.tcl_input_vtx_vec_addr[0], val); return 1;
+                    case R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_1: SET_UBO(dev->r200.tcl_input_vtx_vec_addr[1], val); return 1;
+                    case R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_2: SET_UBO(dev->r200.tcl_input_vtx_vec_addr[2], val); return 1;
+                    case R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_3: SET_UBO(dev->r200.tcl_input_vtx_vec_addr[3], val); return 1;
+                    case R200_SE_TCL_LIGHT_MODEL_CTL_0:       SET_UBO(dev->r200.tcl_light_model_ctl[0], val); return 1;
+                    case R200_SE_TCL_LIGHT_MODEL_CTL_1:       SET_UBO(dev->r200.tcl_light_model_ctl[1], val); return 1;
+                    case R200_SE_TCL_PER_LIGHT_CTL_0:         SET_UBO(dev->r200.tcl_per_light_ctl[0], val); return 1;
+                    case R200_SE_TCL_PER_LIGHT_CTL_1:         SET_UBO(dev->r200.tcl_per_light_ctl[1], val); return 1;
+                    case R200_SE_TCL_PER_LIGHT_CTL_2:         SET_UBO(dev->r200.tcl_per_light_ctl[2], val); return 1;
+                    case R200_SE_TCL_PER_LIGHT_CTL_3:         SET_UBO(dev->r200.tcl_per_light_ctl[3], val); return 1;
+                    case R200_SE_TCL_TEX_PROC_CTL_0:          SET_UBO(dev->r200.tcl_tex_proc_ctl[0], val); return 1;
+                    case R200_SE_TCL_TEX_PROC_CTL_1:          SET_UBO(dev->r200.tcl_tex_proc_ctl[1], val); return 1;
+                    case R200_SE_TCL_TEX_PROC_CTL_2:          SET_UBO(dev->r200.tcl_tex_proc_ctl[2], val); return 1;
+                    case R200_SE_TCL_TEX_PROC_CTL_3:          SET_UBO(dev->r200.tcl_tex_proc_ctl[3], val); return 1;
+                    case R200_SE_TC_TEX_CYL_WRAP_CTL:         dev->r200.tc_tex_cyl_wrap_ctl = val; return 1;
+                    case R200_SE_TCL_UCP_VERT_BLEND_CTL:      SET_UBO(dev->r200.tcl_ucp_vert_blend_ctl, val); return 1;
+                    case R200_SE_TCL_POINT_SPRITE_CNTL:       SET_UBO(dev->r200.tcl_point_sprite_cntl, val); return 1;
+                    case R200_VAP_PVS_CNTL_1:                 SET_UBO(dev->r200.vap_pvs_cntl_1, val); return 1;
+                    case R200_VAP_PVS_CNTL_2:                 SET_UBO(dev->r200.vap_pvs_cntl_2, val); return 1;
+                    default:                                  break;
+                }
+                break;
+            case 0x23u:
+            case 0x24u:
+                if (addr <= 0x249cu) {
+                    r200_imm_write(dev, addr, val);
+                    return 1;
+                }
+                break;
+            case 0x26u:
+                if (addr == 0x2660u || addr == 0x2680u)
+                    return 1;
+                switch (addr) {
+                    case R200_RE_POINTSIZE:          SET_UBO(dev->r200.re_pointsize, val); return 1;
+                    case R200_RE_AUX_SCISSOR_CNTL:   dev->r200.re_aux_scissor_cntl = val; return 1;
+                    default:                         break;
+                }
+                break;
+            case 0x32u:
+                if (addr == 0x3260u)
+                    return 1;
+                switch (addr) {
+                    case R200_RB3D_BLENDCOLOR:       dev->r200.rb3d_blendcolor = val; return 1;
+                    case R200_RB3D_ABLENDCNTL:       dev->r200.rb3d_ablendcntl = val; return 1;
+                    case R200_RB3D_CBLENDCNTL:       dev->r200.rb3d_cblendcntl = val; dev->r3d.rb3d_blendcntl = val; return 1;
+                    default:                         break;
+                }
+                break;
+            case 0x1cu:
+            case 0x1du:
+            case 0x1eu:
+                switch (addr) {
+                    case R200_RE_CNTL:               SET_UBO(dev->r200.re_cntl, val); return 1;
+                    case R200_RE_SCISSOR_TL_0:       dev->r200.re_scissor_tl[0] = val; dev->r3d.re_scissor_tl = val; return 1;
+                    case R200_RE_SCISSOR_BR_0:       dev->r200.re_scissor_br[0] = val; dev->r3d.re_scissor_br = val; return 1;
+                    case R200_RE_SCISSOR_TL_1:       dev->r200.re_scissor_tl[1] = val; return 1;
+                    case R200_RE_SCISSOR_BR_1:       dev->r200.re_scissor_br[1] = val; return 1;
+                    case R200_RE_SCISSOR_TL_2:       dev->r200.re_scissor_tl[2] = val; return 1;
+                    case R200_RE_SCISSOR_BR_2:       dev->r200.re_scissor_br[2] = val; return 1;
+                    case R200_RB3D_DEPTHXY_OFFSET:   dev->r3d.rb3d_depthxy_offset = val; return 1;
+                    case R200_PP_CNTL_X:             SET_UBO(dev->r200.pp_cntl_x, val); return 1;
+                    case R200_PP_TRI_PERF:           dev->r200.pp_tri_perf = val; return 1;
+                    case R200_PP_PERF_CNTL:          dev->r200.pp_perf_cntl = val; return 1;
+                    case R200_PP_TAM_DEBUG3:         dev->r200.pp_tam_debug3 = val; return 1;
+                    case R200_RB3D_BLENDCOLOR:       dev->r200.rb3d_blendcolor = val; return 1;
+                    case R200_RB3D_ABLENDCNTL:       dev->r200.rb3d_ablendcntl = val; return 1;
+                    case R200_RB3D_CBLENDCNTL:       dev->r200.rb3d_cblendcntl = val; dev->r3d.rb3d_blendcntl = val; return 1;
+                    default:                         break;
+                }
+                break;
             default:
+                /* Fallback for any R200 register outside the pages above. */
+                switch (addr) {
+                    case R200_RE_CNTL:               SET_UBO(dev->r200.re_cntl, val); return 1;
+                    case R200_RE_SCISSOR_TL_0:       dev->r200.re_scissor_tl[0] = val; dev->r3d.re_scissor_tl = val; return 1;
+                    case R200_RE_SCISSOR_BR_0:       dev->r200.re_scissor_br[0] = val; dev->r3d.re_scissor_br = val; return 1;
+                    case R200_RE_SCISSOR_TL_1:       dev->r200.re_scissor_tl[1] = val; return 1;
+                    case R200_RE_SCISSOR_BR_1:       dev->r200.re_scissor_br[1] = val; return 1;
+                    case R200_RE_SCISSOR_TL_2:       dev->r200.re_scissor_tl[2] = val; return 1;
+                    case R200_RE_SCISSOR_BR_2:       dev->r200.re_scissor_br[2] = val; return 1;
+                    case R200_RB3D_DEPTHXY_OFFSET:   dev->r3d.rb3d_depthxy_offset = val; return 1;
+                    case R200_RE_POINTSIZE:          SET_UBO(dev->r200.re_pointsize, val); return 1;
+                    case R200_RE_AUX_SCISSOR_CNTL:   dev->r200.re_aux_scissor_cntl = val; return 1;
+                    case R200_PP_CNTL_X:             SET_UBO(dev->r200.pp_cntl_x, val); return 1;
+                    case R200_PP_TRI_PERF:           dev->r200.pp_tri_perf = val; return 1;
+                    case R200_PP_PERF_CNTL:          dev->r200.pp_perf_cntl = val; return 1;
+                    case R200_PP_TAM_DEBUG3:         dev->r200.pp_tam_debug3 = val; return 1;
+                    case R200_RB3D_BLENDCOLOR:       dev->r200.rb3d_blendcolor = val; return 1;
+                    case R200_RB3D_ABLENDCNTL:       dev->r200.rb3d_ablendcntl = val; return 1;
+                    case R200_RB3D_CBLENDCNTL:       dev->r200.rb3d_cblendcntl = val; dev->r3d.rb3d_blendcntl = val; return 1;
+                    default:                         break;
+                }
                 break;
         }
     }
@@ -1087,95 +1167,124 @@ radeon_3d_write_burst(radeon_t *dev, uint32_t reg, const uint32_t *dws, uint32_t
     if (dev->is_r200) {
         while (k < count) {
             uint32_t rem = count - k;
-            /* Fast path: R200 texture unit burst (0x2c00 + unit*0x20: filter..multi_ctl). */
-            if (reg >= R200_PP_TXFILTER_0 && reg <= R200_PP_TXMULTI_CTL_5) {
-                uint32_t off  = reg - R200_PP_TXFILTER_0;
-                uint32_t unit = off >> 5;
-                uint32_t sub  = off & 0x1fu;
-                if (unit < 6u && sub == 0u && rem >= 8u) {
-                    int chg = (dev->r200.tex[unit].filter != dws[k])
-                        | (dev->r200.tex[unit].format != dws[k + 1u])
-                        | (dev->r200.tex[unit].format_x != dws[k + 2u])
-                        | (dev->r200.tex[unit].multi_ctl != dws[k + 7u]);
-                    dev->r200.tex[unit].filter       = dws[k];
-                    dev->r200.tex[unit].format       = dws[k + 1u];
-                    dev->r200.tex[unit].format_x     = dws[k + 2u];
-                    dev->r200.tex[unit].size         = dws[k + 3u];
-                    dev->r200.tex[unit].pitch        = dws[k + 4u];
-                    dev->r200.tex[unit].border_color = dws[k + 5u];
-                    dev->r200.tex[unit].cubic_faces  = dws[k + 6u];
-                    dev->r200.tex[unit].multi_ctl    = dws[k + 7u];
-                    if (chg)
-                        dev->r3d.ubo_gen++;
-                    reg += 32u;
-                    k   += 8u;
-                    continue;
-                }
-            }
-            /* Fast path: R200 texture offset burst (0x2d00..0x2d8c). */
-            if (reg >= R200_PP_TXOFFSET_0 && reg <= R200_PP_CUBIC_OFFSET_F5_5) {
-                uint32_t off  = reg - R200_PP_TXOFFSET_0;
-                uint32_t unit = off / 0x18u;
-                uint32_t sub  = off % 0x18u;
-                if (unit < 6u) {
-                    if (sub == 0u)
-                        dev->r200.tex[unit].offset = dws[k++];
-                    else
-                        dev->r200.tex[unit].cubic_offset[(sub >> 2) - 1u] = dws[k++];
-                    reg += 4u;
-                    continue;
-                }
-            }
-            /* Fast path: R200 combiner stage burst (0x2f00 + st*0x10: cblend..ablend2). */
-            if (reg >= R200_PP_TXCBLEND_0 && reg <= R200_PP_TXABLEND2_15 && ((reg & 0x0fu) == 0u) && rem >= 4u) {
-                uint32_t st  = (reg - R200_PP_TXCBLEND_0) >> 4;
-                uint32_t nst = rem >> 2;
-                if (st + nst > 16u)
-                    nst = 16u - st;
-                size_t bytes = (size_t) nst * 16u;
-                if (memcmp(&dev->r200.stage[st], &dws[k], bytes) != 0) {
-                    memcpy(&dev->r200.stage[st], &dws[k], bytes);
-                    dev->r3d.ubo_gen++;
-                }
-                reg += nst * 16u;
-                k   += nst * 4u;
-                continue;
-            }
-            /* Fast path: R200 TFACTOR_0..7 burst (0x2ee0..0x2efc). */
-            if (reg >= R200_PP_TFACTOR_0 && reg <= R200_PP_TFACTOR_7) {
-                uint32_t idx = (reg - R200_PP_TFACTOR_0) >> 2;
-                uint32_t n   = 8u - idx;
-                if (rem < n)
-                    n = rem;
-                size_t bytes = (size_t) n * 4u;
-                if (memcmp(&dev->r200.tfactor[idx], &dws[k], bytes) != 0) {
-                    memcpy(&dev->r200.tfactor[idx], &dws[k], bytes);
-                    dev->r3d.ubo_gen++;
-                }
-                reg += n * 4u;
-                k   += n;
-                continue;
-            }
-            /* Fast path: R200 VAP_PROG_STREAM_CNTL_0..7 / EXT_0..7 bursts. */
-            if (reg >= R200_VAP_PROG_STREAM_CNTL_0 && reg <= R200_VAP_PROG_STREAM_CNTL_7) {
-                uint32_t idx = (reg - R200_VAP_PROG_STREAM_CNTL_0) >> 2;
-                uint32_t n   = 8u - idx;
-                if (rem < n)
-                    n = rem;
-                memcpy(&dev->r200.vap_prog_stream_cntl[idx], &dws[k], (size_t) n * 4u);
-                reg += n * 4u;
-                k   += n;
-                continue;
-            }
-            if (reg >= R200_VAP_PROG_STREAM_CNTL_EXT_0 && reg <= R200_VAP_PROG_STREAM_CNTL_EXT_7) {
-                uint32_t idx = (reg - R200_VAP_PROG_STREAM_CNTL_EXT_0) >> 2;
-                uint32_t n   = 8u - idx;
-                if (rem < n)
-                    n = rem;
-                memcpy(&dev->r200.vap_prog_stream_cntl_ext[idx], &dws[k], (size_t) n * 4u);
-                reg += n * 4u;
-                k   += n;
-                continue;
+            switch (reg >> 8) {
+                case 0x2cu:
+                    if (reg <= R200_PP_TXMULTI_CTL_5) {
+                        uint32_t off  = reg - R200_PP_TXFILTER_0;
+                        uint32_t unit = off >> 5;
+                        if (unit < 6u && (off & 0x1fu) == 0u && rem >= 8u) {
+                            int chg = (dev->r200.tex[unit].filter != dws[k])
+                                | (dev->r200.tex[unit].format != dws[k + 1u])
+                                | (dev->r200.tex[unit].format_x != dws[k + 2u])
+                                | (dev->r200.tex[unit].multi_ctl != dws[k + 7u]);
+                            dev->r200.tex[unit].filter       = dws[k];
+                            dev->r200.tex[unit].format       = dws[k + 1u];
+                            dev->r200.tex[unit].format_x     = dws[k + 2u];
+                            dev->r200.tex[unit].size         = dws[k + 3u];
+                            dev->r200.tex[unit].pitch        = dws[k + 4u];
+                            dev->r200.tex[unit].border_color = dws[k + 5u];
+                            dev->r200.tex[unit].cubic_faces  = dws[k + 6u];
+                            dev->r200.tex[unit].multi_ctl    = dws[k + 7u];
+                            if (chg)
+                                dev->r3d.ubo_gen++;
+                            reg += 32u;
+                            k   += 8u;
+                            continue;
+                        }
+                    }
+                    break;
+                case 0x2du:
+                    if (reg <= R200_PP_CUBIC_OFFSET_F5_5) {
+                        uint32_t off  = reg - R200_PP_TXOFFSET_0;
+                        uint32_t unit = (off * 0xaaabu) >> 20;
+                        uint32_t sub  = off - unit * 0x18u;
+                        if (unit < 6u) {
+                            if (sub == 0u)
+                                dev->r200.tex[unit].offset = dws[k++];
+                            else
+                                dev->r200.tex[unit].cubic_offset[(sub >> 2) - 1u] = dws[k++];
+                            reg += 4u;
+                            continue;
+                        }
+                    }
+                    break;
+                case 0x2fu:
+                    if ((reg & 0x0fu) == 0u && rem >= 4u) {
+                        uint32_t st  = (reg - R200_PP_TXCBLEND_0) >> 4;
+                        uint32_t nst = rem >> 2;
+                        if (st + nst > 16u)
+                            nst = 16u - st;
+                        size_t bytes = (size_t) nst * 16u;
+                        if (memcmp(&dev->r200.stage[st], &dws[k], bytes) != 0) {
+                            memcpy(&dev->r200.stage[st], &dws[k], bytes);
+                            dev->r3d.ubo_gen++;
+                        }
+                        reg += nst * 16u;
+                        k   += nst * 4u;
+                        continue;
+                    }
+                    break;
+                case 0x2eu:
+                    if (reg >= R200_PP_TFACTOR_0 && reg <= R200_PP_TFACTOR_7) {
+                        uint32_t idx = (reg - R200_PP_TFACTOR_0) >> 2;
+                        uint32_t n   = 8u - idx;
+                        if (rem < n)
+                            n = rem;
+                        size_t bytes = (size_t) n * 4u;
+                        if (memcmp(&dev->r200.tfactor[idx], &dws[k], bytes) != 0) {
+                            memcpy(&dev->r200.tfactor[idx], &dws[k], bytes);
+                            dev->r3d.ubo_gen++;
+                        }
+                        reg += n * 4u;
+                        k   += n;
+                        continue;
+                    }
+                    break;
+                case 0x20u:
+                case 0x21u:
+                    if (reg >= R200_SE_VTX_AOS_ATTR01 && reg <= R200_SE_VTX_AOS_ADDR11) {
+                        uint32_t off = reg - R200_SE_VTX_AOS_ATTR01;
+                        uint32_t grp = (off * 0xaaabu) >> 19;
+                        uint32_t sub = off - grp * 12u;
+                        if (sub == 0u && rem >= 3u) {
+                            uint32_t i0 = grp * 2u;
+                            while (rem >= 3u && (i0 + 1u) < 16u) {
+                                uint32_t v0                        = dws[k];
+                                dev->r3d.vb_arrays[i0].asize       = v0 & 0xffu;
+                                dev->r3d.vb_arrays[i0].stride      = (v0 >> 8) & 0xffu;
+                                dev->r3d.vb_arrays[i0].addr        = dws[k + 1u];
+                                dev->r3d.vb_arrays[i0 + 1u].asize  = (v0 >> 16) & 0xffu;
+                                dev->r3d.vb_arrays[i0 + 1u].stride = (v0 >> 24) & 0xffu;
+                                dev->r3d.vb_arrays[i0 + 1u].addr   = dws[k + 2u];
+                                reg += 12u;
+                                k   += 3u;
+                                rem -= 3u;
+                                i0  += 2u;
+                            }
+                            continue;
+                        }
+                    } else if (reg >= R200_VAP_PROG_STREAM_CNTL_0 && reg <= R200_VAP_PROG_STREAM_CNTL_7) {
+                        uint32_t idx = (reg - R200_VAP_PROG_STREAM_CNTL_0) >> 2;
+                        uint32_t n   = 8u - idx;
+                        if (rem < n)
+                            n = rem;
+                        memcpy(&dev->r200.vap_prog_stream_cntl[idx], &dws[k], (size_t) n * 4u);
+                        reg += n * 4u;
+                        k   += n;
+                        continue;
+                    } else if (reg >= R200_VAP_PROG_STREAM_CNTL_EXT_0 && reg <= R200_VAP_PROG_STREAM_CNTL_EXT_7) {
+                        uint32_t idx = (reg - R200_VAP_PROG_STREAM_CNTL_EXT_0) >> 2;
+                        uint32_t n   = 8u - idx;
+                        if (rem < n)
+                            n = rem;
+                        memcpy(&dev->r200.vap_prog_stream_cntl_ext[idx], &dws[k], (size_t) n * 4u);
+                        reg += n * 4u;
+                        k   += n;
+                        continue;
+                    }
+                    break;
+                default:
+                    break;
             }
             uint32_t v = dws[k++];
             if (!radeon_3d_write(dev, reg, v))

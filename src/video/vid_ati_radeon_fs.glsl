@@ -90,9 +90,11 @@ float fetch_alpha_arg(uint code, vec4 cur, vec4 diff, vec4 spec, vec4 tfac, vec4
 
 void main()
 {
-    uint se_cntl = ubo.flags.y;
-    uint pp_cntl = ubo.flags.w;
-    uint pp_misc = ubo.pp_regs.x;
+    uint tcl_en       = ubo.flags.x;
+    uint se_cntl      = ubo.flags.y;
+    uint se_coord_fmt = ubo.flags.z;
+    uint pp_cntl      = ubo.flags.w;
+    uint pp_misc      = ubo.pp_regs.x;
 
     vec4 t[3];
     t[0] = vec4(1.0);
@@ -108,6 +110,18 @@ void main()
         vec2 uv    = tc.xy;
         if (((fmt & (1u << 31u)) != 0u) && abs(tc.z) > 1e-6)
             uv = tc.xy / tc.z;
+        vec4 td = ubo.tex_dims[u];
+        if ((tcl_en == 0u) && ((se_coord_fmt & (1u << (8u + route))) != 0u)) {
+            if (td.x < 0.99999)
+                uv.x = clamp(uv.x, 0.0, td.x - 0.5 * td.z);
+            if (td.y < 0.99999)
+                uv.y = clamp(uv.y, 0.0, td.y - 0.5 * td.w);
+        } else {
+            if (td.x < 0.99999)
+                uv.x = clamp(uv.x * td.x, 0.0, td.x - 0.5 * td.z);
+            if (td.y < 0.99999)
+                uv.y = clamp(uv.y * td.y, 0.0, td.y - 0.5 * td.w);
+        }
         vec4 s = texture(u_tex[u], uv);
         if ((fmt & (1u << 6u)) == 0u)
             s.a = 1.0;
