@@ -1109,8 +1109,14 @@ codegen_fpu_guard_stack(ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32
 {
     const int push  = (cpu_state.TOP - 1) & 7;
     uint8_t   valid = 0;
-    int       have  = 0;
-    int       jump_uop;
+#if defined(__amd64__) || defined(_M_X64)
+    const int want_no_i64   = (regs & FPU_GUARD_NO_I64) != 0;
+    uint8_t   checked_valid = 0;
+#endif
+    int have = 0;
+    int jump_uop;
+
+    regs &= ~FPU_GUARD_NO_I64;
 
 #ifndef CODEGEN_BACKEND_HAS_COLD_REGION
     codegen_accumulate_flush(ir);
@@ -1119,14 +1125,30 @@ codegen_fpu_guard_stack(ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32
     for (int i = 0; i < 8; i++) {
         if (!(regs & FPU_GUARD_ST(i)))
             continue;
-        valid |= 1 << ((cpu_state.TOP + i) & 7);
-        if (codegen_fpu_tag_valid & (1 << ((cpu_state.TOP + i) & 7)))
+        const uint8_t bit = (uint8_t) (1u << ((cpu_state.TOP + i) & 7));
+        valid |= bit;
+        if (codegen_fpu_tag_valid & bit)
             regs &= ~FPU_GUARD_ST(i);
+#if defined(__amd64__) || defined(_M_X64)
+        else if (want_no_i64)
+            checked_valid |= bit;
+#endif
     }
     if ((regs & FPU_GUARD_PUSH) && (codegen_fpu_tag_empty & (1 << push)))
         regs &= ~FPU_GUARD_PUSH;
     if (!regs)
         return;
+
+#if defined(__amd64__) || defined(_M_X64)
+    /* When FPU_GUARD_NO_I64 is requested (ropFLD/ropFXCH), include TAG_UINT64
+       in the exact same TEST mask at zero extra instruction cost (empty slots
+       never carry TAG_UINT64). Every guarded read slot is then proven
+       TAG_VALID-only, eliminating ST_i64 XMM spills and redundant tag copies
+       without handing off arithmetic consumers of FILD qword. */
+    const uint32_t guard_mask = checked_valid ? (TAG_VALID | TAG_DENORMAL | TAG_UINT64) : (TAG_VALID | TAG_DENORMAL);
+#else
+    const uint32_t guard_mask = TAG_VALID | TAG_DENORMAL;
+#endif
 
 #ifdef CODEGEN_BACKEND_HAS_COLD_REGION
     if (regs == FPU_GUARD_PUSH) {
@@ -1134,8 +1156,9 @@ codegen_fpu_guard_stack(ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32
            without MOVZX/AND/temp0 clobber. */
         jump_uop = uop_TEST_IMM_JZ_DEST_COLD(ir, IREG_tag_B(-1), TAG_VALID | TAG_DENORMAL);
     } else {
-        /*temp0 collects what is wrong: TAG_VALID clear or TAG_DENORMAL set in a
-          register read (tag ^ TAG_VALID), TAG_VALID set in the push destination*/
+        /*temp0 collects what is wrong: TAG_VALID clear or TAG_DENORMAL (or
+          TAG_UINT64 on x86-64) set in a register read (tag ^ TAG_VALID),
+          TAG_VALID set in the push destination*/
         for (int i = 0; i < 8; i++) {
             if (!(regs & FPU_GUARD_ST(i)))
                 continue;
@@ -1150,7 +1173,7 @@ codegen_fpu_guard_stack(ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32
             if (have)
                 uop_OR(ir, IREG_temp0, IREG_temp0, IREG_temp1);
         }
-        jump_uop = uop_TEST_IMM_JZ_DEST_COLD(ir, IREG_temp0, TAG_VALID | TAG_DENORMAL);
+        jump_uop = uop_TEST_IMM_JZ_DEST_COLD(ir, IREG_temp0, guard_mask);
     }
 #else
     /*temp0 collects what is wrong: TAG_VALID clear or TAG_DENORMAL set in a
@@ -1169,13 +1192,16 @@ codegen_fpu_guard_stack(ir_data_t *ir, uint32_t fetchdat, uint32_t op_32, uint32
         if (have)
             uop_OR(ir, IREG_temp0, IREG_temp0, IREG_temp1);
     }
-    uop_AND_IMM(ir, IREG_temp0, IREG_temp0, TAG_VALID | TAG_DENORMAL);
+    uop_AND_IMM(ir, IREG_temp0, IREG_temp0, guard_mask);
     jump_uop = uop_GUARD_JZ_DEST(ir, IREG_temp0, 0);
 #endif
     codegen_fpu_handover(ir, fetchdat, op_32, interp_pc, target_seg);
     uop_set_jump_dest(ir, jump_uop);
     /*The block goes on only with them valid, and a push's ST(7) empty*/
     codegen_fpu_tag_valid |= valid;
+#if defined(__amd64__) || defined(_M_X64)
+    codegen_fpu_tag_not_i64 |= checked_valid;
+#endif
     codegen_fpu_tag_empty &= ~valid;
     if (regs & FPU_GUARD_PUSH) {
         codegen_fpu_tag_empty |= 1 << push;

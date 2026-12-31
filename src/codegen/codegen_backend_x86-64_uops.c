@@ -4436,43 +4436,62 @@ codegen_MOV_DOUBLE_INT(codeblock_t *block, uop_t *uop)
 #    endif
     return 0;
 }
-/*dest_reg = src_reg converted in the guest's RC. uop->imm_data is the RC the
-  instruction was compiled with: under nearest or chop, and while it holds,
-  CVT(T)SD2SI needs no LDMXCSR. Otherwise new_fp_control is loaded around it*/
+/*dest_reg = src_reg converted in the guest's RC. uop->imm_data is the hinted
+  RC: both nearest (0x0000 -> CVTSD2SI) and chop (0x6000 -> CVTTSD2SI) execute
+  without serializing LDMXCSR instructions, with the hinted mode placed on the
+  fallthrough path so in-block FLDCW+FISTP+FLDCW (_ftol) never triggers LDMXCSR.*/
 static void
 codegen_fp_to_int(codeblock_t *block, uop_t *uop, int dest_reg, int src_reg, int is_64)
 {
-    uint32_t *slow = NULL;
-    uint32_t *done = NULL;
+    uint32_t *not_first;
+    uint32_t *slow;
+    uint32_t *done1;
+    uint32_t *done2;
 
-    if ((uop->imm_data == X87_ROUNDING_NEAREST) || (uop->imm_data == X87_ROUNDING_CHOP)) {
-        host_x86_MOV32_REG_ABS(block, REG_ESI, &cpu_state.new_fp_control);
-        host_x86_AND32_REG_IMM(block, REG_ESI, 0x6000);
-        if (uop->imm_data == X87_ROUNDING_CHOP) {
-            host_x86_CMP32_REG_IMM(block, REG_ESI, 0x6000);
-            slow = host_x86_JNZ_long(block);
-            if (is_64)
-                host_x86_CVTTSD2SI_REG64_XREG(block, dest_reg, src_reg);
-            else
-                host_x86_CVTTSD2SI_REG_XREG(block, dest_reg, src_reg);
-        } else {
-            slow = host_x86_JNZ_long(block);
-            if (is_64)
-                host_x86_CVTSD2SI_REG64_XREG(block, dest_reg, src_reg);
-            else
-                host_x86_CVTSD2SI_REG_XREG(block, dest_reg, src_reg);
-        }
-        done  = host_x86_JMP_long(block);
-        *slow = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) slow) - 4;
+    codegen_alloc(block, 128);
+    host_x86_MOV32_REG_ABS(block, REG_ESI, &cpu_state.new_fp_control);
+    host_x86_AND32_REG_IMM(block, REG_ESI, 0x6000);
+    if (uop->imm_data == X87_ROUNDING_CHOP) {
+        host_x86_CMP32_REG_IMM(block, REG_ESI, 0x6000);
+        not_first = host_x86_JNZ_long(block);
+        if (is_64)
+            host_x86_CVTTSD2SI_REG64_XREG(block, dest_reg, src_reg);
+        else
+            host_x86_CVTTSD2SI_REG_XREG(block, dest_reg, src_reg);
+        done1      = host_x86_JMP_long(block);
+        *not_first = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) not_first) - 4;
+        host_x86_TEST32_REG(block, REG_ESI, REG_ESI);
+        slow = host_x86_JNZ_long(block);
+        if (is_64)
+            host_x86_CVTSD2SI_REG64_XREG(block, dest_reg, src_reg);
+        else
+            host_x86_CVTSD2SI_REG_XREG(block, dest_reg, src_reg);
+        done2 = host_x86_JMP_long(block);
+    } else {
+        not_first = host_x86_JNZ_long(block);
+        if (is_64)
+            host_x86_CVTSD2SI_REG64_XREG(block, dest_reg, src_reg);
+        else
+            host_x86_CVTSD2SI_REG_XREG(block, dest_reg, src_reg);
+        done1      = host_x86_JMP_long(block);
+        *not_first = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) not_first) - 4;
+        host_x86_CMP32_REG_IMM(block, REG_ESI, 0x6000);
+        slow = host_x86_JNZ_long(block);
+        if (is_64)
+            host_x86_CVTTSD2SI_REG64_XREG(block, dest_reg, src_reg);
+        else
+            host_x86_CVTTSD2SI_REG_XREG(block, dest_reg, src_reg);
+        done2 = host_x86_JMP_long(block);
     }
+    *slow = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) slow) - 4;
     host_x86_LDMXCSR(block, &cpu_state.new_fp_control);
     if (is_64)
         host_x86_CVTSD2SI_REG64_XREG(block, dest_reg, src_reg);
     else
         host_x86_CVTSD2SI_REG_XREG(block, dest_reg, src_reg);
     host_x86_LDMXCSR(block, &cpu_state.old_fp_control);
-    if (done)
-        *done = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) done) - 4;
+    *done1 = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) done1) - 4;
+    *done2 = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - (uintptr_t) done2) - 4;
 }
 static int
 codegen_MOV_INT_DOUBLE(codeblock_t *block, uop_t *uop)

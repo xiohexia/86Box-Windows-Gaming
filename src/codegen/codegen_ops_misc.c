@@ -20,7 +20,8 @@
 #include "codegen_ops_jit_wrappers.h"
 #include "codegen_ops_misc.h"
 
-extern int x87_legacy_pending(void);
+extern int  x87_legacy_pending(void);
+extern void x87_legacy_pending_wait(uint32_t next_pc);
 
 uint32_t
 ropLEA_16(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetchdat, uint32_t op_32, uint32_t op_pc)
@@ -1386,6 +1387,34 @@ ropWAIT(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), UNUSE
     if (fpu_softfloat)
         return 0;
 
+#ifdef CODEGEN_BACKEND_HAS_COLD_REGION
+    /* Keep both rare fault/pending-exception handlers in non-rejoining cold
+       regions so hot FWAIT/FSTCW blocks (such as MSVC _ftol) preserve live
+       registers, L0-TLB chains, and RAS/IBTC eligibility. */
+    uop_MOV_REG_PTR(ir, IREG_temp0, &cr0);
+    uop_AND_IMM(ir, IREG_temp0, IREG_temp0, 0xa);
+    jump_uop = uop_CMP_IMM_JNZ_DEST_COLD(ir, IREG_temp0, 0xa);
+    uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
+    codegen_accumulate_cold_add(ir);
+    uop_LOAD_FUNC_ARG_IMM(ir, 0, 7);
+    uop_CALL_FUNC(ir, x86_int);
+    uop_JMP(ir, codegen_exit_rout);
+    codegen_exit_stamp(ir, 2);
+    uop_set_jump_dest(ir, jump_uop);
+
+    uop_MOVZX(ir, IREG_temp0, IREG_NPXS);
+    uop_AND_IMM(ir, IREG_temp0, IREG_temp0, FPU_SW_Summary);
+    uop_MOV_REG_PTR(ir, IREG_temp1, &fpu_ignne);
+    uop_OR(ir, IREG_temp0, IREG_temp0, IREG_temp1);
+    jump_uop = uop_CMP_IMM_JZ_DEST_COLD(ir, IREG_temp0, 0);
+    uop_MOV_IMM(ir, IREG_oldpc, cpu_state.oldpc);
+    codegen_accumulate_cold_add(ir);
+    uop_LOAD_FUNC_ARG_IMM(ir, 0, op_pc);
+    uop_CALL_FUNC(ir, x87_legacy_pending_wait);
+    uop_JMP(ir, codegen_exit_rout);
+    codegen_exit_stamp(ir, 2);
+    uop_set_jump_dest(ir, jump_uop);
+#else
     /*As on the interpreter path, the cycles so far are charged before WAIT
       can fault*/
     codegen_accumulate_flush(ir);
@@ -1410,6 +1439,7 @@ ropWAIT(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), UNUSE
     uop_CALL_FUNC_RESULT(ir, IREG_temp3, x87_legacy_pending);
     uop_CMP_IMM_JZ(ir, IREG_temp3, 1, codegen_exit_rout);
     uop_set_jump_dest(ir, jump_uop);
+#endif
 
     return op_pc;
 }

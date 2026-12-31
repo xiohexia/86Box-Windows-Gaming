@@ -833,6 +833,13 @@ x87_legacy_pending_entry(void)
     return (cr0 & 0xc) ? 0 : x87_legacy_pending();
 }
 
+void
+x87_legacy_pending_wait(uint32_t next_pc)
+{
+    if (!x87_legacy_pending())
+        cpu_state.pc = next_pc;
+}
+
 /* Packed 16-byte lookup tables so each transcendental lookup touches a single
    cache line instead of two separate arrays. */
 typedef struct {

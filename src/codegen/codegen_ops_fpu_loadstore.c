@@ -28,8 +28,10 @@
 #endif
 /* The RC FIST(P) converts in when compiled (the blocks are compiled as the
    interpreter runs them), most likely the one it runs with: chop in _ftol's
-   FLDCW, FISTP, FLDCW. The backend's fast path for it checks it at run time. */
-#define FIST_RC ((cpu_state.npxc >> 10) & 3)
+   in-block FLDCW, FISTP, FLDCW (where codegen_fpu_class_dirty is set). The
+   backend checks the runtime RC and handles both nearest and chop without
+   serializing LDMXCSR instructions. */
+#define FIST_RC (codegen_fpu_class_dirty ? X87_ROUNDING_CHOP : ((cpu_state.npxc >> 10) & 3))
 static const double fist16_bounds[2] = { -32768.0, 32767.0 };
 static const double fist32_bounds[2] = { -2147483648.0, 2147483647.0 };
 static const double fist64_bounds[2] = { -9223372036854775808.0, 9223372036854775808.0 };

@@ -1208,6 +1208,7 @@ extern void codegen_fpu_guard_empty(ir_data_t *ir, uint32_t fetchdat, uint32_t o
    has run for a memory one. */
 #define FPU_GUARD_ST(i)  (1 << (i))
 #define FPU_GUARD_PUSH   0x100
+#define FPU_GUARD_NO_I64 0x200
 /* The softfloat FPU's instructions compiled beside their handler's call
    (codegen_ops_fpu_sf.c) */
 extern int  codegen_fpu_sf(codeblock_t *block, ir_data_t *ir, int (*handler)(uint32_t fetchdat), uint32_t fetchdat, x86seg *target_seg, uint32_t pc);

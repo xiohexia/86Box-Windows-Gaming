@@ -53,7 +53,7 @@ ropFLD(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetch
     int psrc;
 
     uop_FP_ENTER(ir);
-    codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(src_reg) | FPU_GUARD_PUSH);
+    codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(src_reg) | FPU_GUARD_PUSH | FPU_GUARD_NO_I64);
     psrc = (cpu_state.TOP + src_reg) & 7;
     uop_MOV(ir, IREG_ST(-1), IREG_ST(src_reg));
     if (codegen_fpu_tag_not_i64 & (1 << psrc)) {
@@ -224,7 +224,7 @@ ropFXCH(UNUSED(codeblock_t *block), ir_data_t *ir, UNUSED(uint8_t opcode), uint3
     int nd;
 
     uop_FP_ENTER(ir);
-    codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(dest_reg));
+    codegen_fpu_guard_stack(ir, fetchdat, op_32, op_pc - 1, NULL, FPU_GUARD_ST(0) | FPU_GUARD_ST(dest_reg) | FPU_GUARD_NO_I64);
     if (dest_reg == 0)
         return op_pc;
     p0 = (cpu_state.TOP + 0) & 7;

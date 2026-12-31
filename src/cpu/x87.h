@@ -499,8 +499,9 @@ double x87_jit_fcos_fma(double x);
 double x87_jit_fptan_fma(double x);
 double x87_jit_fpatan_fma(double y, double x);
 
-int x87_legacy_pending(void);
-int x87_legacy_pending_entry(void);
+int  x87_legacy_pending(void);
+int  x87_legacy_pending_entry(void);
+void x87_legacy_pending_wait(uint32_t next_pc);
 
 void x87_ferr_assert(void);
 void x87_ferr_wait(void);
