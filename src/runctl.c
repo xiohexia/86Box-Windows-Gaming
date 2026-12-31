@@ -133,7 +133,7 @@ static void
 lock_acquire(void)
 {
     while (atomic_flag_test_and_set_explicit(&lock, memory_order_acquire))
-        ;
+        plat_cpu_pause();
 }
 
 static void
@@ -932,7 +932,7 @@ runctl_status(run_status_t *out)
 
     do {
         while ((s = atomic_load_explicit(&seq, memory_order_acquire)) & 1)
-            ;
+            plat_cpu_pause();
         out->state         = ((state == RUN_RUNNING) && effective(reasons, claims)) ? RUN_PAUSED : state;
         out->pause_reasons = reasons;
         out->claims        = claims;

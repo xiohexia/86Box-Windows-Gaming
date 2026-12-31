@@ -25,6 +25,15 @@
             "inherits": "base"
         },
         {
+            "name": "regular_v3",
+            "displayName": "Release x86-64-v3 (AVX2/BMI2, no LTO)",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CPU_ARCH": "x86-64-v3"
+            },
+            "inherits": "base"
+        },
+        {
             "name": "optimized",
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Optimized"

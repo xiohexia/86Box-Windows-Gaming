@@ -3268,11 +3268,7 @@ mach64_3d_rows_shared(mach64_3d_t *ctx, const mach64_3d_rows_job_t *job, uint32_
 static inline void
 mach64_3d_pause(void)
 {
-#if defined(__i386__) || defined(__x86_64__)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__)
-    __asm__ __volatile__("yield");
-#endif
+    plat_cpu_pause();
 }
 
 /*

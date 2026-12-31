@@ -906,7 +906,7 @@ static __inline void
 mem_held_lock_take(void)
 {
     while (atomic_flag_test_and_set_explicit(&mem_held_lock, memory_order_acquire))
-        ;
+        plat_cpu_pause();
 }
 
 static __inline void

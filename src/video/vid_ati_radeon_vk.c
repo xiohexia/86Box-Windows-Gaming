@@ -752,15 +752,29 @@ typedef struct radeon_vk_t {
     VkResult        last_submit_result[2];
     uint64_t        inflight_job_seq;
 
-    /* Background Vulkan record + submit worker thread (SPSC ring queue) */
+    /* Background Vulkan record + submit worker thread (cache-line isolated SPSC ring).
+       Each cross-thread mutable line is separated by 128 bytes to avoid 64B cache-line
+       false sharing and L2 adjacent-line prefetcher bouncing, regardless of calloc alignment. */
     thread_t *worker_thread;
     event_t  *worker_wake_ev;
     event_t  *worker_done_ev;
     int       worker_stop;
-    int       worker_sleeping;
-    int       worker_waiter;
-    uint64_t  job_head;
-    uint64_t  job_tail;
+
+    uint8_t   pad_ring_prod[128];
+    uint64_t  job_head;        /* producer-owned (CPU emulation thread) */
+    uint64_t  job_tail_cached; /* producer-side shadow of job_tail */
+
+    uint8_t   pad_ring_waiter[128];
+    int       worker_waiter;   /* read-mostly on consumer; written only when CPU blocks */
+
+    uint8_t   pad_ring_cons[128];
+    uint64_t  job_tail;        /* consumer-owned (Vulkan worker thread) */
+    uint64_t  job_head_cached; /* consumer-side shadow of job_head */
+
+    uint8_t   pad_ring_sleep[128];
+    int       worker_sleeping; /* read-mostly on producer; written only on sleep/wake */
+
+    uint8_t   pad_ring_data[128];
     rvk_job_t job_ring[RVK_JOB_RING_SIZE];
 
     /* Persistent 1:1 GPU mirror of guest VRAM (lazily synced per 64 KB block via vram_block_gen):
@@ -5563,13 +5577,18 @@ rvk_worker_main(void *param)
 
     for (;;) {
         uint64_t tail = __atomic_load_n(&vk->job_tail, __ATOMIC_RELAXED);
-        uint64_t head = __atomic_load_n(&vk->job_head, __ATOMIC_ACQUIRE);
+        uint64_t head = vk->job_head_cached;
+        if (tail == head) {
+            head                = __atomic_load_n(&vk->job_head, __ATOMIC_ACQUIRE);
+            vk->job_head_cached = head;
+        }
         if (tail == head) {
             if (__atomic_load_n(&vk->worker_stop, __ATOMIC_ACQUIRE))
                 break;
             thread_reset_event(vk->worker_wake_ev);
             __atomic_store_n(&vk->worker_sleeping, 1, __ATOMIC_SEQ_CST);
-            head = __atomic_load_n(&vk->job_head, __ATOMIC_SEQ_CST);
+            head                = __atomic_load_n(&vk->job_head, __ATOMIC_SEQ_CST);
+            vk->job_head_cached = head;
             if (tail == head && !__atomic_load_n(&vk->worker_stop, __ATOMIC_SEQ_CST))
                 thread_wait_event(vk->worker_wake_ev, 10);
             __atomic_store_n(&vk->worker_sleeping, 0, __ATOMIC_RELEASE);
@@ -5591,25 +5610,32 @@ rvk_worker_wait_seq(radeon_vk_t *vk, uint64_t target_seq)
 {
     if (!vk || !vk->worker_thread || target_seq == 0u)
         return;
-    if (__atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE) >= target_seq)
+    if (vk->job_tail_cached >= target_seq)
+        return;
+    uint64_t tail       = __atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE);
+    vk->job_tail_cached = tail;
+    if (tail >= target_seq)
         return;
     /* Brief user-space spin to avoid Windows kernel event-wait jitter (~0.5-1 ms)
        when the worker is microseconds away from finishing the current pass. */
     for (int spin = 0; spin < 256; spin++) {
-        if (__atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE) >= target_seq)
+        tail = __atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE);
+        if (tail >= target_seq) {
+            vk->job_tail_cached = tail;
             return;
-#    if defined(__SSE2__) || defined(_M_X64) || defined(_M_IX86)
-        _mm_pause();
-#    endif
+        }
+        plat_cpu_pause();
     }
-    while (__atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE) < target_seq) {
+    while ((tail = __atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE)) < target_seq) {
         __atomic_store_n(&vk->worker_waiter, 0, __ATOMIC_RELAXED);
         thread_reset_event(vk->worker_done_ev);
         __atomic_store_n(&vk->worker_waiter, 1, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&vk->job_tail, __ATOMIC_SEQ_CST) >= target_seq)
+        tail = __atomic_load_n(&vk->job_tail, __ATOMIC_SEQ_CST);
+        if (tail >= target_seq)
             break;
         thread_wait_event(vk->worker_done_ev, 1);
     }
+    vk->job_tail_cached = tail;
     __atomic_store_n(&vk->worker_waiter, 0, __ATOMIC_RELEASE);
 }
 
@@ -5626,14 +5652,19 @@ rvk_worker_enqueue(radeon_vk_t *vk, const rvk_job_t *job)
 {
     if (!vk->worker_thread) {
         rvk_worker_exec_job(vk, job);
-        uint64_t seq = ++vk->job_head;
-        vk->job_tail = seq;
+        uint64_t seq        = ++vk->job_head;
+        vk->job_tail        = seq;
+        vk->job_tail_cached = seq;
+        vk->job_head_cached = seq;
         return seq;
     }
 
     uint64_t head = vk->job_head;
-    if (head - __atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE) >= RVK_JOB_RING_SIZE)
-        rvk_worker_wait_seq(vk, head - RVK_JOB_RING_SIZE + 1u);
+    if (head - vk->job_tail_cached >= RVK_JOB_RING_SIZE) {
+        vk->job_tail_cached = __atomic_load_n(&vk->job_tail, __ATOMIC_ACQUIRE);
+        if (head - vk->job_tail_cached >= RVK_JOB_RING_SIZE)
+            rvk_worker_wait_seq(vk, head - RVK_JOB_RING_SIZE + 1u);
+    }
 
     vk->job_ring[head & (RVK_JOB_RING_SIZE - 1u)] = *job;
     uint64_t seq                                  = head + 1u;

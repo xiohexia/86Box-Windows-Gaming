@@ -1237,9 +1237,7 @@ rage128_conv_drain(rage128_t *dev)
     if (atomic_load_explicit(&dev->conv_busy, memory_order_acquire)) {
         atomic_store_explicit(&dev->conv_stale, 1, memory_order_relaxed);
         while (atomic_load_explicit(&dev->conv_busy, memory_order_acquire)) {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
-            __builtin_ia32_pause();
-#endif
+            plat_cpu_pause();
         }
     }
 }

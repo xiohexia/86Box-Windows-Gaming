@@ -6,6 +6,10 @@ if(NOT CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang|IntelLLVM")
     return()
 endif()
 
+# Optional target CPU microarchitecture decoupled from `Optimized` (LTO),
+# so MSYS2 static Qt5 builds can target x86-64-v3 or native without LTO.
+set(CPU_ARCH "" CACHE STRING "Optional target CPU microarchitecture (e.g. x86-64-v3, native) without requiring LTO")
+
 # Common warnings and behavior flags.
 add_compile_options(
     -fomit-frame-pointer
@@ -18,7 +22,38 @@ add_compile_options(
     "$<$<COMPILE_LANGUAGE:C>:-Werror=old-style-definition>"
 )
 
-if(ARCH STREQUAL "x86_64")
+if(CPU_ARCH)
+    if(CPU_ARCH STREQUAL "native")
+        include(NativeCPU)
+        foreach(lang C CXX)
+            resolve_native_cpu_flags("${lang}" _cpu_arch_flags)
+            if(_cpu_arch_flags)
+                list(JOIN _cpu_arch_flags " " _cpu_arch_joined)
+                add_compile_options("$<$<AND:$<NOT:$<CONFIG:Optimized>>,$<COMPILE_LANGUAGE:${lang}>>:SHELL:${_cpu_arch_joined}>")
+            endif()
+            if(_cpu_arch_flags_COMPILE_ONLY)
+                list(JOIN _cpu_arch_flags_COMPILE_ONLY " " _cpu_arch_compile_only)
+                add_compile_options("$<$<AND:$<NOT:$<CONFIG:Optimized>>,$<COMPILE_LANGUAGE:${lang}>>:SHELL:${_cpu_arch_compile_only}>")
+            endif()
+        endforeach()
+        if(ARCH STREQUAL "x86_64")
+            add_compile_options(-m64 -msse2 -mfpmath=sse -mstackrealign "$<$<NOT:$<CONFIG:Optimized>>:-ffp-contract=off>")
+        elseif(ARCH STREQUAL "loongarch64")
+            add_compile_options(-mabi=lp64d -mlsx)
+        endif()
+    elseif(ARCH STREQUAL "x86_64")
+        add_compile_options(-m64 "$<$<NOT:$<CONFIG:Optimized>>:-march=${CPU_ARCH}>" -msse2 -mfpmath=sse -mstackrealign "$<$<NOT:$<CONFIG:Optimized>>:-ffp-contract=off>")
+    elseif(ARCH STREQUAL "arm64")
+        if(CPU_ARCH MATCHES "^armv")
+            add_compile_options("$<$<NOT:$<CONFIG:Optimized>>:-march=${CPU_ARCH}>")
+        else()
+            add_compile_options("$<$<NOT:$<CONFIG:Optimized>>:-mcpu=${CPU_ARCH}>")
+        endif()
+    elseif(ARCH STREQUAL "loongarch64")
+        add_compile_options("$<$<NOT:$<CONFIG:Optimized>>:-march=${CPU_ARCH}>" -mabi=lp64d -mlsx)
+    endif()
+    message(STATUS "Target CPU microarchitecture (CPU_ARCH): ${CPU_ARCH}")
+elseif(ARCH STREQUAL "x86_64")
     add_compile_options(-m64 "$<$<NOT:$<CONFIG:Optimized>>:-march=x86-64>" -msse2 -mfpmath=sse -mstackrealign)
 elseif(ARCH STREQUAL "arm64")
     if(APPLE)

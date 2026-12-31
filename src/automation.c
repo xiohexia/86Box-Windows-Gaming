@@ -2332,7 +2332,7 @@ void
 automation_log_text(const char *text, int newline)
 {
     while (atomic_flag_test_and_set_explicit(&log_lock, memory_order_acquire))
-        ;
+        plat_cpu_pause();
     log_ring_add(text, strlen(text));
     if (newline)
         log_ring_add("\n", 1);
@@ -2351,7 +2351,7 @@ cmd_log(int argc, char **argv)
     size_t      n;
 
     while (atomic_flag_test_and_set_explicit(&log_lock, memory_order_acquire))
-        ;
+        plat_cpu_pause();
     end = log_pos;
     if ((end > LOG_RING) && (from < (end - LOG_RING))) {
         lost = end - LOG_RING - from;

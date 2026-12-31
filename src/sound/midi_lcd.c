@@ -18,6 +18,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
+#include <86box/plat.h>
 #include <86box/midi_lcd.h>
 
 static atomic_flag lcd_lock = ATOMIC_FLAG_INIT;
@@ -27,7 +28,7 @@ static void
 lcd_acquire(void)
 {
     while (atomic_flag_test_and_set_explicit(&lcd_lock, memory_order_acquire))
-        ;
+        plat_cpu_pause();
 }
 
 static void

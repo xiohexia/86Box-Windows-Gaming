@@ -20,6 +20,7 @@
 #include <86box/m_pc98.h>
 #include <86box/io.h>
 #include <86box/pic.h>
+#include <86box/plat.h>
 #include <86box/timer.h>
 #include <86box/thread.h>
 #include <86box/serial.h>
@@ -559,7 +560,7 @@ static void
 pc98_soft_acquire(void)
 {
     while (atomic_flag_test_and_set_explicit(&pc98_soft_lock, memory_order_acquire))
-        ;
+        plat_cpu_pause();
 }
 
 static void

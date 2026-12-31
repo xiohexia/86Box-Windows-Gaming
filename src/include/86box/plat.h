@@ -20,6 +20,9 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#ifdef _MSC_VER
+#    include <intrin.h>
+#endif
 #include "86box/device.h"
 #include "86box/machine.h"
 #ifndef GLOBAL
@@ -249,6 +252,25 @@ extern int64_t plat_get_block_device_size(const char *path);
 /* Other stuff. */
 extern void startblit(void);
 extern void endblit(void);
+
+/* Spin-wait hint to avoid memory-order pipeline clears and SMT starvation. */
+static __inline void
+plat_cpu_pause(void)
+{
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+    _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
+#elif defined(__i386__) || defined(__x86_64__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__loongarch__)
+    __asm__ __volatile__("dbar 0x700" ::: "memory");
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+}
 
 /* Conversion between UTF-8 and UTF-16. */
 extern size_t mbstoc16s(uint16_t dst[], const char src[], int len);
