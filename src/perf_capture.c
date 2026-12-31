@@ -457,50 +457,98 @@ write_perf_report(const char *path, double wall_s)
             EMU_NAME, EMU_VERSION_FULL, pe_ts, pe_sz);
 #endif
 
-    /* 1. Automatic Red-Flag Bottleneck Warnings */
-    fprintf(f, "\n[AUTO-DIAGNOSTIC WARNINGS]\n");
+    /* 1. Automatic Performance Alarms (pure host/VM + runtime telemetry evaluation) */
     {
-        int warns = 0;
-        if (!cpu_use_dynarec || cpu_force_interpreter) {
-            fprintf(f, "  [!] Dynamic Recompiler is %s — CPU emulation will be 5-10x slower!\n",
-                    !cpu_use_dynarec ? "DISABLED in Settings -> CPU" : "FORCED TO INTERPRETER");
-            warns++;
-        }
-        if (vid_api == RENDERER_SOFTWARE) {
-            fprintf(f, "  [!] Display Renderer is Qt (Software) — high-res blitting hammers the host CPU! Switch to OpenGL (3.0 Core) or Vulkan.\n");
-            warns++;
-        }
+        perf_alarm_input_t ain;
+        memset(&ain, 0, sizeof(ain));
+
+        ain.dynarec_enabled   = cpu_use_dynarec ? 1 : 0;
+        ain.force_interpreter = cpu_force_interpreter ? 1 : 0;
+        ain.software_renderer = (vid_api == RENDERER_SOFTWARE) ? 1 : 0;
 #ifdef _WIN32
-        if (pwr_throttle) {
-            fprintf(f, "  [!] Windows Power Plan is '%s' — Intel/AMD CPUs often downclock during Win98 HLT idle slices. Switch to High Performance!\n",
-                    pwr_str);
-            warns++;
-        }
-        if (g_lp_recorded && !g_lp_priv_granted) {
-            fprintf(f, "  [!] 2 MB Large Pages (SeLockMemoryPrivilege) NOT granted — higher host TLB/page-walk overhead (especially on mesh CPUs like Skylake-X).\n");
-            warns++;
-        } else if (g_lp_recorded && !g_lp_alloc_ok) {
-            fprintf(f, "  [!] 2 MB Large Pages privilege granted, but allocation fell back to 4 KB pages (fragmented RAM).\n");
-            warns++;
-        }
-        if (is_rdp) {
-            fprintf(f, "  [!] Running inside a Remote Desktop (RDP) session — GPU presentation / Vulkan acceleration may be degraded.\n");
-            warns++;
-        }
+        ain.power_plan_throttling = pwr_throttle;
+        ain.power_plan_name       = pwr_str;
+        ain.lp_recorded           = g_lp_recorded;
+        ain.lp_priv_granted       = g_lp_priv_granted;
+        ain.lp_alloc_ok           = g_lp_alloc_ok;
+        ain.is_rdp                = is_rdp;
 #endif
-        if (g_rad_seen && !g_rad_vk_active) {
-            fprintf(f, "  [!] ATI Radeon Vulkan backend FAILED to initialize — 3D is running on CPU software fallback!\n");
-            warns++;
-        }
+        ain.radeon_seen      = g_rad_seen;
+        ain.radeon_vk_active = g_rad_vk_active;
         if (mouse_type != MOUSE_TYPE_NONE) {
             const char *mname = mouse_get_internal_name(mouse_type);
             if (mname && strstr(mname, "bus") != NULL) {
-                fprintf(f, "  [!] Bus Mouse is active ('%s') — high IRQ overhead on fast mouse moves; PS/2 200Hz is much lighter.\n", mname);
-                warns++;
+                ain.bus_mouse_active = 1;
+                ain.bus_mouse_name   = mname;
             }
         }
-        if (warns == 0)
-            fprintf(f, "  (None — host power, renderer, dynarec, and GPU settings look healthy!)\n");
+
+        ain.wall_s               = wall_s;
+        ain.timeline_samples     = g_timeline_cnt;
+        ain.dyn_throttle_enabled = cpu_dynamic_throttle ? 1 : 0;
+        if (g_timeline_cnt > 0) {
+            int     sorted_a[PERF_MAX_TIMELINE];
+            int64_t duty_sum = 0;
+            int     duty_cnt = 0;
+            for (int i = 0; i < g_timeline_cnt; i++) {
+                sorted_a[i] = g_timeline[i].cpu_pct;
+                if (g_timeline[i].duty_pm > 0) {
+                    duty_sum += g_timeline[i].duty_pm;
+                    duty_cnt++;
+                }
+            }
+            qsort(sorted_a, (size_t) g_timeline_cnt, sizeof(int), int_cmp);
+            ain.cpu_pct_p10           = sorted_a[((g_timeline_cnt - 1) * 10) / 100];
+            ain.cpu_pct_p50           = sorted_a[((g_timeline_cnt - 1) * 50) / 100];
+            ain.dyn_duty_avg_permille = (duty_cnt > 0) ? (int) (duty_sum / duty_cnt)
+                                                       : runctl_cpu_duty_avg_permille();
+        } else {
+            ain.dyn_duty_avg_permille = runctl_cpu_duty_avg_permille();
+        }
+
+        cpusamp_metrics_t sm;
+        if (cpusamp_get_metrics(&sm)) {
+            ain.samp_total          = sm.total_samples;
+            ain.samp_active         = sm.active_samples;
+            ain.samp_stub           = sm.stub_samples;
+            ain.samp_active_host_c  = sm.active_host_c_samples;
+            ain.samp_dropped        = sm.dropped_samples;
+            ain.samp_failed         = sm.failed_samples;
+            ain.busiest_worker_pct  = sm.busiest_worker_pct;
+            ain.busiest_worker_name = sm.busiest_worker_name;
+        }
+
+        ain.rad_lines = g_rad_line_cnt;
+        for (int i = 0; i < g_rad_line_cnt; i++) {
+            perf_parse_radeon_line_extremes(g_rad_lines[i],
+                                            &ain.rad_max_dt_p95_ms,
+                                            &ain.rad_max_dt_max_ms,
+                                            &ain.rad_max_vsync_gaps,
+                                            &ain.rad_max_vram_syncs);
+        }
+
+#ifdef ENABLE_CPU_PROFILER
+        if (cpuprof.enabled) {
+            ain.prof_blocks_executed      = cpuprof.blocks_executed;
+            ain.prof_blocks_compiled      = cpuprof.blocks_compiled;
+            ain.prof_hash_miss            = cpuprof.hash_miss;
+            ain.prof_direct_unlinks_xpage = cpuprof.direct_unlinks_xpage;
+        }
+#endif
+
+        perf_alarm_t alarms[24];
+        int          n_alarms = perf_evaluate_alarms(&ain, alarms, 24);
+        fprintf(f, "\n[PERF ALARMS (%d triggered)]\n", n_alarms);
+        if (n_alarms == 0) {
+            fprintf(f, "  (None — host power, renderer, dynarec, pacing, and GPU telemetry look healthy!)\n");
+        } else {
+            for (int i = 0; i < n_alarms; i++) {
+                fprintf(f, "  [%s] %-25s %s\n",
+                        (alarms[i].severity == PERF_ALARM_CRIT) ? "CRIT" : "WARN",
+                        alarms[i].code,
+                        alarms[i].detail);
+            }
+        }
     }
 
     /* 2. Host Environment */
@@ -508,6 +556,26 @@ write_perf_report(const char *path, double wall_s)
     fprintf(f, "  OS          : %s\n", os_str);
     fprintf(f, "  CPU         : %s (%d logical cores)\n", cpu_brand, cores);
     fprintf(f, "  CPU ISA     : %s\n", cpu_isa);
+    fprintf(f, "  Build ISA   : %s%s\n",
+#if defined(__AVX512F__)
+            "AVX-512",
+#elif defined(__AVX2__)
+            "x86-64-v3 (AVX2)",
+#elif defined(__SSE4_2__)
+            "x86-64-v2 (SSE4.2)",
+#elif defined(__x86_64__) || defined(_M_X64)
+            "x86-64 (SSE2 baseline)",
+#elif defined(__aarch64__) || defined(_M_ARM64)
+            "ARM64",
+#else
+            "generic",
+#endif
+#ifdef ENABLE_CPU_PROFILER
+            " + CPU_PROFILER"
+#else
+            ""
+#endif
+    );
     if (host_ram_mb > 0)
         fprintf(f, "  Host RAM    : %llu MB\n", (unsigned long long) host_ram_mb);
 #ifdef _WIN32

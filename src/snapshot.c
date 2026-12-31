@@ -608,9 +608,57 @@ snapshot_process_pending(void)
     }
 }
 
+extern void cpu_386_flags_rebuild(void);
+
+static inline uint64_t
+snap_fnv1a_u64(uint64_t h, uint64_t v)
+{
+    for (int i = 0; i < 8; i++) {
+        h ^= (v >> (i * 8)) & 0xffULL;
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static uint64_t
+snapshot_compute_parity_hash(void)
+{
+    uint64_t h = 0xcbf29ce484222325ULL;
+
+    if (is386)
+        cpu_386_flags_rebuild();
+
+    h = snap_fnv1a_u64(h, tsc);
+    h = snap_fnv1a_u64(h, ((uint64_t) CS << 32) | (uint64_t) cpu_state.pc);
+    h = snap_fnv1a_u64(h, ((uint64_t) cpu_state.eflags << 16) | (uint64_t) cpu_state.flags);
+    h = snap_fnv1a_u64(h, ((uint64_t) cr0 << 32) | (uint64_t) cr2);
+    h = snap_fnv1a_u64(h, ((uint64_t) cr3 << 32) | (uint64_t) cr4);
+    h = snap_fnv1a_u64(h, ((uint64_t) (uint32_t) cpu_state.TOP << 32)
+                              | ((uint64_t) cpu_state.npxs << 16)
+                              | (uint64_t) cpu_state.npxc);
+    h = snap_fnv1a_u64(h, (uint64_t) (uint32_t) cpu_halted);
+
+    for (int i = 0; i < 8; i++)
+        h = snap_fnv1a_u64(h, (uint64_t) cpu_state.regs[i].l);
+    for (int i = 0; i < 8; i++) {
+        uint64_t bits = 0;
+        memcpy(&bits, &cpu_state.ST[i], sizeof(bits));
+        h = snap_fnv1a_u64(h, bits);
+        h = snap_fnv1a_u64(h, cpu_state.MM[i].q);
+    }
+    for (int i = 0; i < 8; i++) {
+        h = snap_fnv1a_u64(h, cpu_state.XMM[i].q[0]);
+        h = snap_fnv1a_u64(h, cpu_state.XMM[i].q[1]);
+    }
+    return h;
+}
+
 int
 snapshot_tick_ms(uint32_t elapsed_ms)
 {
+    if (snap_run_limit_ms && !snap_run_start_ns)
+        snap_run_start_ns = plat_get_ns();
+
     snap_elapsed_ms += elapsed_ms;
 
     if (snap_auto_save_ms && !snap_auto_save_done && snap_elapsed_ms >= snap_auto_save_ms) {
@@ -619,11 +667,12 @@ snapshot_tick_ms(uint32_t elapsed_ms)
     }
     if (snap_run_limit_ms && snap_elapsed_ms >= snap_run_limit_ms) {
         snap_quit_requested = 1;
-        double wall_ms = snap_run_start_ns ? (double) (plat_get_ns() - snap_run_start_ns) / 1e6 : 0.0;
-        double pct     = (wall_ms > 0.0) ? (100.0 * (double) snap_elapsed_ms / wall_ms) : 0.0;
-        pclog("snapshot: run limit reached (%llu ms, wall=%.1f ms, rate=%.2f%%, tsc=%llu, CS:EIP=%04X:%08X, halted=%d)\n",
+        double   wall_ms    = snap_run_start_ns ? (double) (plat_get_ns() - snap_run_start_ns) / 1e6 : 0.0;
+        double   pct        = (wall_ms > 0.0) ? (100.0 * (double) snap_elapsed_ms / wall_ms) : 0.0;
+        uint64_t parity     = snapshot_compute_parity_hash();
+        pclog("snapshot: run limit reached (%llu ms, wall=%.1f ms, rate=%.2f%%, tsc=%llu, CS:EIP=%04X:%08X, halted=%d, parity=0x%016llx)\n",
               (unsigned long long) snap_elapsed_ms, wall_ms, pct, (unsigned long long) tsc,
-              CS, cpu_state.pc, cpu_halted);
+              CS, cpu_state.pc, cpu_halted, (unsigned long long) parity);
         return 1;
     }
     return 0;

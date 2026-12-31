@@ -69,6 +69,15 @@ if(BUILD_TESTING)
     )
     add_test(NAME Media.Series COMMAND media_series_tests)
 
+    add_executable(perf_alarms_tests
+        perf_alarms_test.c
+        ../../src/perf_alarms.c
+    )
+    target_include_directories(perf_alarms_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/include
+    )
+    add_test(NAME Perf.Alarms COMMAND perf_alarms_tests)
+
     add_executable(random_tests
         random_test.cpp
         ../../src/utils/random.c

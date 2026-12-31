@@ -20,10 +20,26 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef struct cpusamp_metrics_t {
+    uint64_t total_samples;
+    uint64_t active_samples;
+    uint64_t jit_samples;
+    uint64_t stub_samples;
+    uint64_t stale_samples;
+    uint64_t active_host_c_samples;
+    uint64_t os_wait_samples;
+    uint64_t dropped_samples;
+    uint64_t stack_dropped_samples;
+    uint64_t failed_samples;
+    double   busiest_worker_pct;
+    char     busiest_worker_name[32];
+} cpusamp_metrics_t;
 
 #if defined(_WIN32) && (defined(__amd64__) || defined(_M_X64))
 extern void cpusamp_attach(void); /* call from the emulation thread */
@@ -39,6 +55,7 @@ extern void cpusamp_summary_json(char *buf, size_t bufsz);
 /* On-demand capture & self-symbolized report (zero overhead when idle). */
 extern int  cpusamp_capture_start(int hz);
 extern void cpusamp_capture_stop(void);
+extern int  cpusamp_get_metrics(cpusamp_metrics_t *out);
 extern void cpusamp_write_symbolized_report(FILE *f);
 extern void cpusamp_get_pe_build_id(uint32_t *out_timestamp, uint32_t *out_image_size);
 #else
@@ -58,6 +75,12 @@ static __inline void cpusamp_summary_json(char *buf, size_t bufsz)
 }
 static __inline int  cpusamp_capture_start(int hz) { (void) hz; return 0; }
 static __inline void cpusamp_capture_stop(void) { }
+static __inline int  cpusamp_get_metrics(cpusamp_metrics_t *out)
+{
+    if (out)
+        memset(out, 0, sizeof(*out));
+    return 0;
+}
 static __inline void cpusamp_write_symbolized_report(FILE *f) { (void) f; }
 static __inline void cpusamp_get_pe_build_id(uint32_t *out_timestamp, uint32_t *out_image_size)
 {

@@ -1634,6 +1634,54 @@ samp_is_interesting_mod(const char *name)
     return 0;
 }
 
+int
+cpusamp_get_metrics(cpusamp_metrics_t *out)
+{
+    if (!out)
+        return 0;
+    memset(out, 0, sizeof(*out));
+    if (!samp_total)
+        return 0;
+
+    uint64_t os_wait_samples = 0;
+    for (int i = 0; i < CPUSAMP_TAB_SIZE; i++) {
+        if (!samp_host[i].count)
+            continue;
+        const samp_mod_t *m = samp_find_mod((uintptr_t) samp_host[i].key);
+        if (m && m->is_wait_dll)
+            os_wait_samples += samp_host[i].count;
+    }
+
+    uint64_t active_host_c = (samp_elsewhere >= os_wait_samples) ? (samp_elsewhere - os_wait_samples) : 0;
+    uint64_t active_total  = (samp_total >= os_wait_samples) ? (samp_total - os_wait_samples) : 0;
+    uint64_t jit_core      = (samp_in_cache >= (samp_stub + samp_stale))
+                                 ? (samp_in_cache - samp_stub - samp_stale)
+                                 : 0;
+
+    out->total_samples         = samp_total;
+    out->active_samples        = active_total;
+    out->jit_samples           = jit_core;
+    out->stub_samples          = samp_stub;
+    out->stale_samples         = samp_stale;
+    out->active_host_c_samples = active_host_c;
+    out->os_wait_samples       = os_wait_samples;
+    out->dropped_samples       = samp_dropped;
+    out->stack_dropped_samples = samp_stack_dropped;
+    out->failed_samples        = samp_failed;
+
+    for (int i = 0; i < CPUSAMP_MAX_WORKERS; i++) {
+        if (samp_workers[i].total >= 20u) {
+            double pct = 100.0 * (double) samp_workers[i].busy / (double) samp_workers[i].total;
+            if (pct > out->busiest_worker_pct) {
+                out->busiest_worker_pct = pct;
+                snprintf(out->busiest_worker_name, sizeof(out->busiest_worker_name),
+                         "%s", samp_workers[i].name);
+            }
+        }
+    }
+    return 1;
+}
+
 void
 cpusamp_write_symbolized_report(FILE *f)
 {

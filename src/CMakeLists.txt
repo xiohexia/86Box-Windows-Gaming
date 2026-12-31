@@ -32,6 +32,7 @@ add_executable(86Box
     config.c
     cpu_profile.c
     cpu_sampler.c
+    perf_alarms.c
     perf_capture.c
     timer.c
     snapshot.c

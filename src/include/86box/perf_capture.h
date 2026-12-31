@@ -32,6 +32,76 @@ typedef struct perf_capture_status_t {
     char     last_path[512];
 } perf_capture_status_t;
 
+typedef enum perf_alarm_sev_t {
+    PERF_ALARM_WARN = 0,
+    PERF_ALARM_CRIT = 1
+} perf_alarm_sev_t;
+
+typedef struct perf_alarm_t {
+    perf_alarm_sev_t severity;
+    const char      *code;
+    char             detail[224];
+} perf_alarm_t;
+
+typedef struct perf_alarm_input_t {
+    /* Static host/VM configuration */
+    int         dynarec_enabled;
+    int         force_interpreter;
+    int         software_renderer;
+    int         power_plan_throttling;
+    const char *power_plan_name;
+    int         lp_recorded;
+    int         lp_priv_granted;
+    int         lp_alloc_ok;
+    int         is_rdp;
+    int         radeon_seen;
+    int         radeon_vk_active;
+    int         bus_mouse_active;
+    const char *bus_mouse_name;
+
+    /* Runtime emulation rate timeline */
+    double      wall_s;
+    int         timeline_samples;
+    int         cpu_pct_p10;
+    int         cpu_pct_p50;
+    int         dyn_throttle_enabled;
+    int         dyn_duty_avg_permille;
+
+    /* Sampler telemetry (all zero when unavailable) */
+    uint64_t    samp_total;
+    uint64_t    samp_active;
+    uint64_t    samp_stub;
+    uint64_t    samp_active_host_c;
+    uint64_t    samp_dropped;
+    uint64_t    samp_failed;
+    double      busiest_worker_pct;
+    const char *busiest_worker_name;
+
+    /* Radeon PERF(60v) parsed extremes (zero when no lines) */
+    int         rad_lines;
+    double      rad_max_dt_p95_ms;
+    double      rad_max_dt_max_ms;
+    int         rad_max_vsync_gaps;
+    uint32_t    rad_max_vram_syncs;
+
+    /* Optional ENABLE_CPU_PROFILER counters (zero when disabled) */
+    uint64_t    prof_blocks_executed;
+    uint64_t    prof_blocks_compiled;
+    uint64_t    prof_hash_miss;
+    uint64_t    prof_direct_unlinks_xpage;
+} perf_alarm_input_t;
+
+/* Pure performance alarm evaluator (no IO, clocks, or globals). */
+extern int  perf_evaluate_alarms(const perf_alarm_input_t *in,
+                                 perf_alarm_t *out, int max_out);
+
+/* Parse a RADEON PERF(60v) telemetry line into dt/vsync/vram extremes. */
+extern void perf_parse_radeon_line_extremes(const char *line,
+                                            double *max_p95_ms,
+                                            double *max_max_ms,
+                                            int *max_vg,
+                                            uint32_t *max_vs);
+
 /* Fast check used by Radeon VSync & speed tick (zero overhead when idle). */
 extern int  perf_capture_is_active(void);
 
