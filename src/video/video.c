@@ -67,6 +67,7 @@ int          frames               = 0;
 int          fullchange           = 0;
 int          video_grayscale      = 0;
 int          video_graytype       = 0;
+int          show_3d_fps          = 1;
 uint32_t    *video_6to8           = NULL;
 uint32_t    *video_8togs          = NULL;
 uint32_t    *video_8to32          = NULL;
@@ -77,6 +78,81 @@ monitor_t *video_monitor_pending;
 
 static mutex_t *monitor_mutex;
 static struct blit_data_struct *monitor_list;
+
+#define VIDEO_3D_RING_SIZE         128u
+#define VIDEO_3D_RING_MASK         (VIDEO_3D_RING_SIZE - 1u)
+#define VIDEO_3D_ACTIVE_TIMEOUT_NS 1500000000ULL /* 1.5 s idle -> auto-hide */
+#define VIDEO_3D_WINDOW_NS         750000000ULL  /* 0.75 s sliding window */
+
+static atomic_uint_fast64_t video_3d_ts[VIDEO_3D_RING_SIZE];
+static atomic_uint_fast64_t video_3d_count = 0;
+
+void
+video_3d_reset(void)
+{
+    atomic_store_explicit(&video_3d_count, 0, memory_order_release);
+}
+
+void
+video_3d_present(void)
+{
+    uint64_t now = plat_get_ns();
+    uint64_t idx = atomic_load_explicit(&video_3d_count, memory_order_relaxed);
+    atomic_store_explicit(&video_3d_ts[idx & VIDEO_3D_RING_MASK], now, memory_order_relaxed);
+    atomic_store_explicit(&video_3d_count, idx + 1u, memory_order_release);
+}
+
+int
+video_3d_get_fps(double *fps_out, double *frametime_ms_out)
+{
+    uint64_t count = atomic_load_explicit(&video_3d_count, memory_order_acquire);
+    if (count < 2u)
+        return 0;
+
+    uint64_t latest = atomic_load_explicit(&video_3d_ts[(count - 1u) & VIDEO_3D_RING_MASK], memory_order_relaxed);
+    uint64_t now    = plat_get_ns();
+    if (latest == 0u)
+        return 0;
+
+    uint64_t since_last = (now > latest) ? (now - latest) : 0u;
+    if (since_last > VIDEO_3D_ACTIVE_TIMEOUT_NS)
+        return 0;
+
+    uint64_t max_steps = count - 1u;
+    if (max_steps > VIDEO_3D_RING_SIZE - 2u)
+        max_steps = VIDEO_3D_RING_SIZE - 2u;
+
+    uint64_t oldest_ts = atomic_load_explicit(&video_3d_ts[(count - 2u) & VIDEO_3D_RING_MASK], memory_order_relaxed);
+    uint64_t intervals = 1u;
+
+    for (uint64_t step = 2u; step <= max_steps; step++) {
+        uint64_t t = atomic_load_explicit(&video_3d_ts[(count - 1u - step) & VIDEO_3D_RING_MASK], memory_order_relaxed);
+        if (t == 0u || t > oldest_ts)
+            break;
+        if (now > t && (now - t) > VIDEO_3D_WINDOW_NS)
+            break;
+        oldest_ts = t;
+        intervals = step;
+    }
+
+    if (oldest_ts == 0u || latest <= oldest_ts)
+        return 0;
+
+    uint64_t span_frames = latest - oldest_ts;
+    uint64_t avg_period  = span_frames / intervals;
+    uint64_t span        = (since_last > avg_period + (avg_period >> 1) && now > oldest_ts)
+        ? (now - oldest_ts)
+        : span_frames;
+    if (span == 0u)
+        return 0;
+
+    double fps = (double) intervals * 1.0e9 / (double) span;
+    if (fps_out)
+        *fps_out = fps;
+    if (frametime_ms_out)
+        *frametime_ms_out = 1000.0 / fps;
+    return 1;
+}
 
 #ifdef _WIN32
 void * (*__cdecl video_copy)(void *_Dst, const void *_Src, size_t _Size) = memcpy;
@@ -1142,11 +1218,13 @@ video_init(void)
 
     video_primary_monitor = video_monitor_create(VIDEO_MONITOR_VIDEO);
     video_monitor_pending = video_primary_monitor;
+    video_3d_reset();
 }
 
 void
 video_close(void)
 {
+    video_3d_reset();
     video_monitor_close_secondary();
     video_monitor_close(video_primary_monitor);
     video_primary_monitor = NULL;

@@ -388,6 +388,11 @@ extern uint32_t video_color_transform(uint32_t color);
 extern void     video_clamp_vram(uint64_t bios_flags, int *vram);
 extern void     video_clamp_vram_2(uint64_t bios_flags, int *vram);
 
+extern int      show_3d_fps;
+extern void     video_3d_reset(void);
+extern void     video_3d_present(void);
+extern int      video_3d_get_fps(double *fps_out, double *frametime_ms_out);
+
 #define video_get_type()                      video_get_type_monitor(video_primary_monitor)
 
 #ifdef __cplusplus

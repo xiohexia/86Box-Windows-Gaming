@@ -800,6 +800,7 @@ MainWindow::MainWindow(QWidget *parent)
     ui->actionHiDPI_scaling->setChecked(dpi_scale);
     ui->actionHide_status_bar->setChecked(hide_status_bar);
     ui->actionHide_tool_bar->setChecked(hide_tool_bar);
+    ui->actionShow_3D_FPS_counter->setChecked(show_3d_fps);
     ui->actionShow_non_primary_monitors->setChecked(show_second_monitors);
     ui->actionUpdate_status_bar_icons->setChecked(update_icons);
     ui->actionShow_USB_activity->setChecked(usb_activity);
@@ -2979,6 +2980,15 @@ MainWindow::on_actionHiDPI_scaling_triggered()
         if (renderers[i])
             emit resizeContentsMonitor(renderers[i]->monitor()->mon_scrnsz_x, renderers[i]->monitor()->mon_scrnsz_y, video_monitor_id(renderers[i]->monitor()));
     }
+    config_save();
+}
+
+void
+MainWindow::on_actionShow_3D_FPS_counter_triggered()
+{
+    show_3d_fps ^= 1;
+    ui->actionShow_3D_FPS_counter->setChecked(show_3d_fps);
+    ui_emu_status(runctl_speed());
     config_save();
 }
 

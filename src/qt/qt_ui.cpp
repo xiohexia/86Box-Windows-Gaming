@@ -88,6 +88,13 @@ ui_emu_status(int speed_percent)
     char spd[48];
     runctl_format_speed_mhz(speed_percent, spd, sizeof(spd));
     QString str = QString::fromLatin1(spd);
+    double  fps = 0.0;
+    if (show_3d_fps && video_3d_get_fps(&fps, nullptr)) {
+        if (fps < 10.0)
+            str += QString::asprintf(" | %.1f FPS", fps);
+        else
+            str += QString::asprintf(" | %.0f FPS", fps);
+    }
     if (((mouse_type == MOUSE_TYPE_NONE) && !kbd_req_capture) || (mouse_input_mode >= 1)) {
         /* Speed + clock only */
     } else if (mouse_capture == 1)

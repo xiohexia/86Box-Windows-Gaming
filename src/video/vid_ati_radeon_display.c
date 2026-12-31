@@ -33,6 +33,17 @@
 
 static const int radeon_ppll_post_div[8] = { 1, 2, 4, 8, 3, 1, 6, 12 };
 
+void
+radeon_note_3d_present(const radeon_t *dev)
+{
+    static uint64_t last_draws = 0;
+
+    if (!dev || dev->r3d.draw_count == 0u || dev->r3d.draw_count == last_draws)
+        return;
+    last_draws = dev->r3d.draw_count;
+    video_3d_present();
+}
+
 #define RADEON_PLL_TEST_ACCESS_S (16.0 / 27000000.0)
 
 static uint8_t
@@ -1132,8 +1143,9 @@ radeon_display_read(radeon_t *dev, uint32_t addr, int *handled)
             return dev->crtc_v_sync_strt_wid;
         case RADEON_CRTC_VLINE_CRNT_VLINE: {
             uint32_t vc = (uint32_t) dev->svga.vc;
-            if (dev->scan_frame_active && dev->svga.dispend > 2
-                && vc == (uint32_t) (dev->svga.dispend - 1)) {
+            if ((dev->svga.fast_scan_skip < 0) ||
+                (dev->scan_frame_active && dev->svga.dispend > 2
+                 && vc == (uint32_t) (dev->svga.dispend - 1))) {
                 uint64_t line_time = dev->svga.dispontime + dev->svga.dispofftime;
                 if (line_time > 0u) {
                     uint64_t rem  = timer_get_remaining_u64(&dev->svga.timer);
@@ -1429,6 +1441,7 @@ radeon_display_write(radeon_t *dev, uint32_t addr, uint32_t val)
                 dev->crtc_pflip_pending = 1;
                 dev->crtc_flips_this_vsync++;
                 dev->perf_pflips++;
+                radeon_note_3d_present(dev);
                 if (radeon_do_log)
                     radeon_vk_perf_pflip(dev);
                 /* Pace fullscreen 3D page-flips submitted via CP to VSync so Frame N+1

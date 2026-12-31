@@ -462,6 +462,7 @@ load_general(void)
     kbd_req_capture = ini_section_get_int(cat, "kbd_req_capture", 0);
     hide_status_bar = ini_section_get_int(cat, "hide_status_bar", 0);
     hide_tool_bar   = ini_section_get_int(cat, "hide_tool_bar", 0);
+    show_3d_fps     = ini_section_get_int(cat, "show_3d_fps", 1);
     sound_muted     = ini_section_get_int(cat, "sound_muted", 0);
 
     /* Discord integration has moved to the VM manager. */
@@ -3907,6 +3908,7 @@ config_load(void)
         kbd_req_capture      = 0;
         hide_status_bar      = 0;
         hide_tool_bar        = 0;
+        show_3d_fps          = 1;
         scale                = 1;
         machine              = machine_get_machine_from_internal_name("ibmpc");
         dpi_scale            = 1;
@@ -4411,6 +4413,11 @@ save_general(void)
         ini_section_set_int(cat, "hide_tool_bar", hide_tool_bar);
     else
         ini_section_delete_var(cat, "hide_tool_bar");
+
+    if (show_3d_fps != 1)
+        ini_section_set_int(cat, "show_3d_fps", show_3d_fps);
+    else
+        ini_section_delete_var(cat, "show_3d_fps");
 
     if (video_vk_device != 0)
         ini_section_set_int(cat, "video_vk_device", video_vk_device);

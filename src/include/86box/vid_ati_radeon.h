@@ -819,5 +819,6 @@ void                radeon_vk_arm_depth_fast_clear(radeon_t *dev, uint32_t zb_of
 void                radeon_3d_cp_dma_exec(radeon_t *dev, uint32_t src, uint32_t dst, uint32_t cmd);
 void                radeon_vk_perf_pflip(radeon_t *dev);
 void                radeon_vk_perf_vsync(radeon_t *dev);
+void                radeon_note_3d_present(const radeon_t *dev);
 
 #endif /* VIDEO_ATI_RADEON_H */

@@ -171,13 +171,14 @@ VulkanWindowRenderer::VulkanWindowRenderer(QWidget *parent, monitor_t *monitor)
     qt_osd_shutdown();
     connect(renderTimer, &QTimer::timeout, this, [this]() { this->render(); });
     connect(osdRenderTimer, &QTimer::timeout, this, [this]() {
-        if (video_framerate == -1 && dopause && qt_osd_is_visible())
+        const bool osd = qt_osd_needs_render();
+        if (video_framerate == -1 && dopause && osd)
             this->render();
 
-        if (video_framerate == -1 && !qt_osd_is_visible() && was_osd_visible)
+        if (video_framerate == -1 && !osd && was_osd_visible)
             this->render();
 
-        was_osd_visible = qt_osd_is_visible();
+        was_osd_visible = osd;
     });
     parentWidget = parent;
     if (!vk_resources.vk_instance) {

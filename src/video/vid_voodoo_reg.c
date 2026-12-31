@@ -106,6 +106,8 @@ voodoo_reg_writel(uint32_t addr, uint32_t val, void *priv)
         addr |= 0x400;
     switch (addr) {
         case SST_swapbufferCMD:
+            if (!voodoo->set || voodoo == voodoo->set->voodoos[0])
+                video_3d_present();
             if (voodoo->type >= VOODOO_BANSHEE) {
 #if 0
                 voodoo_reg_log("swapbufferCMD %08x %08x\n", val, voodoo->leftOverlayBuf);

@@ -518,8 +518,14 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
         int ch  = y1 - y0 + 1;
         if (cw >= 16 && ch >= 16 && x0 >= 0 && y0 >= 0 && sx0 >= 0 && sy0 >= 0
             && radeon_vk_try_gpu_blit(dev, dev->src_offset, dev->src_pitch, sx0, sy0,
-                                      dev->dst_offset, dev->dst_pitch, x0, y0, cw, ch, bpp))
+                                      dev->dst_offset, dev->dst_pitch, x0, y0, cw, ch, bpp)) {
+            if (cw >= 64 && ch >= 64
+                && (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
+                && (dev->crtc_gen_cntl & RADEON_CRTC_EN)
+                && dev->dst_offset == (dev->display_base_addr + (dev->crtc_offset_latched & 0x07fffff8u)))
+                radeon_note_3d_present(dev);
             return;
+        }
     }
 
     r100_2d_sync_3d(dev, is_solid_fill, uses_src);
@@ -718,6 +724,11 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
                 r100_write_pixel(dev, dst_base, dst_pitch, dx, dy, bpp, src);
             }
         }
+        if (w >= 64 && h >= 64 && dev->src_offset != dev->dst_offset
+            && (dev->crtc_gen_cntl & RADEON_CRTC_EXT_DISP_EN)
+            && (dev->crtc_gen_cntl & RADEON_CRTC_EN)
+            && dev->dst_offset == (dev->display_base_addr + (dev->crtc_offset_latched & 0x07fffff8u)))
+            radeon_note_3d_present(dev);
         return;
     }
 

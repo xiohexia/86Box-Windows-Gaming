@@ -466,6 +466,7 @@ video_update_framerates(UNUSED(void *priv))
 void
 video_reset_close(void)
 {
+    video_3d_reset();
     video_input_shutdown();
     video_monitor_close_secondary();
 

@@ -148,6 +148,7 @@ private slots:
     void on_actionHiDPI_scaling_triggered();
     void on_actionHide_status_bar_triggered();
     void on_actionHide_tool_bar_triggered();
+    void on_actionShow_3D_FPS_counter_triggered();
     void on_actionUpdate_status_bar_icons_triggered();
     void on_actionShow_USB_activity_triggered();
     void on_actionTake_screenshot_triggered();

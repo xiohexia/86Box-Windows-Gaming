@@ -846,13 +846,14 @@ OpenGLRenderer::OpenGLRenderer(QWidget *parent, monitor_t *monitor)
 
     connect(renderTimer, &QTimer::timeout, this, [this]() { this->render(); });
     connect(osdRenderTimer, &QTimer::timeout, this, [this]() {
-        if (video_framerate == -1 && dopause && qt_osd_is_visible())
+        const bool osd = qt_osd_needs_render();
+        if (video_framerate == -1 && dopause && osd)
             this->render();
 
-        if (video_framerate == -1 && !qt_osd_is_visible() && was_osd_visible)
+        if (video_framerate == -1 && !osd && was_osd_visible)
             this->render();
 
-        was_osd_visible = qt_osd_is_visible();
+        was_osd_visible = osd;
     });
     imagebufs[0] = std::unique_ptr<uint8_t>(new uint8_t[2048 * 2048 * 4]);
     imagebufs[1] = std::unique_ptr<uint8_t>(new uint8_t[2048 * 2048 * 4]);

@@ -237,6 +237,7 @@
     </widget>
     <addaction name="actionHide_tool_bar"/>
     <addaction name="actionHide_status_bar"/>
+    <addaction name="actionShow_3D_FPS_counter"/>
     <widget class="QMenu" name="menuMain_monitor">
      <property name="title">
       <string>Main window monitor</string>
@@ -504,6 +505,14 @@
    </property>
    <property name="text">
     <string>&amp;Hide status bar</string>
+   </property>
+  </action>
+  <action name="actionShow_3D_FPS_counter">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Show &amp;3D FPS counter</string>
    </property>
   </action>
   <action name="actionResizable_window">

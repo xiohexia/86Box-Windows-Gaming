@@ -47,6 +47,7 @@ extern "C"
 #include <86box/ui.h>
 #include <86box/runctl.h>
 #include <86box/media.h>
+#include <86box/video.h>
 
 #include "osd_core.hpp"
 #include "osd_explorer.hpp"
@@ -857,26 +858,67 @@ bool osd_core_build_ui(void)
 static bool
 indicators_active(void)
 {
-    return false; /* nothing to draw while the block below is #if 0 */
+    return (show_3d_fps != 0) && (video_3d_get_fps(nullptr, nullptr) != 0);
 }
 
 void osd_core_draw_indicators(void)
 {
-    if (!indicators_active())
-        return;
+    static uint64_t last_refresh_ns = 0;
+    static double   shown_fps       = 0.0;
+    static double   shown_ms        = 0.0;
+    static bool     was_active      = false;
 
-#if 0
-    ImGuiWindowFlags window_flags = 0;
-    window_flags |= ImGuiWindowFlags_NoBackground;
-    window_flags |= ImGuiWindowFlags_NoTitleBar;
-    bool open_ptr = true;
-    ImGui::SetNextWindowPos(ImVec2(0, 0));
-    ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
-    if (ImGui::Begin("DrawWin", &open_ptr, window_flags)) {
-        ImGui::TextColored(ImVec4(0, 1, 0, 1.0), "%d%%", runctl_speed());
-        ImGui::End();
+    double live_fps = 0.0;
+    double live_ms  = 0.0;
+    if (!show_3d_fps || !video_3d_get_fps(&live_fps, &live_ms)) {
+        was_active = false;
+        return;
     }
-#endif
+
+    uint64_t now_ns = plat_get_ns();
+    if (!was_active || (now_ns - last_refresh_ns) >= 200000000ULL) {
+        shown_fps       = live_fps;
+        shown_ms        = live_ms;
+        last_refresh_ns = now_ns;
+        was_active      = true;
+    }
+
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration
+        | ImGuiWindowFlags_NoInputs
+        | ImGuiWindowFlags_NoNav
+        | ImGuiWindowFlags_NoFocusOnAppearing
+        | ImGuiWindowFlags_NoSavedSettings
+        | ImGuiWindowFlags_AlwaysAutoResize
+        | ImGuiWindowFlags_NoMove;
+
+    const float pad_x = osd_core_scaled(10.0f);
+    const float pad_y = message_active() ? osd_core_scaled(44.0f) : osd_core_scaled(10.0f);
+    ImGui::SetNextWindowPos(ImVec2(pad_x, pad_y), ImGuiCond_Always);
+
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.05f, 0.06f, 0.08f, 0.72f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.16f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, osd_core_scaled(5.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(osd_core_scaled(9.0f), osd_core_scaled(4.0f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(0.0f, 0.0f));
+
+    if (ImGui::Begin("##osd_3d_fps", nullptr, flags)) {
+        ImVec4 fps_col = (shown_fps >= 45.0)
+            ? ImVec4(0.35f, 0.95f, 0.45f, 1.0f)
+            : ((shown_fps >= 25.0)
+                   ? ImVec4(1.00f, 0.84f, 0.25f, 1.0f)
+                   : ImVec4(1.00f, 0.38f, 0.34f, 1.0f));
+        if (shown_fps < 10.0)
+            ImGui::TextColored(fps_col, "%.1f FPS", shown_fps);
+        else
+            ImGui::TextColored(fps_col, "%.0f FPS", shown_fps);
+        ImGui::SameLine(0.0f, osd_core_scaled(8.0f));
+        ImGui::TextColored(ImVec4(0.78f, 0.81f, 0.86f, 0.92f), "%.1f ms", shown_ms);
+    }
+    ImGui::End();
+
+    ImGui::PopStyleVar(4);
+    ImGui::PopStyleColor(2);
 }
 
 void

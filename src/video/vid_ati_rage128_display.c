@@ -2548,6 +2548,11 @@ rage128_vblank_start(svga_t *svga)
        too. This comes after the CRC capture above, because the frame
        that just ended was scanned from the old base. */
     if (dev->crtc_offset_pending && !dev->crtc_offset_lock) {
+        static uint32_t r128_last_3d_seq = 0;
+        if (dev->r3d_draw_seq != 0u && dev->r3d_draw_seq != r128_last_3d_seq) {
+            r128_last_3d_seq = dev->r3d_draw_seq;
+            video_3d_present();
+        }
         rage128_latch_crtc_offset(dev);
         dev->crtc_offset_hblank = 0;
         /* Release a WAIT_UNTIL EVENT_CRTC_OFFSET stall on the CCE
