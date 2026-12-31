@@ -21,6 +21,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#ifdef _WIN32
+#    define WIN32_LEAN_AND_MEAN
+#    include <windows.h>
+#    ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#        define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#    endif
+#endif
 #define HAVE_STDARG_H
 #include <86box/86box.h>
 #include "cpu.h"
@@ -649,10 +656,16 @@ runctl_thread_run_loop(void (*pass)(void))
     int     turbo_ok_passes     = 0;
     int     nvr_elapsed_ms      = 0;
     int64_t dyn_exec_ema_ns     = 0;
+    int64_t dyn_sleep_ns        = 0;
     int     dyn_step_ms         = 0;
     int     dyn_headroom_ms     = 0;
     int     dyn_resume_grace_ms = 0;
     int     was_paused          = 0;
+#ifdef _WIN32
+    HANDLE  hires_timer         = CreateWaitableTimerExA(NULL, NULL,
+                                                         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                         TIMER_ALL_ACCESS);
+#endif
 
     atomic_store_explicit(&dyn_duty_permille, 1000, memory_order_relaxed);
     atomic_store_explicit(&dyn_duty_published, 1000, memory_order_relaxed);
@@ -686,9 +699,14 @@ runctl_thread_run_loop(void (*pass)(void))
             }
             /* One pc_run() per pass. No burst catch-up (a loop of quanta): it
                overshoots after dips and amplifies <100/>100 speed oscillation. */
-            const int64_t q_start_ns = (int64_t) plat_get_ns();
+            const int64_t q_start_ns = new_ns;
             pc_run();
-            const int64_t q_exec_ns  = (int64_t) plat_get_ns() - q_start_ns;
+            const int64_t q_end_ns   = (int64_t) plat_get_ns();
+            const int64_t q_exec_ns  = q_end_ns - q_start_ns;
+            debt_ns += (q_end_ns - old_ns);
+            old_ns   = q_end_ns;
+            if (debt_ns > MAX_DEBT_NS)
+                debt_ns = MAX_DEBT_NS;
             automation_quantum();
             runctl_thread_safe_point(); /* fast forward never idles */
 
@@ -717,12 +735,14 @@ runctl_thread_run_loop(void (*pass)(void))
 
             /* Closed-loop virtual STPCLK# dynamic clock scaling: when enabled,
                smoothly lower active duty cycle before host debt causes audio
-               underruns or slo-mo, then ramp back up with hysteresis once
-               headroom returns. Keeps RDTSC/PIT/audio/VSync clocks invariant. */
+               underruns or slo-mo, then ramp back up proportionally whenever
+               debt is low and host headroom (or pacing sleep) exists. Keeps
+               RDTSC/PIT/audio/VSync clocks completely invariant. */
             if (!cpu_dynamic_throttle || fast_mode || debugger_attached || acpi_sleeping) {
                 if (atomic_load_explicit(&dyn_duty_permille, memory_order_relaxed) != 1000)
                     atomic_store_explicit(&dyn_duty_permille, 1000, memory_order_relaxed);
                 dyn_exec_ema_ns = 0;
+                dyn_sleep_ns    = 0;
                 dyn_step_ms     = 0;
                 dyn_headroom_ms = 0;
             } else {
@@ -735,10 +755,10 @@ runctl_thread_run_loop(void (*pass)(void))
                 if (dyn_exec_ema_ns == 0)
                     dyn_exec_ema_ns = clamped_ns;
                 else {
-                    /* ~64 ms time constant (~4 full 60 Hz frames) so periodic
+                    /* ~128 ms time constant (~8 full 60 Hz frames) so periodic
                        VSync/GPU drain bursts average out instead of ratcheting
                        the clock down below true sustainable capacity. */
-                    const int shift = force_10ms ? 3 : 6;
+                    const int shift = force_10ms ? 4 : 7;
                     dyn_exec_ema_ns += (clamped_ns - dyn_exec_ema_ns) >> shift;
                 }
 
@@ -758,19 +778,19 @@ runctl_thread_run_loop(void (*pass)(void))
 
                     int           cur_duty  = atomic_load_explicit(&dyn_duty_permille, memory_order_relaxed);
                     const int64_t eff_debt  = (dyn_resume_grace_ms > 0) ? 0 : debt_ns;
-                    const int64_t hi_thresh = (quantum_ns * 99) / 100;
-                    const int64_t lo_thresh = (quantum_ns * 94) / 100;
+                    const int64_t hi_thresh = (quantum_ns * 102) / 100;
+                    const int64_t lo_thresh = (quantum_ns * 98) / 100;
 
-                    if ((eff_debt >= 12000000LL) || (dyn_exec_ema_ns > hi_thresh)) {
-                        int64_t target_ns = (quantum_ns * 96) / 100;
-                        int     max_drop  = 15;
-                        int     min_drop  = 4;
-                        if (eff_debt >= 22000000LL) {
-                            target_ns = (quantum_ns * 88) / 100;
+                    if ((eff_debt >= 14000000LL) || ((eff_debt >= 6000000LL) && (dyn_exec_ema_ns > hi_thresh))) {
+                        int64_t target_ns = (quantum_ns * 99) / 100;
+                        int     max_drop  = 10;
+                        int     min_drop  = 3;
+                        if (eff_debt >= 24000000LL) {
+                            target_ns = (quantum_ns * 90) / 100;
                             max_drop  = 45;
                             min_drop  = 10;
-                        } else if (eff_debt >= 12000000LL) {
-                            target_ns = (quantum_ns * 94) / 100;
+                        } else if (eff_debt >= 14000000LL) {
+                            target_ns = (quantum_ns * 96) / 100;
                             max_drop  = 22;
                             min_drop  = 5;
                         }
@@ -787,14 +807,26 @@ runctl_thread_run_loop(void (*pass)(void))
                             drop = max_drop;
                         cur_duty -= drop;
                         dyn_headroom_ms = 0;
-                    } else if ((eff_debt < 6000000LL) && (dyn_exec_ema_ns < lo_thresh) && (cur_duty < 1000)) {
+                    } else if ((eff_debt < 6000000LL) && (cur_duty < 1000)
+                               && ((dyn_exec_ema_ns < lo_thresh) || (dyn_sleep_ns >= 250000LL))) {
                         dyn_headroom_ms += dyn_step_ms;
-                        if (dyn_headroom_ms >= 60) {
-                            int boost = 4;
-                            if (dyn_exec_ema_ns < ((quantum_ns * 65) / 100))
-                                boost = 20;
-                            else if (dyn_exec_ema_ns < ((quantum_ns * 85) / 100))
-                                boost = 10;
+                        if (dyn_headroom_ms >= 20) {
+                            int64_t eff_exec = dyn_exec_ema_ns;
+                            if (eff_exec < ((quantum_ns * 30) / 100))
+                                eff_exec = (quantum_ns * 30) / 100;
+                            int want = (int) (((int64_t) cur_duty * lo_thresh) / eff_exec);
+                            int boost = ((want - cur_duty) * 40 + 99) / 100;
+                            if (dyn_sleep_ns >= 250000LL) {
+                                int sleep_boost = (int) ((dyn_sleep_ns * 40) / ((int64_t) dyn_step_ms * 1000000LL));
+                                if (sleep_boost < 6)
+                                    sleep_boost = 6;
+                                if (boost < sleep_boost)
+                                    boost = sleep_boost;
+                            }
+                            if (boost < 4)
+                                boost = 4;
+                            if (boost > 28)
+                                boost = 28;
                             cur_duty += boost;
                         }
                     } else if (dyn_headroom_ms > 0) {
@@ -810,7 +842,8 @@ runctl_thread_run_loop(void (*pass)(void))
                     if (cur_duty > 1000)
                         cur_duty = 1000;
                     atomic_store_explicit(&dyn_duty_permille, cur_duty, memory_order_relaxed);
-                    dyn_step_ms = 0;
+                    dyn_sleep_ns = 0;
+                    dyn_step_ms  = 0;
                 }
             }
 
@@ -827,6 +860,7 @@ runctl_thread_run_loop(void (*pass)(void))
             if (!quantum_ms) {
                 was_paused      = 1;
                 dyn_exec_ema_ns = 0;
+                dyn_sleep_ns    = 0;
                 dyn_step_ms     = 0;
                 dyn_headroom_ms = 0;
                 if (atomic_load_explicit(&dyn_duty_permille, memory_order_relaxed) != 1000)
@@ -838,14 +872,55 @@ runctl_thread_run_loop(void (*pass)(void))
             /* Keep answering a GDB client while the machine isn't running. */
             gdbstub_poll();
 
-            /* Just so we don't overload the host OS. */
+            /* Just so we don't overload the host OS. Use a sub-ms high-res
+               waitable timer on Windows when pacing an active quantum so we
+               don't oversleep 1.5-2 ms via Sleep(1). */
+            const int64_t sleep_start_ns = old_ns;
+#ifdef _WIN32
+            if (quantum_ms && hires_timer != NULL) {
+                const int64_t rem_ns = quantum_ns - debt_ns;
+                if (rem_ns > 50000LL) {
+                    int64_t wait_ns = rem_ns;
+                    if (wait_ns > 1000000LL)
+                        wait_ns = 1000000LL;
+                    LARGE_INTEGER due;
+                    due.QuadPart = -(wait_ns / 100LL);
+                    if (due.QuadPart == 0)
+                        due.QuadPart = -1;
+                    if (SetWaitableTimer(hires_timer, &due, 0, NULL, NULL, FALSE))
+                        WaitForSingleObject(hires_timer, 2);
+                    else
+                        plat_delay_ms(1);
+                } else {
+                    SwitchToThread();
+                }
+            } else {
+                plat_delay_ms(1);
+            }
+#else
             plat_delay_ms(1);
+#endif
+            if (quantum_ms) {
+                const int64_t sleep_end_ns = (int64_t) plat_get_ns();
+                const int64_t slept        = sleep_end_ns - sleep_start_ns;
+                if (slept > 0) {
+                    dyn_sleep_ns += slept;
+                    debt_ns      += slept;
+                    if (debt_ns > MAX_DEBT_NS)
+                        debt_ns = MAX_DEBT_NS;
+                }
+                old_ns = sleep_end_ns;
+            }
         }
 
         if (pass)
             pass();
     }
 
+#ifdef _WIN32
+    if (hires_timer != NULL)
+        CloseHandle(hires_timer);
+#endif
     is_quit = 1;
     runctl_thread_exiting();
 }

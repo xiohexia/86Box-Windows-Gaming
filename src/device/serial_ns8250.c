@@ -256,6 +256,13 @@ serial_receive_timer(void *priv)
 
     serial_log("serial_receive_timer()\n");
 
+    /* When nothing is attached to this UART and loopback is off, no bytes or
+       modem-status transitions can arrive: back off from per-bit polling to 50 Hz. */
+    if ((dev->ep.be == NULL) && (dev->out_new == 0xffff) && (dev->rx_wait == 0) && !(dev->mctrl & 0x10)) {
+        timer_on_auto(&dev->receive_timer, 20000.0);
+        return;
+    }
+
     timer_on_auto(&dev->receive_timer, serial_receive_period(dev));
 
     /* This timer runs once per bit, and a character takes dev->bits of them. */
@@ -332,6 +339,10 @@ write_fifo(serial_t *dev, uint8_t dat)
 
     /* Do this here, because in non-FIFO mode, this is read directly. */
     dev->out_new = (uint16_t) dat;
+
+    const double period = serial_receive_period(dev);
+    if ((period > 0.0) && ((double) timer_get_remaining_us(&dev->receive_timer) > period))
+        timer_on_auto(&dev->receive_timer, period);
 }
 
 static void
@@ -787,6 +798,8 @@ serial_write(uint16_t addr, uint8_t val, void *priv)
             if (((dev->mctrl ^ val) & 0x03) && (dev->ep.be != NULL) && (dev->ep.be->control != NULL))
                 dev->ep.be->control(dev->ep.be->priv, (val & 0x03) | (dev->lcr & 0x40));
             dev->mctrl = val & 0x1f;
+            if ((val & 0x10) && !(old & 0x10))
+                timer_on_auto(&dev->receive_timer, serial_receive_period(dev));
             if (val & 0x10) {
                 new_msr = (val & 0x0c) << 4;
                 new_msr |= (val & 0x02) ? 0x10 : 0;

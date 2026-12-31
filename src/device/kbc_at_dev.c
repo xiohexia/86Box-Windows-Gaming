@@ -56,7 +56,8 @@ kbc_at_dev_queue_reset(atkbc_dev_t *dev, uint8_t reset_main)
 {
     if (reset_main) {
         thread_wait_mutex(dev->queue_lock);
-        dev->queue_start = dev->queue_end = 0;
+        dev->queue_start = 0;
+        __atomic_store_n(&dev->queue_end, 0, __ATOMIC_RELEASE);
         memset(dev->queue, 0x00, sizeof(dev->queue));
         thread_release_mutex(dev->queue_lock);
     }
@@ -89,8 +90,8 @@ kbc_at_dev_queue_add(atkbc_dev_t *dev, uint8_t val, uint8_t main)
            ones, which would make the whole queue look empty. */
         if (((dev->queue_end + 1) & dev->fifo_mask) != dev->queue_start) {
             kbc_at_dev_log("%s: dev->queue[%02X]     = %02X;\n", dev->name, dev->queue_end, val);
-            dev->queue[dev->queue_end]         = val;
-            dev->queue_end                     = (dev->queue_end + 1) & dev->fifo_mask;
+            dev->queue[dev->queue_end] = val;
+            __atomic_store_n(&dev->queue_end, (uint8_t) ((dev->queue_end + 1) & dev->fifo_mask), __ATOMIC_RELEASE);
         }
         thread_release_mutex(dev->queue_lock);
     } else {
@@ -104,6 +105,8 @@ static void
 kbc_at_dev_poll_main_queue(atkbc_dev_t *dev)
 {
     if (!dev->ignore && *dev->scan && (dev->port->out_new == -1) && !dev->port->wantcmd) {
+        if (dev->queue_start == __atomic_load_n(&dev->queue_end, __ATOMIC_ACQUIRE))
+            return;
         thread_wait_mutex(dev->queue_lock);
         if (dev->queue_start != dev->queue_end) {
             kbc_at_dev_log("%s: %02X (DATA) on channel 1\n", dev->name, dev->queue[dev->queue_start]);
@@ -223,6 +226,17 @@ int
 kbc_at_dev_in_reset(const atkbc_dev_t *dev)
 {
     return (dev->state == DEV_STATE_EXECUTE_BAT) || (dev->state == DEV_STATE_MAIN_WANT_EXECUTE_BAT);
+}
+
+int
+kbc_at_dev_is_idle(const atkbc_dev_t *dev)
+{
+    if ((dev == NULL) || (dev->port == NULL))
+        return 1;
+    return ((dev->state == DEV_STATE_MAIN_1) || (dev->state == DEV_STATE_MAIN_2)) &&
+           (dev->port->out_new == -1) && !dev->port->wantcmd &&
+           (dev->cmd_queue_start == dev->cmd_queue_end) &&
+           (dev->queue_start == __atomic_load_n(&dev->queue_end, __ATOMIC_ACQUIRE));
 }
 
 void

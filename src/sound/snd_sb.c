@@ -5281,7 +5281,7 @@ sb_add_snd_source(sb_t *sb, void (*get_buffer)(int32_t *buffer, uint16_t len, vo
 {
     sb->src_snd   = sound_source_add_stream(I_NORMAL, get_buffer, sb);
     sound_source_set_label(sb->src_snd, "Sound Blaster");
-    sb->dsp.clock = sound_source_get_pos_ptr(sb->src_snd);
+    sb->dsp.clock = sound_source_get_clock_lazy(sb->src_snd);
 
     /* The mixers with a Line In volume play it, on a stream of their own:
        the DSP's runs at the DSP's rate. */
@@ -5317,7 +5317,7 @@ sb_add_music_source(sb_t *sb, void (*get_buffer)(int32_t *buffer, uint16_t len, 
     const int *clock = NULL;
 
     sb->src_music = sound_source_add_stream(I_MUSIC, get_buffer, sb);
-    clock         = sound_source_get_pos_ptr(sb->src_music);
+    clock         = sound_source_get_clock_lazy(sb->src_music);
 
     if (sb->opl.set_clock != NULL)
         sb->opl.set_clock(sb->opl.priv, clock);

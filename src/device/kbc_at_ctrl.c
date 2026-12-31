@@ -166,6 +166,10 @@ typedef struct atkbc_t {
     void (*wire_hook)(void *priv, int channel, uint8_t val);
     void *wire_priv;
     uint8_t wire_takeover;
+
+    /* Ephemeral idle backoff counters (not serialized in snapshots). */
+    uint8_t kbc_idle;
+    uint8_t dev_idle;
 } atkbc_t;
 
 /* Keyboard controller ports. */
@@ -862,14 +866,48 @@ kbc_at_poll_ps2(atkbc_t *dev)
 }
 
 static void
+kbc_at_wake(atkbc_t *dev)
+{
+    if (dev->kbc_idle) {
+        dev->kbc_idle = 0;
+        if (timer_is_enabled(&dev->kbc_poll_timer) &&
+            (timer_get_remaining_u64(&dev->kbc_poll_timer) > (100ULL * TIMER_USEC)))
+            timer_set_delay_u64(&dev->kbc_poll_timer, 100ULL * TIMER_USEC);
+    }
+    if (dev->dev_idle) {
+        dev->dev_idle = 0;
+        if (timer_is_enabled(&dev->kbc_dev_poll_timer) &&
+            (timer_get_remaining_u64(&dev->kbc_dev_poll_timer) > (100ULL * TIMER_USEC)))
+            timer_set_delay_u64(&dev->kbc_dev_poll_timer, 100ULL * TIMER_USEC);
+    }
+}
+
+static void
 kbc_at_poll(void *priv)
 {
     atkbc_t *dev = (atkbc_t *) priv;
 
-    timer_advance_u64(&dev->kbc_poll_timer, (100ULL * TIMER_USEC));
-
     /* TODO: Implement the password security state. */
     kbc_at_do_poll(dev);
+
+    const int idle = !(dev->status & (STAT_IFULL | STAT_OFULL)) &&
+                     ((dev->state == STATE_MAIN_IBF) || (dev->state == STATE_MAIN_KBD) ||
+                      (dev->state == STATE_MAIN_AUX) || (dev->state == STATE_MAIN_BOTH)) &&
+                     (dev->aux_delay == 0) && !dev->pending &&
+                     !dev->wire_takeover && !(acpi_sleeping & SUS_NVR) &&
+                     (dev->key_ctrl_queue_start == dev->key_ctrl_queue_end) &&
+                     ((dev->ports[0] == NULL) || ((dev->ports[0]->out_new == -1) && !dev->ports[0]->wantcmd)) &&
+                     ((dev->ports[1] == NULL) || ((dev->ports[1]->out_new == -1) && !dev->ports[1]->wantcmd));
+
+    if (idle) {
+        if (dev->kbc_idle < 8)
+            dev->kbc_idle++;
+        timer_advance_u64(&dev->kbc_poll_timer,
+                          (dev->kbc_idle >= 8) ? (1000ULL * TIMER_USEC) : (100ULL * TIMER_USEC));
+    } else {
+        dev->kbc_idle = 0;
+        timer_advance_u64(&dev->kbc_poll_timer, 100ULL * TIMER_USEC);
+    }
 }
 
 static void
@@ -877,13 +915,33 @@ kbc_at_dev_poll(void *priv)
 {
     atkbc_t *dev = (atkbc_t *) priv;
 
-    timer_advance_u64(&dev->kbc_dev_poll_timer, (100ULL * TIMER_USEC));
-
     if ((kbc_at_ports[0] != NULL) && (kbc_at_ports[0]->priv != NULL))
         kbc_at_ports[0]->poll(kbc_at_ports[0]->priv);
 
     if ((kbc_at_ports[1] != NULL) && (kbc_at_ports[1]->priv != NULL))
         kbc_at_ports[1]->poll(kbc_at_ports[1]->priv);
+
+    int idle = 1;
+    for (int i = 0; i < 2; i++) {
+        if ((kbc_at_ports[i] != NULL) && (kbc_at_ports[i]->priv != NULL)) {
+            if (!kbc_at_dev_is_idle((const atkbc_dev_t *) kbc_at_ports[i]->priv)) {
+                idle = 0;
+                break;
+            }
+        }
+    }
+
+    if (idle) {
+        if (dev->dev_idle < 8)
+            dev->dev_idle++;
+        timer_advance_u64(&dev->kbc_dev_poll_timer,
+                          (dev->dev_idle >= 8) ? (1000ULL * TIMER_USEC) : (100ULL * TIMER_USEC));
+    } else {
+        dev->dev_idle = 0;
+        if (dev->kbc_idle >= 8)
+            kbc_at_wake(dev);
+        timer_advance_u64(&dev->kbc_dev_poll_timer, 100ULL * TIMER_USEC);
+    }
 }
 
 static void
@@ -2880,6 +2938,7 @@ kbc_at_port_1_write(uint16_t port, uint8_t val, void *priv)
 
     dev->ib = val;
     dev->status |= STAT_IFULL;
+    kbc_at_wake(dev);
 }
 
 static void
@@ -2951,6 +3010,7 @@ kbc_at_port_2_write(uint16_t port, uint8_t val, void *priv)
 
     dev->ib = val;
     dev->status |= STAT_IFULL;
+    kbc_at_wake(dev);
 }
 
 static uint8_t
@@ -2975,6 +3035,8 @@ kbc_at_port_1_read(uint16_t port, void *priv)
         picintclevel(1 << dev->irq[0], &dev->irq_state);
 
     kbc_at_log("ATkbc: [%04X:%08X] read (%04X) = %02X\n",  CS, cpu_state.pc, port, ret);
+
+    kbc_at_wake(dev);
 
     return ret;
 }

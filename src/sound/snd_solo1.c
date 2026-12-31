@@ -1684,7 +1684,7 @@ solo1_init(const device_t *info)
 
     dev->legacy = ess_solo1_legacy_init();
     dev->src_snd = sound_source_add_stream(I_NORMAL, solo1_get_buffer, dev);
-    dev->a2_clock = sound_source_get_pos_ptr(dev->src_snd);
+    dev->a2_clock = sound_source_get_clock_lazy(dev->src_snd);
     sound_in_add_split_handler(solo1_put_buffer, dev); /* Audio 1 record */
     timer_add(&dev->a2_timer, solo1_a2_poll, dev, 0);
     timer_add(&dev->a1_timer, solo1_a1_timer, dev, 0);

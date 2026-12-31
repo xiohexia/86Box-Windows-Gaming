@@ -510,8 +510,16 @@ network_rx_queue(void *priv)
     }
 
     double timer_period = card->byte_period * (rx_bytes > tx_bytes ? rx_bytes : tx_bytes);
-    if (timer_period < 200)
-        timer_period = 200;
+    if (rx_bytes || tx_bytes || rx_pending || tx_pending || (card->queued_pkt.len != 0)) {
+        card->idle_polls = 0;
+        if (timer_period < 200)
+            timer_period = 200;
+    } else {
+        if (card->idle_polls < 50)
+            card->idle_polls++;
+        if (timer_period < 200)
+            timer_period = (card->idle_polls >= 50) ? 1000.0 : 200.0;
+    }
 
     timer_on_auto(&card->timer, timer_period);
 
@@ -723,6 +731,11 @@ void
 network_tx(netcard_t *card, uint8_t *bufp, int len)
 {
     network_queue_put(&card->queues[NET_QUEUE_TX_VM], bufp, len);
+    if (card->idle_polls >= 50) {
+        card->idle_polls = 0;
+        if (timer_get_remaining_us(&card->timer) > 200)
+            timer_on_auto(&card->timer, 200.0);
+    }
 }
 
 int

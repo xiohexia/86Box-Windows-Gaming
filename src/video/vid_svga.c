@@ -1862,7 +1862,7 @@ svga_poll(void *priv)
         if (svga->displine > 2000)
             svga->displine = 0;
     } else {
-        if (UNLIKELY(svga->fast_scan_skip)) {
+        if (UNLIKELY(svga->fast_scan_skip > 0)) {
             const int skip_hwcursor = (svga->fast_scan_skip == 2);
             svga->fast_scan_skip    = 0;
             if (svga->dispon && !svga->interlace && !svga->linedbl && !svga->vertical_linedbl
@@ -1889,10 +1889,36 @@ svga_poll(void *priv)
                 svga->displine      += skip;
                 svga->vslines       += skip;
                 svga->vc             = (svga->vc + 1 + skip) & 0x7ff;
+                svga->fast_scan_skip = -1; /* Enable fast vblank skip for this frame. */
                 if (svga->lastline < svga->displine - 1)
                     svga->lastline = svga->displine - 1;
                 if (svga->lastline_draw < svga->displine - 1)
                     svga->lastline_draw = svga->displine - 1;
+                return;
+            }
+        } else if (UNLIKELY(svga->fast_scan_skip < 0) && !svga->dispon
+                   && !svga->interlace && !svga->line_callback
+                   && !(svga->crtc[0x17] & 4) && !(svga->cgastat & 8)) {
+            int target_vc = -1;
+            if ((svga->vc >= svga->dispend) && (svga->vc + 2 <= svga->vsyncstart) && (svga->vsyncstart < svga->vtotal))
+                target_vc = svga->vsyncstart - 1;
+            else if ((svga->vc > svga->vsyncstart) && (svga->vc + 2 <= svga->vtotal))
+                target_vc = svga->vtotal - 1;
+
+            if ((target_vc > svga->vc + 1) &&
+                !((svga->split > svga->vc) && (svga->split <= target_vc))) {
+                const int      skip      = target_vc - (svga->vc + 1);
+                const uint64_t line_time = svga->dispontime + svga->dispofftime;
+
+                timer_advance_u64(&svga->timer, svga->dispontime + (uint64_t) skip * line_time);
+                svga->hdisp_on       = 0;
+                svga->linepos        = 0;
+                svga->hsync_divisor ^= (skip + 1) & 1;
+                svga->displine      += skip;
+                if (svga->displine > 2000)
+                    svga->displine = 0;
+                svga->vslines       += skip;
+                svga->vc             = (svga->vc + 1 + skip) & 0x7ff;
                 return;
             }
         }
@@ -2133,7 +2159,8 @@ svga_poll(void *priv)
         if (svga->vc == lines_num) {
 #endif
         if (svga->vc == svga->vtotal) {
-            svga->vc       = 0;
+            svga->vc             = 0;
+            svga->fast_scan_skip = 0;
             svga->scanline       = (svga->crtc[0x8] & 0x1f);
             svga->dispon   = 1;
             svga->displine = (svga->interlace && svga->oddeven) ? 1 : 0;

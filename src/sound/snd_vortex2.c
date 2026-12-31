@@ -1979,7 +1979,7 @@ vortex2_init(UNUSED(const device_t *info))
     device_add(&stac9708_device);
 
     dev->src_snd = sound_source_add_stream(I_NORMAL, vortex2_get_buffer, dev);
-    dev->clock   = sound_source_get_pos_ptr(dev->src_snd);
+    dev->clock   = sound_source_get_clock_lazy(dev->src_snd);
     dev->line_mon = sound_line_monitor_add(vortex2_line_gain, dev);
 
     /* Legacy MIDI and game port, mapped when the driver enables them. */

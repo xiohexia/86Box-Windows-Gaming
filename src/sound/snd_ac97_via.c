@@ -1367,15 +1367,15 @@ ac97_via_init(UNUSED(const device_t *info))
     dev->src_snd = sound_source_add_stream(I_NORMAL, ac97_via_get_buffer, &dev->sgd[0]);
     sound_source_set_label(dev->src_snd, "PCM");
     dev->sgd[0].src   = dev->src_snd;
-    dev->sgd[0].clock = sound_source_get_pos_ptr(dev->src_snd);
+    dev->sgd[0].clock = sound_source_get_clock_lazy(dev->src_snd);
     dev->line_mon     = sound_line_monitor_add(ac97_via_line_gain, dev);
     /* After the other sources, so that their saved gains keep their meaning. */
     dev->sgd[2].src = sound_source_add_stream(I_NORMAL, ac97_via_get_buffer, &dev->sgd[2]);
     sound_source_set_label(dev->sgd[2].src, "FM");
-    dev->sgd[2].clock = sound_source_get_pos_ptr(dev->sgd[2].src);
+    dev->sgd[2].clock = sound_source_get_clock_lazy(dev->sgd[2].src);
     dev->sgd[4].src   = sound_source_add_stream(I_NORMAL, ac97_via_get_buffer, &dev->sgd[4]);
     sound_source_set_label(dev->sgd[4].src, "Modem");
-    dev->sgd[4].clock = sound_source_get_pos_ptr(dev->sgd[4].src);
+    dev->sgd[4].clock = sound_source_get_clock_lazy(dev->sgd[4].src);
     ac97_via_speed_changed(dev);
 
     /* and the record channel's input. */

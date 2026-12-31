@@ -1790,11 +1790,11 @@ cmi8x38_init(const device_t *info)
     dev->src_snd = sound_source_add_stream(I_NORMAL, cmi8x38_get_buffer, &dev->dma[0]);
     sound_source_set_label(dev->src_snd, "Channel 0");
     dev->dma[0].src   = dev->src_snd;
-    dev->dma[0].clock = sound_source_get_pos_ptr(dev->src_snd);
+    dev->dma[0].clock = sound_source_get_clock_lazy(dev->src_snd);
     /* After the other sources, so that their saved gains keep their meaning. */
     dev->dma[1].src = sound_source_add_stream(I_NORMAL, cmi8x38_get_buffer, &dev->dma[1]);
     sound_source_set_label(dev->dma[1].src, "Channel 1");
-    dev->dma[1].clock = sound_source_get_pos_ptr(dev->dma[1].src);
+    dev->dma[1].clock = sound_source_get_clock_lazy(dev->dma[1].src);
     cmi8x38_speed_changed(dev);
     sound_set_cd_audio_filter(sb16_awe32_filter_cd_audio, dev->sb);
 

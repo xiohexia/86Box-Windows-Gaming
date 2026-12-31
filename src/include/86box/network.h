@@ -186,6 +186,7 @@ struct _netcard_t {
     uint32_t        slirp_dns_ip;
     bool            internal_modem;
     bool            slirp_force_auto_range;
+    uint32_t        idle_polls;
 };
 
 typedef struct {

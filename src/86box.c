@@ -2304,7 +2304,10 @@ pc_virtual_stpclk_stall(int32_t stall_cycs)
 static void
 pc_exec_throttled(int32_t total_cycs, int duty_permille)
 {
-    const int slices = force_10ms ? 10 : ((total_cycs >= 400) ? 4 : 1);
+    /* Use 1 slice per 1 ms quantum (10 slices for 10 ms quanta) so direct JIT
+       block chaining, RAS, and L0 TLB stay warm across the full active window
+       while timers/audio/VSync still advance at 1 ms cadence. */
+    const int slices = force_10ms ? 10 : 1;
     int32_t   rem    = total_cycs;
 
     for (int s = 0; s < slices && rem > 0; s++) {

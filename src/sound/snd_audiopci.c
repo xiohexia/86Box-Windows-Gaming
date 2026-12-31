@@ -3147,8 +3147,8 @@ es1370_init(const device_t *info)
     dev->src_dac[1]   = sound_source_add_stream(I_WT, es137x_get_buffer_dac2, dev);
     sound_source_set_label(dev->src_dac[0], "DAC1");
     sound_source_set_label(dev->src_dac[1], "DAC2");
-    dev->dac_clock[0] = sound_source_get_pos_ptr(dev->src_dac[0]);
-    dev->dac_clock[1] = sound_source_get_pos_ptr(dev->src_dac[1]);
+    dev->dac_clock[0] = sound_source_get_clock_lazy(dev->src_dac[0]);
+    dev->dac_clock[1] = sound_source_get_clock_lazy(dev->src_dac[1]);
     sound_set_cd_audio_filter(es1370_filter_cd_audio, dev);
     dev->line_mon = sound_line_monitor_add(es1370_line_gain, dev);
 
@@ -3206,8 +3206,8 @@ es1371_init(const device_t *info)
     dev->src_dac[1]   = sound_source_add_stream(I_NORMAL, es137x_get_buffer_dac2, dev);
     sound_source_set_label(dev->src_dac[0], "DAC1");
     sound_source_set_label(dev->src_dac[1], "DAC2");
-    dev->dac_clock[0] = sound_source_get_pos_ptr(dev->src_dac[0]);
-    dev->dac_clock[1] = sound_source_get_pos_ptr(dev->src_dac[1]);
+    dev->dac_clock[0] = sound_source_get_clock_lazy(dev->src_dac[0]);
+    dev->dac_clock[1] = sound_source_get_clock_lazy(dev->src_dac[1]);
     sound_set_cd_audio_filter(es1371_filter_cd_audio, dev);
     dev->line_mon = sound_line_monitor_add(es1371_line_gain, dev);
 
