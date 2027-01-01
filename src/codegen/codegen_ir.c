@@ -31,6 +31,7 @@ static int codegen_unroll_branch;
 
 extern int codegen_get_loop_timing(int first_instruction);
 extern int x87_dyn_fdiv(uint32_t imm);
+extern int x87_dyn_fdiv_rc(uint32_t imm);
 extern int x87_dyn_ftst_nan(uint32_t imm);
 extern int x87_legacy_pending(void);
 extern int x87_legacy_pending_entry(void);
@@ -1766,7 +1767,9 @@ codegen_direct_scan_uop(const uop_t *u, int *env_dirty, int *ras_flags_dirty, in
 
     if (t == (UOP_CALL_INSTRUCTION_FUNC & UOP_MASK)) {
         if ((u->p != (const void *) x87_dyn_fdiv)
-            && (u->p != (const void *) x87_dyn_ftst_nan))
+            && (u->p != (const void *) x87_dyn_fdiv_rc)
+            && (u->p != (const void *) x87_dyn_ftst_nan)
+            && (u->p != (const void *) dynarec_fetch_walk))
             *ibtc_unsafe = 1;
         return 0;
     }
@@ -1776,7 +1779,8 @@ codegen_direct_scan_uop(const uop_t *u, int *env_dirty, int *ras_flags_dirty, in
         if (!codegen_flags_is_helper(u->p)
             && (u->p != (const void *) fpu_postamble)
             && (u->p != (const void *) x87_legacy_pending_entry)
-            && (u->p != (const void *) x87_legacy_pending)) {
+            && (u->p != (const void *) x87_legacy_pending)
+            && (u->p != (const void *) dynarec_fetch_walk)) {
             if (t != (UOP_CALL_FUNC_ORDERED & UOP_MASK))
                 *indirect_dirty = 1;
             *ibtc_unsafe = 1;

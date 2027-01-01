@@ -22,6 +22,10 @@
 #    include "codegen_ops_helpers.h"
 #    include "codegen_ops_jit_wrappers.h"
 
+extern int x87_dyn_fdiv(uint32_t imm);
+extern int x87_dyn_fdiv_rc(uint32_t imm);
+extern int x87_dyn_ftst_nan(uint32_t imm);
+
 #    define STACK_ARG0        (0)
 #    define STACK_ARG1        (4)
 #    define STACK_ARG2        (8)
@@ -1048,6 +1052,39 @@ codegen_CALL_FUNC_RESULT(codeblock_t *block, uop_t *uop)
 static int
 codegen_CALL_INSTRUCTION_FUNC(codeblock_t *block, uop_t *uop)
 {
+    if (uop->p == (const void *) dynarec_fetch_walk) {
+        const uint32_t page = uop->imm_data >> 12;
+        uint32_t      *slow_flag;
+        uint32_t      *hit_done;
+
+        /* Inline mem_fetch_lookup() fast path for 2-page blocks: when
+           readlookup_flags[page] has READLOOKUP_FETCH and readlookup2[page] !=
+           LOOKUP_INV, dynarec_fetch_walk() returns 0 with zero side effects —
+           avoiding both the C call and the chain_stop disarm completely. */
+        codegen_alloc(block, 96);
+        host_x86_MOVZX_REG_ABS_32_8(block, REG_EAX, &readlookup_flags[page]);
+        host_x86_TEST8_REG_IMM(block, REG_EAX, READLOOKUP_FETCH);
+        slow_flag = host_x86_JZ_long(block);
+        host_x86_MOV64_REG_ABS(block, REG_RAX, &readlookup2[page]);
+        host_x86_CMP64_REG_IMM(block, REG_RAX, (uint32_t) -1);
+        hit_done = host_x86_JNZ_long(block);
+
+        *slow_flag = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) slow_flag + 4));
+#    if _WIN64
+        host_x86_MOV32_REG_IMM(block, REG_ECX, uop->imm_data);
+#    else
+        host_x86_MOV32_REG_IMM(block, REG_EDI, uop->imm_data);
+#    endif
+        host_x86_CALL(block, uop->p);
+#    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+        host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
+#    endif
+        host_x86_TEST32_REG(block, REG_EAX, REG_EAX);
+        codegen_exit_Jcc(block, uop, codegen_exit_rout, host_x86_JNZ_long, host_x86_JZ_long);
+        *hit_done = (uint32_t) ((uintptr_t) &block_write_data[block_pos] - ((uintptr_t) hit_done + 4));
+        return 0;
+    }
+
 #    if _WIN64
     host_x86_MOV32_REG_IMM(block, REG_ECX, uop->imm_data);
 #    else
@@ -1055,6 +1092,14 @@ codegen_CALL_INSTRUCTION_FUNC(codeblock_t *block, uop_t *uop)
 #    endif
     host_x86_CALL(block, uop->p);
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+    if ((uop->p == (const void *) x87_dyn_fdiv)
+        || (uop->p == (const void *) x87_dyn_fdiv_rc)
+        || (uop->p == (const void *) x87_dyn_ftst_nan)) {
+        host_x86_TEST32_REG(block, REG_EAX, REG_EAX);
+        codegen_exit_Jcc(block, uop, codegen_exit_rout, host_x86_JNZ_long, host_x86_JZ_long);
+        host_x86_CALL(block, codegen_disarm_if_events_rout);
+        return 0;
+    }
     host_x86_MOV32_ABS_IMM(block, &cpu_state.chain_stop, 0x7fffffff);
 #    endif
     host_x86_TEST32_REG(block, REG_EAX, REG_EAX);

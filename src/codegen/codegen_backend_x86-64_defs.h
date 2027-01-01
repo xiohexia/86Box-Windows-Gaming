@@ -98,6 +98,9 @@ extern void *codegen_gpf_rout;
 extern void *codegen_ss_rout;
 extern void *codegen_de_rout;
 extern void *codegen_exit_rout;
+#ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
+extern void *codegen_disarm_if_events_rout;
+#endif
 /*Where an exit to one of the three routines above goes when it first adds
   add (uop->imm_data2, negative for a charge) to cycles: the routine itself
   for 0, an entry that charges it on the way, or NULL when there is none*/

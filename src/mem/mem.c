@@ -475,8 +475,10 @@ typedef struct mem_ap_entry_t {
 } mem_ap_entry_t;
 
 static mem_ap_entry_t mem_ap[MEM_AP_ENTRIES];
-static uint64_t       mem_ap_epoch = 1;
+static uint64_t       mem_ap_epoch  = 1;
 static int            mem_ap_used;
+static uint32_t       mem_ap_min_pg = 0xffffffffu;
+static uint32_t       mem_ap_max_pg = 0u;
 
 /* Direct-mapped TLB for external non-AGP MMIO/VRAM pages (e.g. PCI video
    framebuffers and MMIO registers). External device handlers never use
@@ -577,7 +579,9 @@ mem_ap_clear(void)
 {
     if (mem_ap_used) {
         mem_ap_epoch++;
-        mem_ap_used = 0;
+        mem_ap_used   = 0;
+        mem_ap_min_pg = 0xffffffffu;
+        mem_ap_max_pg = 0u;
     }
     mem_agp_tlb_cnt = 0u;
 }
@@ -1135,9 +1139,14 @@ extern void codegen_smc_queue_add(uint32_t pfn);
 static __inline const mem_ap_entry_t *
 mem_ap_lookup(uint32_t addr)
 {
-    const mem_ap_entry_t *e = &mem_ap[(addr >> 12) & (MEM_AP_ENTRIES - 1)];
+    const uint32_t vpg = addr >> 12;
 
-    if ((e->tag != ((addr >> 12) | MEM_AP_VALID)) || (e->epoch != mem_ap_epoch) || cpu_state.abrt || cpu_dr_armed)
+    if (LIKELY((vpg < mem_ap_min_pg) || (vpg > mem_ap_max_pg)))
+        return NULL;
+
+    const mem_ap_entry_t *e = &mem_ap[vpg & (MEM_AP_ENTRIES - 1)];
+
+    if ((e->tag != (vpg | MEM_AP_VALID)) || (e->epoch != mem_ap_epoch) || cpu_state.abrt || cpu_dr_armed)
         return NULL;
     /* The generations in agpgart_translate()'s order. */
     if ((atomic_load_explicit(e->gart_gen, memory_order_acquire) != e->gen) || (mem_mapping_gen != e->gen))
@@ -5778,6 +5787,13 @@ mem_ap_fill(uint32_t addr, int read)
     e->pte      = pte;
     e->gart     = gart;
     e->ra       = ra;
+    {
+        const uint32_t vpg = addr >> 12;
+        if (vpg < mem_ap_min_pg)
+            mem_ap_min_pg = vpg;
+        if (vpg > mem_ap_max_pg)
+            mem_ap_max_pg = vpg;
+    }
     mem_ap_used = 1;
     filled      = 1;
     if (!mem_agp_gart_watch_ok)

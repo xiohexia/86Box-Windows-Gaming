@@ -143,6 +143,7 @@ static uint8_t              *codegen_direct_tail_jmp[CODEGEN_DIRECT_PRIMARY_SITE
 uint64_t                     codegen_direct_eligible[(CODEGEN_DIRECT_PRIMARY_SITES + 63) / 64];
 uint64_t                     codegen_direct_patched[(CODEGEN_DIRECT_PRIMARY_SITES + 63) / 64];
 static uint64_t              codegen_direct_full[(CODEGEN_DIRECT_PRIMARY_SITES + 63) / 64];
+static uint64_t              codegen_direct_has_sec[(BLOCK_SIZE + 63) / 64];
 static uint32_t              codegen_direct_in_head[BLOCK_SIZE];
 
 static inline uint32_t
@@ -206,7 +207,7 @@ static uint16_t                 codegen_xpage_src_free_head = CODEGEN_XPAGE_SRC_
 static uint16_t                 codegen_xpage_vhash[CODEGEN_XPAGE_VHASH_SZ];
 static uint16_t                 codegen_xpage_free_head   = CODEGEN_XPAGE_PAGE_NONE;
 static uint8_t                *codegen_direct_entry[BLOCK_SIZE];
-static void                   *codegen_disarm_if_events_rout;
+void                          *codegen_disarm_if_events_rout;
 codegen_ras_state_t            codegen_ras_state __attribute__((aligned(64))) = { .ibtc_gen = 1u };
 static codegen_ras_call_link_t codegen_ras_call_links[BLOCK_SIZE];
 static uint32_t                codegen_ras_in_head[BLOCK_SIZE];
@@ -5046,6 +5047,7 @@ codegen_direct_init(void)
     memset(codegen_direct_eligible, 0, sizeof(codegen_direct_eligible));
     memset(codegen_direct_patched, 0, sizeof(codegen_direct_patched));
     memset(codegen_direct_full, 0, sizeof(codegen_direct_full));
+    memset(codegen_direct_has_sec, 0, sizeof(codegen_direct_has_sec));
     memset(codegen_direct_tail_jmp, 0, sizeof(codegen_direct_tail_jmp));
     memset(codegen_ibtc, 0, sizeof(codegen_ibtc));
     memset(codegen_code_vpage_bloom, 0, sizeof(codegen_code_vpage_bloom));
@@ -5693,15 +5695,18 @@ codegen_direct_clear_block(uint32_t src_nr)
             (&codegen_link_slots[0][0])[site].direct_need = 0;
         }
     }
-    for (uint32_t w = 0; w < CODEGEN_DIRECT_SEC_WAYS; w++) {
-        const uint32_t sec_site = sec_base + w;
+    if (UNLIKELY(codegen_direct_has_sec[src_nr >> 6] & (1ull << (src_nr & 63u)))) {
+        codegen_direct_has_sec[src_nr >> 6] &= ~(1ull << (src_nr & 63u));
+        for (uint32_t w = 0; w < CODEGEN_DIRECT_SEC_WAYS; w++) {
+            const uint32_t sec_site = sec_base + w;
 
-        if (codegen_direct_sites[sec_site].patch_addr != NULL) {
-            codegen_direct_unlink_site(sec_site);
-            codegen_direct_sites[sec_site].patch_addr   = NULL;
-            codegen_direct_sites[sec_site].cmp_imm_addr = NULL;
-            codegen_direct_sites[sec_site].target_pc    = 0;
-            codegen_direct_sites[sec_site].primary_site = CODEGEN_DIRECT_NONE;
+            if (codegen_direct_sites[sec_site].patch_addr != NULL) {
+                codegen_direct_unlink_site(sec_site);
+                codegen_direct_sites[sec_site].patch_addr   = NULL;
+                codegen_direct_sites[sec_site].cmp_imm_addr = NULL;
+                codegen_direct_sites[sec_site].target_pc    = 0;
+                codegen_direct_sites[sec_site].primary_site = CODEGEN_DIRECT_NONE;
+            }
         }
     }
 }
@@ -6118,6 +6123,7 @@ codegen_x64_link_exit_slot(codeblock_t *block, int slot_idx, int can_direct)
                     sw->next_xp      = CODEGEN_DIRECT_NONE;
                     sw->primary_site = site;
                     sw->xpage_idx    = CODEGEN_XPAGE_PAGE_NONE;
+                    codegen_direct_has_sec[src_nr >> 6] |= (1ull << (src_nr & 63u));
                     rx_jmp(block); /* 0xE9 0x00000000: falls through until patched */
                 }
             }
