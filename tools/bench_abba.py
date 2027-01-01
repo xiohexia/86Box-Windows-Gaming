@@ -481,6 +481,114 @@ def _apply_windows_affinity(pid: int, pin_mask: Optional[int], high_priority: bo
         kernel32.CloseHandle(handle)
 
 
+def run_process_silent(
+    cmd: Sequence[str],
+    env: Dict[str, str],
+    timeout_s: float,
+    pin_mask: Optional[int] = None,
+    high_priority: bool = False,
+    visible: bool = False,
+    desktop_name: str = "86BoxBenchHidden",
+) -> Tuple[int, bytes]:
+    """
+    Run a child process cleanly. On Windows (unless visible=True), creates an
+    isolated hidden Win32 desktop via CreateDesktopW and spawns the process on
+    that desktop so 86Box never opens visible windows, flashes the taskbar, or
+    steals keyboard/mouse focus from the user's active desktop.
+    """
+    if os.name != "nt" or visible:
+        proc = subprocess.Popen(
+            list(cmd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
+        _apply_windows_affinity(proc.pid, pin_mask, high_priority)
+        try:
+            stdout_bytes, _ = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            rem_stdout, _ = proc.communicate()
+            raise subprocess.TimeoutExpired(cmd, timeout_s, output=rem_stdout)
+        return int(proc.returncode or 0), (stdout_bytes or b"")
+
+    import ctypes.wintypes as wt
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    DESKTOP_ACCESS = 0x000F01FF
+    CREATE_UNICODE_ENVIRONMENT = 0x00000400
+    HIGH_PRIORITY_CLASS = 0x00000080
+    WAIT_TIMEOUT = 0x00000102
+
+    user32.CreateDesktopW.argtypes = [
+        wt.LPCWSTR, wt.LPCWSTR, ctypes.c_void_p, wt.DWORD, wt.DWORD, ctypes.c_void_p
+    ]
+    user32.CreateDesktopW.restype = wt.HANDLE
+    user32.CloseDesktop.argtypes = [wt.HANDLE]
+    user32.CloseDesktop.restype = wt.BOOL
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wt.DWORD), ("lpReserved", wt.LPWSTR), ("lpDesktop", wt.LPWSTR),
+            ("lpTitle", wt.LPWSTR), ("dwX", wt.DWORD), ("dwY", wt.DWORD),
+            ("dwXSize", wt.DWORD), ("dwYSize", wt.DWORD), ("dwXCountChars", wt.DWORD),
+            ("dwYCountChars", wt.DWORD), ("dwFillAttribute", wt.DWORD), ("dwFlags", wt.DWORD),
+            ("wShowWindow", wt.WORD), ("cbReserved2", wt.WORD), ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", wt.HANDLE), ("hStdOutput", wt.HANDLE), ("hStdError", wt.HANDLE),
+        ]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wt.HANDLE), ("hThread", wt.HANDLE),
+            ("dwProcessId", wt.DWORD), ("dwThreadId", wt.DWORD),
+        ]
+
+    hdesk = user32.CreateDesktopW(desktop_name, None, None, 0, DESKTOP_ACCESS, None)
+    if not hdesk:
+        raise OSError(f"CreateDesktopW({desktop_name!r}) failed: err={ctypes.get_last_error()}")
+
+    try:
+        cmdline = subprocess.list2cmdline(list(cmd))
+        env_block_str = "".join(f"{k}={v}\0" for k, v in env.items()) + "\0"
+        env_buf = ctypes.create_unicode_buffer(env_block_str)
+
+        si = STARTUPINFOW()
+        si.cb = ctypes.sizeof(si)
+        si.lpDesktop = desktop_name
+        pi = PROCESS_INFORMATION()
+
+        flags = CREATE_UNICODE_ENVIRONMENT
+        if high_priority:
+            flags |= HIGH_PRIORITY_CLASS
+
+        ok = kernel32.CreateProcessW(
+            None, cmdline, None, None, False, flags,
+            ctypes.byref(env_buf), None, ctypes.byref(si), ctypes.byref(pi)
+        )
+        if not ok:
+            raise OSError(f"CreateProcessW failed: err={ctypes.get_last_error()}")
+
+        try:
+            if pin_mask is not None:
+                kernel32.SetProcessAffinityMask(pi.hProcess, ctypes.c_size_t(pin_mask))
+            wait_ms = max(1, int(timeout_s * 1000.0))
+            rc = kernel32.WaitForSingleObject(pi.hProcess, wait_ms)
+            if rc == WAIT_TIMEOUT:
+                kernel32.TerminateProcess(pi.hProcess, 1)
+                kernel32.WaitForSingleObject(pi.hProcess, 5000)
+                raise subprocess.TimeoutExpired(cmd, timeout_s, output=b"")
+            exit_code = wt.DWORD(0)
+            kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(exit_code))
+            return int(exit_code.value), b""
+        finally:
+            kernel32.CloseHandle(pi.hThread)
+            kernel32.CloseHandle(pi.hProcess)
+    finally:
+        user32.CloseDesktop(hdesk)
+
+
 def check_no_concurrent_86box() -> Optional[str]:
     """Return warning message if another 86Box instance appears to be running."""
     try:
@@ -530,6 +638,7 @@ def run_single(
     extra_args: Sequence[str],
     radeon_log: bool,
     disable_time_sync: bool = False,
+    visible: bool = False,
 ) -> RunSample:
     with tempfile.TemporaryDirectory(prefix=f"86box_abba_{arm}_r{round_idx}_") as tmp:
         scratch = stage_scratch_vm(vm_dir, Path(tmp) / "vm", disable_time_sync=disable_time_sync)
@@ -557,19 +666,13 @@ def run_single(
             env["RADEON_LOG"] = "1"
 
         t0 = time.perf_counter()
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=env,
-        )
-        _apply_windows_affinity(proc.pid, pin_mask, high_priority)
         try:
-            stdout_bytes, _ = proc.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            rem_stdout, _ = proc.communicate()
-            tail = _read_log_tail(logfile, rem_stdout)
+            returncode, stdout_bytes = run_process_silent(
+                cmd, env=env, timeout_s=timeout_s,
+                pin_mask=pin_mask, high_priority=high_priority, visible=visible,
+            )
+        except subprocess.TimeoutExpired as exc:
+            tail = _read_log_tail(logfile, exc.output if isinstance(exc.output, bytes) else None)
             raise RuntimeError(
                 f"86Box timed out after {timeout_s:.1f}s ({arm}, round {round_idx}). Log tail:\n{tail}"
             )
@@ -586,7 +689,7 @@ def run_single(
             tail = _read_log_tail(logfile, stdout_bytes)
             raise RuntimeError(
                 f"Missing 'snapshot: run limit reached' line in {arm} round {round_idx} "
-                f"(exit={proc.returncode}). Log tail:\n{tail}"
+                f"(exit={returncode}). Log tail:\n{tail}"
             )
 
         wall_ms = float(parsed["wall_ms"])
@@ -606,7 +709,7 @@ def run_single(
             halted=int(parsed["halted"]),
             parity=str(parsed["parity"]),
             large_pages=bool(parsed["large_pages"]),
-            exit_code=int(proc.returncode or 0),
+            exit_code=int(returncode),
             rad_p95_max_ms=float(parsed["rad_p95_max_ms"]),
             rad_max_ms=float(parsed["rad_max_ms"]),
         )
@@ -793,6 +896,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--allow-concurrent", action="store_true",
                     help="Allow running even if another 86Box process is active")
     ap.add_argument("--radeon-log", action="store_true", help="Enable RADEON_LOG=1 during runs")
+    ap.add_argument("--visible", action="store_true",
+                    help="Show 86Box windows on the active desktop (Windows default runs on a hidden desktop)")
     ap.add_argument("--extra-arg", action="append", default=[],
                     help="Extra CLI arg passed to 86Box (repeatable)")
     ap.add_argument("--json", type=Path, default=None, help="Write schema-1 JSON report")
@@ -840,6 +945,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 exe, arm, -1, w, args.vm, args.roms, args.run_ms, args.snapshot,
                 args.pin_mask, args.high_priority, args.timeout, args.extra_arg, args.radeon_log,
                 disable_time_sync=args.disable_time_sync,
+                visible=args.visible,
             )
             print(
                 f"  [warmup {w + 1}/{args.warmup} {arm}] wall={s.wall_ms:.1f} ms "
@@ -857,6 +963,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             exe, arm, pair_idx, seq_idx, args.vm, args.roms, args.run_ms, args.snapshot,
             args.pin_mask, args.high_priority, args.timeout, args.extra_arg, args.radeon_log,
             disable_time_sync=args.disable_time_sync,
+            visible=args.visible,
         )
         samples.append(s)
         if arm == "A":
