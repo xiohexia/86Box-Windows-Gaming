@@ -41,6 +41,7 @@
 #include <86box/timer.h>
 #include <86box/nvr.h>
 #include <86box/acpi.h>
+#include <86box/video.h>
 #include <86box/vid_video_input.h>
 #include <86box/plat.h>
 #include <86box/thread.h>
@@ -84,6 +85,13 @@ static atomic_int mode = RUN_MODE_REALTIME; /* effective; written under the lock
 static atomic_int fast_forwarding;          /* user_mode is fast and no step override; under the lock */
 static atomic_int dyn_duty_permille  = 1000; /* live virtual STPCLK# duty (100..1000) */
 static atomic_int dyn_duty_published = 1000; /* 1s window average duty (100..1000) */
+
+/* Auto fast-forward stop state: cross-thread control uses atomics only;
+   the window/hit counters live exclusively on runctl_speed_update()'s thread. */
+static atomic_int  auto_ff_armed;
+static atomic_int  auto_ff_from_boot;
+static atomic_int  auto_ff_allow_3d;
+static atomic_uint auto_ff_gen;
 
 /* What each claim ignores and owns (see runctl.h). */
 #define AUTOMATION_IGNORES (RUN_PAUSE_USER | RUN_PAUSE_FOCUS | RUN_PAUSE_REMOTE | RUN_PAUSE_DIALOG | RUN_PAUSE_MESSAGE)
@@ -431,7 +439,30 @@ void
 runctl_set_mode(run_mode_t new_mode)
 {
     assert((new_mode == RUN_MODE_REALTIME) || (new_mode == RUN_MODE_FAST));
+    atomic_store_explicit(&auto_ff_armed, 0, memory_order_release);
     change((change_t) { .state = KEEP, .user_mode = new_mode, .step_fast = KEEP });
+}
+
+void
+runctl_start_auto_fast_forward(int from_boot)
+{
+    change((change_t) { .state = KEEP, .user_mode = RUN_MODE_FAST, .step_fast = KEEP });
+    atomic_store_explicit(&auto_ff_from_boot, from_boot ? 1 : 0, memory_order_relaxed);
+    atomic_store_explicit(&auto_ff_allow_3d, (from_boot || !video_3d_get_fps(NULL, NULL)) ? 1 : 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&auto_ff_gen, 1u, memory_order_relaxed);
+    atomic_store_explicit(&auto_ff_armed, 1, memory_order_release);
+}
+
+void
+runctl_on_snapshot_load(void)
+{
+    if (start_fast_forward)
+        return;
+    const int was_boot_ff = atomic_load_explicit(&auto_ff_armed, memory_order_acquire)
+                         && atomic_load_explicit(&auto_ff_from_boot, memory_order_relaxed);
+    atomic_store_explicit(&auto_ff_armed, 0, memory_order_release);
+    if (was_boot_ff && (runctl_mode() == RUN_MODE_FAST))
+        runctl_set_mode(RUN_MODE_REALTIME);
 }
 
 void
@@ -465,7 +496,22 @@ runctl_toggle_pause(void)
 void
 runctl_toggle_fast_forward(void)
 {
-    change((change_t) { .state = KEEP, .user_mode = KEEP, .step_fast = KEEP, .toggle_mode = 1 });
+    lock_acquire();
+    const change_result_t r        = change_locked((change_t) { .state = KEEP, .user_mode = KEEP, .step_fast = KEEP, .toggle_mode = 1 });
+    const int             now_fast = (user_mode == RUN_MODE_FAST) && !step_fast && !(claims & RUN_CLAIM_AUTOMATION);
+    lock_release();
+
+    announce(r);
+    if (r.visible) {
+        if (now_fast && !start_fast_forward) {
+            atomic_store_explicit(&auto_ff_from_boot, 0, memory_order_relaxed);
+            atomic_store_explicit(&auto_ff_allow_3d, video_3d_get_fps(NULL, NULL) ? 0 : 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&auto_ff_gen, 1u, memory_order_relaxed);
+            atomic_store_explicit(&auto_ff_armed, 1, memory_order_release);
+        } else {
+            atomic_store_explicit(&auto_ff_armed, 0, memory_order_release);
+        }
+    }
 }
 
 int
@@ -645,6 +691,12 @@ idle_hard_reset(void)
         pc_reset_hard_close();
         pc_reset_hard_init();
         debugger_reset_end();
+        if (!start_fast_forward && fast_forward_on_start) {
+            run_status_t st;
+            runctl_status(&st);
+            if (!(st.claims & RUN_CLAIM_AUTOMATION))
+                runctl_start_auto_fast_forward(1);
+        }
     }
 }
 
@@ -968,6 +1020,11 @@ runctl_speed_between(const run_status_t *older, const run_status_t *newer)
 static atomic_int   speed = -1;
 static run_status_t speed_base; /* only touched by runctl_speed_update()'s caller */
 static int          speed_base_valid;
+static uint32_t     auto_ff_seen_gen;
+static uint32_t     auto_ff_seen_epoch;
+static uint64_t     auto_ff_start_emu_us;
+static int          auto_ff_seen_busy;
+static int          auto_ff_idle_hits;
 
 /* Window lengths in ticks: the first value comes after one, so the counter
    appears soon after launch; later ones average over about a second. Half a
@@ -983,6 +1040,32 @@ runctl_speed_update(void)
     run_status_t now;
 
     runctl_status(&now);
+
+    /* Fast-path 3D-mode check every 250 ms tick so fast forward disengages
+       immediately upon entering a 3D game without waiting for a full 1 s
+       CPU speed window. */
+    if (atomic_load_explicit(&auto_ff_armed, memory_order_acquire)) {
+        if ((now.mode != RUN_MODE_FAST) || (now.claims & RUN_CLAIM_AUTOMATION)) {
+            atomic_store_explicit(&auto_ff_armed, 0, memory_order_release);
+        } else if (now.state == RUN_RUNNING) {
+            const uint32_t cur_gen = atomic_load_explicit(&auto_ff_gen, memory_order_relaxed);
+            if ((auto_ff_seen_gen != cur_gen) || (auto_ff_seen_epoch != now.epoch)) {
+                auto_ff_seen_gen     = cur_gen;
+                auto_ff_seen_epoch   = now.epoch;
+                auto_ff_start_emu_us = now.emu_us;
+                auto_ff_seen_busy    = 0;
+                auto_ff_idle_hits    = 0;
+            }
+            if (fast_forward_auto_stop_3d
+                && atomic_load_explicit(&auto_ff_allow_3d, memory_order_relaxed)
+                && video_3d_get_fps(NULL, NULL)) {
+                atomic_store_explicit(&auto_ff_armed, 0, memory_order_release);
+                pclog("runctl: auto fast-forward stopped (3D mode active)\n");
+                runctl_set_mode(RUN_MODE_REALTIME);
+                return;
+            }
+        }
+    }
 
     /* Paused, held, just resumed or switched modes: start a new window and
        keep the last value. */
@@ -1020,6 +1103,36 @@ runctl_speed_update(void)
     atomic_store_explicit(&speed, pct, memory_order_relaxed);
     perf_capture_on_speed_sample(pct);
     ui_notify(UI_NOTIFY_SPEED);
+
+    /* Evaluate idle CPU-rate auto-stop on full 1 s windows (skip the initial
+       250 ms bootstrap sample, which can spike briefly during BIOS POST). */
+    if ((ticks == SPEED_WINDOW_TICKS)
+        && atomic_load_explicit(&auto_ff_armed, memory_order_acquire)
+        && (now.mode == RUN_MODE_FAST)
+        && !(now.claims & RUN_CLAIM_AUTOMATION)) {
+        const int      thresh         = (fast_forward_idle_threshold >= 200) ? fast_forward_idle_threshold : 1000;
+        const int      from_boot      = atomic_load_explicit(&auto_ff_from_boot, memory_order_relaxed);
+        const uint64_t elapsed_emu_us = (now.emu_us >= auto_ff_start_emu_us)
+                                            ? (now.emu_us - auto_ff_start_emu_us)
+                                            : 0ULL;
+        if (pct < thresh) {
+            auto_ff_seen_busy = 1;
+            auto_ff_idle_hits = 0;
+        } else if (fast_forward_auto_stop_idle) {
+            /* On boot/reset, require at least 3 emulated seconds past start so
+               early BIOS POST HLT loops don't trip it; on manual fast-forward,
+               require seeing busy load (< threshold) first so toggling FF on
+               an already-idle desktop stays on. */
+            const int eligible = from_boot ? (elapsed_emu_us >= 3000000ULL) : auto_ff_seen_busy;
+            if (eligible) {
+                if (++auto_ff_idle_hits >= 2) {
+                    atomic_store_explicit(&auto_ff_armed, 0, memory_order_release);
+                    pclog("runctl: auto fast-forward stopped (CPU idle: %d%% >= %d%%)\n", pct, thresh);
+                    runctl_set_mode(RUN_MODE_REALTIME);
+                }
+            }
+        }
+    }
 }
 
 int

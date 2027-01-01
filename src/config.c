@@ -463,6 +463,14 @@ load_general(void)
     hide_status_bar = ini_section_get_int(cat, "hide_status_bar", 0);
     hide_tool_bar   = ini_section_get_int(cat, "hide_tool_bar", 0);
     show_3d_fps     = ini_section_get_int(cat, "show_3d_fps", 1);
+    fast_forward_on_start       = !!ini_section_get_int(cat, "fast_forward_on_start", 1);
+    fast_forward_auto_stop_idle = !!ini_section_get_int(cat, "fast_forward_auto_stop_idle", 1);
+    fast_forward_auto_stop_3d   = !!ini_section_get_int(cat, "fast_forward_auto_stop_3d", 1);
+    fast_forward_idle_threshold = ini_section_get_int(cat, "fast_forward_idle_threshold", 1000);
+    if (fast_forward_idle_threshold < 200)
+        fast_forward_idle_threshold = 200;
+    if (fast_forward_idle_threshold > 10000)
+        fast_forward_idle_threshold = 10000;
     sound_muted     = ini_section_get_int(cat, "sound_muted", 0);
 
     /* Discord integration has moved to the VM manager. */
@@ -3909,6 +3917,10 @@ config_load(void)
         hide_status_bar      = 0;
         hide_tool_bar        = 0;
         show_3d_fps          = 1;
+        fast_forward_on_start       = 1;
+        fast_forward_auto_stop_idle = 1;
+        fast_forward_auto_stop_3d   = 1;
+        fast_forward_idle_threshold = 1000;
         scale                = 1;
         machine              = machine_get_machine_from_internal_name("ibmpc");
         dpi_scale            = 1;
@@ -4418,6 +4430,26 @@ save_general(void)
         ini_section_set_int(cat, "show_3d_fps", show_3d_fps);
     else
         ini_section_delete_var(cat, "show_3d_fps");
+
+    if (fast_forward_on_start != 1)
+        ini_section_set_int(cat, "fast_forward_on_start", fast_forward_on_start);
+    else
+        ini_section_delete_var(cat, "fast_forward_on_start");
+
+    if (fast_forward_auto_stop_idle != 1)
+        ini_section_set_int(cat, "fast_forward_auto_stop_idle", fast_forward_auto_stop_idle);
+    else
+        ini_section_delete_var(cat, "fast_forward_auto_stop_idle");
+
+    if (fast_forward_auto_stop_3d != 1)
+        ini_section_set_int(cat, "fast_forward_auto_stop_3d", fast_forward_auto_stop_3d);
+    else
+        ini_section_delete_var(cat, "fast_forward_auto_stop_3d");
+
+    if (fast_forward_idle_threshold != 1000)
+        ini_section_set_int(cat, "fast_forward_idle_threshold", fast_forward_idle_threshold);
+    else
+        ini_section_delete_var(cat, "fast_forward_idle_threshold");
 
     if (video_vk_device != 0)
         ini_section_set_int(cat, "video_vk_device", video_vk_device);

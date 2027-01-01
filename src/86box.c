@@ -227,7 +227,13 @@ uint32_t mem_ecc_rate                           = 0;              /* (C) simulat
 int      cpu_use_dynarec                        = 0;              /* (C) cpu uses/needs Dyna */
 int      cpu_dynamic_throttle                   = 1;              /* (C) dynamic virtual STPCLK# clock scaling */
 int      cpu_dynamic_throttle_min               = 25;             /* (C) minimum duty cycle % (10..90) */
+int      fast_forward_on_start                  = 1;              /* (C) auto-enable fast forward on start / reset */
+int      fast_forward_auto_stop_idle            = 1;              /* (C) auto-stop fast forward when CPU rate >= threshold */
+int      fast_forward_auto_stop_3d              = 1;              /* (C) auto-stop fast forward when entering 3D mode */
+int      fast_forward_idle_threshold            = 1000;           /* (C) idle CPU rate % threshold for auto-stop */
 static int cli_dynamic_throttle                 = -1;             /* (O) CLI override: -1=cfg, 0=off, 1=on */
+static int cli_no_fast_forward                  = 0;              /* (O) CLI --no-fast-forward override */
+static int cli_has_snapshot_load                = 0;              /* (O) CLI --snapshot-load given */
 int      cpu                                    = 0;              /* (C) cpu type */
 int      fpu_type                               = 0;              /* (C) fpu type */
 int      fpu_softfloat                          = 0;              /* (C) fpu uses softfloat */
@@ -835,6 +841,7 @@ pc_show_usage(void)
             "\t\t\t\t  or with --automation-allow-remote anyone, controls the machine)\n"
 #endif
             "--fast-forward\t\t- start with fast forward enabled\n"
+            "--no-fast-forward\t- disable auto fast forward on start\n"
             "--dynamic-clock\t\t- enable dynamic CPU clock scaling (auto-throttle)\n"
             "--no-dynamic-clock\t\t- disable dynamic CPU clock scaling\n"
             "--fastmem\t\t\t- enable 4 GB fastmem shadow arenas (default on Win64)\n"
@@ -1083,6 +1090,7 @@ usage:
         } else if (!strcasecmp(argv[c], "--snapshot-load")) {
             if ((c + 1) == argc)
                 goto usage;
+            cli_has_snapshot_load = 1;
             snapshot_set_startup_load(argv[++c]);
         } else if (!strcasecmp(argv[c], "--snapshot-save-at")) {
             if ((c + 2) >= argc)
@@ -1109,6 +1117,8 @@ usage:
             perf_capture_set_startup(15, argv[++c]);
         } else if (!strcasecmp(argv[c], "--fast-forward")) {
             start_fast_forward = 1;
+        } else if (!strcasecmp(argv[c], "--no-fast-forward")) {
+            cli_no_fast_forward = 1;
         } else if (!strcasecmp(argv[c], "--dynamic-clock")) {
             cli_dynamic_throttle = 1;
         } else if (!strcasecmp(argv[c], "--no-dynamic-clock")) {
@@ -1518,6 +1528,11 @@ usage:
 
         if (cli_dynamic_throttle >= 0)
             cpu_dynamic_throttle = cli_dynamic_throttle;
+        if (cli_no_fast_forward)
+            fast_forward_on_start = 0;
+
+        if (!start_fast_forward && !cli_no_fast_forward && !cli_has_snapshot_load && fast_forward_on_start)
+            runctl_start_auto_fast_forward(1);
 
         /*
            Clear the CMOS and/or BIOS flash file, if we were started with

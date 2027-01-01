@@ -76,6 +76,15 @@
      <addaction name="actionTablet"/>
      <addaction name="actionTablet_Crosshair"/>
     </widget>
+    <widget class="QMenu" name="menuAuto_fast_forward">
+     <property name="title">
+      <string>A&amp;uto fast forward</string>
+     </property>
+     <addaction name="actionFast_forward_on_start"/>
+     <addaction name="separator"/>
+     <addaction name="actionFast_forward_stop_idle"/>
+     <addaction name="actionFast_forward_stop_3d"/>
+    </widget>
     <addaction name="actionKeyboard_requires_capture"/>
     <addaction name="actionRight_CTRL_is_left_ALT"/>
     <addaction name="separator"/>
@@ -90,6 +99,7 @@
     <addaction name="separator"/>
     <addaction name="actionTurbo"/>
     <addaction name="actionFast_forward"/>
+    <addaction name="menuAuto_fast_forward"/>
     <addaction name="actionForce_interpretation"/>
     <addaction name="actionDynamic_clock_scaling"/>
     <addaction name="separator"/>
@@ -1191,6 +1201,30 @@
    </property>
    <property name="toolTip">
     <string>Fast forward</string>
+   </property>
+  </action>
+  <action name="actionFast_forward_on_start">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Enable on &amp;start / reset</string>
+   </property>
+  </action>
+  <action name="actionFast_forward_stop_idle">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Stop when &amp;idle (&gt;= 1000% CPU)</string>
+   </property>
+  </action>
+  <action name="actionFast_forward_stop_3d">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Stop when entering &amp;3D mode</string>
    </property>
   </action>
   <action name="actionMouse">

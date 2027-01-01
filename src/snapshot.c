@@ -25,6 +25,7 @@
 #ifdef USE_DYNAREC
 #    include "codegen.h"
 #endif
+#include <86box/runctl.h>
 
 #define SNAP_MAGIC        "86SNAP01"
 #define SNAP_FORMAT_VER   1u
@@ -595,7 +596,8 @@ snapshot_process_pending(void)
         memcpy(path, snap_pending_load, sizeof(path));
         snap_pending_load[0] = '\0';
         startblit();
-        snapshot_load_now(path);
+        if (snapshot_load_now(path) == 0)
+            runctl_on_snapshot_load();
         endblit();
     }
     if (snap_pending_save[0]) {

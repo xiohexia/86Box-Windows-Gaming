@@ -123,6 +123,8 @@ extern void runctl_sync_resume(void);
 /* The pacing mode shared by the user and automation's ff command. A change
    of the effective mode bumps the epoch and posts ui_notify(UI_NOTIFY_RUN_STATE). */
 extern void runctl_set_mode(run_mode_t mode);
+extern void runctl_start_auto_fast_forward(int from_boot);
+extern void runctl_on_snapshot_load(void);
 
 /* Claims. runctl_claim() does nothing if the claim is already active.
    runctl_unclaim() ends it, clearing its own reasons and step override in

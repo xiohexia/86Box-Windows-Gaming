@@ -231,6 +231,10 @@ extern int      cpu;                        /* (C) cpu type */
 extern int      cpu_use_dynarec;            /* (C) cpu uses/needs Dyna */
 extern int      cpu_dynamic_throttle;       /* (C) dynamic virtual STPCLK# clock scaling */
 extern int      cpu_dynamic_throttle_min;   /* (C) minimum duty cycle % (10..90, default 25) */
+extern int      fast_forward_on_start;      /* (C) auto-enable fast forward on start / hard reset */
+extern int      fast_forward_auto_stop_idle;/* (C) auto-stop fast forward when CPU rate hits idle threshold */
+extern int      fast_forward_auto_stop_3d;  /* (C) auto-stop fast forward when entering 3D mode */
+extern int      fast_forward_idle_threshold;/* (C) CPU rate % threshold for idle auto-stop (default 1000) */
 extern int      fpu_type;                   /* (C) fpu type */
 extern int      fpu_softfloat;              /* (C) fpu uses softfloat */
 extern int      time_sync;                  /* (C) enable time sync */

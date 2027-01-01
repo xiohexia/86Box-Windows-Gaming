@@ -801,6 +801,11 @@ MainWindow::MainWindow(QWidget *parent)
     ui->actionHide_status_bar->setChecked(hide_status_bar);
     ui->actionHide_tool_bar->setChecked(hide_tool_bar);
     ui->actionShow_3D_FPS_counter->setChecked(show_3d_fps);
+    ui->actionFast_forward_on_start->setChecked(fast_forward_on_start != 0);
+    ui->actionFast_forward_stop_idle->setChecked(fast_forward_auto_stop_idle != 0);
+    ui->actionFast_forward_stop_idle->setText(tr("Stop when &idle (>= %1% CPU)").arg(fast_forward_idle_threshold));
+    ui->actionFast_forward_stop_3d->setChecked(fast_forward_auto_stop_3d != 0);
+    updateUiFastForwardState();
     ui->actionShow_non_primary_monitors->setChecked(show_second_monitors);
     ui->actionUpdate_status_bar_icons->setChecked(update_icons);
     ui->actionShow_USB_activity->setChecked(usb_activity);
@@ -2935,6 +2940,27 @@ void
 MainWindow::on_actionFast_forward_triggered()
 {
     runctl_toggle_fast_forward();
+}
+
+void
+MainWindow::on_actionFast_forward_on_start_triggered()
+{
+    fast_forward_on_start = ui->actionFast_forward_on_start->isChecked() ? 1 : 0;
+    config_save();
+}
+
+void
+MainWindow::on_actionFast_forward_stop_idle_triggered()
+{
+    fast_forward_auto_stop_idle = ui->actionFast_forward_stop_idle->isChecked() ? 1 : 0;
+    config_save();
+}
+
+void
+MainWindow::on_actionFast_forward_stop_3d_triggered()
+{
+    fast_forward_auto_stop_3d = ui->actionFast_forward_stop_3d->isChecked() ? 1 : 0;
+    config_save();
 }
 
 void

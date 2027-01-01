@@ -162,6 +162,9 @@ private slots:
     void on_actionRenderer_options_triggered();
     void on_actionTurbo_triggered(bool checked);
     void on_actionFast_forward_triggered();
+    void on_actionFast_forward_on_start_triggered();
+    void on_actionFast_forward_stop_idle_triggered();
+    void on_actionFast_forward_stop_3d_triggered();
 
     void refreshMediaMenu();
     void showMessage_(int flags, const QString &header, const QString &message, bool richText, std::atomic_bool *done = nullptr);
