@@ -18,6 +18,7 @@
 #include "x87.h"
 #include <86box/nmi.h>
 #include <86box/mem.h>
+#include <86box/mem_fastmem.h>
 #include <86box/smram.h>
 #include <86box/pic.h>
 #include <86box/pit.h>
@@ -1775,6 +1776,8 @@ enter_smm(int in_hlt)
     smm_in_hlt = in_hlt;
 
     oldcpl = 0;
+    if (UNLIKELY(mem_fastmem_active))
+        mem_fastmem_sync_cpl(0u);
 
     cpu_cur_status &= ~(CPU_STATUS_PMODE | CPU_STATUS_V86);
     /* Recompiled code is kept apart by SMM state: SMRAM can shadow other
@@ -1949,6 +1952,8 @@ leave_smm(void)
     nmi_mask = 1;
 
     oldcpl = CPL;
+    if (UNLIKELY(mem_fastmem_active))
+        mem_fastmem_sync_cpl((CPL == 3) ? 1u : 0u);
 
     CPU_BLOCK_END();
 
@@ -2367,6 +2372,8 @@ sysenter(UNUSED(uint32_t fetchdat))
     cpu_state.seg_cs.checked    = 1;
     mem_held_release();
     oldcpl                      = 0;
+    if (UNLIKELY(mem_fastmem_active))
+        mem_fastmem_sync_cpl(0u);
 
     cpu_state.seg_ss.seg        = ((msr.sysenter_cs + 8) & 0xfffc);
     cpu_state.seg_ss.base       = 0;
@@ -2511,6 +2518,8 @@ syscall_op(UNUSED(uint32_t fetchdat))
     cpu_state.seg_cs.checked    = 1;
     mem_held_release();
     oldcpl                      = 0;
+    if (UNLIKELY(mem_fastmem_active))
+        mem_fastmem_sync_cpl(0u);
 
     /* SS */
     SS                          = (AMD_SYSCALL_SB + 8) & 0xfffc;

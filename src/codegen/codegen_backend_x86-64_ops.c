@@ -763,6 +763,21 @@ host_x86_MOV32_REG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int
     emit_mem(block, 0, 0, 0, 1, 0x8b, dst_reg, base_reg, index_reg, 0, 0, DISP_AUTO, 0, 0); /*MOV dst_reg, L[base_reg + index_reg]*/
 }
 void
+host_x86_MOV8_REG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int index_reg, int32_t disp)
+{
+    emit_mem(block, 0, 0, 1, 1, 0x8a, dst_reg, base_reg, index_reg, 0, disp, DISP_AUTO, 0, 0); /*MOV dst_reg, B[base_reg + index_reg + disp]*/
+}
+void
+host_x86_MOV16_REG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int index_reg, int32_t disp)
+{
+    emit_mem(block, 0x66, 0, 0, 1, 0x8b, dst_reg, base_reg, index_reg, 0, disp, DISP_AUTO, 0, 0); /*MOV dst_reg, W[base_reg + index_reg + disp]*/
+}
+void
+host_x86_MOV32_REG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int index_reg, int32_t disp)
+{
+    emit_mem(block, 0, 0, 0, 1, 0x8b, dst_reg, base_reg, index_reg, 0, disp, DISP_AUTO, 0, 0); /*MOV dst_reg, L[base_reg + index_reg + disp]*/
+}
+void
 host_x86_MOV8_REG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp)
 {
     emit_mem(block, 0, 0, 1, 1, 0x8a, dst_reg, base_reg, NO_INDEX, 0, disp, DISP_AUTO, 0, 0); /*MOV dst_reg, B[base_reg + disp]*/

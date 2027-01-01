@@ -23,6 +23,7 @@ add_library(mem OBJECT
     intel_flash.c
     intel_flash_e28f0xx.c
     mem.c
+    mem_fastmem.c
     mmu_2386.c
     nmc93cxx.c
     pc98_bios_patch.c

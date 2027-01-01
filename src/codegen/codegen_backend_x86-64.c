@@ -6,6 +6,7 @@
 #    include <86box/86box.h>
 #    include "cpu.h"
 #    include <86box/mem.h>
+#    include <86box/mem_fastmem.h>
 #    include <86box/plat.h>
 #    include <86box/cpu_profile.h>
 
@@ -256,6 +257,7 @@ static void emit_disarm_if_events(codeblock_t *block);
 int codegen_has_sse41 = 0;
 int codegen_has_fma   = 0;
 int codegen_has_avx2  = 0;
+int codegen_fastmem_r12_active = 0;
 
 host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS] = {
   /*R12-R15 are callee-saved and already saved by the block prologue (R12 is
@@ -4725,6 +4727,8 @@ codegen_backend_prologue(codeblock_t *block)
     }
     if (block->flags & CODEBLOCK_NO_IMMEDIATES)
         host_x86_MOV64_REG_IMM(block, REG_R12, ((uintptr_t) ram) + 2147483648ULL);
+    else if (codegen_fastmem_r12_active)
+        host_x86_MOV64_REG_ABS(block, REG_R12, &mem_fastmem_read_base);
 }
 
 #    ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
@@ -5726,6 +5730,7 @@ codegen_direct_reset_all(void)
 {
     codegen_direct_unlink_all();
     codegen_direct_init();
+    mem_fastmem_clear_all();
 }
 
 void

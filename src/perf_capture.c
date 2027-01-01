@@ -42,6 +42,7 @@
 #include <86box/sound.h>
 #include <86box/mouse.h>
 #include <86box/network.h>
+#include <86box/mem_fastmem.h>
 #include <86box/plat.h>
 #include <86box/runctl.h>
 #include <86box/thread.h>
@@ -614,6 +615,15 @@ write_perf_report(const char *path, double wall_s)
     }
     fprintf(f, "  Dynarec     : %s (force_interpreter=%d)\n",
             cpu_use_dynarec ? "ON" : "OFF", cpu_force_interpreter ? 1 : 0);
+    fprintf(f, "  Fastmem     : %s%s\n",
+            mem_fastmem_enabled ? "ON" : "OFF",
+            mem_fastmem_enabled ? (mem_fastmem_active ? " (active, 8x4GB)" : " (fallback)") : "");
+    if (mem_fastmem_active) {
+        char fms[256];
+        mem_fastmem_format_stats(fms, sizeof(fms));
+        if (fms[0])
+            fprintf(f, "                %s\n", fms);
+    }
     if (cpu_dynamic_throttle) {
         const int duty = runctl_cpu_duty_avg_permille();
         fprintf(f, "  Dynamic Clk : ON (floor=%d%%, duty=%.1f%%, ~%.0f MHz)\n",

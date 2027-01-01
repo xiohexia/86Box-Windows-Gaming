@@ -1,0 +1,1515 @@
+/*
+ * 86Box    A hypervisor and IBM PC system emulator that specializes in
+ *          running old operating systems and software designed for IBM
+ *          PC systems and compatibles from 1981 through fairly recent
+ *          system designs based on the PCI bus.
+ *
+ *          This file is part of the 86Box distribution.
+ *
+ *          Fastmem 4 GB multi-ASID / dual-CPL virtual-memory shadow arenas
+ *          for Windows x64 dynarec.
+ *
+ *          Architecture (Phase 1 + Phase 2 Read-Only Flat-32):
+ *          - Guest RAM is backed by a pagefile section (CreateFileMappingW)
+ *            mapped linearly at ram[] for full CPU/DMA/snapshot coherence.
+ *          - Up to FASTMEM_NUM_ARENAS (8) separate 4 GB + 128 KB placeholder
+ *            arenas (64 KB pre-guard + 4 GB linear space + 64 KB post-guard)
+ *            are reserved via VirtualAlloc2 (0 physical commit).
+ *          - Each arena caches a distinct (CPL3, paging, PSE, process PDE set)
+ *            context: Ring-0 and Ring-3 never evict each other's mappings, and
+ *            Win98 PDE-swap / Win2k CR3 process switches preserve hot game
+ *            mappings across context switches with zero UnmapViewOfFile2 calls.
+ *          - Re-entering a cached arena validates only its active PDEs against
+ *            live guest page tables (2 ns skip when write-watched PT is clean;
+ *            surgical per-page unmap when a PTE actually changed).
+ *          - A Vectored Exception Handler (VEH) intercepts read faults from
+ *            registered JIT load sites, maps valid RAM pages directly or
+ *            redirects to the site's slow stub, and backpatches persistent
+ *            non-RAM (MMIO/VRAM/ROM/guard) sites in-place to JMP rel32.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <inttypes.h>
+#include <86box/86box.h>
+#include <86box/mem.h>
+#include <86box/mem_fastmem.h>
+
+#ifdef USE_FASTMEM
+int mem_fastmem_enabled = 1;
+#else
+int mem_fastmem_enabled = 0;
+#endif
+
+#ifdef USE_FASTMEM
+
+#    include <stdatomic.h>
+#    include <windows.h>
+#    include "cpu.h"
+#    include "x86.h"
+#    include "../codegen/codegen_allocator.h"
+
+#    ifndef MEM_RESERVE_PLACEHOLDER
+#        define MEM_RESERVE_PLACEHOLDER 0x00040000UL
+#    endif
+#    ifndef MEM_REPLACE_PLACEHOLDER
+#        define MEM_REPLACE_PLACEHOLDER 0x00004000UL
+#    endif
+#    ifndef MEM_PRESERVE_PLACEHOLDER
+#        define MEM_PRESERVE_PLACEHOLDER 0x00000002UL
+#    endif
+
+#    ifndef LOOKUP_HI_FIRST
+#        define LOOKUP_HI_FIRST 16u
+#    endif
+
+typedef PVOID(WINAPI *pfn_VirtualAlloc2_t)(
+    HANDLE Process,
+    PVOID  BaseAddress,
+    SIZE_T Size,
+    ULONG  AllocationType,
+    ULONG  PageProtection,
+    PVOID  ExtendedParameters,
+    ULONG  ParameterCount);
+
+typedef PVOID(WINAPI *pfn_MapViewOfFile3_t)(
+    HANDLE  FileMapping,
+    HANDLE  Process,
+    PVOID   BaseAddress,
+    ULONG64 Offset,
+    SIZE_T  ViewSize,
+    ULONG   AllocationType,
+    ULONG   PageProtection,
+    PVOID   ExtendedParameters,
+    ULONG   ParameterCount);
+
+typedef BOOL(WINAPI *pfn_UnmapViewOfFile2_t)(
+    HANDLE Process,
+    PVOID  BaseAddress,
+    ULONG  UnmapFlags);
+
+#    define FASTMEM_NUM_ARENAS          8u
+#    define FASTMEM_GUARD_SIZE          (65536ULL)
+#    define FASTMEM_ARENA_SIZE          (1ULL << 32)
+#    define FASTMEM_TOTAL_SIZE          (FASTMEM_ARENA_SIZE + 2ULL * FASTMEM_GUARD_SIZE)
+#    define FASTMEM_NUM_VPAGES          1048576u
+#    define FASTMEM_BM_WORDS            (FASTMEM_NUM_VPAGES / 64u)
+#    define FASTMEM_MAX_PAGES           65536u
+#    define FASTMEM_RING_SIZE           131072u
+#    define FASTMEM_RING_MASK           (FASTMEM_RING_SIZE - 1u)
+
+#    define FM_PT_SEQ_SIZE              131072u
+#    define FM_PT_SEQ_MASK              (FM_PT_SEQ_SIZE - 1u)
+
+#    define FASTMEM_SITE_MAX            1048576u
+#    define FASTMEM_HASH_BITS           21u
+#    define FASTMEM_HASH_SIZE           (1u << FASTMEM_HASH_BITS)
+#    define FASTMEM_HASH_MASK           (FASTMEM_HASH_SIZE - 1u)
+#    define FASTMEM_SITE_NONE           0xffffffffu
+#    define FASTMEM_BACKPATCH_THRESHOLD 4u
+#    define FASTMEM_VPAGE_CHURN_LIMIT   8u
+
+typedef struct fastmem_arena_t {
+    uint8_t  *alloc;
+    uintptr_t read_base;
+
+    /* Lazily allocated on first activation of this arena. */
+    uint64_t *split_bm;
+    uint64_t *mapped_bm;
+    uint32_t *mapped_pfn;
+    uint32_t *ring;
+    uint8_t  *vpage_churn;
+
+    uint32_t  shadow_pde[1024];
+    uint32_t  pt_seq[1024];
+    uint32_t  pt_global_gen[1024];
+    uint16_t  pidx_cnt[1024];
+    uint64_t  pidx_bm[16];
+
+    uint32_t  ring_head;
+    uint32_t  ring_tail;
+    uint32_t  mapped_cnt;
+
+    uint8_t   valid;
+    uint8_t   paging;
+    uint8_t   pse_on;
+    uint8_t   cpl3;
+    uint32_t  cr3_phys;
+    uint64_t  pd_sig;
+    uint64_t  last_use;
+} fastmem_arena_t;
+
+typedef struct fastmem_site_t {
+    uintptr_t insn_rip;
+    uintptr_t slow_stub_rip;
+    uint32_t  next_in_chunk;
+    uint32_t  chunk_idx;
+    uint16_t  nonram_faults;
+    uint8_t   backpatched;
+    uint8_t   in_use;
+    uint32_t  pad;
+} fastmem_site_t;
+
+int       mem_fastmem_active        = 0;
+int       mem_fastmem_sites_full    = 0;
+uintptr_t mem_fastmem_read_base     = 0;
+uint32_t  mem_fastmem_active_cpl3   = 0xffffffffu;
+uint32_t  mem_fastmem_pending_vpage = 0xffffffffu;
+
+static pfn_VirtualAlloc2_t    pVirtualAlloc2    = NULL;
+static pfn_MapViewOfFile3_t   pMapViewOfFile3   = NULL;
+static pfn_UnmapViewOfFile2_t pUnmapViewOfFile2 = NULL;
+
+static int       fm_api_checked     = 0;
+static int       fm_api_ok          = 0;
+static int       fm_arena_ready     = 0;
+static int       fm_ram_is_section  = 0;
+static int       fm_log_enabled     = 0;
+static int       fm_atexit_reg      = 0;
+static int       fm_stats_logged    = 0;
+
+static HANDLE    fm_section         = NULL;
+static uint8_t  *fm_ram_view        = NULL;
+static size_t    fm_section_size    = 0;
+static PVOID     fm_veh_handle      = NULL;
+
+static uintptr_t fm_jit_base        = 0;
+static uintptr_t fm_jit_end         = 0;
+
+/* Multi-ASID arena pool (protected by fm_lock). */
+static atomic_flag     fm_lock            = ATOMIC_FLAG_INIT;
+static fastmem_arena_t fm_arenas[FASTMEM_NUM_ARENAS];
+static uint32_t        fm_num_arenas      = 0;
+static uint32_t        fm_cur_arena       = 0;
+static int             fm_cpl_fast_idx[2] = { -1, -1 };
+static int             fm_cpl_last_idx[2] = { -1, -1 };
+static uint64_t        fm_lru_clock       = 0;
+static uint32_t        fm_total_mapped    = 0;
+
+/* Page-table write sequence numbers (bumped by mem_pt_on_write / disarm). */
+static uint32_t        fm_pt_write_seq[FM_PT_SEQ_SIZE];
+static uint32_t        fm_pt_global_gen   = 1u;
+
+/* JIT site hash table + per-chunk linked lists (CPU thread only). */
+static fastmem_site_t *fm_sites          = NULL;
+static uint32_t       *fm_hash           = NULL;
+static uint32_t       *fm_chunk_head     = NULL;
+static uint32_t        fm_site_free_head = FASTMEM_SITE_NONE;
+static uint32_t        fm_site_live      = 0;
+static uint32_t        fm_site_peak      = 0;
+static uint32_t        fm_pending_idx    = FASTMEM_SITE_NONE;
+
+/* Telemetry counters (printed when FASTMEM_LOG=1). */
+static uint64_t fm_stat_veh_total        = 0;
+static uint64_t fm_stat_veh_map_direct   = 0;
+static uint64_t fm_stat_map_eager        = 0;
+static uint64_t fm_stat_veh_slow_miss    = 0;
+static uint64_t fm_stat_veh_slow_guard   = 0;
+static uint64_t fm_stat_veh_slow_nonram  = 0;
+static uint64_t fm_stat_veh_slow_churn   = 0;
+static uint64_t fm_stat_veh_slow_already = 0;
+static uint64_t fm_stat_backpatched      = 0;
+static uint64_t fm_stat_splits           = 0;
+static uint64_t fm_stat_unmaps           = 0;
+static uint64_t fm_stat_unmap_invlpg     = 0;
+static uint64_t fm_stat_unmap_reval      = 0;
+static uint64_t fm_stat_unmap_evict_ar   = 0;
+static uint64_t fm_stat_unmap_flush      = 0;
+static uint64_t fm_stat_flushes          = 0;
+static uint64_t fm_stat_evictions        = 0;
+static uint64_t fm_stat_ctx_switches     = 0;
+static uint64_t fm_stat_cpl_fast         = 0;
+static uint64_t fm_stat_cr3_fast         = 0;
+static uint64_t fm_stat_ctx_hits         = 0;
+static uint64_t fm_stat_ctx_misses       = 0;
+static uint64_t fm_stat_pt_skips         = 0;
+static uint64_t fm_stat_pt_scans         = 0;
+static uint64_t fm_stat_veh_inv          = 0;
+static uint64_t fm_stat_veh_cpl_mis      = 0;
+static uint64_t fm_stat_veh_cr3_mis      = 0;
+static uint32_t fm_stat_mis_logged       = 0;
+static uint64_t fm_stat_map_fail         = 0;
+static uint64_t fm_stat_split_fail       = 0;
+static uint64_t fm_stat_site_overflow    = 0;
+static uint32_t fm_stat_map_peak         = 0;
+static uint32_t fm_stat_bp_logged        = 0;
+
+static inline void
+fm_lock_acquire(void)
+{
+    while (atomic_flag_test_and_set_explicit(&fm_lock, memory_order_acquire)) {
+#    if defined(__GNUC__) || defined(__clang__)
+        __builtin_ia32_pause();
+#    endif
+    }
+}
+
+static inline void
+fm_lock_release(void)
+{
+    atomic_flag_clear_explicit(&fm_lock, memory_order_release);
+}
+
+static inline uint32_t
+fm_hash_rip(uintptr_t rip)
+{
+    uint64_t x = (uint64_t) rip;
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return (uint32_t) x & FASTMEM_HASH_MASK;
+}
+
+static inline int
+fm_jit_bounds_ready(void)
+{
+    if (UNLIKELY(fm_jit_base == 0))
+        codegen_allocator_get_bounds(&fm_jit_base, &fm_jit_end);
+    return fm_jit_base != 0;
+}
+
+static uint32_t
+fm_site_find_idx(uintptr_t insn_rip)
+{
+    uint32_t slot = fm_hash_rip(insn_rip);
+
+    while (1) {
+        const uint32_t entry = fm_hash[slot];
+        if (entry == 0u)
+            return FASTMEM_SITE_NONE;
+        const uint32_t idx = entry - 1u;
+        if (fm_sites[idx].insn_rip == insn_rip)
+            return idx;
+        slot = (slot + 1u) & FASTMEM_HASH_MASK;
+    }
+}
+
+static void
+fm_hash_insert(uint32_t idx, uintptr_t insn_rip)
+{
+    uint32_t slot = fm_hash_rip(insn_rip);
+
+    while (fm_hash[slot] != 0u)
+        slot = (slot + 1u) & FASTMEM_HASH_MASK;
+    fm_hash[slot] = idx + 1u;
+}
+
+/* Knuth Algorithm R backward-shift deletion: zero tombstones, O(1) lookup forever. */
+static void
+fm_hash_delete(uintptr_t insn_rip)
+{
+    uint32_t slot = fm_hash_rip(insn_rip);
+
+    while (1) {
+        const uint32_t entry = fm_hash[slot];
+        if (entry == 0u)
+            return;
+        if (fm_sites[entry - 1u].insn_rip == insn_rip)
+            break;
+        slot = (slot + 1u) & FASTMEM_HASH_MASK;
+    }
+
+    uint32_t empty = slot;
+    uint32_t scan  = (slot + 1u) & FASTMEM_HASH_MASK;
+    while (fm_hash[scan] != 0u) {
+        const uint32_t entry   = fm_hash[scan];
+        const uint32_t home    = fm_hash_rip(fm_sites[entry - 1u].insn_rip);
+        const uint32_t d_empty = (empty - home) & FASTMEM_HASH_MASK;
+        const uint32_t d_scan  = (scan - home) & FASTMEM_HASH_MASK;
+
+        if (d_empty < d_scan) {
+            fm_hash[empty] = entry;
+            empty          = scan;
+        }
+        scan = (scan + 1u) & FASTMEM_HASH_MASK;
+    }
+    fm_hash[empty] = 0u;
+}
+
+static int
+fm_arena_ensure_tables_locked(fastmem_arena_t *ar)
+{
+    if (ar->mapped_bm != NULL) {
+        if (!ar->cpl3 && (ar->vpage_churn == NULL))
+            ar->vpage_churn = (uint8_t *) calloc(FASTMEM_NUM_VPAGES, sizeof(uint8_t));
+        return 1;
+    }
+
+    ar->split_bm    = (uint64_t *) calloc(FASTMEM_BM_WORDS, sizeof(uint64_t));
+    ar->mapped_bm   = (uint64_t *) calloc(FASTMEM_BM_WORDS, sizeof(uint64_t));
+    ar->mapped_pfn  = (uint32_t *) calloc(FASTMEM_NUM_VPAGES, sizeof(uint32_t));
+    ar->ring        = (uint32_t *) calloc(FASTMEM_RING_SIZE, sizeof(uint32_t));
+    ar->vpage_churn = ar->cpl3 ? NULL : (uint8_t *) calloc(FASTMEM_NUM_VPAGES, sizeof(uint8_t));
+
+    if (!ar->split_bm || !ar->mapped_bm || !ar->mapped_pfn || !ar->ring || (!ar->cpl3 && !ar->vpage_churn)) {
+        free(ar->split_bm);
+        free(ar->mapped_bm);
+        free(ar->mapped_pfn);
+        free(ar->ring);
+        free(ar->vpage_churn);
+        ar->split_bm = ar->mapped_bm = NULL;
+        ar->mapped_pfn = ar->ring = NULL;
+        ar->vpage_churn           = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+static inline int
+fm_vpage_is_churning(const fastmem_arena_t *ar, uint32_t vpage)
+{
+    /* Only quarantine ephemeral Ring-0 scratch windows (e.g. VxD/VMM sliding
+       mappings); never quarantine Ring-3 user-space virtual addresses, which
+       games legitimately reuse across streaming world alloc/free cycles. */
+    return (!ar->cpl3) && (ar->vpage_churn != NULL) && (ar->vpage_churn[vpage] >= FASTMEM_VPAGE_CHURN_LIMIT);
+}
+
+static void
+fm_unmap_page_locked(fastmem_arena_t *ar, uint32_t vpage, int count_churn)
+{
+    if (ar->mapped_bm == NULL)
+        return;
+
+    const uint32_t word = vpage >> 6;
+    const uint64_t bit  = 1ULL << (vpage & 63u);
+
+    if (!(ar->mapped_bm[word] & bit))
+        return;
+
+    ar->mapped_bm[word] &= ~bit;
+    if (ar->mapped_cnt > 0u)
+        ar->mapped_cnt--;
+    if (fm_total_mapped > 0u)
+        fm_total_mapped--;
+
+    if (count_churn && !ar->cpl3 && (ar->vpage_churn != NULL) && (ar->vpage_churn[vpage] < 255u))
+        ar->vpage_churn[vpage]++;
+
+    const uint32_t pidx = vpage >> 10;
+    if (ar->pidx_cnt[pidx] > 0u) {
+        if (--ar->pidx_cnt[pidx] == 0u) {
+            ar->pidx_bm[pidx >> 6] &= ~(1ULL << (pidx & 63u));
+            ar->shadow_pde[pidx] = 0u;
+        }
+    }
+
+    void *target = (void *) (ar->read_base + ((uintptr_t) vpage << 12));
+    pUnmapViewOfFile2(GetCurrentProcess(), target, MEM_PRESERVE_PLACEHOLDER);
+    fm_stat_unmaps++;
+}
+
+static uint32_t
+fm_unmap_pidx_locked(fastmem_arena_t *ar, uint32_t pidx, int count_churn)
+{
+    uint32_t cnt = 0u;
+
+    if ((ar->mapped_bm == NULL) || (ar->pidx_cnt[pidx] == 0u))
+        return 0u;
+
+    const uint32_t base_w = pidx << 4;
+    for (uint32_t j = 0; j < 16u; j++) {
+        uint64_t bits = ar->mapped_bm[base_w + j];
+        while (bits) {
+            const uint32_t b     = (uint32_t) __builtin_ctzll(bits);
+            const uint32_t vpage = ((base_w + j) << 6) | b;
+            bits &= bits - 1ULL;
+            fm_unmap_page_locked(ar, vpage, count_churn);
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+static uint32_t
+fm_flush_arena_locked(fastmem_arena_t *ar)
+{
+    uint32_t cnt = 0u;
+
+    if ((ar->mapped_bm != NULL) && (ar->mapped_cnt != 0u)) {
+        for (uint32_t w = 0; w < 16u; w++) {
+            uint64_t pbits = ar->pidx_bm[w];
+            while (pbits) {
+                const uint32_t pb   = (uint32_t) __builtin_ctzll(pbits);
+                const uint32_t pidx = (w << 6) | pb;
+                pbits &= pbits - 1ULL;
+                cnt += fm_unmap_pidx_locked(ar, pidx, 0);
+            }
+        }
+    }
+    if (ar->vpage_churn != NULL)
+        memset(ar->vpage_churn, 0, FASTMEM_NUM_VPAGES);
+    ar->ring_head = 0u;
+    ar->ring_tail = 0u;
+    ar->valid     = 0u;
+    return cnt;
+}
+
+static void
+fm_evict_if_needed_locked(fastmem_arena_t *ar)
+{
+    /* Only evict live pages when ar->mapped_cnt actually hits FASTMEM_MAX_PAGES. */
+    while ((ar->ring_head - ar->ring_tail) >= FASTMEM_RING_SIZE) {
+        if (ar->ring_tail == ar->ring_head)
+            break;
+        const uint32_t old_vpage = ar->ring[ar->ring_tail & FASTMEM_RING_MASK];
+        ar->ring_tail++;
+        if (ar->mapped_cnt >= FASTMEM_MAX_PAGES) {
+            if (ar->mapped_bm[old_vpage >> 6] & (1ULL << (old_vpage & 63u))) {
+                fm_unmap_page_locked(ar, old_vpage, 0);
+                fm_stat_evictions++;
+            }
+        }
+    }
+    while (ar->mapped_cnt >= FASTMEM_MAX_PAGES) {
+        if (ar->ring_tail == ar->ring_head)
+            break;
+        const uint32_t old_vpage = ar->ring[ar->ring_tail & FASTMEM_RING_MASK];
+        ar->ring_tail++;
+        if (ar->mapped_bm[old_vpage >> 6] & (1ULL << (old_vpage & 63u))) {
+            fm_unmap_page_locked(ar, old_vpage, 0);
+            fm_stat_evictions++;
+        }
+    }
+}
+
+static int
+fm_map_page_locked(fastmem_arena_t *ar, uint32_t vpage, uint64_t ram_offset,
+                   uint32_t pde_masked, uint32_t pt_pfn, int record_pde)
+{
+    if (!fm_arena_ready || (fm_section == NULL) || !ar->valid)
+        return 0;
+    if ((vpage < LOOKUP_HI_FIRST) || (vpage >= FASTMEM_NUM_VPAGES))
+        return 0;
+    if ((ram_offset & 0xfffULL) || ((ram_offset + 4096ULL) > fm_section_size))
+        return 0;
+    if (!fm_arena_ensure_tables_locked(ar))
+        return 0;
+
+    const uint32_t word = vpage >> 6;
+    const uint64_t bit  = 1ULL << (vpage & 63u);
+
+    if (ar->mapped_bm[word] & bit)
+        return 1;
+
+    fm_evict_if_needed_locked(ar);
+
+    void *target = (void *) (ar->read_base + ((uintptr_t) vpage << 12));
+    if (!(ar->split_bm[word] & bit)) {
+        if (!VirtualFree(target, 4096, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            const DWORD err = GetLastError();
+            /* ERROR_INVALID_ADDRESS (487) occurs harmlessly when both adjacent
+               pages were already split, leaving this exact 4 KB slot isolated. */
+            if (err != ERROR_INVALID_ADDRESS) {
+                fm_stat_split_fail++;
+                return 0;
+            }
+        }
+        ar->split_bm[word] |= bit;
+        fm_stat_splits++;
+    }
+
+    void *mapped = pMapViewOfFile3(fm_section, GetCurrentProcess(), target,
+                                   ram_offset, 4096,
+                                   MEM_REPLACE_PLACEHOLDER, PAGE_READONLY,
+                                   NULL, 0);
+    if (mapped == NULL) {
+        fm_stat_map_fail++;
+        return 0;
+    }
+
+    ar->mapped_bm[word] |= bit;
+    ar->mapped_pfn[vpage] = (uint32_t) (ram_offset >> 12);
+    ar->mapped_cnt++;
+    fm_total_mapped++;
+    if (fm_total_mapped > fm_stat_map_peak)
+        fm_stat_map_peak = fm_total_mapped;
+
+    const uint32_t pidx = vpage >> 10;
+    if (ar->pidx_cnt[pidx]++ == 0u) {
+        ar->pidx_bm[pidx >> 6] |= (1ULL << (pidx & 63u));
+        if (record_pde) {
+            ar->shadow_pde[pidx]    = pde_masked;
+            ar->pt_global_gen[pidx] = fm_pt_global_gen;
+            if (pt_pfn != 0xffffffffu) {
+                mem_fastmem_pt_watch_check_arm(pt_pfn);
+                ar->pt_seq[pidx] = fm_pt_write_seq[pt_pfn & FM_PT_SEQ_MASK];
+            } else {
+                ar->pt_seq[pidx] = 0u;
+            }
+        }
+    }
+
+    ar->ring[ar->ring_head & FASTMEM_RING_MASK] = vpage;
+    ar->ring_head++;
+    return 1;
+}
+
+static inline int
+fm_decode_ram_offset(uint32_t vpage, uintptr_t rl_ptr, uint64_t *ram_offset_out)
+{
+    const uint64_t ram_bytes = (uint64_t) mem_size << 10;
+
+    if ((rl_ptr == (uintptr_t) LOOKUP_INV) || (ram == NULL) || (ram_bytes == 0ULL))
+        return 0;
+    if (!mem_a20_state || cpu_dr_armed)
+        return 0;
+
+    const uintptr_t host_ptr = rl_ptr + ((uintptr_t) vpage << 12);
+    const uintptr_t ram_base = (uintptr_t) ram;
+    if ((host_ptr < ram_base) || (host_ptr >= (ram_base + (uintptr_t) ram_bytes)))
+        return 0;
+
+    const uint64_t off = (uint64_t) (host_ptr - ram_base);
+    if ((off & 0xfffULL) || ((off + 4096ULL) > ram_bytes) || ((off + 4096ULL) > (uint64_t) fm_section_size))
+        return 0;
+
+    *ram_offset_out = off;
+    return 1;
+}
+
+/* Verify that vpage -> ram_off matches the live guest page table of arena `ar`
+   (including Present, Accessed, and Ring-3 User bits). */
+static int
+fm_verify_live_pt_for_map(const fastmem_arena_t *ar, uint32_t vpage, uint64_t ram_off,
+                          uint32_t *pde_masked_out, uint32_t *pt_pfn_out)
+{
+    if (!ar->paging) {
+        *pde_masked_out = 0u;
+        *pt_pfn_out     = 0xffffffffu;
+        return 1;
+    }
+
+    const uint32_t *pd = mem_fastmem_pt_ptr(ar->cr3_phys);
+    if (pd == NULL)
+        return 0;
+
+    const uint32_t pidx     = vpage >> 10;
+    const uint32_t pde      = pd[pidx];
+    const uint32_t need     = ar->cpl3 ? 0x25u : 0x21u; /* Present | Accessed [| User] */
+    const uint32_t pde_mask = pde & ~0x40u;
+
+    if ((pde & need) != need)
+        return 0;
+
+    if ((ar->pidx_cnt[pidx] > 0u) && (ar->shadow_pde[pidx] != pde_mask))
+        return 0;
+
+    if (ar->pse_on && (pde & 0x80u)) {
+        if ((cpu_features & CPU_FEATURE_PSE36) && (pde & 0x1e000u))
+            return 0;
+        const uint32_t pse_pa = (pde & ~0x3fffffu) | ((vpage & 0x3ffu) << 12);
+        if ((uint64_t) pse_pa != ram_off)
+            return 0;
+        *pde_masked_out = pde_mask;
+        *pt_pfn_out     = 0xffffffffu;
+        return 1;
+    }
+
+    const uint32_t  pt_phys = pde & ~0xfffu;
+    const uint32_t *pt      = mem_fastmem_pt_ptr(pt_phys);
+    if (pt == NULL)
+        return 0;
+
+    const uint32_t pte = pt[vpage & 0x3ffu];
+    if ((pte & need) != need)
+        return 0;
+    if ((uint64_t) (pte & ~0xfffu) != ram_off)
+        return 0;
+
+    *pde_masked_out = pde_mask;
+    *pt_pfn_out     = pt_phys >> 12;
+    return 1;
+}
+
+static uint64_t
+fm_compute_pd_sig(const uint32_t *pd)
+{
+    uint64_t h = 0xcbf29ce484222325ULL;
+
+    for (uint32_t i = 0; i < 512u; i++) {
+        const uint32_t v = pd[i] & ~0x60u;
+        if (v != 0u) {
+            h ^= ((uint64_t) i << 32) | (uint64_t) v;
+            h *= 0x100000001b3ULL;
+        }
+    }
+    return h;
+}
+
+/* Validate only `ar`'s active PDEs against the live guest page tables. */
+static void
+fm_revalidate_arena_locked(fastmem_arena_t *ar, const uint32_t *pd, uint32_t cur_pse, uint32_t need)
+{
+    if (ar->mapped_cnt == 0u)
+        return;
+
+    for (uint32_t w = 0; w < 16u; w++) {
+        uint64_t pbits = ar->pidx_bm[w];
+        while (pbits) {
+            const uint32_t pb   = (uint32_t) __builtin_ctzll(pbits);
+            const uint32_t pidx = (w << 6) | pb;
+            pbits &= pbits - 1ULL;
+
+            const uint32_t pde      = pd[pidx];
+            const uint32_t pde_mask = pde & ~0x40u;
+
+            if ((pde & need) != need) {
+                fm_stat_unmap_reval += fm_unmap_pidx_locked(ar, pidx, 1);
+                continue;
+            }
+            if (cur_pse && (pde & 0x80u)) {
+                if (((cpu_features & CPU_FEATURE_PSE36) && (pde & 0x1e000u))
+                    || (ar->shadow_pde[pidx] != pde_mask)) {
+                    fm_stat_unmap_reval += fm_unmap_pidx_locked(ar, pidx, 1);
+                } else {
+                    fm_stat_pt_skips++;
+                }
+                continue;
+            }
+
+            const uint32_t pt_phys = pde & ~0xfffu;
+            const uint32_t pt_pfn  = pt_phys >> 12;
+
+            if ((ar->shadow_pde[pidx] == pde_mask)
+                && (ar->pt_global_gen[pidx] == fm_pt_global_gen)
+                && mem_fastmem_pt_watch_check_arm(pt_pfn)
+                && (fm_pt_write_seq[pt_pfn & FM_PT_SEQ_MASK] == ar->pt_seq[pidx])) {
+                fm_stat_pt_skips++;
+                continue;
+            }
+
+            fm_stat_pt_scans++;
+            const uint32_t *pt = mem_fastmem_pt_ptr(pt_phys);
+            if (pt == NULL) {
+                fm_stat_unmap_reval += fm_unmap_pidx_locked(ar, pidx, 1);
+                continue;
+            }
+
+            const uint32_t base_need = ar->cpl3 ? 0x05u : 0x01u;
+            const uint32_t base_w    = pidx << 4;
+            for (uint32_t j = 0; j < 16u; j++) {
+                uint64_t bits = ar->mapped_bm[base_w + j];
+                while (bits) {
+                    const uint32_t b     = (uint32_t) __builtin_ctzll(bits);
+                    const uint32_t vpage = ((base_w + j) << 6) | b;
+                    bits &= bits - 1ULL;
+
+                    const uint32_t pte = pt[vpage & 0x3ffu];
+                    if (((pte & need) != need) || ((pte >> 12) != ar->mapped_pfn[vpage])) {
+                        /* Only count true remaps/unmaps toward churn quarantine;
+                           OS working-set aging that merely clears the Accessed
+                           bit (0x20) on an unchanged PFN must never quarantine
+                           hot game pages. */
+                        const int real_remap = (((pte & base_need) != base_need)
+                                                || ((pte >> 12) != ar->mapped_pfn[vpage])) ? 1 : 0;
+                        fm_unmap_page_locked(ar, vpage, real_remap);
+                        fm_stat_unmap_reval++;
+                    }
+                }
+            }
+            if (ar->pidx_cnt[pidx] > 0u) {
+                ar->shadow_pde[pidx]    = pde_mask;
+                ar->pt_global_gen[pidx] = fm_pt_global_gen;
+                mem_fastmem_pt_watch_check_arm(pt_pfn);
+                ar->pt_seq[pidx]        = fm_pt_write_seq[pt_pfn & FM_PT_SEQ_MASK];
+            }
+        }
+    }
+}
+
+/* Select or switch to the best arena for the current (CPL3, paging, CR3, PD)
+   state and validate only its active PDEs against the live guest page tables. */
+static void
+fm_select_and_validate_context(uint32_t cur_cpl3, int pde_unchanged_hint)
+{
+    if (!fm_arena_ready || !mem_fastmem_active)
+        return;
+
+    mem_fastmem_pending_vpage = 0xffffffffu;
+    fm_pending_idx            = FASTMEM_SITE_NONE;
+
+    const int paging_on = ((cr0 >> 31) && !(cr4 & CR4_PAE) && !mem_held_num
+                           && mem_a20_state && !cpu_dr_armed) ? 1 : 0;
+    const uint32_t cur_cr3 = cr3 & ~0xfffu;
+    const uint32_t cur_pse = (cr4 & CR4_PSE) ? 1u : 0u;
+    const uint32_t *pd     = paging_on ? mem_fastmem_pt_ptr(cur_cr3) : NULL;
+
+    fm_lock_acquire();
+
+    /* Fast path when PDEs did not change since the last CR3 and this CPL's
+       cached arena still matches (paging, CPL3, CR3, PSE): skip PD hashing
+       and the 8-arena overlap scan, and validate only this arena's active PDEs. */
+    if (pde_unchanged_hint && paging_on && (pd != NULL)) {
+        const int last_a = fm_cpl_last_idx[cur_cpl3];
+        if (last_a >= 0) {
+            fastmem_arena_t *ar = &fm_arenas[last_a];
+            if (ar->valid && ar->paging && (ar->cpl3 == (uint8_t) cur_cpl3)
+                && (ar->cr3_phys == cur_cr3) && (ar->pse_on == (uint8_t) cur_pse)) {
+                const uint32_t need = cur_cpl3 ? 0x25u : 0x21u;
+                fm_stat_cr3_fast++;
+                fm_revalidate_arena_locked(ar, pd, cur_pse, need);
+                ar->last_use              = ++fm_lru_clock;
+                fm_cur_arena              = (uint32_t) last_a;
+                mem_fastmem_read_base     = ar->read_base;
+                mem_fastmem_active_cpl3   = cur_cpl3;
+                fm_cpl_fast_idx[cur_cpl3] = last_a;
+                fm_lock_release();
+                return;
+            }
+        }
+    }
+
+    fm_stat_ctx_switches++;
+
+    if (!paging_on || (pd == NULL)) {
+        /* Paging off / PAE / special mode: use arena 0 in non-paged mode. */
+        fastmem_arena_t *ar = &fm_arenas[0];
+        if (!ar->valid || ar->paging || (ar->cpl3 != (uint8_t) cur_cpl3)) {
+            fm_stat_unmap_evict_ar += fm_flush_arena_locked(ar);
+            ar->valid    = 1u;
+            ar->paging   = 0u;
+            ar->pse_on   = 0u;
+            ar->cpl3     = (uint8_t) cur_cpl3;
+            ar->cr3_phys = 0xffffffffu;
+            ar->pd_sig   = 0ULL;
+        }
+        ar->last_use              = ++fm_lru_clock;
+        fm_cur_arena              = 0u;
+        mem_fastmem_read_base     = ar->read_base;
+        mem_fastmem_active_cpl3   = cur_cpl3;
+        fm_cpl_fast_idx[cur_cpl3] = 0;
+        fm_cpl_last_idx[cur_cpl3] = 0;
+        fm_lock_release();
+        return;
+    }
+
+    const uint64_t cur_sig  = fm_compute_pd_sig(pd);
+    const uint32_t need     = cur_cpl3 ? 0x25u : 0x21u;
+    uint32_t       best_idx = 0xffffffffu;
+    int64_t        best_scr = -1;
+    uint32_t       free_idx = 0xffffffffu;
+    uint32_t       lru_idx  = 0u;
+    uint64_t       lru_use  = UINT64_MAX;
+
+    for (uint32_t a = 0; a < fm_num_arenas; a++) {
+        fastmem_arena_t *ar = &fm_arenas[a];
+
+        if (!ar->valid) {
+            if (free_idx == 0xffffffffu)
+                free_idx = a;
+            continue;
+        }
+        if (ar->last_use < lru_use) {
+            lru_use = ar->last_use;
+            lru_idx = a;
+        }
+        if (!ar->paging || (ar->cpl3 != (uint8_t) cur_cpl3) || (ar->pse_on != (uint8_t) cur_pse))
+            continue;
+
+        if (ar->mapped_cnt == 0u) {
+            if ((ar->cr3_phys == cur_cr3) && (ar->pd_sig == cur_sig) && (best_scr < 1)) {
+                best_idx = a;
+                best_scr = 1;
+            }
+            continue;
+        }
+
+        uint32_t preserved = 0u;
+        uint32_t lost      = 0u;
+        uint32_t priv_lost = 0u;
+
+        for (uint32_t w = 0; w < 16u; w++) {
+            uint64_t pbits = ar->pidx_bm[w];
+            while (pbits) {
+                const uint32_t pb   = (uint32_t) __builtin_ctzll(pbits);
+                const uint32_t pidx = (w << 6) | pb;
+                pbits &= pbits - 1ULL;
+
+                const uint32_t cnt      = ar->pidx_cnt[pidx];
+                const uint32_t live_pde = pd[pidx];
+                if (((live_pde & need) == need) && ((live_pde & ~0x40u) == ar->shadow_pde[pidx])) {
+                    preserved += cnt;
+                } else {
+                    lost += cnt;
+                    if (pidx < 512u)
+                        priv_lost += cnt;
+                }
+            }
+        }
+
+        /* Never hijack another process's hot private arena when an unused arena
+           is still free; otherwise accept any arena that preserves more than
+           it loses. */
+        if ((free_idx != 0xffffffffu) && (priv_lost > 32u))
+            continue;
+        if (preserved > lost) {
+            int64_t scr = (int64_t) preserved - (int64_t) lost;
+            if (ar->cr3_phys == cur_cr3)
+                scr += 16;
+            if (scr > best_scr) {
+                best_scr = scr;
+                best_idx = a;
+            }
+        }
+    }
+
+    fastmem_arena_t *ar;
+    if (best_idx != 0xffffffffu) {
+        fm_stat_ctx_hits++;
+        ar = &fm_arenas[best_idx];
+        fm_revalidate_arena_locked(ar, pd, cur_pse, need);
+    } else {
+        fm_stat_ctx_misses++;
+        best_idx = (free_idx != 0xffffffffu) ? free_idx : lru_idx;
+        ar       = &fm_arenas[best_idx];
+        fm_stat_unmap_evict_ar += fm_flush_arena_locked(ar);
+        ar->valid  = 1u;
+        ar->paging = 1u;
+        ar->pse_on = (uint8_t) cur_pse;
+        ar->cpl3   = (uint8_t) cur_cpl3;
+    }
+
+    ar->cr3_phys              = cur_cr3;
+    ar->pd_sig                = cur_sig;
+    ar->last_use              = ++fm_lru_clock;
+    fm_cur_arena              = best_idx;
+    mem_fastmem_read_base     = ar->read_base;
+    mem_fastmem_active_cpl3   = cur_cpl3;
+    fm_cpl_fast_idx[cur_cpl3] = (int) best_idx;
+    fm_cpl_last_idx[cur_cpl3] = (int) best_idx;
+    fm_lock_release();
+}
+
+static inline void
+fm_backpatch_site(fastmem_site_t *site, uint32_t reason_code, uintptr_t fault_addr, uintptr_t base)
+{
+    if (site->backpatched)
+        return;
+    const intptr_t rel = (intptr_t) site->slow_stub_rip - (intptr_t) (site->insn_rip + 5u);
+    if (rel != (int32_t) rel)
+        return;
+
+    uint8_t *p = (uint8_t *) site->insn_rip;
+    int32_t  r = (int32_t) rel;
+    p[0]       = 0xe9; /* JMP rel32 */
+    memcpy(p + 1, &r, sizeof(r));
+    site->backpatched = 1;
+    fm_stat_backpatched++;
+    if (fm_log_enabled && (fm_stat_bp_logged < 24u)) {
+        fm_stat_bp_logged++;
+        const uint32_t gpc = codegen_allocator_guest_pc_at((const void *) site->insn_rip);
+        const int64_t  va  = (int64_t) fault_addr - (int64_t) base;
+        pclog("FASTMEM BP #%u: guest_pc=0x%08x reason=%u guest_va=0x%" PRIx64 " (nf=%u)\n",
+              fm_stat_bp_logged, gpc, reason_code, (uint64_t) va, (unsigned) site->nonram_faults);
+    }
+}
+
+static LONG CALLBACK
+fastmem_veh(PEXCEPTION_POINTERS ep)
+{
+    if (!mem_fastmem_active || (ep == NULL) || (ep->ExceptionRecord == NULL) || (ep->ContextRecord == NULL))
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    const EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    if ((er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) || (er->NumberParameters < 2))
+        return EXCEPTION_CONTINUE_SEARCH;
+    /* Phase 2 is read-only Fastmem: only intercept read access violations. */
+    if (er->ExceptionInformation[0] != 0)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    const uintptr_t rip        = (uintptr_t) ep->ContextRecord->Rip;
+    const uintptr_t fault_addr = (uintptr_t) er->ExceptionInformation[1];
+    fastmem_arena_t *ar        = &fm_arenas[fm_cur_arena];
+    const uintptr_t arena_lo   = (uintptr_t) ar->alloc;
+    const uintptr_t arena_hi   = arena_lo + (uintptr_t) FASTMEM_TOTAL_SIZE;
+
+    if ((fault_addr < arena_lo) || (fault_addr >= arena_hi))
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (!fm_jit_bounds_ready() || (rip < fm_jit_base) || (rip >= fm_jit_end))
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    const uint32_t site_idx = fm_site_find_idx(rip);
+    if (site_idx == FASTMEM_SITE_NONE)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    fastmem_site_t *site = &fm_sites[site_idx];
+    fm_stat_veh_total++;
+
+    if (fm_pending_idx != FASTMEM_SITE_NONE) {
+        fastmem_site_t *prev = &fm_sites[fm_pending_idx];
+        if (prev->in_use && (prev->nonram_faults < 0xffffu))
+            prev->nonram_faults++;
+        fm_pending_idx            = FASTMEM_SITE_NONE;
+        mem_fastmem_pending_vpage = 0xffffffffu;
+    }
+
+    const uint32_t cur_cpl3 = (CPL == 3) ? 1u : 0u;
+    if (UNLIKELY(!ar->valid || (ar->cpl3 != (uint8_t) cur_cpl3)
+                 || (ar->paging && (ar->cr3_phys != (cr3 & ~0xfffu))))) {
+        if (!ar->valid)
+            fm_stat_veh_inv++;
+        else if (ar->cpl3 != (uint8_t) cur_cpl3)
+            fm_stat_veh_cpl_mis++;
+        else
+            fm_stat_veh_cr3_mis++;
+        if (fm_log_enabled && (fm_stat_mis_logged < 8u)) {
+            fm_stat_mis_logged++;
+            pclog("FASTMEM MIS #%u: pc=0x%08x valid=%u ar_cpl3=%u cur_cpl3=%u ar_cr3=0x%08x cr3=0x%08x\n",
+                  fm_stat_mis_logged, codegen_allocator_guest_pc_at((const void *) rip),
+                  (unsigned) ar->valid, (unsigned) ar->cpl3, cur_cpl3, ar->cr3_phys, cr3 & ~0xfffu);
+        }
+        ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    const uintptr_t valid_lo = ar->read_base + ((uintptr_t) LOOKUP_HI_FIRST << 12);
+    const uintptr_t valid_hi = ar->read_base + (uintptr_t) FASTMEM_ARENA_SIZE;
+
+    if ((fault_addr >= valid_lo) && (fault_addr < valid_hi)) {
+        const uint32_t vpage = (uint32_t) ((fault_addr - ar->read_base) >> 12);
+
+        if (UNLIKELY(fm_vpage_is_churning(ar, vpage))) {
+            fm_stat_veh_slow_churn++;
+            if (site->nonram_faults < 0xffffu)
+                site->nonram_faults++;
+            if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD)
+                fm_backpatch_site(site, 4u, fault_addr, ar->read_base);
+            ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+
+        const uintptr_t rl = readlookup2[vpage];
+
+        if (rl != (uintptr_t) LOOKUP_INV) {
+            uint64_t ram_off    = 0;
+            uint32_t pde_masked = 0;
+            uint32_t pt_pfn     = 0xffffffffu;
+
+            if (fm_decode_ram_offset(vpage, rl, &ram_off)
+                && fm_verify_live_pt_for_map(ar, vpage, ram_off, &pde_masked, &pt_pfn)) {
+                int already = 0;
+                int mapped  = 0;
+
+                fm_lock_acquire();
+                if ((ar->mapped_bm != NULL) && (ar->mapped_bm[vpage >> 6] & (1ULL << (vpage & 63u))))
+                    already = 1;
+                else
+                    mapped = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging);
+                fm_lock_release();
+
+                if (mapped) {
+                    site->nonram_faults = 0;
+                    fm_stat_veh_map_direct++;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                if (already)
+                    fm_stat_veh_slow_already++;
+            } else {
+                fm_stat_veh_slow_nonram++;
+                if (site->nonram_faults < 0xffffu)
+                    site->nonram_faults++;
+                if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD)
+                    fm_backpatch_site(site, 1u, fault_addr, ar->read_base);
+                ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        } else {
+            fm_stat_veh_slow_miss++;
+            if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD) {
+                fm_backpatch_site(site, 2u, fault_addr, ar->read_base);
+            } else {
+                fm_pending_idx            = site_idx;
+                mem_fastmem_pending_vpage = vpage;
+            }
+            ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    } else {
+        fm_stat_veh_slow_guard++;
+        if (site->nonram_faults < 0xffffu)
+            site->nonram_faults++;
+        if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD)
+            fm_backpatch_site(site, 3u, fault_addr, ar->read_base);
+    }
+
+    ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static void
+fm_atexit_handler(void)
+{
+    mem_fastmem_log_stats();
+}
+
+static int
+fm_init_apis(void)
+{
+    if (fm_api_checked)
+        return fm_api_ok;
+    fm_api_checked = 1;
+
+    const char *env = getenv("FASTMEM_LOG");
+    if (env && (env[0] != '\0') && (env[0] != '0'))
+        fm_log_enabled = 1;
+
+    HMODULE hkb = GetModuleHandleW(L"kernelbase.dll");
+    if (hkb == NULL)
+        hkb = LoadLibraryW(L"kernelbase.dll");
+    if (hkb == NULL)
+        return 0;
+
+    pVirtualAlloc2    = (pfn_VirtualAlloc2_t) (uintptr_t) GetProcAddress(hkb, "VirtualAlloc2");
+    pMapViewOfFile3   = (pfn_MapViewOfFile3_t) (uintptr_t) GetProcAddress(hkb, "MapViewOfFile3");
+    pUnmapViewOfFile2 = (pfn_UnmapViewOfFile2_t) (uintptr_t) GetProcAddress(hkb, "UnmapViewOfFile2");
+
+    fm_api_ok = (pVirtualAlloc2 != NULL) && (pMapViewOfFile3 != NULL) && (pUnmapViewOfFile2 != NULL);
+    return fm_api_ok;
+}
+
+static int
+fm_init_arenas(void)
+{
+    if (fm_arena_ready)
+        return 1;
+    if (!fm_init_apis()) {
+        pclog("Fastmem: Windows 10 1803+ placeholder APIs unavailable; falling back to software TLB.\n");
+        return 0;
+    }
+
+    memset(fm_arenas, 0, sizeof(fm_arenas));
+    fm_num_arenas = 0u;
+    for (uint32_t a = 0; a < FASTMEM_NUM_ARENAS; a++) {
+        uint8_t *ptr = (uint8_t *) pVirtualAlloc2(GetCurrentProcess(), NULL,
+                                                  (SIZE_T) FASTMEM_TOTAL_SIZE,
+                                                  MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                                                  PAGE_NOACCESS, NULL, 0);
+        if (ptr == NULL)
+            break;
+        fm_arenas[fm_num_arenas].alloc     = ptr;
+        fm_arenas[fm_num_arenas].read_base = (uintptr_t) ptr + (uintptr_t) FASTMEM_GUARD_SIZE;
+        fm_num_arenas++;
+    }
+    if (fm_num_arenas == 0u) {
+        pclog("Fastmem: VirtualAlloc2(4 GB + 128 KB placeholder) failed (err=%lu); falling back to software TLB.\n",
+              (unsigned long) GetLastError());
+        return 0;
+    }
+
+    fm_sites      = (fastmem_site_t *) calloc(FASTMEM_SITE_MAX, sizeof(fastmem_site_t));
+    fm_hash       = (uint32_t *) calloc(FASTMEM_HASH_SIZE, sizeof(uint32_t));
+    fm_chunk_head = (uint32_t *) malloc((size_t) MEM_BLOCK_NR * sizeof(uint32_t));
+
+    if (!fm_sites || !fm_hash || !fm_chunk_head) {
+        for (uint32_t a = 0; a < fm_num_arenas; a++)
+            VirtualFree(fm_arenas[a].alloc, 0, MEM_RELEASE);
+        fm_num_arenas = 0u;
+        free(fm_sites);
+        free(fm_hash);
+        free(fm_chunk_head);
+        fm_sites = NULL;
+        fm_hash = fm_chunk_head = NULL;
+        pclog("Fastmem: out of host memory for site tables; falling back to software TLB.\n");
+        return 0;
+    }
+
+    for (uint32_t c = 0; c < MEM_BLOCK_NR; c++)
+        fm_chunk_head[c] = FASTMEM_SITE_NONE;
+    for (uint32_t i = 0; i < (FASTMEM_SITE_MAX - 1u); i++)
+        fm_sites[i].next_in_chunk = i + 1u;
+    fm_sites[FASTMEM_SITE_MAX - 1u].next_in_chunk = FASTMEM_SITE_NONE;
+    fm_site_free_head                             = 0u;
+    fm_site_live                                  = 0u;
+
+    fm_cur_arena            = 0u;
+    mem_fastmem_read_base   = fm_arenas[0].read_base;
+    mem_fastmem_active_cpl3 = 0xffffffffu;
+
+    fm_veh_handle = AddVectoredExceptionHandler(1, fastmem_veh);
+    if (fm_veh_handle == NULL) {
+        pclog("Fastmem: AddVectoredExceptionHandler failed; falling back to software TLB.\n");
+        return 0;
+    }
+
+    if (!fm_atexit_reg) {
+        atexit(fm_atexit_handler);
+        fm_atexit_reg = 1;
+    }
+
+    fm_arena_ready = 1;
+    pclog("Fastmem: %u x 4 GB multi-ASID placeholder arenas active (base0=0x%016" PRIx64 ", max_pages/arena=%u)\n",
+          fm_num_arenas, (uint64_t) mem_fastmem_read_base, FASTMEM_MAX_PAGES);
+    return 1;
+}
+
+uint8_t *
+mem_fastmem_alloc_ram(size_t size)
+{
+    if (!mem_fastmem_enabled)
+        return NULL;
+
+    mem_fastmem_flush_all();
+
+    if (!fm_init_arenas()) {
+        mem_fastmem_active = 0;
+        return NULL;
+    }
+
+    const size_t sec_size = (size + 4095ULL) & ~4095ULL;
+    HANDLE       hsec     = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                                               (DWORD) ((uint64_t) sec_size >> 32),
+                                               (DWORD) ((uint64_t) sec_size & 0xffffffffULL),
+                                               NULL);
+    if (hsec == NULL) {
+        pclog("Fastmem: CreateFileMappingW(%" PRIu64 ") failed (err=%lu); falling back to plat_mmap.\n",
+              (uint64_t) sec_size, (unsigned long) GetLastError());
+        mem_fastmem_active = 0;
+        return NULL;
+    }
+
+    uint8_t *view = (uint8_t *) MapViewOfFile(hsec, FILE_MAP_ALL_ACCESS, 0, 0, sec_size);
+    if (view == NULL) {
+        pclog("Fastmem: MapViewOfFile(%" PRIu64 ") failed (err=%lu); falling back to plat_mmap.\n",
+              (uint64_t) sec_size, (unsigned long) GetLastError());
+        CloseHandle(hsec);
+        mem_fastmem_active = 0;
+        return NULL;
+    }
+
+    fm_section              = hsec;
+    fm_ram_view             = view;
+    fm_section_size         = sec_size;
+    fm_ram_is_section       = 1;
+    mem_fastmem_active      = 1;
+    mem_fastmem_active_cpl3 = 0xffffffffu;
+    return view;
+}
+
+void
+mem_fastmem_free_ram(uint8_t *ptr, size_t size)
+{
+    (void) size;
+
+    mem_fastmem_flush_all();
+    mem_fastmem_active = 0;
+
+    if (fm_ram_view != NULL) {
+        if (ptr == fm_ram_view)
+            UnmapViewOfFile(fm_ram_view);
+        fm_ram_view = NULL;
+    }
+    if (fm_section != NULL) {
+        CloseHandle(fm_section);
+        fm_section = NULL;
+    }
+    fm_section_size   = 0;
+    fm_ram_is_section = 0;
+}
+
+int
+mem_fastmem_ram_is_section(void)
+{
+    return fm_ram_is_section;
+}
+
+void
+mem_fastmem_on_slow_install(uint32_t vpage, uintptr_t readlookup2_ptr)
+{
+    const uint32_t pending = fm_pending_idx;
+
+    mem_fastmem_pending_vpage = 0xffffffffu;
+    fm_pending_idx            = FASTMEM_SITE_NONE;
+
+    if (!mem_fastmem_active || (vpage < LOOKUP_HI_FIRST) || (vpage >= FASTMEM_NUM_VPAGES))
+        return;
+
+    fastmem_arena_t *ar       = &fm_arenas[fm_cur_arena];
+    const uint32_t   cur_cpl3 = (CPL == 3) ? 1u : 0u;
+    if (UNLIKELY(!ar->valid || (ar->cpl3 != (uint8_t) cur_cpl3)
+                 || (ar->paging && (ar->cr3_phys != (cr3 & ~0xfffu)))))
+        return;
+
+    uint64_t ram_off    = 0;
+    uint32_t pde_masked = 0;
+    uint32_t pt_pfn     = 0xffffffffu;
+
+    if (!fm_vpage_is_churning(ar, vpage)
+        && fm_decode_ram_offset(vpage, readlookup2_ptr, &ram_off)
+        && fm_verify_live_pt_for_map(ar, vpage, ram_off, &pde_masked, &pt_pfn)) {
+        fm_lock_acquire();
+        const int ok = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging);
+        fm_lock_release();
+        if (ok) {
+            fm_stat_map_eager++;
+            if ((pending != FASTMEM_SITE_NONE) && fm_sites[pending].in_use)
+                fm_sites[pending].nonram_faults = 0;
+        }
+    } else if ((pending != FASTMEM_SITE_NONE) && fm_sites[pending].in_use) {
+        if (fm_sites[pending].nonram_faults < 0xffffu)
+            fm_sites[pending].nonram_faults++;
+    }
+}
+
+void
+mem_fastmem_unmap_vpage_all(uint32_t vpage)
+{
+    if (!fm_arena_ready || (vpage < LOOKUP_HI_FIRST) || (vpage >= FASTMEM_NUM_VPAGES))
+        return;
+
+    const uint32_t word = vpage >> 6;
+    const uint64_t bit  = 1ULL << (vpage & 63u);
+
+    fm_lock_acquire();
+    for (uint32_t a = 0; a < fm_num_arenas; a++) {
+        fastmem_arena_t *ar = &fm_arenas[a];
+        if ((ar->mapped_bm != NULL) && (ar->mapped_bm[word] & bit)) {
+            fm_unmap_page_locked(ar, vpage, 1);
+            fm_stat_unmap_invlpg++;
+        }
+    }
+    fm_lock_release();
+}
+
+void
+mem_fastmem_on_cr3(int pde_changed)
+{
+    if (!mem_fastmem_active)
+        return;
+    const uint32_t cur_cpl3 = (CPL == 3) ? 1u : 0u;
+    fm_cpl_fast_idx[0]      = -1;
+    fm_cpl_fast_idx[1]      = -1;
+    if (pde_changed) {
+        fm_cpl_last_idx[0] = -1;
+        fm_cpl_last_idx[1] = -1;
+    }
+    fm_select_and_validate_context(cur_cpl3, !pde_changed);
+}
+
+void
+mem_fastmem_sync_cpl(uint32_t cpl3)
+{
+    if (!mem_fastmem_active)
+        return;
+    const uint32_t c      = cpl3 ? 1u : 0u;
+    const int      fast_a = fm_cpl_fast_idx[c];
+
+    if (LIKELY((fast_a >= 0) && fm_arenas[fast_a].valid)) {
+        fm_cur_arena              = (uint32_t) fast_a;
+        mem_fastmem_read_base     = fm_arenas[fast_a].read_base;
+        mem_fastmem_active_cpl3   = c;
+        mem_fastmem_pending_vpage = 0xffffffffu;
+        fm_pending_idx            = FASTMEM_SITE_NONE;
+        fm_stat_cpl_fast++;
+        return;
+    }
+    fm_select_and_validate_context(c, fm_cpl_last_idx[c] >= 0);
+}
+
+void
+mem_fastmem_flush_all(void)
+{
+    if (!fm_arena_ready)
+        return;
+
+    mem_fastmem_pending_vpage = 0xffffffffu;
+    fm_pending_idx            = FASTMEM_SITE_NONE;
+
+    fm_lock_acquire();
+    uint32_t flushed = 0u;
+    for (uint32_t a = 0; a < fm_num_arenas; a++)
+        flushed += fm_flush_arena_locked(&fm_arenas[a]);
+    if (flushed > 0u) {
+        fm_stat_flushes++;
+        fm_stat_unmap_flush += flushed;
+    }
+    fm_cur_arena            = 0u;
+    fm_cpl_fast_idx[0]      = -1;
+    fm_cpl_fast_idx[1]      = -1;
+    fm_cpl_last_idx[0]      = -1;
+    fm_cpl_last_idx[1]      = -1;
+    mem_fastmem_read_base   = fm_arenas[0].read_base;
+    mem_fastmem_active_cpl3 = 0xffffffffu;
+    fm_lock_release();
+}
+
+void
+mem_fastmem_pt_note_write(uint32_t pfn)
+{
+    fm_pt_write_seq[pfn & FM_PT_SEQ_MASK]++;
+}
+
+void
+mem_fastmem_pt_note_all_dirty(void)
+{
+    if (++fm_pt_global_gen == 0u)
+        fm_pt_global_gen = 1u;
+}
+
+int
+mem_fastmem_register_site(uintptr_t insn_rip, uintptr_t slow_stub_rip)
+{
+    if (!fm_arena_ready || !fm_jit_bounds_ready())
+        return 0;
+    if ((insn_rip < fm_jit_base) || (insn_rip >= fm_jit_end))
+        return 0;
+
+    const uint32_t chunk_idx = (uint32_t) ((insn_rip - fm_jit_base) / MEM_BLOCK_SIZE);
+    if (chunk_idx >= MEM_BLOCK_NR)
+        return 0;
+
+    if (fm_site_free_head == FASTMEM_SITE_NONE) {
+        fm_stat_site_overflow++;
+        mem_fastmem_sites_full = 1;
+        return 0;
+    }
+
+    const uint32_t  idx  = fm_site_free_head;
+    fastmem_site_t *site = &fm_sites[idx];
+    fm_site_free_head    = site->next_in_chunk;
+
+    site->insn_rip           = insn_rip;
+    site->slow_stub_rip      = slow_stub_rip;
+    site->chunk_idx          = chunk_idx;
+    site->nonram_faults      = 0;
+    site->backpatched        = 0;
+    site->in_use             = 1;
+    site->next_in_chunk      = fm_chunk_head[chunk_idx];
+    fm_chunk_head[chunk_idx] = idx;
+
+    fm_hash_insert(idx, insn_rip);
+    fm_site_live++;
+    if (fm_site_live > fm_site_peak)
+        fm_site_peak = fm_site_live;
+    if (UNLIKELY(fm_site_live >= (FASTMEM_SITE_MAX - 512u)))
+        mem_fastmem_sites_full = 1;
+    return 1;
+}
+
+void
+mem_fastmem_clear_chunk(uint32_t chunk_idx)
+{
+    if (!fm_arena_ready || (chunk_idx >= MEM_BLOCK_NR))
+        return;
+
+    uint32_t idx = fm_chunk_head[chunk_idx];
+    if (idx == FASTMEM_SITE_NONE)
+        return;
+
+    fm_chunk_head[chunk_idx] = FASTMEM_SITE_NONE;
+    while (idx != FASTMEM_SITE_NONE) {
+        fastmem_site_t *site = &fm_sites[idx];
+        const uint32_t  next = site->next_in_chunk;
+
+        if (idx == fm_pending_idx) {
+            fm_pending_idx            = FASTMEM_SITE_NONE;
+            mem_fastmem_pending_vpage = 0xffffffffu;
+        }
+        fm_hash_delete(site->insn_rip);
+        site->in_use        = 0;
+        site->insn_rip      = 0;
+        site->slow_stub_rip = 0;
+        site->next_in_chunk = fm_site_free_head;
+        fm_site_free_head   = idx;
+        if (fm_site_live > 0u)
+            fm_site_live--;
+        idx = next;
+    }
+    if (UNLIKELY(mem_fastmem_sites_full && (fm_site_live < (FASTMEM_SITE_MAX - 1024u))))
+        mem_fastmem_sites_full = 0;
+}
+
+void
+mem_fastmem_clear_all(void)
+{
+    if (!fm_arena_ready)
+        return;
+
+    fm_pending_idx            = FASTMEM_SITE_NONE;
+    mem_fastmem_pending_vpage = 0xffffffffu;
+    mem_fastmem_sites_full    = 0;
+
+    if (fm_site_live == 0u)
+        return;
+
+    memset(fm_hash, 0, (size_t) FASTMEM_HASH_SIZE * sizeof(uint32_t));
+    for (uint32_t c = 0; c < MEM_BLOCK_NR; c++)
+        fm_chunk_head[c] = FASTMEM_SITE_NONE;
+    for (uint32_t i = 0; i < (FASTMEM_SITE_MAX - 1u); i++) {
+        fm_sites[i].in_use        = 0;
+        fm_sites[i].insn_rip      = 0;
+        fm_sites[i].slow_stub_rip = 0;
+        fm_sites[i].next_in_chunk = i + 1u;
+    }
+    fm_sites[FASTMEM_SITE_MAX - 1u].in_use        = 0;
+    fm_sites[FASTMEM_SITE_MAX - 1u].insn_rip      = 0;
+    fm_sites[FASTMEM_SITE_MAX - 1u].slow_stub_rip = 0;
+    fm_sites[FASTMEM_SITE_MAX - 1u].next_in_chunk = FASTMEM_SITE_NONE;
+    fm_site_free_head                             = 0u;
+    fm_site_live                                  = 0u;
+}
+
+void
+mem_fastmem_log_stats(void)
+{
+    if (!fm_arena_ready || !fm_log_enabled || fm_stats_logged)
+        return;
+    fm_stats_logged = 1;
+
+    pclog("FASTMEM STATS: arenas=%u ctx(sw=%" PRIu64 " cr3_fast=%" PRIu64 " cpl_fast=%" PRIu64
+          " hit=%" PRIu64 " miss=%" PRIu64 " pt_skip=%" PRIu64 " pt_scan=%" PRIu64
+          ") sites(live=%u peak=%u ovf=%" PRIu64 ") bp=%" PRIu64
+          " veh(tot=%" PRIu64 " dir=%" PRIu64 " miss=%" PRIu64 " grd=%" PRIu64
+          " nonram=%" PRIu64 " churn=%" PRIu64 " alr=%" PRIu64 " inv=%" PRIu64
+          " cplm=%" PRIu64 " cr3m=%" PRIu64 ") eager=%" PRIu64
+          " pages(cur=%u peak=%u splits=%" PRIu64 " unmaps=%" PRIu64
+          "[reval=%" PRIu64 " invlpg=%" PRIu64 " ev_ar=%" PRIu64 " fl=%" PRIu64 "(%" PRIu64
+          ") ev_pg=%" PRIu64 "] fail=%" PRIu64 "/%" PRIu64 ")\n",
+          fm_num_arenas, fm_stat_ctx_switches, fm_stat_cr3_fast, fm_stat_cpl_fast,
+          fm_stat_ctx_hits, fm_stat_ctx_misses, fm_stat_pt_skips, fm_stat_pt_scans,
+          fm_site_live, fm_site_peak, fm_stat_site_overflow, fm_stat_backpatched,
+          fm_stat_veh_total, fm_stat_veh_map_direct, fm_stat_veh_slow_miss,
+          fm_stat_veh_slow_guard, fm_stat_veh_slow_nonram, fm_stat_veh_slow_churn,
+          fm_stat_veh_slow_already, fm_stat_veh_inv, fm_stat_veh_cpl_mis, fm_stat_veh_cr3_mis,
+          fm_stat_map_eager,
+          fm_total_mapped, fm_stat_map_peak, fm_stat_splits, fm_stat_unmaps,
+          fm_stat_unmap_reval, fm_stat_unmap_invlpg, fm_stat_unmap_evict_ar,
+          fm_stat_unmap_flush, fm_stat_flushes, fm_stat_evictions,
+          fm_stat_split_fail, fm_stat_map_fail);
+
+    for (uint32_t a = 0; a < fm_num_arenas; a++) {
+        const fastmem_arena_t *ar = &fm_arenas[a];
+        if (ar->valid || ar->mapped_cnt) {
+            pclog("FASTMEM ARENA[%u]: valid=%u paging=%u cpl3=%u cr3=0x%08x mapped=%u\n",
+                  a, (unsigned) ar->valid, (unsigned) ar->paging, (unsigned) ar->cpl3,
+                  ar->cr3_phys, ar->mapped_cnt);
+        }
+    }
+}
+
+void
+mem_fastmem_format_stats(char *buf, size_t len)
+{
+    if (!buf || (len == 0u))
+        return;
+    if (!fm_arena_ready || !mem_fastmem_active) {
+        buf[0] = '\0';
+        return;
+    }
+    snprintf(buf, len,
+             "sites=%u/%u(peak=%u,ovf=%" PRIu64 ") bp=%" PRIu64
+             " veh=%" PRIu64 "(dir=%" PRIu64 ",miss=%" PRIu64 ",nr=%" PRIu64
+             ",ch=%" PRIu64 ",cplm=%" PRIu64 ") pages=%u/%u(unm=%" PRIu64
+             ",ev=%" PRIu64 ",fail=%" PRIu64 "/%" PRIu64 ")",
+             fm_site_live, FASTMEM_SITE_MAX, fm_site_peak, fm_stat_site_overflow,
+             fm_stat_backpatched,
+             fm_stat_veh_total, fm_stat_veh_map_direct, fm_stat_veh_slow_miss,
+             fm_stat_veh_slow_nonram, fm_stat_veh_slow_churn, fm_stat_veh_cpl_mis,
+             fm_total_mapped, FASTMEM_MAX_PAGES, fm_stat_unmaps,
+             fm_stat_evictions, fm_stat_split_fail, fm_stat_map_fail);
+}
+
+#endif /* USE_FASTMEM */

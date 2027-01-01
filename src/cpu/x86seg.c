@@ -31,6 +31,7 @@
 #include <86box/timer.h>
 #include <86box/machine.h>
 #include <86box/mem.h>
+#include <86box/mem_fastmem.h>
 #include <86box/nvr.h>
 #include <86box/plat_fallthrough.h>
 #include <86box/plat_unused.h>
@@ -58,6 +59,18 @@
 #endif
 
 #define DPL  ((segdat[2] >> 13) & 3)
+
+static inline void
+x86seg_sync_cpl(void)
+{
+    if ((CPL == 3) && (oldcpl != 3))
+        flushmmucache_ring3();
+    else if ((CPL != 3) && (oldcpl == 3)) {
+        if (UNLIKELY(mem_fastmem_active))
+            mem_fastmem_sync_cpl(0u);
+    }
+    oldcpl = CPL;
+}
 #define DPL2 ((segdat2[2] >> 13) & 3)
 #define DPL3 ((segdat3[2] >> 13) & 3)
 
@@ -856,9 +869,7 @@ loadcs(uint16_t seg)
             do_seg_load(&cpu_state.seg_cs, segdat);
             use32 = (segdat[3] & 0x40) ? 0x300 : 0;
             mem_held_release();
-            if ((CPL == 3) && (oldcpl != 3))
-                flushmmucache_ring3();
-            oldcpl = CPL;
+            x86seg_sync_cpl();
 
             cpl_override = 1;
             x86seg_set_accessed(addr, segdat[2]); /* Set accessed bit */
@@ -881,9 +892,7 @@ loadcs(uint16_t seg)
         cpu_state.seg_cs.ar_high    = 0x10;
         cpu_state.seg_cs.checked    = 1;
         mem_held_release();
-        if ((CPL == 3) && (oldcpl != 3))
-            flushmmucache_ring3();
-        oldcpl = CPL;
+        x86seg_sync_cpl();
     }
 }
 
@@ -1006,9 +1015,7 @@ loadcsjmp(uint16_t seg, uint32_t old_pc)
 
             do_seg_load(&cpu_state.seg_cs, segdat);
             mem_held_release();
-            if ((CPL == 3) && (oldcpl != 3))
-                flushmmucache_ring3();
-            oldcpl = CPL;
+            x86seg_sync_cpl();
             cycles -= timing_jmp_pm;
         } else { /* System segment */
             /* Each type tests P after its own checks: a not-present
@@ -1091,9 +1098,7 @@ loadcsjmp(uint16_t seg, uint32_t old_pc)
                                 cpu_state.seg_cs.access = (cpu_state.seg_cs.access & ~0x60) | (jmp_cpl << 5);
                             }
                             mem_held_release();
-                            if ((CPL == 3) && (oldcpl != 3))
-                                flushmmucache_ring3();
-                            oldcpl = CPL;
+                            x86seg_sync_cpl();
                             set_use32(segdat[3] & 0x40);
                             cpu_state.pc = newpc;
                             break;
@@ -1133,9 +1138,7 @@ loadcsjmp(uint16_t seg, uint32_t old_pc)
         cpu_state.seg_cs.ar_high    = 0x10;
         cpu_state.seg_cs.checked    = 1;
         mem_held_release();
-        if ((CPL == 3) && (oldcpl != 3))
-            flushmmucache_ring3();
-        oldcpl = CPL;
+        x86seg_sync_cpl();
         cycles -= timing_jmp_rm;
     }
 }
@@ -1412,9 +1415,7 @@ loadcscall(uint16_t seg, uint32_t old_pc, int is32)
             CS = seg;
             do_seg_load(&cpu_state.seg_cs, segdat);
             mem_held_release();
-            if ((CPL == 3) && (oldcpl != 3))
-                flushmmucache_ring3();
-            oldcpl = CPL;
+            x86seg_sync_cpl();
 #ifdef ENABLE_X86SEG_LOG
             x86seg_log("Complete\n");
 #endif
@@ -1559,9 +1560,7 @@ loadcscall(uint16_t seg, uint32_t old_pc, int is32)
                                 CS = (seg2 & ~3) | DPL;
                                 do_seg_load(&cpu_state.seg_cs, segdat);
                                 mem_held_release();
-                                if ((CPL == 3) && (oldcpl != 3))
-                                    flushmmucache_ring3();
-                                oldcpl = CPL;
+                                x86seg_sync_cpl();
                                 set_use32(segdat[3] & 0x0040);
                                 cpu_state.pc = newpc;
 
@@ -1701,9 +1700,7 @@ loadcscall(uint16_t seg, uint32_t old_pc, int is32)
                                 cpu_state.seg_cs.access = (cpu_state.seg_cs.access & ~0x60) | (call_cpl << 5);
                             }
                             mem_held_release();
-                            if ((CPL == 3) && (oldcpl != 3))
-                                flushmmucache_ring3();
-                            oldcpl = CPL;
+                            x86seg_sync_cpl();
                             set_use32(segdat[3] & 0x0040);
                             cpu_state.pc = newpc;
                             cycles -= timing_call_pm_gate;
@@ -1744,9 +1741,7 @@ loadcscall(uint16_t seg, uint32_t old_pc, int is32)
         cpu_state.seg_cs.ar_high    = 0x10;
         cpu_state.seg_cs.checked    = 1;
         mem_held_release();
-        if ((CPL == 3) && (oldcpl != 3))
-            flushmmucache_ring3();
-        oldcpl = CPL;
+        x86seg_sync_cpl();
     }
 }
 
@@ -1917,9 +1912,7 @@ pmoderetf(int is32, uint16_t off)
         do_seg_load(&cpu_state.seg_cs, segdat);
         cpu_state.seg_cs.access = (cpu_state.seg_cs.access & ~(3 << 5)) | ((CS & 3) << 5);
         mem_held_release();
-        if ((CPL == 3) && (oldcpl != 3))
-            flushmmucache_ring3();
-        oldcpl = CPL;
+        x86seg_sync_cpl();
         set_use32(segdat[3] & 0x0040);
 
         cycles -= timing_retf_pm;
@@ -2050,9 +2043,7 @@ pmoderetf(int is32, uint16_t off)
         CS           = seg;
         do_seg_load(&cpu_state.seg_cs, segdat);
         mem_held_release();
-        if ((CPL == 3) && (oldcpl != 3))
-            flushmmucache_ring3();
-        oldcpl = CPL;
+        x86seg_sync_cpl();
         set_use32(segdat[3] & 0x0040);
 
         if (stack32)
@@ -2731,9 +2722,7 @@ pmodeint(int num, int soft)
             CS                      = (seg & 0xfffc) | new_cpl;
             cpu_state.seg_cs.access = (cpu_state.seg_cs.access & ~0x60) | (new_cpl << 5);
             mem_held_release();
-            if ((CPL == 3) && (oldcpl != 3))
-                flushmmucache_ring3();
-            oldcpl = CPL;
+            x86seg_sync_cpl();
             if (type > 0x0800)
                 cpu_state.pc = segdat[0] | (segdat[3] << 16);
             else
@@ -2946,9 +2935,7 @@ pmodeiret(int is32)
             cpu_state.seg_cs.ar_high    = 0x10;
             cpu_state.seg_cs.checked    = 1;
             mem_held_release();
-            if ((CPL == 3) && (oldcpl != 3))
-                flushmmucache_ring3();
-            oldcpl = CPL;
+            x86seg_sync_cpl();
 
             ESP = newsp;
             op_loadseg(newss, &cpu_state.seg_ss);
@@ -3044,9 +3031,7 @@ pmodeiret(int is32)
         do_seg_load(&cpu_state.seg_cs, segdat);
         cpu_state.seg_cs.access = (cpu_state.seg_cs.access & ~0x60) | ((CS & 0x0003) << 5);
         mem_held_release();
-        if ((CPL == 3) && (oldcpl != 3))
-            flushmmucache_ring3();
-        oldcpl = CPL;
+        x86seg_sync_cpl();
         set_use32(segdat[3] & 0x0040);
         cycles -= timing_iret_pm;
     } else { /* Return to outer level */
@@ -3132,9 +3117,7 @@ pmodeiret(int is32)
         do_seg_load(&cpu_state.seg_cs, segdat);
         cpu_state.seg_cs.access = (cpu_state.seg_cs.access & ~0x60) | ((CS & 3) << 5);
         mem_held_release();
-        if ((CPL == 3) && (oldcpl != 3))
-            flushmmucache_ring3();
-        oldcpl = CPL;
+        x86seg_sync_cpl();
         set_use32(segdat[3] & 0x40);
 
         check_seg_valid(&cpu_state.seg_ds);
@@ -3711,6 +3694,8 @@ taskswitch286(uint16_t seg, uint16_t *segdat, int is32)
         flushmmucache_nopc();
     cpu_state.seg_cs.access = (cpu_state.seg_cs.access & ~0x60) | (cpl << 5);
     mem_held_release();
+    if (UNLIKELY(mem_fastmem_active))
+        mem_fastmem_sync_cpl((cpl == 3) ? 1u : 0u);
     oldcpl                  = cpl;
     oldcs                   = img.sel_cs;
     CS                      = img.sel_cs;

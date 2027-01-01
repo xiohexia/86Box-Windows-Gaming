@@ -50,6 +50,7 @@
 #include <86box/86box.h>
 #include <86box/config.h>
 #include <86box/mem.h>
+#include <86box/mem_fastmem.h>
 #include "cpu.h"
 #ifdef USE_DYNAREC
 #    include "codegen_public.h"
@@ -836,6 +837,8 @@ pc_show_usage(void)
             "--fast-forward\t\t- start with fast forward enabled\n"
             "--dynamic-clock\t\t- enable dynamic CPU clock scaling (auto-throttle)\n"
             "--no-dynamic-clock\t\t- disable dynamic CPU clock scaling\n"
+            "--fastmem\t\t\t- enable 4 GB fastmem shadow arenas (default on Win64)\n"
+            "--no-fastmem\t\t- disable 4 GB fastmem shadow arenas\n"
             "--paused\t\t\t- start with the machine paused\n"
             "-A or --assetpath path\t\t- set 'path' to be asset path\n"
 #ifdef SHOW_EXTRA_PARAMS
@@ -1071,6 +1074,10 @@ usage:
         } else if (!strcasecmp(argv[c], "--automation-insecure")) {
             automation_insecure = 1;
 #endif
+        } else if (!strcasecmp(argv[c], "--fastmem")) {
+            mem_fastmem_enabled = 1;
+        } else if (!strcasecmp(argv[c], "--no-fastmem")) {
+            mem_fastmem_enabled = 0;
         } else if (!strcasecmp(argv[c], "--snapshot-overlay")) {
             hdd_overlay_set_enabled(1);
         } else if (!strcasecmp(argv[c], "--snapshot-load")) {
@@ -2194,6 +2201,7 @@ pc_close(UNUSED(thread_t *ptr))
 {
     perf_capture_close();
     cpuprof_close();
+    mem_fastmem_log_stats();
 
     /* Wait a while so things can shut down. */
     plat_delay_ms(200);

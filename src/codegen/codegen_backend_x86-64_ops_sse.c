@@ -115,6 +115,11 @@ host_x86_CVTSS2SD_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg,
     emit_mem(block, 0xf3, 0, 0, 2, 0x0f5a, dst_reg, base_reg, idx_reg, 0, 0, DISP_AUTO, 0, 0); /*CVTSS2SD XMMx, [base_reg + idx_reg]*/
 }
 void
+host_x86_CVTSS2SD_XREG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int idx_reg, int32_t disp)
+{
+    emit_mem(block, 0xf3, 0, 0, 2, 0x0f5a, dst_reg, base_reg, idx_reg, 0, disp, DISP_AUTO, 0, 0); /*CVTSS2SD XMMx, [base_reg + idx_reg + disp]*/
+}
+void
 host_x86_CVTSS2SD_XREG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp)
 {
     emit_mem(block, 0xf3, 0, 0, 2, 0x0f5a, dst_reg, base_reg, NO_INDEX, 0, disp, DISP_AUTO, 0, 0); /*CVTSS2SD XMMx, [base_reg + disp]*/
@@ -179,6 +184,11 @@ void
 host_x86_MOVSS_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int idx_reg)
 {
     emit_mem(block, 0xf3, 0, 0, 2, 0x0f10, dst_reg, base_reg, idx_reg, 0, 0, DISP_AUTO, 0, 0); /*MOVSS XMMx, [base_reg + idx_reg]*/
+}
+void
+host_x86_MOVSS_XREG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int idx_reg, int32_t disp)
+{
+    emit_mem(block, 0xf3, 0, 0, 2, 0x0f10, dst_reg, base_reg, idx_reg, 0, disp, DISP_AUTO, 0, 0); /*MOVSS XMMx, [base_reg + idx_reg + disp]*/
 }
 void
 host_x86_MOVSS_XREG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp)
@@ -249,6 +259,11 @@ void
 host_x86_MOVQ_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int idx_reg)
 {
     emit_mem(block, 0xf3, 0, 0, 2, 0x0f7e, dst_reg, base_reg, idx_reg, 0, 0, DISP_AUTO, 0, 0); /*MOVQ XMMx, [base_reg + idx_reg]*/
+}
+void
+host_x86_MOVQ_XREG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int idx_reg, int32_t disp)
+{
+    emit_mem(block, 0xf3, 0, 0, 2, 0x0f7e, dst_reg, base_reg, idx_reg, 0, disp, DISP_AUTO, 0, 0); /*MOVQ XMMx, [base_reg + idx_reg + disp]*/
 }
 void
 host_x86_MOVQ_XREG_BASE_OFFSET(codeblock_t *block, int dst_reg, int base_reg, int offset)
@@ -620,6 +635,11 @@ void
 host_x86_MOVUPS_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int idx_reg)
 {
     emit_mem(block, 0, 0, 0, 2, 0x0f10, dst_reg, base_reg, idx_reg, 0, 0, DISP_AUTO, 0, 0);
+}
+void
+host_x86_MOVUPS_XREG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int idx_reg, int32_t disp)
+{
+    emit_mem(block, 0, 0, 0, 2, 0x0f10, dst_reg, base_reg, idx_reg, 0, disp, DISP_AUTO, 0, 0);
 }
 void
 host_x86_MOVUPS_XREG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp)

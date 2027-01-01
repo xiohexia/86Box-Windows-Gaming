@@ -75,6 +75,7 @@ void codegen_allocator_written(const uint8_t *ptr, uint32_t len);
    - codegen_allocator_can_branch_imm26(): validates AArch64 B/BL immediate
      branch range/alignment from a source instruction address to target. */
 bool codegen_allocator_contains_host_ptr(const void *p);
+void codegen_allocator_get_bounds(uintptr_t *base, uintptr_t *end);
 /* Sentinels returned by codegen_allocator_guest_pc_at(); valid guest PCs
    within a translated block cannot collide with these. */
 #define CODEGEN_HOST_PC_ELSEWHERE 0xffffffffu

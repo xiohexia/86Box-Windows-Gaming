@@ -32,6 +32,7 @@
 #include <86box/timer.h>
 #include <86box/machine.h>
 #include <86box/mem.h>
+#include <86box/mem_fastmem.h>
 #include <86box/nvr.h>
 #include <86box/plat_fallthrough.h>
 #include <86box/plat_unused.h>
@@ -80,6 +81,10 @@ call_gate_undo_restore(void)
        gate's level skipped the ring 3 checks of the page walk */
     if ((CPL == 3) && (oldcpl != 3))
         flushmmucache_ring3();
+    else if ((CPL != 3) && (oldcpl == 3)) {
+        if (UNLIKELY(mem_fastmem_active))
+            mem_fastmem_sync_cpl(0u);
+    }
     oldcpl           = call_gate_undo.oldcpl;
     call_gate_undo.active = 0;
 }

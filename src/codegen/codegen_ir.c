@@ -3,6 +3,7 @@
 #include <86box/86box.h>
 #include "cpu.h"
 #include <86box/mem.h>
+#include <86box/mem_fastmem.h>
 #include <86box/plat_unused.h>
 
 #include "codegen.h"
@@ -2626,7 +2627,7 @@ mem_l0_reset_regs(uint16_t *reg_group, int32_t *reg_delta, uint8_t *reg_delta_ok
 }
 
 static void
-codegen_mem_l0_tlb_pass(ir_data_t *ir)
+codegen_mem_l0_tlb_pass(ir_data_t *ir, const codeblock_t *block)
 {
     mem_l0_op_t ops[MEM_L0_SPAN_MAX];
     int         nr_ops = 0;
@@ -2729,6 +2730,7 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir)
             }
 
             if ((is_load_reg || is_store_reg)
+                && !(is_load_reg && codegen_uop_fastmem_read_ok(block, u))
                 && ir_reg_is_invalid(u->src_reg_a) && !u->is_a16
                 && !ir_reg_is_invalid(u->src_reg_b) && (IREG_GET_SIZE(u->src_reg_b.reg) == IREG_SIZE_L)
                 && ((sz == 1) || (sz == 2) || (sz == 4) || ((sz == 16) && u->mem_align16))) {
@@ -3228,7 +3230,7 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 #    endif
 #endif
 #if (defined __amd64__ || defined _M_X64) && defined CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
-    codegen_mem_l0_tlb_pass(ir);
+    codegen_mem_l0_tlb_pass(ir, block);
 #endif
 #ifdef CODEGEN_BACKEND_HAS_FPU_F32
     codegen_ir_fpu_f32_pass(ir, block);
@@ -3257,8 +3259,23 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
     block_write_data = codeblock_allocator_get_ptr(block->head_mem_block);
     block_pos        = 0;
 #if defined(__amd64__) || defined(_M_X64)
-    if (block->flags & CODEBLOCK_NO_IMMEDIATES)
+    codegen_fastmem_r12_active = 0;
+    if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
         codegen_reg_reserve_host_reg(REG_R12);
+    } else if (mem_fastmem_active) {
+        int fm_loads = 0;
+
+        for (c = 0; c < ir->wr_pos; c++) {
+            if (((ir->uops[c].type & UOP_MASK) != UOP_INVALID) && codegen_uop_fastmem_read_ok(block, &ir->uops[c])) {
+                if (++fm_loads >= 2)
+                    break;
+            }
+        }
+        if (fm_loads >= 2) {
+            codegen_reg_reserve_host_reg(REG_R12);
+            codegen_fastmem_r12_active = 1;
+        }
+    }
 #endif
 #ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
     codegen_link_pc_known = 0;

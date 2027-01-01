@@ -22,6 +22,7 @@ void host_x86_CVTSI2SD_XREG_REG64(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_CVTSI2SS_XREG_REG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_CVTSS2SD_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_CVTSS2SD_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int idx_reg);
+void host_x86_CVTSS2SD_XREG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int idx_reg, int32_t disp);
 void host_x86_CVTSS2SD_XREG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp);
 
 void host_x86_DIVSD_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
@@ -46,6 +47,7 @@ void host_x86_MOVQ_BASE_OFFSET_XREG(codeblock_t *block, int base_reg, int offset
 void host_x86_MOVQ_XREG_ABS(codeblock_t *block, int dst_reg, void *p);
 void host_x86_MOVQ_XREG_ABS_REG_REG_SHIFT(codeblock_t *block, int dst_reg, uint32_t addr, int src_reg_a, int src_reg_b, int shift);
 void host_x86_MOVQ_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int idx_reg);
+void host_x86_MOVQ_XREG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int idx_reg, int32_t disp);
 void host_x86_MOVQ_XREG_BASE_OFFSET(codeblock_t *block, int dst_reg, int base_reg, int offset);
 
 void host_x86_MOVQ_REG_XREG(codeblock_t *block, int dst_reg, int src_reg);
@@ -124,7 +126,9 @@ void host_x86_UNPCKLPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);
 void host_x86_MOVUPS_XREG_ABS(codeblock_t *block, int dst_reg, void *p);
 void host_x86_MOVUPS_ABS_XREG(codeblock_t *block, void *p, int src_reg);
 void host_x86_MOVUPS_XREG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int idx_reg);
+void host_x86_MOVUPS_XREG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int idx_reg, int32_t disp);
 void host_x86_MOVUPS_XREG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp);
+void host_x86_MOVSS_XREG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int idx_reg, int32_t disp);
 void host_x86_MOVUPS_BASE_INDEX_XREG(codeblock_t *block, int base_reg, int idx_reg, int src_reg);
 void host_x86_MOVUPS_BASE_DISP_XREG(codeblock_t *block, int base_reg, int32_t disp, int src_reg);
 void host_x86_MOVAPS_XREG_XREG(codeblock_t *block, int dst_reg, int src_reg);

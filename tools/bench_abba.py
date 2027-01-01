@@ -899,7 +899,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--visible", action="store_true",
                     help="Show 86Box windows on the active desktop (Windows default runs on a hidden desktop)")
     ap.add_argument("--extra-arg", action="append", default=[],
-                    help="Extra CLI arg passed to 86Box (repeatable)")
+                    help="Extra CLI arg passed to both arms (repeatable)")
+    ap.add_argument("--baseline-arg", action="append", default=[],
+                    help="Extra CLI arg passed only to baseline Arm A (repeatable)")
+    ap.add_argument("--candidate-arg", action="append", default=[],
+                    help="Extra CLI arg passed only to candidate Arm B (repeatable)")
     ap.add_argument("--json", type=Path, default=None, help="Write schema-1 JSON report")
 
     args = ap.parse_args(argv)
@@ -938,12 +942,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.pin_mask is not None:
         print(f"  Affinity mask    : {hex(args.pin_mask)}")
 
+    extra_a = list(args.extra_arg) + list(args.baseline_arg)
+    extra_b = list(args.extra_arg) + list(args.candidate_arg)
+
     # Untimed warmup pairs
     for w in range(args.warmup):
-        for arm, exe in (("A", args.baseline), ("B", args.candidate)):
+        for arm, exe, arm_args in (("A", args.baseline, extra_a), ("B", args.candidate, extra_b)):
             s = run_single(
                 exe, arm, -1, w, args.vm, args.roms, args.run_ms, args.snapshot,
-                args.pin_mask, args.high_priority, args.timeout, args.extra_arg, args.radeon_log,
+                args.pin_mask, args.high_priority, args.timeout, arm_args, args.radeon_log,
                 disable_time_sync=args.disable_time_sync,
                 visible=args.visible,
             )
@@ -959,9 +966,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     for seq_idx, (pair_idx, arm) in enumerate(sched):
         exe = args.baseline if arm == "A" else args.candidate
+        arm_args = extra_a if arm == "A" else extra_b
         s = run_single(
             exe, arm, pair_idx, seq_idx, args.vm, args.roms, args.run_ms, args.snapshot,
-            args.pin_mask, args.high_priority, args.timeout, args.extra_arg, args.radeon_log,
+            args.pin_mask, args.high_priority, args.timeout, arm_args, args.radeon_log,
             disable_time_sync=args.disable_time_sync,
             visible=args.visible,
         )

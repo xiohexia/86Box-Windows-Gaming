@@ -102,6 +102,9 @@ void host_x86_MOVZX_REG_ABS_REG_REG_SHIFT_32_8(codeblock_t *block, int dst_reg, 
 void host_x86_MOV8_REG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int index_reg);
 void host_x86_MOV16_REG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int index_reg);
 void host_x86_MOV32_REG_BASE_INDEX(codeblock_t *block, int dst_reg, int base_reg, int index_reg);
+void host_x86_MOV8_REG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int index_reg, int32_t disp);
+void host_x86_MOV16_REG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int index_reg, int32_t disp);
+void host_x86_MOV32_REG_BASE_INDEX_DISP(codeblock_t *block, int dst_reg, int base_reg, int index_reg, int32_t disp);
 void host_x86_MOV8_REG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp);
 void host_x86_MOV16_REG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp);
 void host_x86_MOV32_REG_BASE_DISP(codeblock_t *block, int dst_reg, int base_reg, int32_t disp);

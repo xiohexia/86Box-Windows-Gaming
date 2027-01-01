@@ -1,4 +1,5 @@
 #include "codegen_backend_x86-64_defs.h"
+#include <86box/mem_fastmem.h>
 
 /* Raised from 0x4000 - too small to hold both status variants (16/32-bit,
    flat/non-flat) of hot code at once, causing recompile thrash - and from
@@ -108,6 +109,8 @@ void  codegen_ir_emit_cold_regions(codeblock_t *block);
 extern int codegen_has_sse41;
 extern int codegen_has_fma;
 extern int codegen_has_avx2;
+extern int codegen_fastmem_r12_active;
+int        codegen_uop_fastmem_read_ok(const codeblock_t *block, const struct uop_t *uop);
 extern void *(*codegen_enter_rout)(const void *entry);
 /*LOAD_PTR_IDX, STORE_PTR_IDX and STORE_PTR_REG: what compiles softfloat x87
   instructions (codegen_ops_fpu_sf.c)*/
@@ -194,6 +197,13 @@ codegen_prepare_chain_state(void)
     codegen_ras_state.link_status = ((uint32_t) cpu_cur_status & ~(uint32_t) (CPU_STATUS_FPU_PC24 | CPU_STATUS_FPU_RC_NZ))
                                     | ((uint32_t) (cpu_state.seg_cs.access & 0x60u) << 16);
     codegen_ras_state.npxc_class  = (uint32_t) ((cpu_state.npxc | (cpu_state.npxc >> 1)) & 0x0500u);
+#    ifdef USE_FASTMEM
+    if (UNLIKELY(mem_fastmem_active)) {
+        const uint32_t cur_cpl3 = ((cpu_state.seg_cs.access & 0x60u) == 0x60u) ? 1u : 0u;
+        if (UNLIKELY(cur_cpl3 != mem_fastmem_active_cpl3))
+            mem_fastmem_sync_cpl(cur_cpl3);
+    }
+#    endif
 }
 /* 0: blocks end with the plain return and the loop never links them. */
 extern int codegen_block_link;

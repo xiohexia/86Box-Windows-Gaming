@@ -15,6 +15,7 @@
 #include <86box/86box.h>
 #include "cpu.h"
 #include <86box/mem.h>
+#include <86box/mem_fastmem.h>
 #include <86box/plat.h>
 #include <86box/plat_unused.h>
 
@@ -175,6 +176,10 @@ block_allocate:
     block_nr            = mem_block_free_list;
     block               = &mem_blocks[block_nr - 1];
     mem_block_free_list = block->next;
+#ifdef USE_FASTMEM
+    if (mem_fastmem_active)
+        mem_fastmem_clear_chunk((uint32_t) (block_nr - 1));
+#endif
 
     block->code_block = code_block;
     if (parent) {
@@ -210,6 +215,10 @@ codegen_allocator_free(mem_block_t *block)
     while (1) {
         int next_block_nr = block->next;
         codegen_allocator_usage--;
+#ifdef USE_FASTMEM
+        if (mem_fastmem_active)
+            mem_fastmem_clear_chunk((uint32_t) (block_nr - 1));
+#endif
 
         block->next         = mem_block_free_list;
         block->code_block   = BLOCK_INVALID;
@@ -235,6 +244,10 @@ codegen_allocator_free_version(mem_block_t *block)
     while (1) {
         int next_block_nr = block->next;
         codegen_allocator_usage--;
+#ifdef USE_FASTMEM
+        if (mem_fastmem_active)
+            mem_fastmem_clear_chunk((uint32_t) (block_nr - 1));
+#endif
 
         block->next         = mem_block_free_list;
         block->code_block   = BLOCK_INVALID;
@@ -398,6 +411,18 @@ codegen_allocator_contains_host_ptr(const void *p)
     base = mem_block_alloc;
     size = MEM_BLOCK_NR * MEM_BLOCK_SIZE;
     return (ptr >= base) && (ptr < (base + size));
+}
+
+void
+codegen_allocator_get_bounds(uintptr_t *base, uintptr_t *end)
+{
+    if (!mem_block_alloc) {
+        *base = 0;
+        *end  = 0;
+        return;
+    }
+    *base = (uintptr_t) mem_block_alloc;
+    *end  = (uintptr_t) mem_block_alloc + ((size_t) MEM_BLOCK_NR * MEM_BLOCK_SIZE);
 }
 
 uint32_t

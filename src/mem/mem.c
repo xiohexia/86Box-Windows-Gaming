@@ -36,6 +36,7 @@
 #include <86box/config.h>
 #include <86box/io.h>
 #include <86box/mem.h>
+#include <86box/mem_fastmem.h>
 #include <86box/agpgart.h>
 #include <86box/plat.h>
 #include <86box/rom.h>
@@ -137,6 +138,10 @@ readlookup2_set(uint32_t index, uintptr_t ptr)
 #ifdef LOOKUP_HI_FIRST
     if (lookup_hi_used && ((index - LOOKUP_HI_FIRST) < (1048576 - LOOKUP_HI_FIRST)))
         readlookup2_hi[index] = ptr;
+#endif
+#ifdef USE_FASTMEM
+    if (UNLIKELY(index == mem_fastmem_pending_vpage))
+        mem_fastmem_on_slow_install(index, ptr);
 #endif
 }
 
@@ -321,8 +326,10 @@ static inline void
 mem_pt_on_write(uint32_t pfn)
 {
     if (UNLIKELY((mem_pt_watch_bm != NULL) && (pfn < mem_page_tracked_sz)
-                 && ((mem_pt_watch_bm[pfn >> 6] & (1ull << (pfn & 63u))) != 0)))
+                 && ((mem_pt_watch_bm[pfn >> 6] & (1ull << (pfn & 63u))) != 0))) {
         mem_pt_dirty_bm[pfn >> 6] |= (1ull << (pfn & 63u));
+        mem_fastmem_pt_note_write(pfn);
+    }
 }
 
 static int
@@ -382,6 +389,7 @@ mem_pt_watch_mark_all_dirty(void)
 {
     if (mem_pt_watched_cnt && mem_pt_dirty_bm != NULL && mem_pt_watch_bm != NULL && mem_page_tracked_sz > 0u)
         memcpy(mem_pt_dirty_bm, mem_pt_watch_bm, (((size_t) mem_page_tracked_sz + 63u) >> 6) * sizeof(uint64_t));
+    mem_fastmem_pt_note_all_dirty();
 }
 
 uint32_t purgable_page_list_head = 0;
@@ -605,6 +613,7 @@ mem_agp_tlb_flush(void)
             readlookup2_clear(vpg);
             readlookup_flags[vpg] = 0;
         }
+        mem_fastmem_unmap_vpage_all(vpg);
     }
     mem_agp_tlb_cnt = 0u;
 }
@@ -737,6 +746,7 @@ resetreadlookup(void)
 
     /* Initialize the tables for high (> 1024K) RAM. */
     memset(readlookup2, 0xff, (2 << 20) * sizeof(uintptr_t));
+    mem_fastmem_flush_all();
     codegen_link_epoch_move();
 
     memset(writelookup2, 0xff, (1 << 20) * sizeof(uintptr_t));
@@ -1206,6 +1216,7 @@ flush_read_lookup_body(int unlink_xpage)
     }
 
     mem_held_lock_take();
+    mem_fastmem_flush_all();
     for (int c = 0; c < readl_used[0]; c++) {
         const int pg = readlookup[c];
 
@@ -1396,6 +1407,7 @@ flushmmucache_page(uint32_t addr)
             }
         }
     }
+    mem_fastmem_unmap_vpage_all(vpage);
     if ((writelookup2[vpage] != (uintptr_t) LOOKUP_INV) || (page_lookup[vpage] != NULL)) {
         const uint32_t ws = writelookup_slot[vpage];
 
@@ -1472,6 +1484,7 @@ flushmmucache_ring3(void)
             drop_ring0_write_entry(writelookup_ring0[i]);
     }
     writelookup_ring0_num = 0;
+    mem_fastmem_sync_cpl(1u);
 }
 
 void
@@ -2719,6 +2732,7 @@ flushmmucache_cr3(void)
 
     if (LIKELY(pde_ok && !cpu_dr_armed && !cpl_override && !mem_a20_reset_line_fetch)) {
         xpage_dirty = flushmmucache_cr3_revalidate();
+        mem_fastmem_on_cr3(pde_changed);
     } else {
         memset(mem_cr3_np_pidx_mask, 0, sizeof(mem_cr3_np_pidx_mask));
         flush_read_lookup_body(!can_reval);
@@ -6726,6 +6740,7 @@ mem_pt_watch_disarm_one(uint32_t pt_pfn)
         if (mem_pt_watched_cnt > 0u)
             mem_pt_watched_cnt--;
     }
+    mem_fastmem_pt_note_write(pt_pfn);
     if (pages[pt_pfn].write_b == mem_write_pt_ramb_page)
         pages[pt_pfn].write_b = mem_write_ramb_page;
     if (pages[pt_pfn].write_w == mem_write_pt_ramw_page)
@@ -6772,6 +6787,32 @@ mem_pt_is_actively_shadowed(uint32_t pfn)
 #endif
     return 0;
 }
+
+#ifdef USE_FASTMEM
+const uint32_t *
+mem_fastmem_pt_ptr(uint32_t phys_addr)
+{
+    uint8_t *b = mem_exec_ptr_fast(phys_addr);
+    if (b == NULL)
+        return NULL;
+    return (const uint32_t *) (b + (phys_addr & (MEM_GRANULARITY_SIZE - 1u)));
+}
+
+int
+mem_fastmem_pt_watch_check_arm(uint32_t pt_pfn)
+{
+    if (UNLIKELY((mem_pt_watch_bm == NULL) || (pt_pfn < 256u) || (pt_pfn >= mem_page_tracked_sz)))
+        return 0;
+
+    const uint64_t bit = 1ull << (pt_pfn & 63u);
+    if ((mem_pt_watch_bm[pt_pfn >> 6] & bit) && (pages[pt_pfn].write_l == mem_write_pt_raml_page))
+        return 1;
+
+    if (mem_pt_watch_arm_one(pt_pfn))
+        mem_flush_write_page(pt_pfn << 12, 0);
+    return 0;
+}
+#endif
 
 static inline int
 mem_pt_is_actively_shadowed_fast(uint32_t pfn)
@@ -8125,7 +8166,10 @@ mem_reset(void)
     }
 
     if (ram != NULL) {
-        plat_munmap(ram, ram_size);
+        if (mem_fastmem_ram_is_section())
+            mem_fastmem_free_ram(ram, ram_size);
+        else
+            plat_munmap(ram, ram_size);
         ram      = NULL;
         ram_size = 0;
     }
@@ -8134,7 +8178,10 @@ mem_reset(void)
 
     ram_size = m;
     /* Allocate 16 extra bytes of RAM to mitigate some dynarec recompiler memory access quirks. */
-    ram      = (uint8_t *) plat_mmap(ram_size + 16, 0, &large_mem); /* allocate and clear the RAM block */
+    if (mem_fastmem_enabled)
+        ram = mem_fastmem_alloc_ram(ram_size + 16);
+    if (ram == NULL)
+        ram = (uint8_t *) plat_mmap(ram_size + 16, 0, &large_mem); /* allocate and clear the RAM block */
     if (ram == NULL) {
         fatal("Failed to allocate RAM block. Make sure you have enough RAM available.\n");
         return;
