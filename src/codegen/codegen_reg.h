@@ -384,6 +384,10 @@ ireg_is_permanent(int reg)
 #define REG_FLAGS_REQUIRED (1 << 0)
 /*This register and the parent uOP have been optimised out.*/
 #define REG_FLAGS_DEAD (1 << 1)
+/*Under PC=24 (CODEGEN_BACKEND_HAS_FPU_F32), this SSA version of a REG_IS_D
+  register holds an exact IEEE-754 binary32 float in the low 32 bits of its
+  XMM host register rather than a 64-bit double.*/
+#define REG_FLAGS_F32 (1 << 2)
 
 typedef struct {
     /*Refcount of pending reads on this register version. Wider than
@@ -614,6 +618,7 @@ typedef struct codegen_lazy_store_t {
     uint32_t imm;
     uint8_t  ireg;
     uint8_t  host_reg;
+    uint8_t  is_f32;
 } codegen_lazy_store_t;
 
 /*The stores a fault at a lazy site makes before it leaves, in order:
@@ -674,7 +679,7 @@ void codegen_reg_cold_rejoin(codeblock_t *block);
 ir_host_reg_t codegen_reg_alloc_read_reg(codeblock_t *block, ir_reg_t ir_reg, int *host_reg_idx);
 ir_host_reg_t codegen_reg_alloc_write_reg(codeblock_t *block, ir_reg_t ir_reg);
 
-void codegen_reg_rename(codeblock_t *block, ir_reg_t src, ir_reg_t dst);
+void codegen_reg_rename(codeblock_t *block, ir_reg_t src, ir_reg_t dst, int src_dead);
 
 void codegen_reg_mark_as_required(void);
 void codegen_reg_process_dead_list(struct ir_data_t *ir);

@@ -638,9 +638,15 @@ typedef struct uop_t {
     uint8_t       mem_seg;
     uint8_t       mem_align16;
     uint8_t       mem_l0_tlb;
+    uint8_t       f32_flags;
     int16_t       mem_l0_off;
     uint16_t      mem_l0_span;
 } uop_t;
+
+#define UOP_F32_DEST (1u << 0)
+#define UOP_F32_SRCA (1u << 1)
+#define UOP_F32_SRCB (1u << 2)
+#define UOP_F32_SRCC (1u << 3)
 
 /*The low limit of a wide0 segment*/
 #define LATE_LIMIT_LOW 1
@@ -739,6 +745,7 @@ uop_alloc(ir_data_t *ir, uint32_t uop_type)
     uop->mem_seg     = 0;
     uop->mem_align16 = 0;
     uop->mem_l0_tlb  = MEM_L0_NONE;
+    uop->f32_flags   = 0;
     uop->mem_off     = 0;
     if (uop_type_can_fault(uop_type)) {
         uop->imm_data2 = codegen_exit_cycles(EXIT_FAULT_HELD);
@@ -779,6 +786,7 @@ uop_alloc_unroll(ir_data_t *ir, uint32_t uop_type)
     uop->mem_seg     = 0;
     uop->mem_align16 = 0;
     uop->mem_l0_tlb  = MEM_L0_NONE;
+    uop->f32_flags   = 0;
     uop->mem_off     = 0;
 
     uop->dest_reg_a = invalid_ir_reg;
@@ -1684,6 +1692,12 @@ void codegen_direct_write_double(codeblock_t *block, void *p, int host_reg);
 void codegen_direct_write_st_8(codeblock_t *block, void *base, int reg_idx, int host_reg);
 void codegen_direct_write_st_64(codeblock_t *block, void *base, int reg_idx, int host_reg);
 void codegen_direct_write_st_double(codeblock_t *block, void *base, int reg_idx, int host_reg);
+#ifdef CODEGEN_BACKEND_HAS_FPU_F32
+void codegen_direct_read_double_as_f32(codeblock_t *block, int host_reg, void *p);
+void codegen_direct_read_st_double_as_f32(codeblock_t *block, int host_reg, void *base, int reg_idx);
+void codegen_direct_write_f32_as_double(codeblock_t *block, void *p, int host_reg);
+void codegen_direct_write_st_f32_as_double(codeblock_t *block, void *base, int reg_idx, int host_reg);
+#endif
 
 void codegen_direct_read_16_stack(codeblock_t *block, int host_reg, int stack_offset);
 void codegen_direct_read_32_stack(codeblock_t *block, int host_reg, int stack_offset);

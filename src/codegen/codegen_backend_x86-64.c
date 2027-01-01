@@ -279,15 +279,19 @@ host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS] = {
 
 /* The Windows x64 frame: the 32 bytes of home space a called function may
    store its arguments in, the block temporaries above them (codegen_reg.c,
-   ending at 0x50), then XMM6..XMM11 as the caller left them. 0xb8 keeps
+   ending at 0x50), then XMM6..XMM15 as the caller left them. 0xf8 keeps
    RSP 16-byte aligned after the eight pushes and the return address. */
-#define CODEGEN_WIN64_FRAME 0xb8
+#define CODEGEN_WIN64_FRAME 0xf8
 #define CODEGEN_XMM6_SAVE   0x50
 #define CODEGEN_XMM7_SAVE   0x60
 #define CODEGEN_XMM8_SAVE   0x70
 #define CODEGEN_XMM9_SAVE   0x80
 #define CODEGEN_XMM10_SAVE  0x90
 #define CODEGEN_XMM11_SAVE  0xa0
+#define CODEGEN_XMM12_SAVE  0xb0
+#define CODEGEN_XMM13_SAVE  0xc0
+#define CODEGEN_XMM14_SAVE  0xd0
+#define CODEGEN_XMM15_SAVE  0xe0
 
 void *(*codegen_enter_rout)(const void *entry);
 static void *codegen_enter_rout_addr;
@@ -301,6 +305,10 @@ host_reg_def_t codegen_host_fp_reg_list[CODEGEN_HOST_FP_REGS] = {
     { REG_XMM9,  0                      },
     { REG_XMM10, 0                      },
     { REG_XMM11, 0                      },
+    { REG_XMM12, 0                      },
+    { REG_XMM13, 0                      },
+    { REG_XMM14, 0                      },
+    { REG_XMM15, 0                      },
 #    else
     /*System V AMD64 calling convention does not preserve any XMM registers*/
     { REG_XMM6,  HOST_REG_FLAG_VOLATILE },
@@ -309,6 +317,10 @@ host_reg_def_t codegen_host_fp_reg_list[CODEGEN_HOST_FP_REGS] = {
     { REG_XMM9,  HOST_REG_FLAG_VOLATILE },
     { REG_XMM10, HOST_REG_FLAG_VOLATILE },
     { REG_XMM11, HOST_REG_FLAG_VOLATILE },
+    { REG_XMM12, HOST_REG_FLAG_VOLATILE },
+    { REG_XMM13, HOST_REG_FLAG_VOLATILE },
+    { REG_XMM14, HOST_REG_FLAG_VOLATILE },
+    { REG_XMM15, HOST_REG_FLAG_VOLATILE },
 #    endif
     { REG_XMM1,  HOST_REG_FLAG_VOLATILE },
     { REG_XMM2,  HOST_REG_FLAG_VOLATILE },
@@ -3691,6 +3703,10 @@ build_link_routine(codeblock_t *block)
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM9, REG_RSP, CODEGEN_XMM9_SAVE);
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM10, REG_RSP, CODEGEN_XMM10_SAVE);
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM11, REG_RSP, CODEGEN_XMM11_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM12, REG_RSP, CODEGEN_XMM12_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM13, REG_RSP, CODEGEN_XMM13_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM14, REG_RSP, CODEGEN_XMM14_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM15, REG_RSP, CODEGEN_XMM15_SAVE);
     host_x86_ADD64_REG_IMM(block, REG_RSP, CODEGEN_WIN64_FRAME);
 #        else
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x48);
@@ -4360,7 +4376,7 @@ codegen_backend_init(void)
 #    endif
     build_loadstore_routines(&codeblock[block_current]);
 
-    codegen_gpf_rout = routine_start(block, 0xa0);
+    codegen_gpf_rout = routine_start(block, 0x100);
 #    if _WIN64
     host_x86_XOR32_REG_REG(block, REG_ECX, REG_ECX);
     host_x86_XOR32_REG_REG(block, REG_EDX, REG_EDX);
@@ -4383,6 +4399,10 @@ codegen_backend_init(void)
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM9, REG_RSP, CODEGEN_XMM9_SAVE);
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM10, REG_RSP, CODEGEN_XMM10_SAVE);
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM11, REG_RSP, CODEGEN_XMM11_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM12, REG_RSP, CODEGEN_XMM12_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM13, REG_RSP, CODEGEN_XMM13_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM14, REG_RSP, CODEGEN_XMM14_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM15, REG_RSP, CODEGEN_XMM15_SAVE);
     host_x86_ADD64_REG_IMM(block, REG_RSP, CODEGEN_WIN64_FRAME);
 #else
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x48);
@@ -4401,7 +4421,7 @@ codegen_backend_init(void)
 
     /*Shared block-entry trampoline: saves callee-saved registers, pins RBP to
       &cpu_state + 128, and jumps to the block entry in RCX (Win64) / RDI (SysV).*/
-    codegen_enter_rout_addr = routine_start(block, 0x80);
+    codegen_enter_rout_addr = routine_start(block, 0x100);
     codegen_enter_rout      = (void *(*)(const void *)) codegen_enter_rout_addr;
     host_x86_PUSH(block, REG_RBX);
     host_x86_PUSH(block, REG_RBP);
@@ -4421,6 +4441,10 @@ codegen_backend_init(void)
     host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM9_SAVE, REG_XMM9);
     host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM10_SAVE, REG_XMM10);
     host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM11_SAVE, REG_XMM11);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM12_SAVE, REG_XMM12);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM13_SAVE, REG_XMM13);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM14_SAVE, REG_XMM14);
+    host_x86_MOVDQU_BASE_OFFSET_XREG(block, REG_RSP, CODEGEN_XMM15_SAVE, REG_XMM15);
 #else
     host_x86_SUB64_REG_IMM(block, REG_RSP, 0x48);
 #endif
@@ -6349,6 +6373,10 @@ codegen_backend_epilogue(codeblock_t *block)
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM9, REG_RSP, CODEGEN_XMM9_SAVE);
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM10, REG_RSP, CODEGEN_XMM10_SAVE);
     host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM11, REG_RSP, CODEGEN_XMM11_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM12, REG_RSP, CODEGEN_XMM12_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM13, REG_RSP, CODEGEN_XMM13_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM14, REG_RSP, CODEGEN_XMM14_SAVE);
+    host_x86_MOVDQU_XREG_BASE_OFFSET(block, REG_XMM15, REG_RSP, CODEGEN_XMM15_SAVE);
     host_x86_ADD64_REG_IMM(block, REG_RSP, CODEGEN_WIN64_FRAME);
 #else
     host_x86_ADD64_REG_IMM(block, REG_RSP, 0x48);

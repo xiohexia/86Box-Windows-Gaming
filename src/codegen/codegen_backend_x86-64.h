@@ -104,6 +104,7 @@ void  codegen_ir_emit_cold_regions(codeblock_t *block);
 #define CODEGEN_BACKEND_HAS_EMMS_UOP
 #define CODEGEN_BACKEND_HAS_FRNDINT_UOP
 #define CODEGEN_BACKEND_HAS_FPU_CALL_UOP
+#define CODEGEN_BACKEND_HAS_FPU_F32
 extern int codegen_has_sse41;
 extern int codegen_has_fma;
 extern int codegen_has_avx2;

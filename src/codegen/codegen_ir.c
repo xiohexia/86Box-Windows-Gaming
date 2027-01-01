@@ -2034,7 +2034,7 @@ codegen_ir_emit_cold_regions(codeblock_t *block)
                         || !ireg_is_byte_accessed(IREG_GET_REG(uop->dest_reg_a.reg)))) {
                 codegen_reg_alloc_register(invalid_ir_reg, uop->src_reg_a, invalid_ir_reg, invalid_ir_reg);
                 uop->src_reg_a_real = codegen_reg_alloc_read_reg(block, uop->src_reg_a, NULL);
-                codegen_reg_rename(block, uop->src_reg_a, uop->dest_reg_a);
+                codegen_reg_rename(block, uop->src_reg_a, uop->dest_reg_a, 0);
                 if (uop->type & UOP_TYPE_ORDER_BARRIER)
                     codegen_reg_flush(ir, block);
             } else {
@@ -2509,106 +2509,69 @@ mem_l0_compatible(const mem_l0_op_t *p, const mem_l0_op_t *q)
         && (((uint32_t) (q->eff_mod - p->eff_mod) & (uint32_t) (q->sz - 1)) == 0u);
 }
 
-static int
-mem_l0_start_chain(ir_data_t *ir, const mem_l0_op_t *ops, int k, int cand_hits, int cand_last)
-{
-    uop_t *u_prod = &ir->uops[ops[k].uop_idx];
-
-    if ((cand_hits >= 1) && ops[k].range_ok) {
-        int32_t min_delta = 0;
-        int32_t max_end   = (int32_t) ops[k].sz;
-        int     ok        = 1;
-
-        for (int j = k + 1; j <= cand_last; j++) {
-            if (!mem_l0_compatible(&ops[k], &ops[j]))
-                continue;
-            if (!ops[j].range_ok) {
-                ok = 0;
-                break;
-            }
-            const int32_t delta = ops[j].eff_off - ops[k].eff_off;
-
-            if (delta < min_delta)
-                min_delta = delta;
-            if ((delta + (int32_t) ops[j].sz) > max_end)
-                max_end = delta + (int32_t) ops[j].sz;
-        }
-        const int32_t max_span = (cand_hits >= 2) ? 512 : 256;
-        if (ok && (min_delta >= -max_span) && (max_end <= max_span) && ((max_end - min_delta) <= max_span)) {
-            u_prod->mem_l0_tlb  = MEM_L0_RANGE_PRODUCE;
-            u_prod->mem_l0_off  = (int16_t) (-min_delta);
-            u_prod->mem_l0_span = (uint16_t) (max_end - min_delta);
-            return 1;
-        }
-    }
-    u_prod->mem_l0_tlb = MEM_L0_PRODUCE;
-    return 0;
-}
-
-static int
-mem_l0_chain_is_range(const mem_l0_op_t *ops, int k, int cand_hits, int cand_last)
-{
-    if ((cand_hits < 1) || !ops[k].range_ok)
-        return 0;
-
-    int32_t min_delta = 0;
-    int32_t max_end   = (int32_t) ops[k].sz;
-
-    for (int j = k + 1; j <= cand_last; j++) {
-        if (!mem_l0_compatible(&ops[k], &ops[j]))
-            continue;
-        if (!ops[j].range_ok)
-            return 0;
-        const int32_t delta = ops[j].eff_off - ops[k].eff_off;
-
-        if (delta < min_delta)
-            min_delta = delta;
-        if ((delta + (int32_t) ops[j].sz) > max_end)
-            max_end = delta + (int32_t) ops[j].sz;
-    }
-    const int32_t max_span = (cand_hits >= 2) ? 512 : 256;
-
-    return (min_delta >= -max_span) && (max_end <= max_span) && ((max_end - min_delta) <= max_span);
-}
-
 static void
 mem_l0_assign_span(ir_data_t *ir, const mem_l0_op_t *ops, int nr)
 {
     int     dp[MEM_L0_SPAN_MAX + 1];
     int8_t  choice_end[MEM_L0_SPAN_MAX];
-    uint8_t choice_hits[MEM_L0_SPAN_MAX];
+    int16_t choice_min_delta[MEM_L0_SPAN_MAX];
+    uint16_t choice_span[MEM_L0_SPAN_MAX];
+    uint8_t choice_is_range[MEM_L0_SPAN_MAX];
 
     if (nr < 2)
         return;
 
     dp[nr] = 0;
     for (int i = nr - 1; i >= 0; i--) {
-        int     best_score = dp[i + 1];
-        int     best_end   = -1;
-        uint8_t best_hits  = 0;
+        int      best_score     = dp[i + 1];
+        int      best_end       = -1;
+        int16_t  best_min_delta = 0;
+        uint16_t best_span      = 0;
+        uint8_t  best_is_range  = 0;
 
         if (ops[i].eligible) {
-            int hits = 0;
+            int     hits      = 0;
+            int32_t min_delta = 0;
+            int32_t max_end   = (int32_t) ops[i].sz;
+            int     r_ok      = ops[i].range_ok;
 
             for (int e = i + 1; e < nr; e++) {
                 if (mem_l0_compatible(&ops[i], &ops[e])) {
                     hits++;
-                    const int is_range = mem_l0_chain_is_range(ops, i, hits, e);
-                    const int score    = (hits * (is_range ? 5 : 4) - 2) + dp[e + 1];
+                    if (r_ok) {
+                        if (!ops[e].range_ok) {
+                            r_ok = 0;
+                        } else {
+                            const int32_t delta = ops[e].eff_off - ops[i].eff_off;
+
+                            if (delta < min_delta)
+                                min_delta = delta;
+                            if ((delta + (int32_t) ops[e].sz) > max_end)
+                                max_end = delta + (int32_t) ops[e].sz;
+                        }
+                    }
+                    const int32_t max_span = (hits >= 2) ? 512 : 256;
+                    const int     is_range = r_ok && (min_delta >= -max_span) && (max_end <= max_span)
+                        && ((max_end - min_delta) <= max_span);
+                    const int     score    = (hits * (is_range ? 5 : 4) - 2) + dp[e + 1];
 
                     if (score > best_score) {
-                        best_score = score;
-                        best_end   = e;
-                        best_hits  = (uint8_t) hits;
+                        best_score     = score;
+                        best_end       = e;
+                        best_min_delta = (int16_t) min_delta;
+                        best_span      = (uint16_t) (max_end - min_delta);
+                        best_is_range  = (uint8_t) is_range;
                     }
                 } else if (!ops[e].r8_safe_nonl0) {
                     break;
                 }
             }
         }
-        dp[i]          = best_score;
-        choice_end[i]  = (int8_t) best_end;
-        choice_hits[i] = best_hits;
+        dp[i]               = best_score;
+        choice_end[i]       = (int8_t) best_end;
+        choice_min_delta[i] = best_min_delta;
+        choice_span[i]      = best_span;
+        choice_is_range[i]  = best_is_range;
     }
 
     for (int i = 0; i < nr;) {
@@ -2618,7 +2581,16 @@ mem_l0_assign_span(ir_data_t *ir, const mem_l0_op_t *ops, int nr)
             i++;
             continue;
         }
-        const int is_range = mem_l0_start_chain(ir, ops, i, (int) choice_hits[i], end);
+        const int is_range = choice_is_range[i];
+        uop_t    *u_prod   = &ir->uops[ops[i].uop_idx];
+
+        if (is_range) {
+            u_prod->mem_l0_tlb  = MEM_L0_RANGE_PRODUCE;
+            u_prod->mem_l0_off  = (int16_t) (-choice_min_delta[i]);
+            u_prod->mem_l0_span = choice_span[i];
+        } else {
+            u_prod->mem_l0_tlb = MEM_L0_PRODUCE;
+        }
 
         for (int j = i + 1; j <= end; j++) {
             uop_t *uj = &ir->uops[ops[j].uop_idx];
@@ -2855,6 +2827,305 @@ link_pc_track(const uop_t *uop)
 }
 #endif
 
+#ifdef CODEGEN_BACKEND_HAS_FPU_F32
+static int16_t fpu_f32_region_delta[UOP_NR_MAX + 1];
+static uint8_t fpu_f32_in_branch[UOP_NR_MAX];
+
+static inline int
+fpu_f32_is_d(ir_reg_t r)
+{
+    return !ir_reg_is_invalid(r) && (IREG_GET_SIZE(r.reg) == IREG_SIZE_D) && (r.version > 0);
+}
+
+static inline int
+fpu_f32_get(ir_reg_t r)
+{
+    return fpu_f32_is_d(r) && ((reg_version[IREG_GET_REG(r.reg)][r.version].flags & REG_FLAGS_F32) != 0);
+}
+
+static inline void
+fpu_f32_set(ir_reg_t r)
+{
+    reg_version[IREG_GET_REG(r.reg)][r.version].flags |= REG_FLAGS_F32;
+}
+
+static inline int
+fpu_f32_clear(ir_reg_t r)
+{
+    if (fpu_f32_get(r)) {
+        reg_version[IREG_GET_REG(r.reg)][r.version].flags &= (uint8_t) ~REG_FLAGS_F32;
+        return 1;
+    }
+    return 0;
+}
+
+/* Under x87 PC=24 with round-to-nearest-even (CPU_STATUS_FPU_PC24 and
+   !CPU_STATUS_FPU_RC_NZ), keep exact IEEE-754 binary32 SSA values natively in
+   the low 32 bits of their XMM host register instead of widening to double on
+   every load and rounding double->float->double after every FADD/FSUB/FMUL/
+   FSQRT. Live-in values (version 0) stay f64; writebacks to cpu_state.ST[]
+   convert f32->f64 at block exit or spill via REG_XMM_TEMP. */
+static void
+codegen_ir_fpu_f32_pass(ir_data_t *ir, const codeblock_t *block)
+{
+    const int nr      = ir->wr_pos;
+    int       any_f32 = 0;
+    int       depth   = 0;
+
+    if (nr <= 0)
+        return;
+    if (!(block->flags & CODEBLOCK_HAS_FPU)
+        || !(block->status & CPU_STATUS_FPU_PC24)
+        || (block->status & CPU_STATUS_FPU_RC_NZ))
+        return;
+
+    /* Bail if the block modifies the x87 control word in-block (FLDCW), so
+       precision/rounding mode is guaranteed constant throughout the block. */
+    for (int c = 0; c < nr; c++) {
+        if ((ir->uops[c].type & UOP_MASK) == (UOP_FP_CONTROL_SET & UOP_MASK))
+            return;
+    }
+
+    /* Mark uops skipped over by any in-block forward jump (including cold
+       regions and conditional branches like FCMOV/FDIV). Never tag a dest
+       written inside a skipped region as REG_FLAGS_F32, so a join point
+       cannot mix a skipped f64 prior version with an f32 version. */
+    memset(fpu_f32_region_delta, 0, (size_t) (nr + 1) * sizeof(fpu_f32_region_delta[0]));
+    for (int c = 0; c < nr; c++) {
+        const uop_t *u = &ir->uops[c];
+
+        if ((u->type & UOP_MASK) == UOP_INVALID)
+            continue;
+        if (u->type & UOP_TYPE_JUMP) {
+            const int dest = u->jump_dest_uop;
+
+            if ((dest > c) && (dest < nr)) {
+                fpu_f32_region_delta[c + 1]++;
+                fpu_f32_region_delta[dest]--;
+            }
+        }
+    }
+    for (int c = 0; c < nr; c++) {
+        depth += fpu_f32_region_delta[c];
+        fpu_f32_in_branch[c] = (uint8_t) (depth > 0);
+    }
+
+    /* Sub-pass 1 (Forward): optimistically tag SSA versions guaranteed to hold
+       exact binary32 values. */
+    for (int c = 0; c < nr; c++) {
+        const uop_t   *u = &ir->uops[c];
+        const uint32_t t = u->type & UOP_MASK;
+
+        if ((t == UOP_INVALID) || fpu_f32_in_branch[c])
+            continue;
+        if (!fpu_f32_is_d(u->dest_reg_a))
+            continue;
+
+        switch (t) {
+            case UOP_MEM_LOAD_SINGLE & UOP_MASK:
+            case UOP_FROUND_S & UOP_MASK:
+                fpu_f32_set(u->dest_reg_a);
+                any_f32 = 1;
+                break;
+
+            case UOP_MOV_DOUBLE_INT & UOP_MASK: {
+                const int src_sz = IREG_GET_SIZE(u->src_reg_a.reg);
+
+                if (src_sz == IREG_SIZE_W) {
+                    fpu_f32_set(u->dest_reg_a);
+                    any_f32 = 1;
+                } else if ((src_sz == IREG_SIZE_L) && !ir_reg_is_invalid(u->src_reg_a) && (u->src_reg_a.version > 0)) {
+                    const uint16_t pu = reg_version[IREG_GET_REG(u->src_reg_a.reg)][u->src_reg_a.version].parent_uop;
+
+                    if ((pu < (uint16_t) c) && ((ir->uops[pu].type & UOP_MASK) == (UOP_MOV_IMM & UOP_MASK))) {
+                        const int32_t val = (int32_t) ir->uops[pu].imm_data;
+
+                        if ((val >= -16777216) && (val <= 16777216)) {
+                            fpu_f32_set(u->dest_reg_a);
+                            any_f32 = 1;
+                        }
+                    }
+                }
+                break;
+            }
+
+            case UOP_MOV & UOP_MASK:
+            case UOP_FABS & UOP_MASK:
+            case UOP_FCHS & UOP_MASK:
+                if (fpu_f32_get(u->src_reg_a)) {
+                    fpu_f32_set(u->dest_reg_a);
+                    any_f32 = 1;
+                }
+                break;
+
+            case UOP_FADD & UOP_MASK:
+            case UOP_FSUB & UOP_MASK:
+            case UOP_FMUL & UOP_MASK:
+            case UOP_FSQRT & UOP_MASK: {
+                const int is_sqrt = (t == (UOP_FSQRT & UOP_MASK));
+                const int in_ok   = fpu_f32_get(u->src_reg_a) && (is_sqrt || fpu_f32_get(u->src_reg_b));
+
+                if (in_ok && (c + 1 < nr)) {
+                    const uop_t         *nx = &ir->uops[c + 1];
+                    const reg_version_t *rv = &reg_version[IREG_GET_REG(u->dest_reg_a.reg)][u->dest_reg_a.version];
+
+                    if (!fpu_f32_in_branch[c + 1]
+                        && !(nx->type & UOP_TYPE_JUMP_DEST)
+                        && ((nx->type & UOP_MASK) == (UOP_FROUND_S & UOP_MASK))
+                        && (nx->src_reg_a.reg == u->dest_reg_a.reg)
+                        && (nx->src_reg_a.version == u->dest_reg_a.version)
+                        && (rv->refcount == 1)
+                        && (rv->uncounted == 0)
+                        && !(rv->flags & REG_FLAGS_REQUIRED)) {
+                        fpu_f32_set(u->dest_reg_a);
+                        any_f32 = 1;
+                    }
+                }
+                break;
+            }
+
+            default:
+                break;
+        }
+    }
+
+    if (!any_f32)
+        return;
+
+    /* Sub-pass 2 (Monotonic fixed-point demotion): clear REG_FLAGS_F32 on any
+       SSA version read by an unsupported uop, and enforce format invariants on
+       MOV/FABS/FCHS (dest == src) and FADD/FSUB/FMUL/FSQRT (dest => all srcs). */
+    int changed;
+    do {
+        changed = 0;
+        for (int c = nr - 1; c >= 0; c--) {
+            const uop_t   *u = &ir->uops[c];
+            const uint32_t t = u->type & UOP_MASK;
+
+            if (t == UOP_INVALID)
+                continue;
+
+            switch (t) {
+                case UOP_MOV & UOP_MASK:
+                case UOP_FABS & UOP_MASK:
+                case UOP_FCHS & UOP_MASK: {
+                    const int d = fpu_f32_get(u->dest_reg_a);
+                    const int a = fpu_f32_get(u->src_reg_a);
+
+                    if (d != a) {
+                        changed |= fpu_f32_clear(u->dest_reg_a);
+                        changed |= fpu_f32_clear(u->src_reg_a);
+                    }
+                    break;
+                }
+
+                case UOP_FADD & UOP_MASK:
+                case UOP_FSUB & UOP_MASK:
+                case UOP_FMUL & UOP_MASK:
+                    if (fpu_f32_get(u->dest_reg_a) && (!fpu_f32_get(u->src_reg_a) || !fpu_f32_get(u->src_reg_b)))
+                        changed |= fpu_f32_clear(u->dest_reg_a);
+                    break;
+
+                case UOP_FSQRT & UOP_MASK:
+                    if (fpu_f32_get(u->dest_reg_a) && !fpu_f32_get(u->src_reg_a))
+                        changed |= fpu_f32_clear(u->dest_reg_a);
+                    break;
+
+                case UOP_FCOM_CHKCOP & UOP_MASK:
+                    if (u->imm_data) {
+                        changed |= fpu_f32_clear(u->src_reg_a);
+                        changed |= fpu_f32_clear(u->src_reg_b);
+                    }
+                    break;
+
+                case UOP_FROUND_S & UOP_MASK:
+                case UOP_MEM_LOAD_SINGLE & UOP_MASK:
+                case UOP_MEM_STORE_SINGLE & UOP_MASK:
+                case UOP_MEM_STORE_DOUBLE & UOP_MASK:
+                case UOP_FCOM & UOP_MASK:
+                case UOP_FTST & UOP_MASK:
+                case UOP_MOV_DOUBLE_INT & UOP_MASK:
+                case UOP_MOV_INT_DOUBLE & UOP_MASK:
+                case UOP_FRNDINT & UOP_MASK:
+                case UOP_FPU_CALL & UOP_MASK:
+                    break;
+
+                default:
+                    if (u->type & UOP_TYPE_PARAMS_REGS) {
+                        changed |= fpu_f32_clear(u->src_reg_a);
+                        changed |= fpu_f32_clear(u->src_reg_b);
+                        changed |= fpu_f32_clear(u->src_reg_c);
+                    }
+                    break;
+            }
+        }
+    } while (changed);
+
+    /* Sub-pass 3 (Stamp): record final per-operand f32 flags on every uop. */
+    for (int c = 0; c < nr; c++) {
+        uop_t *u = &ir->uops[c];
+
+        if ((u->type & UOP_MASK) == UOP_INVALID)
+            continue;
+        if (!(u->type & UOP_TYPE_PARAMS_REGS))
+            continue;
+
+        uint8_t flags = 0;
+        if (fpu_f32_get(u->dest_reg_a))
+            flags |= UOP_F32_DEST;
+        if (fpu_f32_get(u->src_reg_a))
+            flags |= UOP_F32_SRCA;
+        if (fpu_f32_get(u->src_reg_b))
+            flags |= UOP_F32_SRCB;
+        if (fpu_f32_get(u->src_reg_c))
+            flags |= UOP_F32_SRCC;
+        u->f32_flags = flags;
+    }
+}
+#endif
+
+/* Return 1 when UOP_MOV at index `pos` can skip writing `src` back to cpu_state
+   before renaming `src` -> `dst`: either `dst` overwrites `src` directly, or a
+   subsequent non-faulting uop before any barrier/jump/join overwrites the full
+   native width of `src` without reading it (e.g. the three-MOV FXCH swap). */
+static int
+codegen_mov_src_dead_in_mem(const ir_data_t *ir, int pos, ir_reg_t src, ir_reg_t dst)
+{
+    const int src_id = IREG_GET_REG(src.reg);
+
+    if (src_id == IREG_GET_REG(dst.reg))
+        return 1;
+    if (ir->uops[pos].type & (UOP_TYPE_BARRIER | UOP_TYPE_ORDER_BARRIER | UOP_TYPE_JUMP | UOP_TYPE_COLD))
+        return 0;
+    if ((reg_version[src_id][src.version].flags & REG_FLAGS_REQUIRED)
+        || (reg_version[src_id][src.version].uncounted != 0))
+        return 0;
+
+    const int limit = ((pos + 17) < ir->wr_pos) ? (pos + 17) : ir->wr_pos;
+    for (int k = pos + 1; k < limit; k++) {
+        const uop_t   *ku = &ir->uops[k];
+        const uint32_t t  = ku->type;
+
+        if (t & (UOP_TYPE_BARRIER | UOP_TYPE_ORDER_BARRIER | UOP_TYPE_JUMP | UOP_TYPE_JUMP_DEST | UOP_TYPE_COLD))
+            return 0;
+        if ((t & UOP_MASK) == UOP_INVALID)
+            continue;
+        if ((t & UOP_TYPE_PARAMS_POINTER) || ((t & UOP_TYPE_PARAMS_IMM) && !(t & UOP_TYPE_PARAMS_REGS)))
+            return 0;
+        if (t & UOP_TYPE_PARAMS_REGS) {
+            if ((!ir_reg_is_invalid(ku->src_reg_a) && (IREG_GET_REG(ku->src_reg_a.reg) == src_id))
+                || (!ir_reg_is_invalid(ku->src_reg_b) && (IREG_GET_REG(ku->src_reg_b.reg) == src_id))
+                || (!ir_reg_is_invalid(ku->src_reg_c) && (IREG_GET_REG(ku->src_reg_c.reg) == src_id)))
+                return 0;
+            if (!ir_reg_is_invalid(ku->dest_reg_a)
+                && (IREG_GET_REG(ku->dest_reg_a.reg) == src_id)
+                && reg_is_native_size(ku->dest_reg_a))
+                return 1;
+        }
+    }
+    return 0;
+}
+
 void
 codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 {
@@ -2954,6 +3225,9 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
 #endif
 #if (defined __amd64__ || defined _M_X64) && defined CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
     codegen_mem_l0_tlb_pass(ir);
+#endif
+#ifdef CODEGEN_BACKEND_HAS_FPU_F32
+    codegen_ir_fpu_f32_pass(ir, block);
 #endif
     codegen_reg_scan_byte_access(ir);
 #ifdef CODEGEN_BACKEND_HAS_DIRECT_CHAIN
@@ -3140,9 +3414,10 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
             /*Special case for UOP_MOV - if source register won't be used again then
               just rename it to dest register instead of moving. Not when that could
               leave a register accessed by byte in a host register without byte forms*/
+            const int src_dead = codegen_mov_src_dead_in_mem(ir, c, uop->src_reg_a, uop->dest_reg_a);
             codegen_reg_alloc_register(invalid_ir_reg, uop->src_reg_a, invalid_ir_reg, invalid_ir_reg);
             uop->src_reg_a_real = codegen_reg_alloc_read_reg(block, uop->src_reg_a, NULL);
-            codegen_reg_rename(block, uop->src_reg_a, uop->dest_reg_a);
+            codegen_reg_rename(block, uop->src_reg_a, uop->dest_reg_a, src_dead);
             if (uop->type & UOP_TYPE_ORDER_BARRIER)
                 codegen_reg_flush(ir, block);
         } else {

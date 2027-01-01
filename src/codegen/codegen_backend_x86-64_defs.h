@@ -55,7 +55,7 @@
 #define REG_XMM_TEMP         REG_XMM0
 
 #define CODEGEN_HOST_REGS    9
-#define CODEGEN_HOST_FP_REGS 11
+#define CODEGEN_HOST_FP_REGS 15
 
 extern void *codegen_mem_load_byte;
 extern void *codegen_mem_load_word;

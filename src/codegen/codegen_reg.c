@@ -596,6 +596,10 @@ codegen_reg_load(host_reg_set_t *reg_set, codeblock_t *block, int c, ir_reg_t ir
 #endif
             if ((uintptr_t) ireg_data[IREG_GET_REG(ir_reg.reg)].p < 256)
                 codegen_direct_read_double_stack(block, reg_set->reg_list[c].reg, (intptr_t) ireg_data[IREG_GET_REG(ir_reg.reg)].p);
+#ifdef CODEGEN_BACKEND_HAS_FPU_F32
+            else if (reg_version[IREG_GET_REG(ir_reg.reg)][ir_reg.version].flags & REG_FLAGS_F32)
+                codegen_direct_read_double_as_f32(block, reg_set->reg_list[c].reg, ireg_data[IREG_GET_REG(ir_reg.reg)].p);
+#endif
             else
                 codegen_direct_read_double(block, reg_set->reg_list[c].reg, ireg_data[IREG_GET_REG(ir_reg.reg)].p);
             break;
@@ -626,6 +630,14 @@ codegen_reg_load(host_reg_set_t *reg_set, codeblock_t *block, int c, ir_reg_t ir
 #ifndef RELEASE_BUILD
             if (ireg_data[IREG_GET_REG(ir_reg.reg)].type != REG_FP)
                 fatal("codegen_reg_load - REG_FPU_ST_DOUBLE !REG_FP\n");
+#endif
+#ifdef CODEGEN_BACKEND_HAS_FPU_F32
+            if (reg_version[IREG_GET_REG(ir_reg.reg)][ir_reg.version].flags & REG_FLAGS_F32) {
+                if (block->flags & CODEBLOCK_STATIC_TOP)
+                    codegen_direct_read_double_as_f32(block, reg_set->reg_list[c].reg, &cpu_state.ST[ir_reg.reg & 7]);
+                else
+                    codegen_direct_read_st_double_as_f32(block, reg_set->reg_list[c].reg, &cpu_state.ST[0], ir_reg.reg & 7);
+            } else
 #endif
             if (block->flags & CODEBLOCK_STATIC_TOP)
                 codegen_direct_read_double(block, reg_set->reg_list[c].reg, &cpu_state.ST[ir_reg.reg & 7]);
@@ -742,6 +754,10 @@ codegen_reg_writeback(host_reg_set_t *reg_set, codeblock_t *block, int c, int in
 #endif
             if ((uintptr_t) p < 256)
                 codegen_direct_write_double_stack(block, (intptr_t) p, reg_set->reg_list[c].reg);
+#ifdef CODEGEN_BACKEND_HAS_FPU_F32
+            else if (reg_version[ir_reg][reg_set->regs[c].version].flags & REG_FLAGS_F32)
+                codegen_direct_write_f32_as_double(block, p, reg_set->reg_list[c].reg);
+#endif
             else
                 codegen_direct_write_double(block, p, reg_set->reg_list[c].reg);
             break;
@@ -772,6 +788,14 @@ codegen_reg_writeback(host_reg_set_t *reg_set, codeblock_t *block, int c, int in
 #ifndef RELEASE_BUILD
             if (ireg_data[ir_reg].type != REG_FP)
                 fatal("codegen_reg_writeback - REG_FPU_ST_DOUBLE !REG_FP\n");
+#endif
+#ifdef CODEGEN_BACKEND_HAS_FPU_F32
+            if (reg_version[ir_reg][reg_set->regs[c].version].flags & REG_FLAGS_F32) {
+                if (block->flags & CODEBLOCK_STATIC_TOP)
+                    codegen_direct_write_f32_as_double(block, &cpu_state.ST[reg_set->regs[c].reg & 7], reg_set->reg_list[c].reg);
+                else
+                    codegen_direct_write_st_f32_as_double(block, &cpu_state.ST[0], reg_set->regs[c].reg & 7, reg_set->reg_list[c].reg);
+            } else
 #endif
             if (block->flags & CODEBLOCK_STATIC_TOP)
                 codegen_direct_write_double(block, &cpu_state.ST[reg_set->regs[c].reg & 7], reg_set->reg_list[c].reg);
@@ -1022,9 +1046,12 @@ codegen_reg_defer_imm(codeblock_t *block, ir_reg_t ir_reg, uint32_t imm_data)
 }
 
 static void
-lazy_store_host(codeblock_t *block, int ireg, int host_reg)
+lazy_store_host(codeblock_t *block, int ireg, int host_reg, uint8_t is_f32)
 {
     void *p = ireg_data[ireg].p;
+#ifndef CODEGEN_BACKEND_HAS_FPU_F32
+    (void) is_f32;
+#endif
 
     switch (ireg_data[ireg].native_size) {
         case REG_BYTE:
@@ -1046,6 +1073,14 @@ lazy_store_host(codeblock_t *block, int ireg, int host_reg)
             codegen_direct_write_ptr(block, p, host_reg);
             break;
         case REG_FPU_ST_DOUBLE:
+#ifdef CODEGEN_BACKEND_HAS_FPU_F32
+            if (is_f32) {
+                if (block->flags & CODEBLOCK_STATIC_TOP)
+                    codegen_direct_write_f32_as_double(block, &cpu_state.ST[ireg - IREG_ST0], host_reg);
+                else
+                    codegen_direct_write_st_f32_as_double(block, &cpu_state.ST[0], ireg - IREG_ST0, host_reg);
+            } else
+#endif
             if (block->flags & CODEBLOCK_STATIC_TOP)
                 codegen_direct_write_double(block, &cpu_state.ST[ireg - IREG_ST0], host_reg);
             else
@@ -1069,7 +1104,7 @@ codegen_reg_lazy_stores(codeblock_t *block, const codegen_lazy_list_t *list)
             ir_reg.version = 0;
             codegen_reg_write_imm(block, ir_reg, store->imm);
         } else
-            lazy_store_host(block, store->ireg, store->host_reg);
+            lazy_store_host(block, store->ireg, store->host_reg, store->is_f32);
     }
 }
 #endif
@@ -1320,7 +1355,7 @@ codegen_reg_is_loaded(ir_reg_t ir_reg)
 #endif
 
 void
-codegen_reg_rename(codeblock_t *block, ir_reg_t src, ir_reg_t dst)
+codegen_reg_rename(codeblock_t *block, ir_reg_t src, ir_reg_t dst, int src_dead)
 {
     host_reg_set_t *reg_set = get_reg_set(src);
     int             c;
@@ -1345,7 +1380,7 @@ codegen_reg_rename(codeblock_t *block, ir_reg_t src, ir_reg_t dst)
         fatal("codegen_reg_rename: Can't find register to rename\n");
 #endif
     target = c;
-    if (reg_set->dirty[target])
+    if (reg_set->dirty[target] && !src_dead)
         codegen_reg_writeback(reg_set, block, target, 0);
 #ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
     lazy_pending_drop(IREG_GET_REG(dst.reg));
@@ -1489,6 +1524,7 @@ codegen_reg_flush_lazy(ir_data_t *ir, codeblock_t *block)
     for (c = 0; c < nr_lazy_pending; c++) {
         list->stores[list->nr].ireg     = lazy_pending[c].ireg;
         list->stores[list->nr].host_reg = CODEGEN_LAZY_IMM;
+        list->stores[list->nr].is_f32   = 0;
         list->stores[list->nr].imm      = lazy_pending[c].imm;
         list->nr++;
     }
@@ -1497,14 +1533,17 @@ codegen_reg_flush_lazy(ir_data_t *ir, codeblock_t *block)
         c = __builtin_ctz(deferred);
         list->stores[list->nr].ireg     = IREG_GET_REG(reg_set->regs[c].reg);
         list->stores[list->nr].host_reg = reg_set->reg_list[c].reg;
+        list->stores[list->nr].is_f32   = 0;
         list->stores[list->nr].imm      = 0;
         list->nr++;
     }
     reg_set = &host_fp_reg_set;
     for (; fp_deferred; fp_deferred &= fp_deferred - 1) {
         c = __builtin_ctz(fp_deferred);
-        list->stores[list->nr].ireg     = IREG_GET_REG(reg_set->regs[c].reg);
+        const int ireg                  = IREG_GET_REG(reg_set->regs[c].reg);
+        list->stores[list->nr].ireg     = ireg;
         list->stores[list->nr].host_reg = reg_set->reg_list[c].reg;
+        list->stores[list->nr].is_f32   = (uint8_t) ((reg_version[ireg][reg_set->regs[c].version].flags & REG_FLAGS_F32) != 0);
         list->stores[list->nr].imm      = 0;
         list->nr++;
     }
