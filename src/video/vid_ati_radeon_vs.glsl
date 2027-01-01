@@ -50,6 +50,8 @@ layout(set = 0, binding = 0, std140) uniform RadeonUBO {
     vec4  mat_specular;    /* w = shininess */
     vec4  tcl_vec[128];
     vec4  tcl_scl[16];
+    vec4  fog_params;      /* x=w_scale (0x1dbc), y=w_offset (0x1dc0), z=0, w=0 */
+    uvec4 fog_table[16];   /* 256 x uint8_t hardware fog lookup table */
 } ubo;
 
 float get_scl(uint idx)

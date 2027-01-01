@@ -1670,13 +1670,18 @@ radeon_snapshot_save(snapshot_stream_t *s, void *priv)
         return -1;
     if (dev->is_r200 && snap_write_pod(s, dev->r200) < 0)
         return -1;
+    if (snap_write_pod(s, dev->r3d.fog_table_idx) < 0 ||
+        snap_write_pod(s, dev->r3d.se_fog_w_scale) < 0 ||
+        snap_write_pod(s, dev->r3d.se_fog_w_offset) < 0 ||
+        snap_write_pod(s, dev->r3d.fog_table) < 0)
+        return -1;
     return 0;
 }
 
 static int
 radeon_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
 {
-    if (version != 1 && version != 2)
+    if (version < 1 || version > 3)
         return -1;
     radeon_t *dev = (radeon_t *) priv;
 
@@ -1719,6 +1724,16 @@ radeon_snapshot_load(snapshot_stream_t *s, void *priv, uint32_t version)
             return -1;
         if (dev->is_r200 && snap_read_pod(s, dev->r200) < 0)
             return -1;
+    }
+
+    if (version >= 3) {
+        if (snap_read_pod(s, dev->r3d.fog_table_idx) < 0 ||
+            snap_read_pod(s, dev->r3d.se_fog_w_scale) < 0 ||
+            snap_read_pod(s, dev->r3d.se_fog_w_offset) < 0 ||
+            snap_read_pod(s, dev->r3d.fog_table) < 0)
+            return -1;
+    } else {
+        radeon_3d_reset_fog_table(dev);
     }
 
     /* Re-apply PCI BAR, ROM BAR, I/O, VGA decode, banking, DAC, and IRQ state. */
@@ -1881,7 +1896,7 @@ radeon_init(const device_t *info)
     pci_add_card(dev->is_agp ? PCI_ADD_AGP : PCI_ADD_NORMAL,
                  radeon_pci_read, radeon_pci_write, dev, &dev->pci_slot);
 
-    snapshot_register("RADEON", 2, radeon_snapshot_save, radeon_snapshot_load, dev);
+    snapshot_register("RADEON", 3, radeon_snapshot_save, radeon_snapshot_load, dev);
     snapshot_register_quiesce(radeon_snapshot_pre_save, radeon_snapshot_post_load, dev);
 
     radeon_log("RADEON %s: initialized (%s, %d MB VRAM, LFB %u MB, PCI %04x:%04x subsys %04x:%04x, ROM %s)\n",

@@ -146,7 +146,8 @@ radeon_r200_reg_lut_init(void)
     LUT_PLAIN(RADEON_SE_ZBIAS_FACTOR, r3d.se_zbias_factor);
     LUT_PLAIN(RADEON_SE_ZBIAS_CONSTANT, r3d.se_zbias_constant);
     LUT_PLAIN(RADEON_SE_LINE_WIDTH, r3d.se_line_width);
-    LUT_NOOP(RADEON_SE_TCL_STATE_FLUSH);
+    LUT_UBO(RADEON_SE_FOG_W_SCALE, r3d.se_fog_w_scale);
+    LUT_UBO(RADEON_SE_FOG_W_OFFSET, r3d.se_fog_w_offset);
     LUT_PLAIN(RADEON_RE_TOP_LEFT, r3d.re_top_left);
     LUT_PLAIN(RADEON_RE_MISC, r3d.re_misc);
 
@@ -318,6 +319,21 @@ radeon_3d_close(radeon_t *dev)
 }
 
 void
+radeon_3d_reset_fog_table(radeon_t *dev)
+{
+    dev->r3d.fog_table_idx   = 0u;
+    dev->r3d.se_fog_w_scale  = 0x3f800000u; /* 1.0f */
+    dev->r3d.se_fog_w_offset = 0u;          /* 0.0f */
+    for (uint32_t w = 0u; w < 64u; w++) {
+        uint32_t i0 = w * 4u;
+        dev->r3d.fog_table[w] = ((255u - i0) & 0xffu)
+            | (((255u - (i0 + 1u)) & 0xffu) << 8)
+            | (((255u - (i0 + 2u)) & 0xffu) << 16)
+            | (((255u - (i0 + 3u)) & 0xffu) << 24);
+    }
+}
+
+void
 radeon_3d_reset(radeon_t *dev)
 {
     struct radeon_vk_t *vk          = dev->r3d.vk;
@@ -349,6 +365,7 @@ radeon_3d_reset(radeon_t *dev)
     dev->r3d.re_pointsize    = 0x00100010u;
     dev->r3d.rt_dirty_from_vram = 1;
     dev->r3d.zb_dirty_from_vram = 1;
+    radeon_3d_reset_fog_table(dev);
 
     if (dev->is_r200) {
         size_t off3d = offsetof(radeon_t, r200.se_vap_cntl) - offsetof(radeon_t, r200);
@@ -712,6 +729,13 @@ radeon_3d_read(radeon_t *dev, uint32_t addr, int *handled)
         case RADEON_PP_ROT_MATRIX_1:     return dev->r3d.pp_rot_matrix[1];
         case RADEON_PP_CHROMA_KEY_0:     return dev->r3d.pp_chroma_key[0];
         case RADEON_PP_CHROMA_MASK_0:    return dev->r3d.pp_chroma_mask[0];
+        case RADEON_PP_FOG_TABLE_INDEX:
+        case RADEON_FOG_TABLE_INDEX:     return dev->r3d.fog_table_idx & 0xffu;
+        case RADEON_PP_FOG_TABLE_DATA:
+        case RADEON_FOG_TABLE_DATA: {
+            uint32_t idx = dev->r3d.fog_table_idx & 0xffu;
+            return (dev->r3d.fog_table[idx >> 2] >> ((idx & 3u) * 8u)) & 0xffu;
+        }
         case RADEON_RB3D_STENCILREFMASK: return dev->r3d.rb3d_stencilrefmask;
         case RADEON_RB3D_ROPCNTL:        return dev->r3d.rb3d_ropcntl;
         case RADEON_RB3D_PLANEMASK:      return dev->r3d.rb3d_planemask;
@@ -724,7 +748,8 @@ radeon_3d_read(radeon_t *dev, uint32_t addr, int *handled)
         case RADEON_SE_ZBIAS_FACTOR:     return dev->r3d.se_zbias_factor;
         case RADEON_SE_ZBIAS_CONSTANT:   return dev->r3d.se_zbias_constant;
         case RADEON_SE_LINE_WIDTH:       return dev->r3d.se_line_width;
-        case RADEON_SE_TCL_STATE_FLUSH:  return 0;
+        case RADEON_SE_FOG_W_SCALE:      return dev->r3d.se_fog_w_scale;
+        case RADEON_SE_FOG_W_OFFSET:     return dev->r3d.se_fog_w_offset;
         case RADEON_SE_VTX_FMT:          return dev->r3d.se_vtx_fmt;
         case RADEON_SE_VF_CNTL:          return dev->r3d.se_vf_cntl;
         case RADEON_SE_TCL_VECTOR_INDX_REG: return dev->r3d.tcl_vec_indx;
@@ -1211,6 +1236,21 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_PP_ROT_MATRIX_1:     dev->r3d.pp_rot_matrix[1] = val; return 1;
         case RADEON_PP_CHROMA_KEY_0:     dev->r3d.pp_chroma_key[0] = val; return 1;
         case RADEON_PP_CHROMA_MASK_0:    dev->r3d.pp_chroma_mask[0] = val; return 1;
+        case RADEON_PP_FOG_TABLE_INDEX:
+        case RADEON_FOG_TABLE_INDEX:     dev->r3d.fog_table_idx = val & 0xffu; return 1;
+        case RADEON_PP_FOG_TABLE_DATA:
+        case RADEON_FOG_TABLE_DATA: {
+            uint32_t idx   = dev->r3d.fog_table_idx & 0xffu;
+            uint32_t shift = (idx & 3u) * 8u;
+            uint32_t old_w = dev->r3d.fog_table[idx >> 2];
+            uint32_t new_w = (old_w & ~(0xffu << shift)) | ((val & 0xffu) << shift);
+            if (new_w != old_w) {
+                dev->r3d.fog_table[idx >> 2] = new_w;
+                dev->r3d.ubo_gen++;
+            }
+            dev->r3d.fog_table_idx = (idx + 1u) & 0xffu;
+            return 1;
+        }
         case RADEON_RB3D_STENCILREFMASK: dev->r3d.rb3d_stencilrefmask = val; return 1;
         case RADEON_RB3D_ROPCNTL:        dev->r3d.rb3d_ropcntl = val; return 1;
         case RADEON_RB3D_PLANEMASK:      dev->r3d.rb3d_planemask = val; return 1;
@@ -1223,7 +1263,8 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
         case RADEON_SE_ZBIAS_FACTOR:     dev->r3d.se_zbias_factor = val; return 1;
         case RADEON_SE_ZBIAS_CONSTANT:   dev->r3d.se_zbias_constant = val; return 1;
         case RADEON_SE_LINE_WIDTH:       dev->r3d.se_line_width = val; return 1;
-        case RADEON_SE_TCL_STATE_FLUSH:  return 1;
+        case RADEON_SE_FOG_W_SCALE:      SET_UBO(dev->r3d.se_fog_w_scale, val); return 1;
+        case RADEON_SE_FOG_W_OFFSET:     SET_UBO(dev->r3d.se_fog_w_offset, val); return 1;
         case RADEON_SE_VTX_FMT: {
             uint32_t ubo_mask = RADEON_SE_VTX_FMT_BLND_MASK | RADEON_SE_VTX_FMT_N0
                 | RADEON_SE_VTX_FMT_PKCOLOR | RADEON_SE_VTX_FMT_FPCOLOR;

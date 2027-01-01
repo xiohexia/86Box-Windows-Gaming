@@ -536,6 +536,8 @@
 /* ------------------------------------------------------------------ */
 /* 3D / Pixel Pipeline / Render Backend / Setup / TCL (0x1c00-0x26ff).*/
 /* ------------------------------------------------------------------ */
+#define RADEON_FOG_TABLE_INDEX              0x1a14
+#define RADEON_FOG_TABLE_DATA               0x1a18
 #define RADEON_PP_MISC                      0x1c14
 #define RADEON_REF_ALPHA_MASK               0x000000ffu
 #define RADEON_ALPHA_TEST_OP_SHIFT          8
@@ -694,6 +696,8 @@
 #define RADEON_PP_BORDER_COLOR_0            0x1d40
 #define RADEON_PP_BORDER_COLOR_1            0x1d44
 #define RADEON_PP_BORDER_COLOR_2            0x1d48
+#define RADEON_PP_FOG_TABLE_INDEX           0x1d50
+#define RADEON_PP_FOG_TABLE_DATA            0x1d54
 #define RADEON_PP_ROT_MATRIX_0              0x1d58
 #define RADEON_PP_ROT_MATRIX_1              0x1d5c
 #define RADEON_RB3D_STENCILREFMASK          0x1d7c
@@ -708,7 +712,8 @@
 #define RADEON_SE_ZBIAS_FACTOR              0x1db0
 #define RADEON_SE_ZBIAS_CONSTANT            0x1db4
 #define RADEON_SE_LINE_WIDTH                0x1db8
-#define RADEON_SE_TCL_STATE_FLUSH           0x1dbc
+#define RADEON_SE_FOG_W_SCALE               0x1dbc
+#define RADEON_SE_FOG_W_OFFSET              0x1dc0
 #define RADEON_PP_CUBIC_OFFSET_T0_0         0x1dd0
 #define RADEON_PP_CUBIC_OFFSET_T2_4         0x1e24
 

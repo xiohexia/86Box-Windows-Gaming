@@ -486,6 +486,12 @@ typedef struct radeon_t {
             uint16_t min_vi;
             uint16_t max_vi;
         } ib_minmax_cache[4096];
+
+        /* Hardware 256-entry pixel/table fog state (outside v1/v2 POD; serialized in snapshot v3) */
+        uint32_t fog_table_idx;
+        uint32_t se_fog_w_scale;
+        uint32_t se_fog_w_offset;
+        uint32_t fog_table[64]; /* 256 x uint8_t entries packed little-endian */
     } r3d;
 
     /* R200-specific display / MC / 3D extension state */
@@ -768,6 +774,7 @@ void     radeon_3d_notify_vram_write(radeon_t *dev, uint32_t vram_off, uint32_t 
 uint32_t radeon_3d_read(radeon_t *dev, uint32_t addr, int *handled);
 int      radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val);
 void     radeon_3d_write_burst(radeon_t *dev, uint32_t reg, const uint32_t *dws, uint32_t count);
+void     radeon_3d_reset_fog_table(radeon_t *dev);
 int      radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count);
 
 /* Branchless R200 3D register LUT for [0x1c00 .. 0x32fc] (1472 dwords = 5.8 KB, L1-resident):

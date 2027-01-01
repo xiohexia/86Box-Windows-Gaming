@@ -37,6 +37,8 @@ layout(set = 0, binding = 0, std140) uniform RadeonUBO {
     vec4  mat_specular;
     vec4  tcl_vec[128];
     vec4  tcl_scl[16];
+    vec4  fog_params;      /* x=w_scale (0x1dbc), y=w_offset (0x1dc0), z=0, w=0 */
+    uvec4 fog_table[16];   /* 256 x uint8_t hardware fog lookup table */
 } ubo;
 
 layout(set = 0, binding = 1) uniform sampler2D u_tex[3];
@@ -49,6 +51,19 @@ vec4 unpack_bgra8(uint c)
         float((c >>  0u) & 255u) / 255.0,
         float((c >> 24u) & 255u) / 255.0
     );
+}
+
+float sample_fog_table(float t)
+{
+    float idx = clamp(t, 0.0, 1.0) * 255.0;
+    uint  i0  = uint(idx);
+    uint  i1  = min(i0 + 1u, 255u);
+    float fr  = idx - float(i0);
+    uint  w0  = ubo.fog_table[i0 >> 4u][(i0 >> 2u) & 3u];
+    uint  w1  = ubo.fog_table[i1 >> 4u][(i1 >> 2u) & 3u];
+    float f0  = float((w0 >> ((i0 & 3u) * 8u)) & 255u) / 255.0;
+    float f1  = float((w1 >> ((i1 & 3u) * 8u)) & 255u) / 255.0;
+    return mix(f0, f1, fr);
 }
 
 vec3 fetch_color_arg(uint code, vec4 cur, vec4 diff, vec4 spec, vec4 tfac, vec4 t0, vec4 t1, vec4 t2)
@@ -224,9 +239,19 @@ void main()
         uint  fog_src = (ubo.pp_regs.y >> 25u) & 3u;
         bool  fog_tbl = ((ubo.pp_regs.y & (1u << 24u)) != 0u);
         float f;
-        if (fog_src == 2u)                  f = v_diffuse.a;
-        else if (fog_src == 3u || !fog_tbl) f = v_fog;
-        else                                f = clamp(1.0 - gl_FragCoord.z, 0.0, 1.0);
+        if (fog_src == 2u) {
+            f = v_diffuse.a;
+        } else if (fog_src == 3u || !fog_tbl) {
+            f = v_fog;
+        } else if (fog_src == 1u) {
+            /* RADEON_FOG_TABLE + RADEON_FOG_USE_W */
+            float w_eye = (abs(gl_FragCoord.w) > 1e-12) ? (1.0 / gl_FragCoord.w) : 0.0;
+            float scale = (abs(ubo.fog_params.x) > 1e-12) ? ubo.fog_params.x : 1.0;
+            f = sample_fog_table(w_eye / scale + ubo.fog_params.y);
+        } else {
+            /* RADEON_FOG_TABLE + RADEON_FOG_USE_DEPTH */
+            f = sample_fog_table(gl_FragCoord.z);
+        }
         cur.rgb = mix(fog_clr, cur.rgb, clamp(f, 0.0, 1.0));
     }
 

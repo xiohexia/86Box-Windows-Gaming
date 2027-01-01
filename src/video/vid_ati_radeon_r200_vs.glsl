@@ -66,6 +66,8 @@ layout(set = 0, binding = 0, std140) uniform R200UBO {
     uvec4 stage[16];      /* (cblend, cblend2, ablend, ablend2) stages 0..15 */
     uvec4 tcl_vec[448];   /* raw u32[4] vector RAM (0x000..0x1BF) */
     vec4  tcl_scl[80];    /* 320 floats scalar RAM (0x000..0x13F) */
+    vec4  fog_params;     /* x=w_scale (0x1dbc), y=w_offset (0x1dc0), z=0, w=0 */
+    uvec4 fog_table[16];  /* 256 x uint8_t hardware fog lookup table */
 } ubo;
 
 vec4 get_vec(uint addr)

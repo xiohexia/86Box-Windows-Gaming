@@ -263,6 +263,8 @@ typedef struct rvk_ubo_t {
     float    mat_specular[4];
     float    tcl_vec[128][4];
     float    tcl_scl[64];
+    float    fog_params[4]; /* x=w_scale (0x1dbc), y=w_offset (0x1dc0), z=0, w=0 */
+    uint32_t fog_table[64]; /* 256 x uint8_t fog table entries packed LE */
 } rvk_ubo_t;
 
 /* Must match std140 layout of R200UBO in vid_ati_radeon_r200_vs.glsl / fs.glsl */
@@ -288,6 +290,8 @@ typedef struct rvk_r200_ubo_t {
     uint32_t stage[16][4];
     uint32_t tcl_vec[R200_VS_VEC_COUNT][4];
     float    tcl_scl[R200_SS_SCL_COUNT];
+    float    fog_params[4]; /* x=w_scale (0x1dbc), y=w_offset (0x1dc0), z=0, w=0 */
+    uint32_t fog_table[64]; /* 256 x uint8_t fog table entries packed LE */
 } rvk_r200_ubo_t;
 
 typedef struct rvk_pipe_key_t {
@@ -4749,6 +4753,16 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                     }
                 }
             }
+            if ((dev->r3d.pp_cntl & RADEON_FOG_ENABLE) && (dev->r3d.pp_fog_color & (1u << 24))) {
+                float fp[4] = {
+                    rvk_u32_to_f32(dev->r3d.se_fog_w_scale),
+                    rvk_u32_to_f32(dev->r3d.se_fog_w_offset),
+                    0.0f, 0.0f
+                };
+                rvk_copy_wc(dst_u + offsetof(rvk_r200_ubo_t, fog_params), fp, sizeof(fp));
+                rvk_copy_wc(dst_u + offsetof(rvk_r200_ubo_t, fog_table), dev->r3d.fog_table,
+                            sizeof(dev->r3d.fog_table));
+            }
 
             vk->ubo_used        += vk->ubo_stride;
             vk->has_last_ubo     = 1;
@@ -4879,6 +4893,16 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
             }
         } else {
             rvk_copy_wc(dst_u, u, offsetof(rvk_ubo_t, mat_emissive));
+        }
+        if ((dev->r3d.pp_cntl & RADEON_FOG_ENABLE) && (dev->r3d.pp_fog_color & (1u << 24))) {
+            float fp[4] = {
+                rvk_u32_to_f32(dev->r3d.se_fog_w_scale),
+                rvk_u32_to_f32(dev->r3d.se_fog_w_offset),
+                0.0f, 0.0f
+            };
+            rvk_copy_wc(dst_u + offsetof(rvk_ubo_t, fog_params), fp, sizeof(fp));
+            rvk_copy_wc(dst_u + offsetof(rvk_ubo_t, fog_table), dev->r3d.fog_table,
+                        sizeof(dev->r3d.fog_table));
         }
 
         vk->ubo_used         += vk->ubo_stride;
