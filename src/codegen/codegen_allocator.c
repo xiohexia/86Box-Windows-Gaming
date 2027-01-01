@@ -425,6 +425,43 @@ codegen_allocator_guest_pc_at(const void *p)
     return codeblock[nr].pc;
 }
 
+int
+codegen_allocator_inspect_block_at(const void *p, codegen_block_info_t *out)
+{
+    const uint8_t *ptr = (const uint8_t *) p;
+    size_t         off;
+    int            nr;
+
+    if (!mem_block_alloc || !ptr || !out)
+        return 0;
+    if ((ptr < mem_block_alloc) || (ptr >= (mem_block_alloc + (size_t) MEM_BLOCK_NR * MEM_BLOCK_SIZE)))
+        return 0;
+
+    off = (size_t) (ptr - mem_block_alloc);
+    nr  = mem_blocks[off / MEM_BLOCK_SIZE].code_block;
+    if ((nr <= 0) || (nr >= BLOCK_SIZE) || !codeblock[nr].valid)
+        return 0;
+
+    const codeblock_t *blk = &codeblock[nr];
+    memset(out, 0, sizeof(*out));
+    out->block_nr = nr;
+    out->pc       = blk->pc;
+    out->phys     = blk->phys;
+    out->status   = blk->status;
+    out->flags    = blk->flags;
+    out->ins      = blk->ins;
+    out->top      = blk->TOP;
+
+    const mem_block_t *mb = blk->head_mem_block;
+    while (mb && out->chunk_count < 8) {
+        out->chunk_ptr[out->chunk_count] = &mem_block_alloc[mb->offset];
+        out->chunk_len[out->chunk_count] = mb->written ? mb->written : MEM_BLOCK_SIZE;
+        out->chunk_count++;
+        mb = mb->next ? &mem_blocks[mb->next - 1] : NULL;
+    }
+    return out->chunk_count > 0;
+}
+
 bool
 codegen_allocator_can_branch_imm14(const uint8_t *src_insn_addr, const void *dst)
 {

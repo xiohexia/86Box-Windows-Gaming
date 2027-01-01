@@ -83,6 +83,22 @@ bool codegen_allocator_contains_host_ptr(const void *p);
 /* Map a host instruction pointer inside the code cache back to the guest
    address whose translation contains it. Suspend the emulation thread first. */
 uint32_t codegen_allocator_guest_pc_at(const void *p);
+
+typedef struct codegen_block_info_t {
+    int            block_nr;
+    uint32_t       pc;
+    uint32_t       phys;
+    uint16_t       status;
+    uint16_t       flags;
+    uint8_t        ins;
+    uint8_t        top;
+    int            chunk_count;
+    const uint8_t *chunk_ptr[8];
+    uint32_t       chunk_len[8];
+} codegen_block_info_t;
+
+/* Inspect the live compiled codeblock owning host address p (returns 1 if valid). */
+int codegen_allocator_inspect_block_at(const void *p, codegen_block_info_t *out);
 #if defined(__x86_64__) || defined(_M_X64)
 /* Name the shared runtime routine (block 0) containing a host address. */
 const char *codegen_stub_name_at(const void *p);

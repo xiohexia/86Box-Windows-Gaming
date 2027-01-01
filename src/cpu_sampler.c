@@ -39,7 +39,9 @@
 #    include <mmsystem.h>
 
 #    include "cpu/cpu.h"
+#    include <86box/mem.h>
 #    ifdef USE_DYNAREC
+#        include "codegen/codegen.h"
 #        include "codegen/codegen_allocator.h"
 #    endif
 
@@ -113,6 +115,7 @@ static samp_stack_ent_t samp_stacks_cum[CPUSAMP_STACK_SIZE];
 /* Window tables (cleared on cpusamp_reset()). */
 static samp_ent_t       samp_host[CPUSAMP_TAB_SIZE];
 static samp_ent_t       samp_guest[CPUSAMP_TAB_SIZE];
+static samp_ent_t       samp_jit_rip[CPUSAMP_TAB_SIZE];
 static samp_ent_t       samp_stubaddr[CPUSAMP_TAB_SIZE];
 static samp_ent_t       samp_guest_in_c[CPUSAMP_TAB_SIZE];
 
@@ -503,6 +506,7 @@ samp_thread_fn(LPVOID unused)
                 } else {
                     samp_in_cache++;
                     samp_record(samp_guest, gpc);
+                    samp_record(samp_jit_rip, rip);
                 }
             }
 #    else
@@ -1254,6 +1258,7 @@ cpusamp_reset(void)
     InterlockedExchange(&samp_reset_lock, 1);
     memset(samp_host, 0, sizeof(samp_host));
     memset(samp_guest, 0, sizeof(samp_guest));
+    memset(samp_jit_rip, 0, sizeof(samp_jit_rip));
     memset(samp_stubaddr, 0, sizeof(samp_stubaddr));
     memset(samp_guest_in_c, 0, sizeof(samp_guest_in_c));
     samp_total = samp_in_cache = samp_stub = samp_stale = samp_elsewhere = 0;
@@ -1268,6 +1273,7 @@ cpusamp_reset_all(void)
     memset(samp_host, 0, sizeof(samp_host));
     memset(samp_host_cum, 0, sizeof(samp_host_cum));
     memset(samp_guest, 0, sizeof(samp_guest));
+    memset(samp_jit_rip, 0, sizeof(samp_jit_rip));
     memset(samp_stubaddr, 0, sizeof(samp_stubaddr));
     memset(samp_stub_cum, 0, sizeof(samp_stub_cum));
     memset(samp_guest_in_c, 0, sizeof(samp_guest_in_c));
@@ -1933,13 +1939,178 @@ cpusamp_write_symbolized_report(FILE *f)
                 memcpy(sorted, samp_guest, CPUSAMP_TAB_SIZE * sizeof(samp_ent_t));
                 qsort(sorted, CPUSAMP_TAB_SIZE, sizeof(samp_ent_t), samp_cmp);
                 if (sorted[0].count) {
+                    const char *dump_dir  = getenv("CPUSAMP_DUMP_BLOCKS_DIR");
+                    FILE       *meta_file = NULL;
+                    if (dump_dir && dump_dir[0]) {
+                        char mpath[512];
+                        snprintf(mpath, sizeof(mpath), "%s/blocks_meta.txt", dump_dir);
+                        meta_file = fopen(mpath, "w");
+                        if (meta_file) {
+                            fprintf(meta_file, "total_samples=%llu in_cache=%llu stub=%llu stale=%llu elsewhere=%llu\n",
+                                    (unsigned long long) samp_total,
+                                    (unsigned long long) samp_in_cache,
+                                    (unsigned long long) samp_stub,
+                                    (unsigned long long) samp_stale,
+                                    (unsigned long long) samp_elsewhere);
+#    ifdef USE_DYNAREC
+                            uint64_t c_all = 0, c_fpu_pc24_st = 0, c_fpu_pc24_dyn = 0, c_fpu_other = 0, c_non_fpu = 0;
+                            uint64_t c_cvt_hit = 0, c_tlb_hit = 0, c_r9_test = 0;
+                            for (int r = 0; r < CPUSAMP_TAB_SIZE; r++) {
+                                uint64_t cnt = samp_jit_rip[r].count;
+                                if (!cnt)
+                                    continue;
+                                const uint8_t       *rp = (const uint8_t *) (uintptr_t) samp_jit_rip[r].key;
+                                codegen_block_info_t tmp;
+                                if (!codegen_allocator_inspect_block_at(rp, &tmp))
+                                    continue;
+                                c_all += cnt;
+                                if (tmp.flags & CODEBLOCK_HAS_FPU) {
+                                    if (tmp.status & CPU_STATUS_FPU_PC24) {
+                                        if (tmp.flags & CODEBLOCK_STATIC_TOP)
+                                            c_fpu_pc24_st += cnt;
+                                        else
+                                            c_fpu_pc24_dyn += cnt;
+                                    } else {
+                                        c_fpu_other += cnt;
+                                    }
+                                } else {
+                                    c_non_fpu += cnt;
+                                }
+                                /* Check current & immediately preceding instruction bytes safely inside chunk */
+                                for (int ci = 0; ci < tmp.chunk_count; ci++) {
+                                    const uint8_t *cb = (const uint8_t *) tmp.chunk_ptr[ci];
+                                    if ((rp >= cb) && (rp < cb + tmp.chunk_len[ci])) {
+                                        size_t off = (size_t) (rp - cb);
+                                        size_t rem = (size_t) tmp.chunk_len[ci] - off;
+                                        int    is_cvt = 0;
+                                        if ((rem >= 4) && ((rp[0] == 0xf2) || (rp[0] == 0xf3))
+                                            && (((rp[1] == 0x0f) && (rp[2] == 0x5a))
+                                                || (((rp[1] & 0xf0) == 0x40) && (rem >= 5) && (rp[2] == 0x0f) && (rp[3] == 0x5a))))
+                                            is_cvt = 1;
+                                        if (!is_cvt && (off >= 4)) {
+                                            for (size_t b = 4; b <= 6 && b <= off; b++) {
+                                                const uint8_t *p = rp - b;
+                                                if (((p[0] == 0xf2) || (p[0] == 0xf3))
+                                                    && (((p[1] == 0x0f) && (p[2] == 0x5a))
+                                                        || (((p[1] & 0xf0) == 0x40) && (p[2] == 0x0f) && (p[3] == 0x5a)))) {
+                                                    is_cvt = 1;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (is_cvt)
+                                            c_cvt_hit += cnt;
+                                        if ((off >= 8) && (rp[-8] == 0x48) && (rp[-7] == 0x8b) && (rp[-6] == 0xb4) && (rp[-5] == 0xf5))
+                                            c_tlb_hit += cnt;
+                                        if ((rem >= 3) && (rp[0] == 0x4d) && (rp[1] == 0x85) && (rp[2] == 0xc9))
+                                            c_r9_test += cnt;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (c_all > 0) {
+                                fprintf(meta_file,
+                                        "CENSUS all=%llu fpu_pc24_static=%llu(%.2f%%) fpu_pc24_dyn=%llu(%.2f%%) fpu_other=%llu(%.2f%%) non_fpu=%llu(%.2f%%) cvt_s2d=%llu(%.2f%%) tlb_after=%llu(%.2f%%) test_r9=%llu(%.2f%%)\n",
+                                        (unsigned long long) c_all,
+                                        (unsigned long long) c_fpu_pc24_st, 100.0 * c_fpu_pc24_st / c_all,
+                                        (unsigned long long) c_fpu_pc24_dyn, 100.0 * c_fpu_pc24_dyn / c_all,
+                                        (unsigned long long) c_fpu_other, 100.0 * c_fpu_other / c_all,
+                                        (unsigned long long) c_non_fpu, 100.0 * c_non_fpu / c_all,
+                                        (unsigned long long) c_cvt_hit, 100.0 * c_cvt_hit / c_all,
+                                        (unsigned long long) c_tlb_hit, 100.0 * c_tlb_hit / c_all,
+                                        (unsigned long long) c_r9_test, 100.0 * c_r9_test / c_all);
+                            }
+#    endif
+                        }
+                    }
+
                     fprintf(f, "\n  Top Guest Code PCs (in JIT):\n");
                     for (int i = 0; i < 15 && sorted[i].count; i++) {
+#    ifdef USE_DYNAREC
+                        uint32_t             gpc = (uint32_t) sorted[i].key;
+                        codegen_block_info_t binfo;
+                        int                  have_binfo   = 0;
+                        uint64_t             best_rip_cnt = 0;
+
+                        for (int r = 0; r < CPUSAMP_TAB_SIZE; r++) {
+                            if (!samp_jit_rip[r].count || samp_jit_rip[r].count <= best_rip_cnt)
+                                continue;
+                            codegen_block_info_t tmp;
+                            if (codegen_allocator_inspect_block_at((const void *) (uintptr_t) samp_jit_rip[r].key, &tmp)
+                                && tmp.pc == gpc) {
+                                binfo        = tmp;
+                                have_binfo   = 1;
+                                best_rip_cnt = samp_jit_rip[r].count;
+                            }
+                        }
+                        if (have_binfo) {
+                            fprintf(f, "    0x%08llx  %6.2f%%  (%6llu)  [ins=%u, chunks=%d, phys=0x%08x]\n",
+                                    (unsigned long long) sorted[i].key,
+                                    100.0 * (double) sorted[i].count / (double) samp_in_cache,
+                                    (unsigned long long) sorted[i].count,
+                                    (unsigned) binfo.ins, binfo.chunk_count, binfo.phys);
+                        } else {
+                            fprintf(f, "    0x%08llx  %6.2f%%  (%6llu)\n",
+                                    (unsigned long long) sorted[i].key,
+                                    100.0 * (double) sorted[i].count / (double) samp_in_cache,
+                                    (unsigned long long) sorted[i].count);
+                        }
+
+                        if (meta_file && have_binfo) {
+                            fprintf(meta_file,
+                                    "BLOCK rank=%d pc=0x%08x phys=0x%08x nr=%d ins=%u status=0x%04x flags=0x%04x top=%u samples=%llu pct_jit=%.2f pct_total=%.2f chunks=%d\n",
+                                    i, binfo.pc, binfo.phys, binfo.block_nr, (unsigned) binfo.ins,
+                                    (unsigned) binfo.status, (unsigned) binfo.flags, (unsigned) binfo.top,
+                                    (unsigned long long) sorted[i].count,
+                                    100.0 * (double) sorted[i].count / (double) samp_in_cache,
+                                    100.0 * (double) sorted[i].count / (double) samp_total,
+                                    binfo.chunk_count);
+
+                            for (int c = 0; c < binfo.chunk_count; c++) {
+                                char bpath[512];
+                                snprintf(bpath, sizeof(bpath), "%s/block_%02d_chunk%d.bin", dump_dir, i, c);
+                                FILE *bf = fopen(bpath, "wb");
+                                if (bf) {
+                                    fwrite(binfo.chunk_ptr[c], 1, binfo.chunk_len[c], bf);
+                                    fclose(bf);
+                                }
+                                fprintf(meta_file, "  CHUNK idx=%d base=0x%016llx len=%u\n",
+                                        c, (unsigned long long) (uintptr_t) binfo.chunk_ptr[c],
+                                        (unsigned) binfo.chunk_len[c]);
+                            }
+                            if (ram && ((uint64_t) binfo.phys + 128ULL <= (uint64_t) mem_size * 1024ULL)) {
+                                char gpath[512];
+                                snprintf(gpath, sizeof(gpath), "%s/block_%02d_guest.bin", dump_dir, i);
+                                FILE *gf = fopen(gpath, "wb");
+                                if (gf) {
+                                    fwrite(ram + binfo.phys, 1, 128, gf);
+                                    fclose(gf);
+                                }
+                            }
+                            for (int r = 0; r < CPUSAMP_TAB_SIZE; r++) {
+                                if (!samp_jit_rip[r].count)
+                                    continue;
+                                uintptr_t rp = (uintptr_t) samp_jit_rip[r].key;
+                                for (int c = 0; c < binfo.chunk_count; c++) {
+                                    uintptr_t cb = (uintptr_t) binfo.chunk_ptr[c];
+                                    if (rp >= cb && rp < cb + binfo.chunk_len[c]) {
+                                        fprintf(meta_file, "  RIP chunk=%d off=0x%03x count=%llu\n",
+                                                c, (unsigned) (rp - cb),
+                                                (unsigned long long) samp_jit_rip[r].count);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+#    else
                         fprintf(f, "    0x%08llx  %6.2f%%  (%6llu)\n",
                                 (unsigned long long) sorted[i].key,
                                 100.0 * (double) sorted[i].count / (double) samp_in_cache,
                                 (unsigned long long) sorted[i].count);
+#    endif
                     }
+                    if (meta_file)
+                        fclose(meta_file);
                 }
             }
             if (samp_elsewhere > 0) {
