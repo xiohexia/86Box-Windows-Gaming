@@ -351,6 +351,8 @@ typedef struct rvk_tex_entry_t {
     uint64_t       hash;
     uint64_t       verified_block_gen;
     uint32_t       verified_cp_gen;
+    uint32_t       verified_tex_gen;
+    uint32_t       span_sz;
     uint64_t       last_used;
     uint64_t       last_batch_id;
     VkFormat       vk_fmt;
@@ -722,8 +724,11 @@ typedef struct radeon_vk_t {
     uint32_t            last_samp_mips;
     int                 last_samp_r200;
     rvk_tex_entry_t     tex_cache[RVK_MAX_TEX_CACHE];
-    int16_t             tex_hash[RVK_TEX_HASH_SIZE];
-    uint32_t            tex_hash_mc[RVK_TEX_HASH_SIZE];
+    struct {
+        uint32_t mc_addr;
+        int16_t  slot;
+        uint16_t pad;
+    } tex_hash[RVK_TEX_HASH_SIZE];
     uint64_t            tex_lru_tick;
     uint64_t            batch_id;
     uint64_t            total_flushes;
@@ -2316,9 +2321,9 @@ rvk_tex_hash_insert(radeon_vk_t *vk, int slot, uint32_t mc_addr)
     uint32_t h = ((mc_addr >> 5) * 2654435761u) & (RVK_TEX_HASH_SIZE - 1u);
     for (uint32_t p = 0; p < RVK_TEX_HASH_SIZE; p++) {
         uint32_t idx = (h + p) & (RVK_TEX_HASH_SIZE - 1u);
-        if (vk->tex_hash[idx] < 0) {
-            vk->tex_hash[idx]    = (int16_t) slot;
-            vk->tex_hash_mc[idx] = mc_addr;
+        if (vk->tex_hash[idx].slot < 0) {
+            vk->tex_hash[idx].slot    = (int16_t) slot;
+            vk->tex_hash[idx].mc_addr = mc_addr;
             return;
         }
     }
@@ -2328,8 +2333,8 @@ static void
 rvk_tex_hash_rebuild(radeon_vk_t *vk)
 {
     for (uint32_t i = 0; i < RVK_TEX_HASH_SIZE; i++) {
-        vk->tex_hash[i]    = -1;
-        vk->tex_hash_mc[i] = 0u;
+        vk->tex_hash[i].slot    = -1;
+        vk->tex_hash[i].mc_addr = 0u;
     }
     for (uint32_t i = 0; i < RVK_MAX_TEX_CACHE; i++) {
         if (vk->tex_cache[i].used)
@@ -2754,10 +2759,10 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     uint32_t bucket     = ((mc_addr >> 5) * 2654435761u) & (RVK_TEX_HASH_SIZE - 1u);
     for (uint32_t p = 0; p < RVK_TEX_HASH_SIZE; p++) {
         uint32_t hidx = (bucket + p) & (RVK_TEX_HASH_SIZE - 1u);
-        int16_t  slot = vk->tex_hash[hidx];
+        int16_t  slot = vk->tex_hash[hidx].slot;
         if (slot < 0)
             break;
-        if (vk->tex_hash_mc[hidx] != mc_addr)
+        if (vk->tex_hash[hidx].mc_addr != mc_addr)
             continue;
         rvk_tex_entry_t *e = &vk->tex_cache[slot];
         if (e->used && e->mc_addr == mc_addr && e->fmt == fmt
@@ -2983,8 +2988,10 @@ rvk_get_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     e->num_mips           = num_mips;
     e->tile_mode          = tile_mode;
     e->hash               = hash;
+    e->span_sz            = span_sz;
     e->verified_block_gen = cur_block_gen;
     e->verified_cp_gen    = dev->r3d.cp_drain_gen;
+    e->verified_tex_gen   = dev->r3d.tex_gen;
     e->vk_fmt             = vk_fmt;
     e->last_used          = ++vk->tex_lru_tick;
     e->last_batch_id      = vk->batch_id;
@@ -3096,10 +3103,117 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     if (!mc_addr)
         return is_cube ? vk->dummy_cube_view : vk->dummy_view;
 
+    int      is_vram   = radeon_mc_is_vram(dev, mc_addr);
+    uint32_t tile_mode = (!is_vram && !npot)
+        ? (raw_off & (RADEON_TXO_MACRO_TILE | RADEON_TXO_MICRO_TILE))
+        : 0u;
+
+    /* Ultra-fast 2D VRAM static-texture hash hit path: when mc_addr cannot
+       overlap any live/dirty RT, active batch RT, inflight readback, or direct_fb
+       (99%+ of game textures), skip rvk_save_cur_rt(), RT scans, mip span loop,
+       and (when tex_gen matches) vram_block_gen scan completely! */
+    if (!is_cube && is_vram) {
+        uint32_t bucket   = ((mc_addr >> 5) * 2654435761u) & (RVK_TEX_HASH_SIZE - 1u);
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(&vk->tex_hash[bucket], 0, 1);
+#endif
+        uint32_t voff     = radeon_mc_to_vram(dev, mc_addr);
+        uint32_t b2mb     = voff >> 21;
+        uint64_t t_2mb    = (b2mb < 64u) ? (1ull << b2mb) : ~0ull;
+        int      maybe_rt = ((radeon_vk_live_rt_2mb_mask | radeon_vk_dirty_rt_2mb_mask) & t_2mb) != 0u;
+        if (!maybe_rt && vk->num_draws > 0u && vk->batch_color_offset) {
+            uint32_t col_sz = (vk->batch_color_pitch >= vk->rt_w ? vk->batch_color_pitch : vk->rt_w) * 4u * vk->rt_h;
+            if (mc_addr >= vk->batch_color_offset && mc_addr < vk->batch_color_offset + col_sz)
+                maybe_rt = 1;
+        }
+        if (!maybe_rt && vk->cur_rt_idx >= 0 && vk->vram_dirty && vk->gpu_color_valid && vk->gpu_color_off) {
+            uint32_t col_sz = (vk->gpu_color_pitch >= vk->rt_w ? vk->gpu_color_pitch : vk->rt_w) * 4u * vk->rt_h;
+            if (mc_addr >= vk->gpu_color_off && mc_addr < vk->gpu_color_off + col_sz)
+                maybe_rt = 1;
+        }
+        if (!maybe_rt && vk->inflight && vk->inflight_has_rb) {
+            uint32_t col_sz = (vk->inflight_rb_pitch >= vk->inflight_rb_w ? vk->inflight_rb_pitch : vk->inflight_rb_w) * 4u * vk->inflight_rb_h;
+            if (mc_addr >= vk->inflight_rb_mc && mc_addr < vk->inflight_rb_mc + col_sz)
+                maybe_rt = 1;
+        }
+        if (!maybe_rt) {
+            for (int df = 0; df < 2; df++) {
+                if (dev->r3d.direct_fb[df].valid
+                    && mc_addr >= dev->r3d.direct_fb[df].mc
+                    && mc_addr < dev->r3d.direct_fb[df].mc + dev->r3d.direct_fb[df].size) {
+                    maybe_rt = 1;
+                    break;
+                }
+            }
+        }
+        if (!maybe_rt) {
+            for (uint32_t p = 0; p < RVK_TEX_HASH_SIZE; p++) {
+                uint32_t hidx = (bucket + p) & (RVK_TEX_HASH_SIZE - 1u);
+                int16_t  slot = vk->tex_hash[hidx].slot;
+                if (slot < 0)
+                    break;
+                if (vk->tex_hash[hidx].mc_addr != mc_addr)
+                    continue;
+                rvk_tex_entry_t *e = &vk->tex_cache[slot];
+                if (e->used && !e->is_cube && e->mc_addr == mc_addr && e->fmt == fmt
+                    && e->w == w && e->h == h && e->pitch == pitch
+                    && e->num_mips == num_mips && e->tile_mode == tile_mode) {
+                    uint64_t bgen = e->verified_block_gen;
+                    int      ok   = (e->verified_tex_gen == dev->r3d.tex_gen);
+                    if (!ok && e->span_sz > 0u) {
+                        bgen = rvk_vram_blocks_gen(dev, mc_addr, e->span_sz);
+                        if (bgen == e->verified_block_gen) {
+                            e->verified_tex_gen = dev->r3d.tex_gen;
+                            ok                  = 1;
+                        }
+                    }
+                    if (ok) {
+                        e->last_used               = ++vk->tex_lru_tick;
+                        e->last_batch_id           = vk->batch_id;
+                        vk->last_tex_valid[unit]   = 1;
+                        vk->last_tex_is_vram[unit] = 1;
+                        vk->last_tex_is_cube[unit] = 0;
+                        vk->last_tex_off[unit]     = raw_off;
+                        vk->last_tex_fmt[unit]     = txfmt;
+                        vk->last_tex_filt[unit]    = txfilt;
+                        vk->last_tex_size[unit]    = txsize;
+                        vk->last_tex_pitch[unit]   = txpitch;
+                        vk->last_tex_mc[unit]      = mc_addr;
+                        vk->last_tex_span[unit]    = e->span_sz;
+                        vk->last_tex_bgen[unit]    = bgen;
+                        vk->last_tex_view[unit]    = e->view;
+                        vk->last_tex_w[unit]       = w;
+                        vk->last_tex_h[unit]       = h;
+                        vk->last_tex_mips[unit]    = num_mips;
+                        vk->last_tex_gen[unit]     = dev->r3d.tex_gen;
+                        vk->last_tex_cp_gen[unit]  = dev->r3d.cp_drain_gen;
+                        return e->view;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     uint32_t faces[6];
     faces[0] = mc_addr;
-    for (int f = 0; f < 5; f++)
-        faces[f + 1] = dev->r200.tex[unit].cubic_offset[f] & RADEON_TXO_OFFSET_MASK;
+    uint64_t cube_2mb_mask = 0u;
+    int      cube_non_vram = 0;
+    if (is_cube) {
+        for (int f = 0; f < 5; f++)
+            faces[f + 1] = dev->r200.tex[unit].cubic_offset[f] & RADEON_TXO_OFFSET_MASK;
+        for (int f = 0; f < 6; f++) {
+            if (faces[f] && radeon_mc_is_vram(dev, faces[f])) {
+                uint32_t b2 = radeon_mc_to_vram(dev, faces[f]) >> 21;
+                cube_2mb_mask |= (b2 < 64u) ? (1ull << b2) : ~0ull;
+            } else if (faces[f]) {
+                cube_non_vram = 1;
+            }
+        }
+    } else {
+        for (int f = 0; f < 5; f++)
+            faces[f + 1] = 0u;
+    }
 
     /* Render-to-texture coherency: flush active batch if sampling it, then check
        zero-readback GPU RTT fast paths BEFORE forcing any VRAM readback/fence stall. */
@@ -3120,30 +3234,40 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     rvk_save_cur_rt(vk);
 
     /* Zero-readback GPU cubemap RTT fast path: copy live RT slot color images directly into
-       a GPU cubemap VkImage via vkCmdCopyImage (eliminates 6x VRAM readbacks + fence stalls). */
+       a GPU cubemap VkImage via vkCmdCopyImage (eliminates 6x VRAM readbacks + fence stalls).
+       Fast-rejected by 2 MB live-RT bitmask + rt_live_mask[] (avoids 6x128 scan on normal cubemaps). */
     if (is_cube && num_mips == 1u
+        && (cube_non_vram || (cube_2mb_mask & radeon_vk_live_rt_2mb_mask) != 0u)
         && (fmt == RADEON_TXFORMAT_ARGB8888 || fmt == RADEON_TXFORMAT_RGB565
             || fmt == RADEON_TXFORMAT_ARGB1555 || fmt == RADEON_TXFORMAT_ARGB4444)) {
         int face_slot[6] = { -1, -1, -1, -1, -1, -1 };
         int matched_any  = 0;
         int blocked_fc   = 0;
         for (int f = 0; f < 6; f++) {
-            for (uint32_t i = 0; i < RVK_MAX_RT_SLOTS; i++) {
-                rvk_rt_slot_t *s = &vk->rt_slots[i];
-                if (!s->gpu_color_valid || !s->gpu_color_off || s->color_img == VK_NULL_HANDLE)
-                    continue;
-                if (s->gpu_color_off == faces[f] && s->w == w && s->h == h && (int) i != vk->cur_rt_idx
-                    && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)
-                        || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_RGB565 && fmt == RADEON_TXFORMAT_RGB565)
-                        || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB1555 && fmt == RADEON_TXFORMAT_ARGB1555)
-                        || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB4444 && fmt == RADEON_TXFORMAT_ARGB4444))) {
-                    if (s->pending_fc) {
-                        blocked_fc = 1;
-                    } else {
-                        face_slot[f] = (int) i;
-                        matched_any  = 1;
+            int found_f = 0;
+            for (uint32_t widx = 0; widx < 2u && !found_f; widx++) {
+                uint64_t lm = vk->rt_live_mask[widx];
+                while (lm) {
+                    uint32_t       bit = (uint32_t) __builtin_ctzll(lm);
+                    lm                &= lm - 1ull;
+                    uint32_t       i   = (widx << 6) | bit;
+                    rvk_rt_slot_t *s   = &vk->rt_slots[i];
+                    if (!s->gpu_color_valid || !s->gpu_color_off || s->color_img == VK_NULL_HANDLE)
+                        continue;
+                    if (s->gpu_color_off == faces[f] && s->w == w && s->h == h && (int) i != vk->cur_rt_idx
+                        && ((s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB8888 && fmt == RADEON_TXFORMAT_ARGB8888)
+                            || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_RGB565 && fmt == RADEON_TXFORMAT_RGB565)
+                            || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB1555 && fmt == RADEON_TXFORMAT_ARGB1555)
+                            || (s->gpu_color_fmt == RADEON_COLOR_FORMAT_ARGB4444 && fmt == RADEON_TXFORMAT_ARGB4444))) {
+                        if (s->pending_fc) {
+                            blocked_fc = 1;
+                        } else {
+                            face_slot[f] = (int) i;
+                            matched_any  = 1;
+                        }
+                        found_f = 1;
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -3441,10 +3565,6 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     uint32_t level0_sz = is_dxt
         ? (rvk_align_up(((w + 3u) / 4u) * block_sz, 16u) * ((h + 3u) / 4u))
         : ((pitch ? pitch : rvk_align_up(w * cpp, 16u)) * h);
-    int      is_vram   = radeon_mc_is_vram(dev, mc_addr);
-    uint32_t tile_mode = (!is_vram && !npot)
-        ? (raw_off & (RADEON_TXO_MACRO_TILE | RADEON_TXO_MICRO_TILE))
-        : 0u;
     uint32_t span_sz   = level0_sz;
     if (num_mips > 1u) {
         span_sz = 0u;
@@ -3479,10 +3599,10 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     uint32_t bucket     = ((mc_addr >> 5) * 2654435761u) & (RVK_TEX_HASH_SIZE - 1u);
     for (uint32_t p = 0; p < RVK_TEX_HASH_SIZE; p++) {
         uint32_t hidx = (bucket + p) & (RVK_TEX_HASH_SIZE - 1u);
-        int16_t  slot = vk->tex_hash[hidx];
+        int16_t  slot = vk->tex_hash[hidx].slot;
         if (slot < 0)
             break;
-        if (vk->tex_hash_mc[hidx] != mc_addr)
+        if (vk->tex_hash[hidx].mc_addr != mc_addr)
             continue;
         rvk_tex_entry_t *e = &vk->tex_cache[slot];
         if (e->used && e->is_cube == is_cube && e->mc_addr == mc_addr && e->fmt == fmt
@@ -3491,8 +3611,10 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
             && (!is_cube || memcmp(e->cubic_offset, &faces[1], 5 * sizeof(uint32_t)) == 0)) {
             if ((is_vram && e->verified_block_gen == cur_block_gen)
                 || (!is_vram && dev->r3d.cp_drain_gen != 0u && e->verified_cp_gen == dev->r3d.cp_drain_gen)) {
-                e->last_used     = ++vk->tex_lru_tick;
-                e->last_batch_id = vk->batch_id;
+                e->span_sz                 = span_sz;
+                e->verified_tex_gen        = dev->r3d.tex_gen;
+                e->last_used               = ++vk->tex_lru_tick;
+                e->last_batch_id           = vk->batch_id;
                 vk->last_tex_valid[unit]   = 1;
                 vk->last_tex_is_vram[unit] = (uint8_t) is_vram;
                 vk->last_tex_is_cube[unit] = (uint8_t) is_cube;
@@ -3524,8 +3646,10 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
                 have_hash = 1;
             }
             if (e->hash == hash) {
+                e->span_sz            = span_sz;
                 e->verified_block_gen = cur_block_gen;
                 e->verified_cp_gen    = dev->r3d.cp_drain_gen;
+                e->verified_tex_gen   = dev->r3d.tex_gen;
                 e->last_used          = ++vk->tex_lru_tick;
                 e->last_batch_id      = vk->batch_id;
                 vk->last_tex_valid[unit]   = 1;
@@ -3748,8 +3872,10 @@ rvk_get_r200_texture(radeon_t *dev, int unit, uint32_t *out_w, uint32_t *out_h,
     e->num_mips           = num_mips;
     e->tile_mode          = tile_mode;
     e->hash               = hash;
+    e->span_sz            = span_sz;
     e->verified_block_gen = cur_block_gen;
     e->verified_cp_gen    = dev->r3d.cp_drain_gen;
+    e->verified_tex_gen   = dev->r3d.tex_gen;
     e->vk_fmt             = vk_fmt;
     e->last_used          = ++vk->tex_lru_tick;
     e->last_batch_id      = vk->batch_id;
@@ -4446,6 +4572,11 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                 tmp.tex_proc[i]    = dev->r200.tcl_tex_proc_ctl[i];
                 tmp.in_vtx_addr[i] = dev->r200.tcl_input_vtx_vec_addr[i];
             }
+            static const float rvk_inv_pow2[12] = {
+                1.0f, 0.5f, 0.25f, 0.125f, 0.0625f, 0.03125f,
+                0.015625f, 0.0078125f, 0.00390625f, 0.001953125f,
+                0.0009765625f, 0.00048828125f
+            };
             for (int s = 0; s < 6; s++) {
                 uint32_t tfmt = dev->r200.tex[s].format;
                 uint32_t tflt = dev->r200.tex[s].filter;
@@ -4456,16 +4587,20 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
                 tmp.txformat_x[s]  = dev->r200.tex[s].format_x;
                 tmp.txmulti_ctl[s] = dev->r200.tex[s].multi_ctl;
                 tmp.txfilter[s]    = tflt;
-                if (tex_img_w[s] <= 1u && tex_img_h[s] <= 1u) {
+                uint32_t iw        = tex_img_w[s];
+                uint32_t ih        = tex_img_h[s];
+                if (iw <= 1u && ih <= 1u) {
                     tmp.tex_dims[s][0] = 1.0f;
                     tmp.tex_dims[s][1] = 1.0f;
                     tmp.tex_dims[s][2] = 1.0f;
                     tmp.tex_dims[s][3] = 1.0f;
                 } else {
-                    tmp.tex_dims[s][0] = (tex_w[s] < tex_img_w[s]) ? ((float) tex_w[s] / (float) tex_img_w[s]) : 1.0f;
-                    tmp.tex_dims[s][1] = (tex_h[s] < tex_img_h[s]) ? ((float) tex_h[s] / (float) tex_img_h[s]) : 1.0f;
-                    tmp.tex_dims[s][2] = 1.0f / (float) tex_img_w[s];
-                    tmp.tex_dims[s][3] = 1.0f / (float) tex_img_h[s];
+                    float inv_w        = ((iw & (iw - 1u)) == 0u && iw <= 2048u) ? rvk_inv_pow2[__builtin_ctz(iw)] : (1.0f / (float) iw);
+                    float inv_h        = ((ih & (ih - 1u)) == 0u && ih <= 2048u) ? rvk_inv_pow2[__builtin_ctz(ih)] : (1.0f / (float) ih);
+                    tmp.tex_dims[s][0] = (tex_w[s] < iw) ? ((float) tex_w[s] * inv_w) : 1.0f;
+                    tmp.tex_dims[s][1] = (tex_h[s] < ih) ? ((float) tex_h[s] * inv_h) : 1.0f;
+                    tmp.tex_dims[s][2] = inv_w;
+                    tmp.tex_dims[s][3] = inv_h;
                 }
             }
             tmp.txformat[6]    = 0u;

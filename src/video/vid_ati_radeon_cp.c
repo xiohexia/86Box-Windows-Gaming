@@ -580,64 +580,162 @@ static uint32_t
 radeon_pm4_push_slice(radeon_t *dev, radeon_pm4_stream_t *st,
                       const uint32_t *dws, uint32_t n, int stop_on_pflip)
 {
-    uint32_t i = 0;
+    uint32_t  i       = 0;
+    const int is_r200 = dev->is_r200;
     while (i < n) {
         if (st->state == 0) {
-            uint32_t dw   = dws[i++];
-            uint32_t type = (dw >> 30) & 3u;
-            if (type == 2u) {
-                /* Type-2: 1-dword filler NOP. */
-                continue;
-            }
-            if (type == 3u) {
-                /* Type-3: opcode + (count + 1) payload dwords. */
-                uint32_t op  = (dw >> 8) & 0xffu;
-                uint32_t cnt = ((dw >> 16) & 0x3fffu) + 1u;
-                if (cnt <= n - i) {
-                    /* Fast zero-copy path: full packet sits contiguously in dws[]. */
-                    uint32_t dcnt = (cnt <= RADEON_PM4_MAX_PAYLOAD) ? cnt : RADEON_PM4_MAX_PAYLOAD;
-                    radeon_pm4_dispatch_pkt3(dev, op, &dws[i], dcnt);
-                    i += cnt;
-                    if (stop_on_pflip && dev->cp_wait_pflip && dev->crtc_pflip_pending)
-                        return i;
-                    continue;
-                }
-                st->state  = 3;
-                st->opcode = op;
-                st->count  = cnt;
-                st->remain = cnt;
-                st->idx    = 0;
-                /* Fall through to state == 3 bulk copy below. */
-            } else if (type == 0u) {
-                uint32_t reg = (dw & 0x1fffu) << 2;
-                int      one = (int) ((dw >> 15) & 1u);
-                uint32_t cnt = ((dw >> 16) & 0x3fffu) + 1u;
-                /* Zero-roundtrip fast path for contiguous 3D Type-0 register packets. */
-                if (!one && cnt <= n - i && reg >= 0x1c00u && (reg + cnt * 4u) <= 0x3300u) {
-                    if (cnt == 1u) {
-                        uint32_t v = dws[i++];
-                        if (dev->is_r200 && reg == RADEON_SE_TCL_VECTOR_INDX_REG) {
-                            dev->r200.tcl_vec_indx = v;
-                            dev->r200.tcl_vec_comp = 0;
-                        } else if (!radeon_3d_write(dev, reg, v)) {
-                            radeon_reg_writel(dev, reg, v);
+            uint32_t ubo_dirty = 0u;
+            while (i < n) {
+                uint32_t dw   = dws[i++];
+                uint32_t type = (dw >> 30) & 3u;
+                if (type == 0u) {
+                    uint32_t reg = (dw & 0x1fffu) << 2;
+                    int      one = (int) ((dw >> 15) & 1u);
+                    uint32_t cnt = ((dw >> 16) & 0x3fffu) + 1u;
+                    /* Zero-roundtrip fast paths for contiguous 3D Type-0 register packets. */
+                    if (cnt <= n - i) {
+                        if (!one && reg >= RADEON_R200_LUT_BASE && (reg + cnt * 4u) <= RADEON_R200_LUT_END) {
+                            if (is_r200) {
+                                if (cnt == 1u) {
+                                    uint32_t v    = dws[i++];
+                                    uint32_t desc = radeon_r200_reg_lut[(reg - RADEON_R200_LUT_BASE) >> 2];
+                                    if (desc > RADEON_R200_LUT_NOOP) {
+                                        uint32_t *p   = (uint32_t *) ((uint8_t *) dev + (desc & RADEON_R200_LUT_OFF_MASK));
+                                        uint32_t  old = *p;
+                                        *p            = v;
+                                        ubo_dirty    |= (desc >> 31) & (uint32_t) (old != v);
+                                    } else if (desc == 0u) {
+                                        if (reg == RADEON_SE_TCL_VECTOR_INDX_REG) {
+                                            dev->r200.tcl_vec_indx = v;
+                                            dev->r200.tcl_vec_comp = 0;
+                                        } else {
+                                            if (ubo_dirty) {
+                                                dev->r3d.ubo_gen += ubo_dirty;
+                                                ubo_dirty         = 0u;
+                                            }
+                                            if (!radeon_3d_write(dev, reg, v))
+                                                radeon_reg_writel(dev, reg, v);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if (cnt <= 16u) {
+                                    uint32_t        lidx = (reg - RADEON_R200_LUT_BASE) >> 2;
+                                    const uint32_t *src  = &dws[i];
+                                    for (uint32_t k = 0u; k < cnt; k++) {
+                                        uint32_t desc = radeon_r200_reg_lut[lidx + k];
+                                        if (desc > RADEON_R200_LUT_NOOP) {
+                                            uint32_t *p   = (uint32_t *) ((uint8_t *) dev + (desc & RADEON_R200_LUT_OFF_MASK));
+                                            uint32_t  old = *p;
+                                            uint32_t  v   = src[k];
+                                            *p            = v;
+                                            ubo_dirty    |= (desc >> 31) & (uint32_t) (old != v);
+                                        } else if (desc == 0u) {
+                                            uint32_t r = reg + k * 4u;
+                                            uint32_t v = src[k];
+                                            if (r == RADEON_SE_TCL_VECTOR_INDX_REG) {
+                                                dev->r200.tcl_vec_indx = v;
+                                                dev->r200.tcl_vec_comp = 0;
+                                            } else {
+                                                if (ubo_dirty) {
+                                                    dev->r3d.ubo_gen += ubo_dirty;
+                                                    ubo_dirty         = 0u;
+                                                }
+                                                if (!radeon_3d_write(dev, r, v))
+                                                    radeon_reg_writel(dev, r, v);
+                                            }
+                                        }
+                                    }
+                                    i += cnt;
+                                    continue;
+                                }
+                                if (ubo_dirty) {
+                                    dev->r3d.ubo_gen += ubo_dirty;
+                                    ubo_dirty         = 0u;
+                                }
+                                radeon_3d_write_burst(dev, reg, &dws[i], cnt);
+                                i += cnt;
+                                continue;
+                            }
+                            if (cnt == 1u) {
+                                uint32_t v = dws[i++];
+                                if (!radeon_3d_write(dev, reg, v))
+                                    radeon_reg_writel(dev, reg, v);
+                            } else {
+                                radeon_3d_write_burst(dev, reg, &dws[i], cnt);
+                                i += cnt;
+                            }
+                            continue;
                         }
-                    } else {
-                        radeon_3d_write_burst(dev, reg, &dws[i], cnt);
-                        i += cnt;
+                        if (one && is_r200 && reg == RADEON_SE_TCL_VECTOR_DATA_REG) {
+                            uint32_t idx    = dev->r200.tcl_vec_indx & 0x1ffu;
+                            uint32_t stride = (dev->r200.tcl_vec_indx >> 16) & 0xffu;
+                            uint32_t comp   = dev->r200.tcl_vec_comp & 3u;
+                            if (stride == 1u && comp == 0u && (cnt & 3u) == 0u && (idx + (cnt >> 2)) <= R200_VS_VEC_COUNT) {
+                                size_t   bytes = (size_t) cnt * sizeof(uint32_t);
+                                uint32_t end_i = idx + (cnt >> 2);
+                                if (memcmp(&dev->r200.tcl_vec[idx][0], &dws[i], bytes) != 0) {
+                                    memcpy(&dev->r200.tcl_vec[idx][0], &dws[i], bytes);
+                                    ubo_dirty = 1u;
+                                    if ((idx < 0xc0u && end_i > 0x80u) || (idx < 0x1c0u && end_i > 0x180u))
+                                        dev->r3d.pvs_code_gen++;
+                                }
+                                dev->r200.tcl_vec_indx = (dev->r200.tcl_vec_indx & ~0x1ffu) | (end_i & 0x1ffu);
+                                i += cnt;
+                                continue;
+                            }
+                        }
                     }
+                    if (ubo_dirty) {
+                        dev->r3d.ubo_gen += ubo_dirty;
+                        ubo_dirty         = 0u;
+                    }
+                    st->state   = 1;
+                    st->reg     = reg;
+                    st->one_reg = one;
+                    st->remain  = cnt;
+                    break;
+                }
+                if (type == 3u) {
+                    /* Type-3: opcode + (count + 1) payload dwords. */
+                    uint32_t op  = (dw >> 8) & 0xffu;
+                    uint32_t cnt = ((dw >> 16) & 0x3fffu) + 1u;
+                    if (ubo_dirty) {
+                        dev->r3d.ubo_gen += ubo_dirty;
+                        ubo_dirty         = 0u;
+                    }
+                    if (cnt <= n - i) {
+                        /* Fast zero-copy path: full packet sits contiguously in dws[]. */
+                        uint32_t dcnt = (cnt <= RADEON_PM4_MAX_PAYLOAD) ? cnt : RADEON_PM4_MAX_PAYLOAD;
+                        radeon_pm4_dispatch_pkt3(dev, op, &dws[i], dcnt);
+                        i += cnt;
+                        if (stop_on_pflip && dev->cp_wait_pflip && dev->crtc_pflip_pending)
+                            return i;
+                        continue;
+                    }
+                    st->state  = 3;
+                    st->opcode = op;
+                    st->count  = cnt;
+                    st->remain = cnt;
+                    st->idx    = 0;
+                    break;
+                }
+                if (type == 2u) {
+                    /* Type-2: 1-dword filler NOP. */
                     continue;
                 }
-                st->state   = 1;
-                st->reg     = reg;
-                st->one_reg = one;
-                st->remain  = cnt;
-            } else {
+                if (ubo_dirty) {
+                    dev->r3d.ubo_gen += ubo_dirty;
+                    ubo_dirty         = 0u;
+                }
                 st->state  = 2;
                 st->reg    = (dw & 0x7ffu) << 2;
                 st->reg1   = ((dw >> 11) & 0x7ffu) << 2;
                 st->remain = 2u;
+                break;
             }
+            if (ubo_dirty)
+                dev->r3d.ubo_gen += ubo_dirty;
             if (i >= n)
                 break;
         }

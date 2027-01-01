@@ -770,6 +770,20 @@ int      radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val);
 void     radeon_3d_write_burst(radeon_t *dev, uint32_t reg, const uint32_t *dws, uint32_t count);
 int      radeon_3d_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_t count);
 
+/* Branchless R200 3D register LUT for [0x1c00 .. 0x32fc] (1472 dwords = 5.8 KB, L1-resident):
+   0            = slow path (side-effect / dual-write / unhandled -> radeon_3d_write / reg_writel)
+   1            = pure no-op handled register
+   0x40000000|o = plain uint32_t store at ((uint8_t *)dev + o)
+   0x80000000|o = SET_UBO uint32_t store at ((uint8_t *)dev + o) (bumps ubo_gen iff value changed) */
+#define RADEON_R200_LUT_BASE     0x1c00u
+#define RADEON_R200_LUT_END      0x3300u
+#define RADEON_R200_LUT_COUNT    ((RADEON_R200_LUT_END - RADEON_R200_LUT_BASE) >> 2)
+#define RADEON_R200_LUT_NOOP     1u
+#define RADEON_R200_LUT_PLAIN    0x40000000u
+#define RADEON_R200_LUT_UBO      0x80000000u
+#define RADEON_R200_LUT_OFF_MASK 0x3fffffffu
+extern uint32_t radeon_r200_reg_lut[RADEON_R200_LUT_COUNT];
+
 /* Native Vulkan 3D backend (vid_ati_radeon_vk.c) */
 struct radeon_vk_t *radeon_vk_init(radeon_t *dev);
 void                radeon_vk_close(struct radeon_vk_t *vk);

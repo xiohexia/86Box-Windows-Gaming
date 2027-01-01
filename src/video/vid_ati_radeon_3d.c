@@ -77,6 +77,183 @@ r200_copy_mc_to_wc(radeon_t *dev, uint32_t mc_addr, uint8_t *dst, uint32_t len)
 static void r200_imm_flush(radeon_t *dev);
 static void r200_imm_write(radeon_t *dev, uint32_t addr, uint32_t val);
 
+uint32_t   radeon_r200_reg_lut[RADEON_R200_LUT_COUNT];
+static int radeon_r200_reg_lut_ready = 0;
+
+static void
+radeon_r200_reg_lut_set(uint32_t addr, uint32_t desc)
+{
+    if (addr >= RADEON_R200_LUT_BASE && addr < RADEON_R200_LUT_END)
+        radeon_r200_reg_lut[(addr - RADEON_R200_LUT_BASE) >> 2] = desc;
+}
+
+static void
+radeon_r200_reg_lut_init(void)
+{
+    if (radeon_r200_reg_lut_ready)
+        return;
+    memset(radeon_r200_reg_lut, 0, sizeof(radeon_r200_reg_lut));
+
+#define LUT_PLAIN(reg, field) radeon_r200_reg_lut_set((reg), RADEON_R200_LUT_PLAIN | (uint32_t) offsetof(radeon_t, field))
+#define LUT_UBO(reg, field)   radeon_r200_reg_lut_set((reg), RADEON_R200_LUT_UBO | (uint32_t) offsetof(radeon_t, field))
+#define LUT_NOOP(reg)         radeon_r200_reg_lut_set((reg), RADEON_R200_LUT_NOOP)
+
+    /* Legacy R100 registers handled identically when R200 falls through (populated first so R200 overrides win). */
+    for (uint32_t u = 0u; u < 3u; u++) {
+        uint32_t base = RADEON_PP_TXFILTER_0 + u * 0x18u;
+        LUT_UBO(base + 0x00u, r200.tex[u].filter);
+        LUT_UBO(base + 0x04u, r200.tex[u].format);
+        LUT_PLAIN(base + 0x08u, r200.tex[u].offset);
+        LUT_PLAIN(base + 0x0cu, r3d.tex[u].cblend);
+        LUT_PLAIN(base + 0x10u, r3d.tex[u].ablend);
+        LUT_UBO(base + 0x14u, r200.tfactor[u]);
+        LUT_PLAIN(RADEON_PP_TEX_SIZE_0 + u * 8u, r200.tex[u].size);
+        LUT_PLAIN(RADEON_PP_TEX_SIZE_0 + u * 8u + 4u, r200.tex[u].pitch);
+        LUT_PLAIN(RADEON_PP_BORDER_COLOR_0 + u * 4u, r200.tex[u].border_color);
+        LUT_PLAIN(RADEON_PP_CUBIC_FACES_0 + u * 4u, r200.tex[u].cubic_faces);
+    }
+    for (uint32_t f = 0u; f < 5u; f++) {
+        LUT_PLAIN(0x1dd0u + f * 4u, r200.tex[0].cubic_offset[f]);
+        LUT_PLAIN(0x1e00u + f * 4u, r200.tex[1].cubic_offset[f]);
+        LUT_PLAIN(0x1e14u + f * 4u, r200.tex[2].cubic_offset[f]);
+    }
+    LUT_UBO(RADEON_PP_MISC, r3d.pp_misc);
+    LUT_UBO(RADEON_PP_FOG_COLOR, r3d.pp_fog_color);
+    LUT_UBO(RADEON_RE_SOLID_COLOR, r3d.re_solid_color);
+    LUT_PLAIN(RADEON_RB3D_DEPTHXY_OFFSET, r3d.rb3d_depthxy_offset);
+    LUT_PLAIN(RADEON_RB3D_CLRCMP_CNTL, r3d.rb3d_clrcmp_cntl);
+    LUT_UBO(RADEON_PP_CNTL, r3d.pp_cntl);
+    LUT_UBO(RADEON_SE_CNTL, r3d.se_cntl);
+    LUT_UBO(RADEON_SE_COORD_FMT, r3d.se_coord_fmt);
+    LUT_NOOP(0x1cc8u);
+    LUT_NOOP(0x1cccu);
+    LUT_PLAIN(RADEON_RE_LINE_PATTERN, r3d.re_line_pattern);
+    LUT_PLAIN(RADEON_RE_LINE_STATE, r3d.re_line_state);
+    LUT_PLAIN(RADEON_PP_LUM_MATRIX, r3d.pp_lum_matrix);
+    LUT_PLAIN(RADEON_PP_ROT_MATRIX_0, r3d.pp_rot_matrix[0]);
+    LUT_PLAIN(RADEON_PP_ROT_MATRIX_1, r3d.pp_rot_matrix[1]);
+    LUT_PLAIN(RADEON_PP_CHROMA_KEY_0, r3d.pp_chroma_key[0]);
+    LUT_PLAIN(RADEON_PP_CHROMA_MASK_0, r3d.pp_chroma_mask[0]);
+    LUT_PLAIN(RADEON_RB3D_STENCILREFMASK, r3d.rb3d_stencilrefmask);
+    LUT_PLAIN(RADEON_RB3D_ROPCNTL, r3d.rb3d_ropcntl);
+    LUT_PLAIN(RADEON_RB3D_PLANEMASK, r3d.rb3d_planemask);
+    LUT_UBO(RADEON_SE_VPORT_XSCALE, r3d.se_vport_xscale);
+    LUT_UBO(RADEON_SE_VPORT_XOFFSET, r3d.se_vport_xoffset);
+    LUT_UBO(RADEON_SE_VPORT_YSCALE, r3d.se_vport_yscale);
+    LUT_UBO(RADEON_SE_VPORT_YOFFSET, r3d.se_vport_yoffset);
+    LUT_UBO(RADEON_SE_VPORT_ZSCALE, r3d.se_vport_zscale);
+    LUT_UBO(RADEON_SE_VPORT_ZOFFSET, r3d.se_vport_zoffset);
+    LUT_PLAIN(RADEON_SE_ZBIAS_FACTOR, r3d.se_zbias_factor);
+    LUT_PLAIN(RADEON_SE_ZBIAS_CONSTANT, r3d.se_zbias_constant);
+    LUT_PLAIN(RADEON_SE_LINE_WIDTH, r3d.se_line_width);
+    LUT_NOOP(RADEON_SE_TCL_STATE_FLUSH);
+    LUT_PLAIN(RADEON_RE_TOP_LEFT, r3d.re_top_left);
+    LUT_PLAIN(RADEON_RE_MISC, r3d.re_misc);
+
+    /* R200-specific registers (higher priority than legacy R100 fallbacks). */
+    for (uint32_t u = 0u; u < 6u; u++) {
+        uint32_t tbase = R200_PP_TXFILTER_0 + u * 0x20u;
+        LUT_UBO(tbase + 0x00u, r200.tex[u].filter);
+        LUT_UBO(tbase + 0x04u, r200.tex[u].format);
+        LUT_UBO(tbase + 0x08u, r200.tex[u].format_x);
+        LUT_PLAIN(tbase + 0x0cu, r200.tex[u].size);
+        LUT_PLAIN(tbase + 0x10u, r200.tex[u].pitch);
+        LUT_PLAIN(tbase + 0x14u, r200.tex[u].border_color);
+        LUT_PLAIN(tbase + 0x18u, r200.tex[u].cubic_faces);
+        LUT_UBO(tbase + 0x1cu, r200.tex[u].multi_ctl);
+
+        uint32_t obase = R200_PP_TXOFFSET_0 + u * 0x18u;
+        LUT_PLAIN(obase, r200.tex[u].offset);
+        for (uint32_t f = 0u; f < 5u; f++)
+            LUT_PLAIN(obase + 4u + f * 4u, r200.tex[u].cubic_offset[f]);
+    }
+    for (uint32_t i = 0u; i < 8u; i++)
+        LUT_UBO(R200_PP_TFACTOR_0 + i * 4u, r200.tfactor[i]);
+    for (uint32_t st = 0u; st < 16u; st++) {
+        uint32_t sbase = R200_PP_TXCBLEND_0 + st * 0x10u;
+        LUT_UBO(sbase + 0x00u, r200.stage[st].cblend);
+        LUT_UBO(sbase + 0x04u, r200.stage[st].cblend2);
+        LUT_UBO(sbase + 0x08u, r200.stage[st].ablend);
+        LUT_UBO(sbase + 0x0cu, r200.stage[st].ablend2);
+    }
+    /* AOS array address registers (ATTR registers stay slow=0 due to packed bitfields). */
+    for (uint32_t grp = 0u; grp < 6u; grp++) {
+        uint32_t abase = R200_SE_VTX_AOS_ATTR01 + grp * 12u;
+        uint32_t i0    = grp * 2u;
+        LUT_PLAIN(abase + 4u, r3d.vb_arrays[i0].addr);
+        LUT_PLAIN(abase + 8u, r3d.vb_arrays[i0 + 1u].addr);
+    }
+    LUT_UBO(R200_SE_VAP_CNTL, r200.se_vap_cntl);
+    LUT_UBO(R200_SE_VTX_FMT_0, r200.se_vtx_fmt_0);
+    LUT_UBO(R200_SE_VTX_FMT_1, r200.se_vtx_fmt_1);
+    LUT_UBO(R200_SE_VTE_CNTL, r200.se_vte_cntl);
+    LUT_PLAIN(R200_SE_VF_MAX_VTX_INDX, r200.se_vf_max_vtx_indx);
+    LUT_PLAIN(R200_SE_VF_MIN_VTX_INDX, r200.se_vf_min_vtx_indx);
+    LUT_UBO(R200_SE_VTX_STATE_CNTL, r200.se_vtx_state_cntl);
+
+    for (uint32_t i = 0u; i < 8u; i++) {
+        LUT_PLAIN(R200_VAP_PROG_STREAM_CNTL_0 + i * 4u, r200.vap_prog_stream_cntl[i]);
+        LUT_PLAIN(R200_VAP_PROG_STREAM_CNTL_EXT_0 + i * 4u, r200.vap_prog_stream_cntl_ext[i]);
+    }
+    LUT_PLAIN(R200_SE_TCL_OUTPUT_VTX_FMT_0, r200.se_tcl_output_vtx_fmt_0);
+    LUT_PLAIN(R200_SE_TCL_OUTPUT_VTX_FMT_1, r200.se_tcl_output_vtx_fmt_1);
+    LUT_PLAIN(R200_VAP_VSM_VTX_ASSM, r200.vap_vsm_vtx_assm);
+    LUT_PLAIN(R200_VAP_PSC_SGN_NORM_CNTL, r200.vap_psc_sgn_norm_cntl);
+    LUT_NOOP(R200_VAP_PVS_STATE_FLUSH_REG);
+
+    LUT_PLAIN(RADEON_SE_TCL_SCALAR_INDX_REG, r200.tcl_scl_indx);
+    LUT_UBO(R200_SE_TCL_MATRIX_SEL_0, r200.tcl_matrix_sel[0]);
+    LUT_UBO(R200_SE_TCL_MATRIX_SEL_1, r200.tcl_matrix_sel[1]);
+    LUT_UBO(R200_SE_TCL_MATRIX_SEL_2, r200.tcl_matrix_sel[2]);
+    LUT_UBO(R200_SE_TCL_MATRIX_SEL_3, r200.tcl_matrix_sel[3]);
+    LUT_UBO(R200_SE_TCL_MATRIX_SEL_4, r200.tcl_matrix_sel[4]);
+    LUT_UBO(R200_SE_TCL_OUTPUT_VTX_COMP_SEL, r200.tcl_output_vtx_comp_sel);
+    LUT_UBO(R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_0, r200.tcl_input_vtx_vec_addr[0]);
+    LUT_UBO(R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_1, r200.tcl_input_vtx_vec_addr[1]);
+    LUT_UBO(R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_2, r200.tcl_input_vtx_vec_addr[2]);
+    LUT_UBO(R200_SE_TCL_INPUT_VTX_VECTOR_ADDR_3, r200.tcl_input_vtx_vec_addr[3]);
+    LUT_UBO(R200_SE_TCL_LIGHT_MODEL_CTL_0, r200.tcl_light_model_ctl[0]);
+    LUT_UBO(R200_SE_TCL_LIGHT_MODEL_CTL_1, r200.tcl_light_model_ctl[1]);
+    LUT_UBO(R200_SE_TCL_PER_LIGHT_CTL_0, r200.tcl_per_light_ctl[0]);
+    LUT_UBO(R200_SE_TCL_PER_LIGHT_CTL_1, r200.tcl_per_light_ctl[1]);
+    LUT_UBO(R200_SE_TCL_PER_LIGHT_CTL_2, r200.tcl_per_light_ctl[2]);
+    LUT_UBO(R200_SE_TCL_PER_LIGHT_CTL_3, r200.tcl_per_light_ctl[3]);
+    LUT_UBO(R200_SE_TCL_TEX_PROC_CTL_0, r200.tcl_tex_proc_ctl[0]);
+    LUT_UBO(R200_SE_TCL_TEX_PROC_CTL_1, r200.tcl_tex_proc_ctl[1]);
+    LUT_UBO(R200_SE_TCL_TEX_PROC_CTL_2, r200.tcl_tex_proc_ctl[2]);
+    LUT_UBO(R200_SE_TCL_TEX_PROC_CTL_3, r200.tcl_tex_proc_ctl[3]);
+    LUT_PLAIN(R200_SE_TC_TEX_CYL_WRAP_CTL, r200.tc_tex_cyl_wrap_ctl);
+    LUT_UBO(R200_SE_TCL_UCP_VERT_BLEND_CTL, r200.tcl_ucp_vert_blend_ctl);
+    LUT_UBO(R200_SE_TCL_POINT_SPRITE_CNTL, r200.tcl_point_sprite_cntl);
+    LUT_UBO(R200_VAP_PVS_CNTL_1, r200.vap_pvs_cntl_1);
+    LUT_UBO(R200_VAP_PVS_CNTL_2, r200.vap_pvs_cntl_2);
+
+    LUT_NOOP(0x2660u);
+    LUT_NOOP(0x2680u);
+    LUT_UBO(R200_RE_POINTSIZE, r200.re_pointsize);
+    LUT_PLAIN(R200_RE_AUX_SCISSOR_CNTL, r200.re_aux_scissor_cntl);
+
+    LUT_NOOP(0x3260u);
+    LUT_PLAIN(R200_RB3D_BLENDCOLOR, r200.rb3d_blendcolor);
+    LUT_PLAIN(R200_RB3D_ABLENDCNTL, r200.rb3d_ablendcntl);
+
+    LUT_UBO(R200_RE_CNTL, r200.re_cntl);
+    LUT_PLAIN(R200_RE_SCISSOR_TL_1, r200.re_scissor_tl[1]);
+    LUT_PLAIN(R200_RE_SCISSOR_BR_1, r200.re_scissor_br[1]);
+    LUT_PLAIN(R200_RE_SCISSOR_TL_2, r200.re_scissor_tl[2]);
+    LUT_PLAIN(R200_RE_SCISSOR_BR_2, r200.re_scissor_br[2]);
+    LUT_PLAIN(R200_RB3D_DEPTHXY_OFFSET, r3d.rb3d_depthxy_offset);
+    LUT_UBO(R200_PP_CNTL_X, r200.pp_cntl_x);
+    LUT_PLAIN(R200_PP_TRI_PERF, r200.pp_tri_perf);
+    LUT_PLAIN(R200_PP_PERF_CNTL, r200.pp_perf_cntl);
+    LUT_PLAIN(R200_PP_TAM_DEBUG3, r200.pp_tam_debug3);
+
+#undef LUT_PLAIN
+#undef LUT_UBO
+#undef LUT_NOOP
+    radeon_r200_reg_lut_ready = 1;
+}
+
 void
 radeon_3d_imm_reset(radeon_t *dev)
 {
@@ -112,6 +289,7 @@ radeon_3d_imm_reset(radeon_t *dev)
 void
 radeon_3d_init(radeon_t *dev)
 {
+    radeon_r200_reg_lut_init();
     dev->r3d.lfb_last_dirty_block = 0xffffffffu;
     radeon_3d_imm_reset(dev);
     dev->r3d.vk                   = radeon_vk_init(dev);
@@ -626,8 +804,19 @@ radeon_3d_write(radeon_t *dev, uint32_t addr, uint32_t val)
 {
 #define SET_UBO(field, v) do { if ((field) != (v)) { (field) = (v); dev->r3d.ubo_gen++; } } while (0)
     if (dev->is_r200) {
-        /* Single jump-table page dispatch: avoids cascading 8-11 range checks +
-           hardware integer divisions on every 3D register write. */
+        if (addr >= RADEON_R200_LUT_BASE && addr < RADEON_R200_LUT_END) {
+            uint32_t desc = radeon_r200_reg_lut[(addr - RADEON_R200_LUT_BASE) >> 2];
+            if (desc > RADEON_R200_LUT_NOOP) {
+                uint32_t *p   = (uint32_t *) ((uint8_t *) dev + (desc & RADEON_R200_LUT_OFF_MASK));
+                uint32_t  old = *p;
+                *p            = val;
+                dev->r3d.ubo_gen += (desc >> 31) & (uint32_t) (old != val);
+                return 1;
+            }
+            if (desc == RADEON_R200_LUT_NOOP)
+                return 1;
+        }
+        /* Slow path for side-effect, dual-write, immediate-vertex, or TCL vector/scalar data regs. */
         switch (addr >> 8) {
             case 0x2cu:
                 if (addr <= R200_PP_TXMULTI_CTL_5) {
@@ -1285,6 +1474,24 @@ radeon_3d_write_burst(radeon_t *dev, uint32_t reg, const uint32_t *dws, uint32_t
                     break;
                 default:
                     break;
+            }
+            /* Branchless 5.8 KB L1-resident LUT fast path for all remaining R200 3D regs. */
+            if (reg >= RADEON_R200_LUT_BASE && reg < RADEON_R200_LUT_END) {
+                uint32_t desc = radeon_r200_reg_lut[(reg - RADEON_R200_LUT_BASE) >> 2];
+                if (desc > RADEON_R200_LUT_NOOP) {
+                    uint32_t *p   = (uint32_t *) ((uint8_t *) dev + (desc & RADEON_R200_LUT_OFF_MASK));
+                    uint32_t  old = *p;
+                    uint32_t  v   = dws[k++];
+                    *p            = v;
+                    dev->r3d.ubo_gen += (desc >> 31) & (uint32_t) (old != v);
+                    reg += 4u;
+                    continue;
+                }
+                if (desc == RADEON_R200_LUT_NOOP) {
+                    k++;
+                    reg += 4u;
+                    continue;
+                }
             }
             uint32_t v = dws[k++];
             if (!radeon_3d_write(dev, reg, v))
@@ -4655,6 +4862,17 @@ r200_3d_draw(radeon_t *dev, uint32_t op, uint32_t fmt0, uint32_t fmt1, uint32_t 
         if (!idx_32 && native_idx_prim) {
             const uint16_t *ib16 = NULL;
             uint32_t        eff_n = n_verts;
+#if defined(__GNUC__) || defined(__clang__)
+            /* Hide the L2 cache miss on 64 KB ib_minmax_cache[] behind IB resolve, prim switch, and r2_vtx_mode decode. */
+            if ((!inline_dw || inline_cnt == 0u) && ib_addr && eff_n > 0u) {
+                uint32_t pre_mc   = ib_addr + ib_skip * 2u;
+                uint32_t pre_n    = (prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_LIST || prim_type == RADEON_VF_PRIM_TYPE_TRIANGLE_FLAG)
+                    ? (eff_n - (eff_n % 3u))
+                    : eff_n;
+                uint32_t pre_cidx = (((pre_mc >> 2) * 2654435761u) ^ (pre_n * 2246822519u)) & 4095u;
+                __builtin_prefetch(&dev->r3d.ib_minmax_cache[pre_cidx], 0, 1);
+            }
+#endif
             if (inline_dw && inline_cnt > 0u) {
                 ib16 = (const uint16_t *) inline_dw;
                 if (eff_n > inline_cnt * 2u)
