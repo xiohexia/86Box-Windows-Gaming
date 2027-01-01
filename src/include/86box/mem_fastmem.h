@@ -39,6 +39,8 @@ extern void mem_fastmem_on_write_install(uint32_t vpage, uintptr_t writelookup2_
 extern void mem_fastmem_protect_pfn_ro(uint32_t pfn);
 extern void mem_fastmem_on_wp_change(void);
 extern void mem_fastmem_unmap_vpage_all(uint32_t vpage);
+extern void mem_fastmem_unmap_agp_pfn(uint32_t ap_pfn);
+extern void mem_fastmem_unmap_all_agp(void);
 extern void mem_fastmem_on_cr3(int pde_changed);
 extern void mem_fastmem_sync_cpl(uint32_t cpl3);
 extern void mem_fastmem_flush_all(void);
@@ -50,6 +52,8 @@ extern void mem_fastmem_pt_note_all_dirty(void);
 extern const uint32_t *mem_fastmem_pt_ptr(uint32_t phys_addr);
 extern int             mem_fastmem_pt_watch_check_arm(uint32_t pt_pfn);
 extern int             mem_fastmem_pfn_is_writable_ram(uint32_t pfn);
+extern int             mem_fastmem_agp_check(uint32_t ap_pa, uint64_t ram_off);
+extern int             mem_fastmem_evict_stale_tlb(uint32_t vpage, int is_write);
 
 extern int  mem_fastmem_register_site(uintptr_t insn_rip, uintptr_t slow_stub_rip, int is_write);
 extern void mem_fastmem_clear_chunk(uint32_t chunk_idx);
@@ -114,6 +118,17 @@ static inline void
 mem_fastmem_unmap_vpage_all(uint32_t vpage)
 {
     (void) vpage;
+}
+
+static inline void
+mem_fastmem_unmap_agp_pfn(uint32_t ap_pfn)
+{
+    (void) ap_pfn;
+}
+
+static inline void
+mem_fastmem_unmap_all_agp(void)
+{
 }
 
 static inline void

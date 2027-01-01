@@ -142,7 +142,7 @@ agpgart_gart_recalc(agpgart_t *dev)
     mem_mapping_unlock();
 
     if (base != NULL)
-        mem_agp_gart_watch(dev->gart_base, len);
+        mem_agp_gart_watch(dev->gart_base, len, dev->aperture_base, dev->aperture_mask);
     else
         mem_agp_gart_unwatch();
 }
@@ -291,9 +291,10 @@ agpgart_cpu_entry(const mem_mapping_t *map, uint32_t addr, _Atomic uint32_t **ge
 }
 
 /* Return the guest physical range [base, base + len) of the RAM-backed GART
-   table for aperture mapping map, or 0 if not RAM-backed at the current gen. */
+   table and its aperture base/mask for aperture mapping map, or 0 if not
+   RAM-backed at the current gen. */
 int
-agpgart_get_gart_range(const mem_mapping_t *map, uint32_t *base, uint32_t *len)
+agpgart_get_gart_range(const mem_mapping_t *map, uint32_t *base, uint32_t *len, uint32_t *ap_base, uint32_t *ap_mask)
 {
     for (int i = 0; i < AGPGART_MAX_INST; i++) {
         const agpgart_t *dev = agpgart_inst[i];
@@ -306,6 +307,10 @@ agpgart_get_gart_range(const mem_mapping_t *map, uint32_t *base, uint32_t *len)
             return 0;
         *base = dev->gart_base;
         *len  = ((dev->aperture_mask >> 10) & 0xfffffffc) + 4;
+        if (ap_base != NULL)
+            *ap_base = dev->aperture_base;
+        if (ap_mask != NULL)
+            *ap_mask = dev->aperture_mask;
         return 1;
     }
     return 0;

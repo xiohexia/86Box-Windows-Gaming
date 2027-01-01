@@ -298,6 +298,7 @@ host_reg_def_t codegen_host_reg_list[CODEGEN_HOST_REGS] = {
 
 void *(*codegen_enter_rout)(const void *entry);
 static void *codegen_enter_rout_addr;
+static void *codegen_late_rout_start;
 
 host_reg_def_t codegen_host_fp_reg_list[CODEGEN_HOST_FP_REGS] = {
 #    if _WIN64
@@ -1536,6 +1537,8 @@ codegen_build_late_routine(codeblock_t *block, void *routine, int kind, int size
         addr_reg = REG_ECX;
 
     entry = routine_start(block, 0xa0);
+    if (codegen_late_rout_start == NULL)
+        codegen_late_rout_start = entry;
     rx_rm(block, 0, 0, 0x3b, addr_reg, REG_RBP, rx_state((void *) &seg->limit_low));
     fault[0] = rx_jcc(block, RX_CC_B);
     if (kind == LATE_SS_TOP) {
@@ -4564,6 +4567,7 @@ codegen_stub_name_at(const void *p)
         {     &codegen_mem_store_xmm,    "mem_store_xmm" },
         {  &codegen_mem_store_single, "mem_store_single" },
         {  &codegen_mem_store_double, "mem_store_double" },
+        {   &codegen_late_rout_start,  "late_limit_stub" },
         {          &codegen_gpf_rout,         "gpf_rout" },
         {         &codegen_exit_rout,        "exit_rout" },
         {   &codegen_enter_rout_addr,       "enter_rout" },

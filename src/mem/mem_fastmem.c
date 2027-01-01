@@ -116,8 +116,21 @@ typedef BOOL(WINAPI *pfn_UnmapViewOfFile2_t)(
 #    define FASTMEM_HASH_SIZE           (1u << FASTMEM_HASH_BITS)
 #    define FASTMEM_HASH_MASK           (FASTMEM_HASH_SIZE - 1u)
 #    define FASTMEM_SITE_NONE           0xffffffffu
-#    define FASTMEM_BACKPATCH_THRESHOLD 4u
+#    define FASTMEM_BACKPATCH_THRESHOLD 8u
 #    define FASTMEM_VPAGE_CHURN_LIMIT   8u
+#    define FM_AGP_HASH_SIZE            16384u
+#    define FM_AGP_HASH_MASK            (FM_AGP_HASH_SIZE - 1u)
+#    define FASTMEM_AGP_CHURN_LIMIT     8u
+/* Architecturally relevant PDE bits for 4 KB/4 MB Fastmem translation & perms:
+   Frame(31:12) | PS(7) | A(5) | U(2) | W(1) | P(0). Excludes OS-available AVL
+   bits (9..11, which Win98 VMM32 toggles freely), G(8), D(6), PCD/PWT(4:3). */
+#    define FM_PDE_ARCH_MASK            0xfffff0a7u
+
+#    define FM_VERIFY_OK                1
+#    define FM_VERIFY_FAIL              0
+#    define FM_VERIFY_AD_STALE          (-1)
+#    define FM_VERIFY_PDE_STALE         (-2)
+#    define FM_VERIFY_AGP_CHURN         (-3)
 
 typedef struct fastmem_arena_t {
     uint8_t  *alloc;
@@ -131,17 +144,23 @@ typedef struct fastmem_arena_t {
     uint32_t *ring;
     uint8_t  *vpage_churn;
 
+    /* Lazily allocated on first AGP GART mapping in this arena. */
+    uint64_t *agp_bm;
+    uint32_t *mapped_pte_pfn;
+
     uint32_t  shadow_pde[1024];
     uint32_t  pt_seq[1024];
     uint32_t  pt_global_gen[1024];
     uint16_t  pidx_cnt[1024];
     uint16_t  pidx_writable_cnt[1024];
+    uint16_t  pidx_agp_cnt[1024];
     uint64_t  pidx_bm[16];
 
     uint32_t  ring_head;
     uint32_t  ring_tail;
     uint32_t  mapped_cnt;
     uint32_t  writable_cnt;
+    uint32_t  agp_cnt;
 
     uint8_t   valid;
     uint8_t   paging;
@@ -206,6 +225,9 @@ static int             fm_cpl_last_idx[2] = { -1, -1 };
 static uint64_t          fm_lru_clock         = 0;
 static uint32_t          fm_total_mapped      = 0;
 static uint32_t          fm_total_writable    = 0;
+static _Atomic uint32_t  fm_total_agp_mapped  = 0;
+static _Atomic uint16_t  fm_agp_pfn_cnt[FM_AGP_HASH_SIZE];
+static uint8_t           fm_agp_pfn_churn[FM_AGP_HASH_SIZE];
 static _Atomic uint16_t *fm_pfn_writable_cnt  = NULL;
 static uint32_t          fm_pfn_cnt           = 0;
 
@@ -266,6 +288,19 @@ static uint64_t fm_stat_split_fail       = 0;
 static uint64_t fm_stat_site_overflow    = 0;
 static uint32_t fm_stat_map_peak         = 0;
 static uint32_t fm_stat_bp_logged        = 0;
+static uint32_t fm_stat_bp_non11_logged  = 0;
+static uint64_t fm_stat_bp_reason[16];
+static uint64_t fm_stat_nr_sub[2][10];
+static uint64_t fm_stat_nr_pending_r     = 0;
+static uint64_t fm_stat_nr_pending_w     = 0;
+static uint64_t fm_stat_nr_eager_r       = 0;
+static uint64_t fm_stat_nr_eager_w       = 0;
+static uint64_t fm_stat_agp_maps         = 0;
+static uint64_t fm_stat_agp_flushes      = 0;
+static uint64_t fm_stat_agp_unmap_single = 0;
+static uint64_t fm_stat_agp_churn_skips  = 0;
+static uint64_t fm_stat_ad_evicts        = 0;
+static uint64_t fm_stat_pde_revals       = 0;
 
 static inline void
 fm_lock_acquire(void)
@@ -460,6 +495,51 @@ fm_vpage_is_churning(const fastmem_arena_t *ar, uint32_t vpage)
     return (!ar->cpl3) && (ar->vpage_churn != NULL) && (ar->vpage_churn[vpage] >= FASTMEM_VPAGE_CHURN_LIMIT);
 }
 
+static inline void
+fm_clear_agp_meta_locked(fastmem_arena_t *ar, uint32_t vpage)
+{
+    if (ar->agp_bm == NULL)
+        return;
+
+    const uint32_t word = vpage >> 6;
+    const uint64_t bit  = 1ULL << (vpage & 63u);
+
+    if (!(ar->agp_bm[word] & bit))
+        return;
+
+    ar->agp_bm[word] &= ~bit;
+    if (ar->agp_cnt > 0u)
+        ar->agp_cnt--;
+    const uint32_t pidx = vpage >> 10;
+    if (ar->pidx_agp_cnt[pidx] > 0u)
+        ar->pidx_agp_cnt[pidx]--;
+    const uint32_t bucket = ar->mapped_pte_pfn[vpage] & FM_AGP_HASH_MASK;
+    uint16_t       bcur   = atomic_load_explicit(&fm_agp_pfn_cnt[bucket], memory_order_relaxed);
+    if (bcur > 0u)
+        atomic_store_explicit(&fm_agp_pfn_cnt[bucket], (uint16_t) (bcur - 1u), memory_order_release);
+    uint32_t cur = atomic_load_explicit(&fm_total_agp_mapped, memory_order_relaxed);
+    if (cur > 0u)
+        atomic_store_explicit(&fm_total_agp_mapped, cur - 1u, memory_order_release);
+}
+
+static int
+fm_arena_ensure_agp_tables_locked(fastmem_arena_t *ar)
+{
+    if (ar->agp_bm != NULL)
+        return 1;
+
+    ar->agp_bm         = (uint64_t *) calloc(FASTMEM_BM_WORDS, sizeof(uint64_t));
+    ar->mapped_pte_pfn = (uint32_t *) calloc(FASTMEM_NUM_VPAGES, sizeof(uint32_t));
+    if (!ar->agp_bm || !ar->mapped_pte_pfn) {
+        free(ar->agp_bm);
+        free(ar->mapped_pte_pfn);
+        ar->agp_bm         = NULL;
+        ar->mapped_pte_pfn = NULL;
+        return 0;
+    }
+    return 1;
+}
+
 static void
 fm_unmap_page_locked(fastmem_arena_t *ar, uint32_t vpage, int count_churn)
 {
@@ -473,6 +553,7 @@ fm_unmap_page_locked(fastmem_arena_t *ar, uint32_t vpage, int count_churn)
         return;
 
     fm_clear_writable_meta_locked(ar, vpage);
+    fm_clear_agp_meta_locked(ar, vpage);
 
     ar->mapped_bm[word] &= ~bit;
     if (ar->mapped_cnt > 0u)
@@ -573,6 +654,7 @@ fm_upgrade_page_rw_locked(fastmem_arena_t *ar, uint32_t vpage, uint64_t ram_offs
     if (mapped == NULL) {
         fm_stat_map_fail++;
         /* Placeholder is now unmapped; clean up read metadata so state stays exact. */
+        fm_clear_agp_meta_locked(ar, vpage);
         ar->mapped_bm[word] &= ~bit;
         if (ar->mapped_cnt > 0u)
             ar->mapped_cnt--;
@@ -669,7 +751,8 @@ fm_evict_if_needed_locked(fastmem_arena_t *ar)
 
 static int
 fm_map_page_locked(fastmem_arena_t *ar, uint32_t vpage, uint64_t ram_offset,
-                   uint32_t pde_masked, uint32_t pt_pfn, int record_pde, int want_write)
+                   uint32_t pde_masked, uint32_t pt_pfn, int record_pde, int want_write,
+                   int is_agp, uint32_t pte_pfn)
 {
     if (!fm_arena_ready || (fm_section == NULL) || !ar->valid)
         return 0;
@@ -679,14 +762,22 @@ fm_map_page_locked(fastmem_arena_t *ar, uint32_t vpage, uint64_t ram_offset,
         return 0;
     if (!fm_arena_ensure_tables_locked(ar))
         return 0;
+    if (is_agp && !fm_arena_ensure_agp_tables_locked(ar))
+        return 0;
 
     const uint32_t word = vpage >> 6;
     const uint64_t bit  = 1ULL << (vpage & 63u);
+    const uint32_t pfn  = (uint32_t) (ram_offset >> 12);
 
     if (ar->mapped_bm[word] & bit) {
-        if (want_write && !(ar->writable_bm[word] & bit))
-            return fm_upgrade_page_rw_locked(ar, vpage, ram_offset);
-        return 1;
+        const int was_agp = (ar->agp_bm != NULL) && ((ar->agp_bm[word] & bit) != 0ULL);
+        if ((ar->mapped_pfn[vpage] == pfn) && (was_agp == is_agp)
+            && (!is_agp || (ar->mapped_pte_pfn[vpage] == pte_pfn))) {
+            if (want_write && !(ar->writable_bm[word] & bit))
+                return fm_upgrade_page_rw_locked(ar, vpage, ram_offset);
+            return 1;
+        }
+        fm_unmap_page_locked(ar, vpage, 0);
     }
 
     fm_evict_if_needed_locked(ar);
@@ -716,13 +807,22 @@ fm_map_page_locked(fastmem_arena_t *ar, uint32_t vpage, uint64_t ram_offset,
         return 0;
     }
 
-    const uint32_t pfn = (uint32_t) (ram_offset >> 12);
     ar->mapped_bm[word] |= bit;
     ar->mapped_pfn[vpage] = pfn;
     ar->mapped_cnt++;
     fm_total_mapped++;
     if (fm_total_mapped > fm_stat_map_peak)
         fm_stat_map_peak = fm_total_mapped;
+
+    if (is_agp) {
+        ar->agp_bm[word] |= bit;
+        ar->mapped_pte_pfn[vpage] = pte_pfn;
+        ar->agp_cnt++;
+        ar->pidx_agp_cnt[vpage >> 10]++;
+        atomic_fetch_add_explicit(&fm_agp_pfn_cnt[pte_pfn & FM_AGP_HASH_MASK], 1u, memory_order_release);
+        atomic_fetch_add_explicit(&fm_total_agp_mapped, 1u, memory_order_release);
+        fm_stat_agp_maps++;
+    }
 
     if (want_write)
         fm_set_writable_meta_locked(ar, vpage, pfn);
@@ -771,72 +871,133 @@ fm_decode_ram_offset(uint32_t vpage, uintptr_t rl_ptr, uint64_t *ram_offset_out)
 }
 
 /* Verify that vpage -> ram_off matches the live guest page table of arena `ar`
-   (including Present, Accessed, and Ring-3 User bits). Sets *can_write_out to 1
-   iff the page also already satisfies write permissions (Writable, Dirty, and
-   untracked writable RAM) so a read fault can map PAGE_READWRITE immediately
-   and avoid a follow-up write fault. If require_write != 0, returns 0 unless
-   *can_write_out == 1. */
+   (including Present, Accessed, and Ring-3 User bits), supporting both direct
+   RAM mappings and write-watched AGP GART aperture mappings backed by RAM.
+   Returns:
+     FM_VERIFY_OK (1)        : valid to map (*can_write_out, *is_agp_out, *pte_pfn_out set)
+     FM_VERIFY_FAIL (0)      : genuinely unmappable (non-RAM / RO / tracked / PA mismatch)
+     FM_VERIFY_AD_STALE (-1) : valid PA/perms, only Accessed(0x20) or Dirty(0x40) bit cleared
+     FM_VERIFY_PDE_STALE (-2): live architectural PDE changed while ar->pidx_cnt[pidx] > 0 */
 static int
 fm_verify_live_pt_for_map(const fastmem_arena_t *ar, uint32_t vpage, uint64_t ram_off,
                           int require_write, uint32_t *pde_masked_out,
-                          uint32_t *pt_pfn_out, int *can_write_out)
+                          uint32_t *pt_pfn_out, int *can_write_out,
+                          int *is_agp_out, uint32_t *pte_pfn_out, uint32_t *fail_sub_out)
 {
     const uint32_t pfn        = (uint32_t) (ram_off >> 12);
     const int      pfn_ram_wr = mem_fastmem_pfn_is_writable_ram(pfn);
+
+    if (fail_sub_out)
+        *fail_sub_out = 0u;
+    *is_agp_out  = 0;
+    *pte_pfn_out = pfn;
 
     if (!ar->paging) {
         *pde_masked_out = 0u;
         *pt_pfn_out     = 0xffffffffu;
         *can_write_out  = pfn_ram_wr;
-        return require_write ? pfn_ram_wr : 1;
+        if (require_write && !pfn_ram_wr && fail_sub_out)
+            *fail_sub_out = 8u;
+        return require_write ? (pfn_ram_wr ? FM_VERIFY_OK : FM_VERIFY_FAIL) : FM_VERIFY_OK;
     }
 
     const uint32_t *pd = mem_fastmem_pt_ptr(ar->cr3_phys);
-    if (pd == NULL)
-        return 0;
+    if (pd == NULL) {
+        if (fail_sub_out) *fail_sub_out = 1u;
+        return FM_VERIFY_FAIL;
+    }
 
     const uint32_t pidx       = vpage >> 10;
     const uint32_t pde        = pd[pidx];
-    const uint32_t r_need     = ar->cpl3 ? 0x25u : 0x21u; /* Present | Accessed [| User] */
+    const uint32_t base_r     = ar->cpl3 ? 0x05u : 0x01u; /* Present [| User] */
+    const uint32_t r_need     = base_r | 0x20u;           /* + Accessed */
+    const uint32_t base_w     = base_r | ((ar->cpl3 || ar->wp_on) ? 0x02u : 0x00u);
     const uint32_t w_pde_need = r_need | ((ar->cpl3 || ar->wp_on) ? 0x02u : 0x00u);
     const uint32_t w_pte_need = w_pde_need | 0x40u;       /* + Dirty */
-    const uint32_t pde_mask   = pde & ~0x40u;
+    const uint32_t pde_mask   = pde & FM_PDE_ARCH_MASK;
 
-    if ((pde & r_need) != r_need)
-        return 0;
+    if ((pde & base_r) != base_r) {
+        if (fail_sub_out) *fail_sub_out = 2u;
+        return FM_VERIFY_FAIL;
+    }
+    if ((pde & 0x20u) == 0u) {
+        if (fail_sub_out) *fail_sub_out = 2u;
+        return FM_VERIFY_AD_STALE;
+    }
 
-    if ((ar->pidx_cnt[pidx] > 0u) && (ar->shadow_pde[pidx] != pde_mask))
-        return 0;
+    if ((ar->pidx_cnt[pidx] > 0u) && (ar->shadow_pde[pidx] != pde_mask)) {
+        if (fail_sub_out) *fail_sub_out = 3u;
+        return FM_VERIFY_PDE_STALE;
+    }
 
     if (ar->pse_on && (pde & 0x80u)) {
-        if ((cpu_features & CPU_FEATURE_PSE36) && (pde & 0x1e000u))
-            return 0;
+        if ((cpu_features & CPU_FEATURE_PSE36) && (pde & 0x1e000u)) {
+            if (fail_sub_out) *fail_sub_out = 4u;
+            return FM_VERIFY_FAIL;
+        }
         const uint32_t pse_pa = (pde & ~0x3fffffu) | ((vpage & 0x3ffu) << 12);
-        if ((uint64_t) pse_pa != ram_off)
-            return 0;
+        if ((uint64_t) pse_pa != ram_off) {
+            if (fail_sub_out) *fail_sub_out = 4u;
+            return FM_VERIFY_FAIL;
+        }
         const int cw    = pfn_ram_wr && ((pde & w_pte_need) == w_pte_need);
         *pde_masked_out = pde_mask;
         *pt_pfn_out     = 0xffffffffu;
         *can_write_out  = cw;
-        return require_write ? cw : 1;
+        if (require_write && !cw) {
+            if (pfn_ram_wr && ((pde & base_w) == base_w) && ((pde & 0x40u) == 0u))
+                return FM_VERIFY_AD_STALE;
+            if (fail_sub_out)
+                *fail_sub_out = pfn_ram_wr ? 9u : 8u;
+            return FM_VERIFY_FAIL;
+        }
+        return FM_VERIFY_OK;
     }
 
     const uint32_t  pt_phys = pde & ~0xfffu;
     const uint32_t *pt      = mem_fastmem_pt_ptr(pt_phys);
-    if (pt == NULL)
-        return 0;
+    if (pt == NULL) {
+        if (fail_sub_out) *fail_sub_out = 5u;
+        return FM_VERIFY_FAIL;
+    }
 
-    const uint32_t pte = pt[vpage & 0x3ffu];
-    if ((pte & r_need) != r_need)
-        return 0;
-    if ((uint64_t) (pte & ~0xfffu) != ram_off)
-        return 0;
+    const uint32_t pte    = pt[vpage & 0x3ffu];
+    const uint32_t pte_pa = pte & ~0xfffu;
+    if ((pte & base_r) != base_r) {
+        if (fail_sub_out) *fail_sub_out = 6u;
+        return FM_VERIFY_FAIL;
+    }
+
+    int is_agp = 0;
+    if ((uint64_t) pte_pa != ram_off) {
+        if (!mem_fastmem_agp_check(pte_pa, ram_off)) {
+            if (fail_sub_out) *fail_sub_out = 7u;
+            return FM_VERIFY_FAIL;
+        }
+        if (UNLIKELY(fm_agp_pfn_churn[(pte_pa >> 12) & FM_AGP_HASH_MASK] >= FASTMEM_AGP_CHURN_LIMIT))
+            return FM_VERIFY_AGP_CHURN;
+        is_agp = 1;
+    }
+
+    if ((pte & 0x20u) == 0u) {
+        if (fail_sub_out) *fail_sub_out = 6u;
+        return FM_VERIFY_AD_STALE;
+    }
 
     const int cw    = pfn_ram_wr && ((pde & w_pde_need) == w_pde_need) && ((pte & w_pte_need) == w_pte_need);
     *pde_masked_out = pde_mask;
     *pt_pfn_out     = pt_phys >> 12;
     *can_write_out  = cw;
-    return require_write ? cw : 1;
+    *is_agp_out     = is_agp;
+    *pte_pfn_out    = pte_pa >> 12;
+    if (require_write && !cw) {
+        if (pfn_ram_wr && ((pde & base_w) == base_w) && ((pte & base_w) == base_w) && ((pte & 0x40u) == 0u))
+            return FM_VERIFY_AD_STALE;
+        if (fail_sub_out)
+            *fail_sub_out = pfn_ram_wr ? 9u : 8u;
+        return FM_VERIFY_FAIL;
+    }
+    return FM_VERIFY_OK;
 }
 
 static uint64_t
@@ -845,13 +1006,100 @@ fm_compute_pd_sig(const uint32_t *pd)
     uint64_t h = 0xcbf29ce484222325ULL;
 
     for (uint32_t i = 0; i < 512u; i++) {
-        const uint32_t v = pd[i] & ~0x60u;
+        const uint32_t v = pd[i] & (FM_PDE_ARCH_MASK & ~0x20u);
         if (v != 0u) {
             h ^= ((uint64_t) i << 32) | (uint64_t) v;
             h *= 0x100000001b3ULL;
         }
     }
     return h;
+}
+
+/* Revalidate a single active PDE slot `pidx` in arena `ar` against `pd[pidx]`. */
+static void
+fm_revalidate_pidx_locked(fastmem_arena_t *ar, const uint32_t *pd, uint32_t pidx,
+                          uint32_t cur_pse, uint32_t need)
+{
+    if (ar->pidx_cnt[pidx] == 0u)
+        return;
+
+    const uint32_t w_pde_need = need | ((ar->cpl3 || ar->wp_on) ? 0x02u : 0x00u);
+    const uint32_t w_pte_need = w_pde_need | 0x40u;
+    const uint32_t pde        = pd[pidx];
+    const uint32_t pde_mask   = pde & FM_PDE_ARCH_MASK;
+
+    if ((pde & need) != need) {
+        fm_stat_unmap_reval += fm_unmap_pidx_locked(ar, pidx, 1);
+        return;
+    }
+    if (cur_pse && (pde & 0x80u)) {
+        if (((cpu_features & CPU_FEATURE_PSE36) && (pde & 0x1e000u))
+            || (ar->shadow_pde[pidx] != pde_mask)) {
+            fm_stat_unmap_reval += fm_unmap_pidx_locked(ar, pidx, 1);
+        } else if ((ar->pidx_writable_cnt[pidx] > 0u) && ((pde & w_pte_need) != w_pte_need)) {
+            fm_stat_w_prot_reval += fm_protect_pidx_ro_locked(ar, pidx);
+        } else {
+            fm_stat_pt_skips++;
+        }
+        return;
+    }
+
+    const uint32_t pt_phys = pde & ~0xfffu;
+    const uint32_t pt_pfn  = pt_phys >> 12;
+
+    if ((ar->shadow_pde[pidx] == pde_mask)
+        && (ar->pt_global_gen[pidx] == fm_pt_global_gen)
+        && mem_fastmem_pt_watch_check_arm(pt_pfn)
+        && (fm_pt_write_seq[pt_pfn & FM_PT_SEQ_MASK] == ar->pt_seq[pidx])) {
+        fm_stat_pt_skips++;
+        return;
+    }
+
+    fm_stat_pt_scans++;
+    const uint32_t *pt = mem_fastmem_pt_ptr(pt_phys);
+    if (pt == NULL) {
+        fm_stat_unmap_reval += fm_unmap_pidx_locked(ar, pidx, 1);
+        return;
+    }
+
+    const int      pde_w_ok  = ((pde & w_pde_need) == w_pde_need);
+    const uint32_t base_need = ar->cpl3 ? 0x05u : 0x01u;
+    const uint32_t base_w    = pidx << 4;
+    for (uint32_t j = 0; j < 16u; j++) {
+        uint64_t bits = ar->mapped_bm[base_w + j];
+        while (bits) {
+            const uint32_t b     = (uint32_t) __builtin_ctzll(bits);
+            const uint32_t vpage = ((base_w + j) << 6) | b;
+            bits &= bits - 1ULL;
+
+            const uint32_t pte        = pt[vpage & 0x3ffu];
+            const int      is_agp     = (ar->agp_bm != NULL) && ((ar->agp_bm[base_w + j] & (1ULL << b)) != 0ULL);
+            const uint32_t expect_pfn = is_agp ? ar->mapped_pte_pfn[vpage] : ar->mapped_pfn[vpage];
+            if (((pte & need) != need) || ((pte >> 12) != expect_pfn)) {
+                /* Only count true remaps/unmaps toward churn quarantine;
+                   OS working-set aging that merely clears the Accessed bit
+                   (0x20) on an unchanged PFN, or AGP unmaps, must never
+                   quarantine pages. */
+                const int real_remap = (!is_agp
+                                        && (((pte & base_need) != base_need)
+                                            || ((pte >> 12) != expect_pfn))) ? 1 : 0;
+                fm_unmap_page_locked(ar, vpage, real_remap);
+                fm_stat_unmap_reval++;
+            } else if ((ar->writable_bm != NULL) && (ar->writable_bm[base_w + j] & (1ULL << b))) {
+                if (!pde_w_ok || ((pte & w_pte_need) != w_pte_need)
+                    || !mem_fastmem_pfn_is_writable_ram(ar->mapped_pfn[vpage])) {
+                    fm_protect_page_ro_locked(ar, vpage);
+                    fm_stat_w_prot_reval++;
+                }
+            }
+        }
+    }
+    if (ar->pidx_cnt[pidx] > 0u) {
+        ar->shadow_pde[pidx]    = pde_mask;
+        ar->pt_global_gen[pidx] = fm_pt_global_gen;
+        mem_fastmem_pt_watch_check_arm(pt_pfn);
+        ar->pt_seq[pidx]        = fm_pt_write_seq[pt_pfn & FM_PT_SEQ_MASK];
+    }
 }
 
 /* Validate only `ar`'s active PDEs against the live guest page tables. */
@@ -861,90 +1109,39 @@ fm_revalidate_arena_locked(fastmem_arena_t *ar, const uint32_t *pd, uint32_t cur
     if (ar->mapped_cnt == 0u)
         return;
 
-    const uint32_t w_pde_need = need | ((ar->cpl3 || ar->wp_on) ? 0x02u : 0x00u);
-    const uint32_t w_pte_need = w_pde_need | 0x40u;
-
     for (uint32_t w = 0; w < 16u; w++) {
         uint64_t pbits = ar->pidx_bm[w];
         while (pbits) {
             const uint32_t pb   = (uint32_t) __builtin_ctzll(pbits);
             const uint32_t pidx = (w << 6) | pb;
             pbits &= pbits - 1ULL;
-
-            const uint32_t pde      = pd[pidx];
-            const uint32_t pde_mask = pde & ~0x40u;
-
-            if ((pde & need) != need) {
-                fm_stat_unmap_reval += fm_unmap_pidx_locked(ar, pidx, 1);
-                continue;
-            }
-            if (cur_pse && (pde & 0x80u)) {
-                if (((cpu_features & CPU_FEATURE_PSE36) && (pde & 0x1e000u))
-                    || (ar->shadow_pde[pidx] != pde_mask)) {
-                    fm_stat_unmap_reval += fm_unmap_pidx_locked(ar, pidx, 1);
-                } else if ((ar->pidx_writable_cnt[pidx] > 0u) && ((pde & w_pte_need) != w_pte_need)) {
-                    fm_stat_w_prot_reval += fm_protect_pidx_ro_locked(ar, pidx);
-                } else {
-                    fm_stat_pt_skips++;
-                }
-                continue;
-            }
-
-            const uint32_t pt_phys = pde & ~0xfffu;
-            const uint32_t pt_pfn  = pt_phys >> 12;
-
-            if ((ar->shadow_pde[pidx] == pde_mask)
-                && (ar->pt_global_gen[pidx] == fm_pt_global_gen)
-                && mem_fastmem_pt_watch_check_arm(pt_pfn)
-                && (fm_pt_write_seq[pt_pfn & FM_PT_SEQ_MASK] == ar->pt_seq[pidx])) {
-                fm_stat_pt_skips++;
-                continue;
-            }
-
-            fm_stat_pt_scans++;
-            const uint32_t *pt = mem_fastmem_pt_ptr(pt_phys);
-            if (pt == NULL) {
-                fm_stat_unmap_reval += fm_unmap_pidx_locked(ar, pidx, 1);
-                continue;
-            }
-
-            const int      pde_w_ok  = ((pde & w_pde_need) == w_pde_need);
-            const uint32_t base_need = ar->cpl3 ? 0x05u : 0x01u;
-            const uint32_t base_w    = pidx << 4;
-            for (uint32_t j = 0; j < 16u; j++) {
-                uint64_t bits = ar->mapped_bm[base_w + j];
-                while (bits) {
-                    const uint32_t b     = (uint32_t) __builtin_ctzll(bits);
-                    const uint32_t vpage = ((base_w + j) << 6) | b;
-                    bits &= bits - 1ULL;
-
-                    const uint32_t pte = pt[vpage & 0x3ffu];
-                    if (((pte & need) != need) || ((pte >> 12) != ar->mapped_pfn[vpage])) {
-                        /* Only count true remaps/unmaps toward churn quarantine;
-                           OS working-set aging that merely clears the Accessed
-                           bit (0x20) on an unchanged PFN must never quarantine
-                           hot game pages. */
-                        const int real_remap = (((pte & base_need) != base_need)
-                                                || ((pte >> 12) != ar->mapped_pfn[vpage])) ? 1 : 0;
-                        fm_unmap_page_locked(ar, vpage, real_remap);
-                        fm_stat_unmap_reval++;
-                    } else if ((ar->writable_bm != NULL) && (ar->writable_bm[base_w + j] & (1ULL << b))) {
-                        if (!pde_w_ok || ((pte & w_pte_need) != w_pte_need)
-                            || !mem_fastmem_pfn_is_writable_ram(ar->mapped_pfn[vpage])) {
-                            fm_protect_page_ro_locked(ar, vpage);
-                            fm_stat_w_prot_reval++;
-                        }
-                    }
-                }
-            }
-            if (ar->pidx_cnt[pidx] > 0u) {
-                ar->shadow_pde[pidx]    = pde_mask;
-                ar->pt_global_gen[pidx] = fm_pt_global_gen;
-                mem_fastmem_pt_watch_check_arm(pt_pfn);
-                ar->pt_seq[pidx]        = fm_pt_write_seq[pt_pfn & FM_PT_SEQ_MASK];
-            }
+            fm_revalidate_pidx_locked(ar, pd, pidx, cur_pse, need);
         }
     }
+}
+
+static int
+fm_verify_live_pt_with_reval(fastmem_arena_t *ar, uint32_t vpage, uint64_t ram_off,
+                             int require_write, uint32_t *pde_masked_out,
+                             uint32_t *pt_pfn_out, int *can_write_out,
+                             int *is_agp_out, uint32_t *pte_pfn_out, uint32_t *fail_sub_out)
+{
+    int rc = fm_verify_live_pt_for_map(ar, vpage, ram_off, require_write,
+                                       pde_masked_out, pt_pfn_out, can_write_out,
+                                       is_agp_out, pte_pfn_out, fail_sub_out);
+    if (UNLIKELY(rc == FM_VERIFY_PDE_STALE) && ar->paging) {
+        const uint32_t *pd = mem_fastmem_pt_ptr(ar->cr3_phys);
+        if (pd != NULL) {
+            fm_lock_acquire();
+            fm_revalidate_pidx_locked(ar, pd, vpage >> 10, ar->pse_on, ar->cpl3 ? 0x25u : 0x21u);
+            fm_lock_release();
+            fm_stat_pde_revals++;
+            rc = fm_verify_live_pt_for_map(ar, vpage, ram_off, require_write,
+                                           pde_masked_out, pt_pfn_out, can_write_out,
+                                           is_agp_out, pte_pfn_out, fail_sub_out);
+        }
+    }
+    return rc;
 }
 
 /* Select or switch to the best arena for the current (CPL3, WP, paging, CR3, PD)
@@ -1027,18 +1224,24 @@ fm_select_and_validate_context(uint32_t cur_cpl3, int pde_unchanged_hint)
     uint32_t       lru_idx  = 0u;
     uint64_t       lru_use  = UINT64_MAX;
 
+    /* Pre-scan free and LRU slots first so candidate filtering always knows
+       whether an unused arena is still available (even when checking arena 0). */
     for (uint32_t a = 0; a < fm_num_arenas; a++) {
-        fastmem_arena_t *ar = &fm_arenas[a];
-
+        const fastmem_arena_t *ar = &fm_arenas[a];
         if (!ar->valid) {
             if (free_idx == 0xffffffffu)
                 free_idx = a;
-            continue;
-        }
-        if (ar->last_use < lru_use) {
+        } else if (ar->last_use < lru_use) {
             lru_use = ar->last_use;
             lru_idx = a;
         }
+    }
+
+    for (uint32_t a = 0; a < fm_num_arenas; a++) {
+        fastmem_arena_t *ar = &fm_arenas[a];
+
+        if (!ar->valid)
+            continue;
         if (!ar->paging || (ar->cpl3 != (uint8_t) cur_cpl3) || (ar->wp_on != ar_wp) || (ar->pse_on != (uint8_t) cur_pse))
             continue;
 
@@ -1050,9 +1253,10 @@ fm_select_and_validate_context(uint32_t cur_cpl3, int pde_unchanged_hint)
             continue;
         }
 
-        uint32_t preserved = 0u;
-        uint32_t lost      = 0u;
-        uint32_t priv_lost = 0u;
+        uint32_t preserved      = 0u;
+        uint32_t lost           = 0u;
+        uint32_t priv_preserved = 0u;
+        uint32_t priv_lost      = 0u;
 
         for (uint32_t w = 0; w < 16u; w++) {
             uint64_t pbits = ar->pidx_bm[w];
@@ -1063,8 +1267,10 @@ fm_select_and_validate_context(uint32_t cur_cpl3, int pde_unchanged_hint)
 
                 const uint32_t cnt      = ar->pidx_cnt[pidx];
                 const uint32_t live_pde = pd[pidx];
-                if (((live_pde & need) == need) && ((live_pde & ~0x40u) == ar->shadow_pde[pidx])) {
+                if (((live_pde & need) == need) && ((live_pde & FM_PDE_ARCH_MASK) == ar->shadow_pde[pidx])) {
                     preserved += cnt;
+                    if (pidx < 512u)
+                        priv_preserved += cnt;
                 } else {
                     lost += cnt;
                     if (pidx < 512u)
@@ -1073,13 +1279,24 @@ fm_select_and_validate_context(uint32_t cur_cpl3, int pde_unchanged_hint)
             }
         }
 
-        /* Never hijack another process's hot private arena when an unused arena
-           is still free; otherwise accept any arena that preserves more than
-           it loses. */
-        if ((free_idx != 0xffffffffu) && (priv_lost > 32u))
-            continue;
-        if (preserved > lost) {
-            int64_t scr = (int64_t) preserved - (int64_t) lost;
+        /* Never hijack another process's hot private arena simply because it
+           also mapped shared DLL/AGP pages (>= 2 GB): allocate a free arena or
+           recycle the stalest LRU arena instead. */
+        if (cur_cpl3) {
+            if ((priv_lost > 16u) && (priv_lost >= priv_preserved))
+                continue;
+            if ((free_idx != 0xffffffffu) && (priv_lost > 0u) && (priv_lost >= priv_preserved))
+                continue;
+        } else {
+            if ((free_idx != 0xffffffffu) && (priv_lost > 32u) && (priv_lost >= priv_preserved))
+                continue;
+        }
+
+        const int exact_priv = (ar->pd_sig == cur_sig) && (priv_lost == 0u);
+        if ((preserved > lost) || (exact_priv && (preserved >= lost))) {
+            int64_t scr = (int64_t) preserved - 4 * (int64_t) lost;
+            if (exact_priv)
+                scr += 65536;
             if (ar->cr3_phys == cur_cr3)
                 scr += 16;
             if (scr > best_scr) {
@@ -1132,8 +1349,12 @@ fm_backpatch_site(fastmem_site_t *site, uint32_t reason_code, uintptr_t fault_ad
     memcpy(p + 1, &r, sizeof(r));
     site->backpatched = 1;
     fm_stat_backpatched++;
-    if (fm_log_enabled && (fm_stat_bp_logged < 24u)) {
+    if (reason_code < 16u)
+        fm_stat_bp_reason[reason_code]++;
+    if (fm_log_enabled && ((fm_stat_bp_logged < 12u) || ((reason_code != 11u) && (fm_stat_bp_non11_logged < 24u)))) {
         fm_stat_bp_logged++;
+        if (reason_code != 11u)
+            fm_stat_bp_non11_logged++;
         const uint32_t gpc = codegen_allocator_guest_pc_at((const void *) site->insn_rip);
         const int64_t  va  = (int64_t) fault_addr - (int64_t) base;
         pclog("FASTMEM BP #%u: guest_pc=0x%08x reason=%u guest_va=0x%" PRIx64 " (nf=%u)\n",
@@ -1178,15 +1399,19 @@ fastmem_veh(PEXCEPTION_POINTERS ep)
 
     if (fm_pending_idx != FASTMEM_SITE_NONE) {
         fastmem_site_t *prev = &fm_sites[fm_pending_idx];
-        if (prev->in_use && (prev->nonram_faults < 0xffffu))
+        if (prev->in_use && (prev->nonram_faults < 0xffffu)) {
             prev->nonram_faults++;
+            fm_stat_nr_pending_r++;
+        }
         fm_pending_idx            = FASTMEM_SITE_NONE;
         mem_fastmem_pending_vpage = 0xffffffffu;
     }
     if (fm_pending_write_idx != FASTMEM_SITE_NONE) {
         fastmem_site_t *prev = &fm_sites[fm_pending_write_idx];
-        if (prev->in_use && (prev->nonram_faults < 0xffffu))
+        if (prev->in_use && (prev->nonram_faults < 0xffffu)) {
             prev->nonram_faults++;
+            fm_stat_nr_pending_w++;
+        }
         fm_pending_write_idx            = FASTMEM_SITE_NONE;
         mem_fastmem_pending_write_vpage = 0xffffffffu;
     }
@@ -1237,25 +1462,35 @@ fastmem_veh(PEXCEPTION_POINTERS ep)
                 uint32_t pde_masked = 0;
                 uint32_t pt_pfn     = 0xffffffffu;
                 int      can_write  = 0;
+                int      is_agp     = 0;
+                uint32_t pte_pfn    = 0u;
+                uint32_t fail_sub   = 0u;
+                int      vrc        = FM_VERIFY_FAIL;
 
-                if (fm_decode_ram_offset(vpage, wl, &ram_off)
-                    && fm_verify_live_pt_for_map(ar, vpage, ram_off, 1, &pde_masked, &pt_pfn, &can_write)) {
+                if (fm_decode_ram_offset(vpage, wl, &ram_off))
+                    vrc = fm_verify_live_pt_with_reval(ar, vpage, ram_off, 1, &pde_masked, &pt_pfn,
+                                                       &can_write, &is_agp, &pte_pfn, &fail_sub);
+
+                if (vrc == FM_VERIFY_OK) {
                     int already  = 0;
                     int upgraded = 0;
                     int mapped   = 0;
 
                     fm_lock_acquire();
                     if ((ar->mapped_bm != NULL) && (ar->mapped_bm[vpage >> 6] & (1ULL << (vpage & 63u)))) {
+                        const int was_agp = (ar->agp_bm != NULL) && ((ar->agp_bm[vpage >> 6] & (1ULL << (vpage & 63u))) != 0ULL);
                         if ((ar->writable_bm != NULL) && (ar->writable_bm[vpage >> 6] & (1ULL << (vpage & 63u))))
                             already = 1;
-                        else if (ar->mapped_pfn[vpage] == (uint32_t) (ram_off >> 12))
+                        else if ((ar->mapped_pfn[vpage] == (uint32_t) (ram_off >> 12))
+                                 && (was_agp == is_agp)
+                                 && (!is_agp || (ar->mapped_pte_pfn[vpage] == pte_pfn)))
                             upgraded = fm_upgrade_page_rw_locked(ar, vpage, ram_off);
                         else {
                             fm_unmap_page_locked(ar, vpage, 0);
-                            mapped = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, 1);
+                            mapped = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, 1, is_agp, pte_pfn);
                         }
                     } else {
-                        mapped = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, 1);
+                        mapped = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, 1, is_agp, pte_pfn);
                     }
                     fm_lock_release();
 
@@ -1271,8 +1506,29 @@ fastmem_veh(PEXCEPTION_POINTERS ep)
                     }
                     if (already)
                         fm_stat_veh_slow_already++;
+                } else if (vrc == FM_VERIFY_AGP_CHURN) {
+                    fm_stat_agp_churn_skips++;
+                    fm_stat_veh_slow_churn++;
+                    if (site->nonram_faults < 0xffffu)
+                        site->nonram_faults++;
+                    if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD)
+                        fm_backpatch_site(site, 14u, fault_addr, ar->read_base);
+                    ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                } else if (vrc == FM_VERIFY_AD_STALE) {
+                    /* OS cleared Accessed/Dirty bit on a still-cached TLB page:
+                       evict the stale TLB slot so the slow path walks the PT,
+                       sets A/D architecturally, and maps the page eagerly. */
+                    if (mem_fastmem_evict_stale_tlb(vpage, 1)) {
+                        fm_stat_ad_evicts++;
+                        fm_pending_write_idx            = site_idx;
+                        mem_fastmem_pending_write_vpage = vpage;
+                    }
+                    ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
+                    return EXCEPTION_CONTINUE_EXECUTION;
                 } else {
                     fm_stat_veh_w_nonram++;
+                    fm_stat_nr_sub[1][fail_sub < 10u ? fail_sub : 9u]++;
                     if (site->nonram_faults < 0xffffu)
                         site->nonram_faults++;
                     if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD)
@@ -1308,9 +1564,16 @@ fastmem_veh(PEXCEPTION_POINTERS ep)
                 uint32_t pde_masked = 0;
                 uint32_t pt_pfn     = 0xffffffffu;
                 int      can_write  = 0;
+                int      is_agp     = 0;
+                uint32_t pte_pfn    = 0u;
+                uint32_t fail_sub   = 0u;
+                int      vrc        = FM_VERIFY_FAIL;
 
-                if (fm_decode_ram_offset(vpage, rl, &ram_off)
-                    && fm_verify_live_pt_for_map(ar, vpage, ram_off, 0, &pde_masked, &pt_pfn, &can_write)) {
+                if (fm_decode_ram_offset(vpage, rl, &ram_off))
+                    vrc = fm_verify_live_pt_with_reval(ar, vpage, ram_off, 0, &pde_masked, &pt_pfn,
+                                                       &can_write, &is_agp, &pte_pfn, &fail_sub);
+
+                if (vrc == FM_VERIFY_OK) {
                     int already = 0;
                     int mapped  = 0;
 
@@ -1318,7 +1581,7 @@ fastmem_veh(PEXCEPTION_POINTERS ep)
                     if ((ar->mapped_bm != NULL) && (ar->mapped_bm[vpage >> 6] & (1ULL << (vpage & 63u))))
                         already = 1;
                     else
-                        mapped = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, can_write);
+                        mapped = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, can_write, is_agp, pte_pfn);
                     fm_lock_release();
 
                     if (mapped) {
@@ -1328,8 +1591,29 @@ fastmem_veh(PEXCEPTION_POINTERS ep)
                     }
                     if (already)
                         fm_stat_veh_slow_already++;
+                } else if (vrc == FM_VERIFY_AGP_CHURN) {
+                    fm_stat_agp_churn_skips++;
+                    fm_stat_veh_slow_churn++;
+                    if (site->nonram_faults < 0xffffu)
+                        site->nonram_faults++;
+                    if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD)
+                        fm_backpatch_site(site, 4u, fault_addr, ar->read_base);
+                    ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                } else if (vrc == FM_VERIFY_AD_STALE) {
+                    /* OS working-set aging cleared Accessed bit on a still-cached
+                       read TLB page: evict it so slow path refreshes A bit and
+                       eagerly maps the page without penalizing the site. */
+                    if (mem_fastmem_evict_stale_tlb(vpage, 0)) {
+                        fm_stat_ad_evicts++;
+                        fm_pending_idx            = site_idx;
+                        mem_fastmem_pending_vpage = vpage;
+                    }
+                    ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
+                    return EXCEPTION_CONTINUE_EXECUTION;
                 } else {
                     fm_stat_veh_slow_nonram++;
+                    fm_stat_nr_sub[0][fail_sub < 10u ? fail_sub : 9u]++;
                     if (site->nonram_faults < 0xffffu)
                         site->nonram_faults++;
                     if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD)
@@ -1574,12 +1858,15 @@ mem_fastmem_on_slow_install(uint32_t vpage, uintptr_t readlookup2_ptr)
     uint32_t pde_masked = 0;
     uint32_t pt_pfn     = 0xffffffffu;
     int      can_write  = 0;
+    int      is_agp     = 0;
+    uint32_t pte_pfn    = 0u;
 
     if (!fm_vpage_is_churning(ar, vpage)
         && fm_decode_ram_offset(vpage, readlookup2_ptr, &ram_off)
-        && fm_verify_live_pt_for_map(ar, vpage, ram_off, 0, &pde_masked, &pt_pfn, &can_write)) {
+        && (fm_verify_live_pt_with_reval(ar, vpage, ram_off, 0, &pde_masked, &pt_pfn,
+                                         &can_write, &is_agp, &pte_pfn, NULL) == FM_VERIFY_OK)) {
         fm_lock_acquire();
-        const int ok = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, can_write);
+        const int ok = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, can_write, is_agp, pte_pfn);
         fm_lock_release();
         if (ok) {
             fm_stat_map_eager++;
@@ -1587,8 +1874,10 @@ mem_fastmem_on_slow_install(uint32_t vpage, uintptr_t readlookup2_ptr)
                 fm_sites[pending].nonram_faults = 0;
         }
     } else if ((pending != FASTMEM_SITE_NONE) && fm_sites[pending].in_use) {
-        if (fm_sites[pending].nonram_faults < 0xffffu)
+        if (fm_sites[pending].nonram_faults < 0xffffu) {
             fm_sites[pending].nonram_faults++;
+            fm_stat_nr_eager_r++;
+        }
     }
 }
 
@@ -1615,12 +1904,15 @@ mem_fastmem_on_write_install(uint32_t vpage, uintptr_t writelookup2_ptr)
     uint32_t pde_masked = 0;
     uint32_t pt_pfn     = 0xffffffffu;
     int      can_write  = 0;
+    int      is_agp     = 0;
+    uint32_t pte_pfn    = 0u;
 
     if (!fm_vpage_is_churning(ar, vpage)
         && fm_decode_ram_offset(vpage, writelookup2_ptr, &ram_off)
-        && fm_verify_live_pt_for_map(ar, vpage, ram_off, 1, &pde_masked, &pt_pfn, &can_write)) {
+        && (fm_verify_live_pt_with_reval(ar, vpage, ram_off, 1, &pde_masked, &pt_pfn,
+                                         &can_write, &is_agp, &pte_pfn, NULL) == FM_VERIFY_OK)) {
         fm_lock_acquire();
-        const int ok = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, 1);
+        const int ok = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, 1, is_agp, pte_pfn);
         fm_lock_release();
         if (ok) {
             fm_stat_map_w_eager++;
@@ -1628,8 +1920,10 @@ mem_fastmem_on_write_install(uint32_t vpage, uintptr_t writelookup2_ptr)
                 fm_sites[pending].nonram_faults = 0;
         }
     } else if ((pending != FASTMEM_SITE_NONE) && fm_sites[pending].in_use) {
-        if (fm_sites[pending].nonram_faults < 0xffffu)
+        if (fm_sites[pending].nonram_faults < 0xffffu) {
             fm_sites[pending].nonram_faults++;
+            fm_stat_nr_eager_w++;
+        }
     }
 }
 
@@ -1713,6 +2007,101 @@ mem_fastmem_unmap_vpage_all(uint32_t vpage)
 }
 
 void
+mem_fastmem_unmap_agp_pfn(uint32_t ap_pfn)
+{
+    if (!fm_arena_ready)
+        return;
+    if (LIKELY(atomic_load_explicit(&fm_total_agp_mapped, memory_order_acquire) == 0u))
+        return;
+    const uint32_t bucket = ap_pfn & FM_AGP_HASH_MASK;
+    if (LIKELY(atomic_load_explicit(&fm_agp_pfn_cnt[bucket], memory_order_acquire) == 0u))
+        return;
+
+    fm_lock_acquire();
+    uint32_t unmapped = 0u;
+    for (uint32_t a = 0; (a < fm_num_arenas)
+         && (atomic_load_explicit(&fm_agp_pfn_cnt[bucket], memory_order_relaxed) > 0u); a++) {
+        fastmem_arena_t *ar = &fm_arenas[a];
+        if ((ar->agp_cnt == 0u) || (ar->agp_bm == NULL))
+            continue;
+        for (uint32_t w = 0; (w < 16u) && (ar->agp_cnt > 0u); w++) {
+            uint64_t pbits = ar->pidx_bm[w];
+            while (pbits && (ar->agp_cnt > 0u)) {
+                const uint32_t pb   = (uint32_t) __builtin_ctzll(pbits);
+                const uint32_t pidx = (w << 6) | pb;
+                pbits &= pbits - 1ULL;
+                if (ar->pidx_agp_cnt[pidx] == 0u)
+                    continue;
+                const uint32_t base_w = pidx << 4;
+                for (uint32_t j = 0; j < 16u; j++) {
+                    uint64_t bits = ar->agp_bm[base_w + j];
+                    while (bits) {
+                        const uint32_t b     = (uint32_t) __builtin_ctzll(bits);
+                        const uint32_t vpage = ((base_w + j) << 6) | b;
+                        bits &= bits - 1ULL;
+                        if (ar->mapped_pte_pfn[vpage] == ap_pfn) {
+                            fm_unmap_page_locked(ar, vpage, 0);
+                            unmapped++;
+                        }
+                    }
+                }
+                if (atomic_load_explicit(&fm_agp_pfn_cnt[bucket], memory_order_relaxed) == 0u)
+                    break;
+            }
+        }
+    }
+    if (unmapped > 0u) {
+        fm_stat_agp_unmap_single += unmapped;
+        if (fm_agp_pfn_churn[bucket] < 255u)
+            fm_agp_pfn_churn[bucket]++;
+    }
+    fm_lock_release();
+}
+
+void
+mem_fastmem_unmap_all_agp(void)
+{
+    if (!fm_arena_ready)
+        return;
+    if (LIKELY(atomic_load_explicit(&fm_total_agp_mapped, memory_order_acquire) == 0u))
+        return;
+
+    fm_lock_acquire();
+    uint32_t flushed = 0u;
+    for (uint32_t a = 0; (a < fm_num_arenas)
+         && (atomic_load_explicit(&fm_total_agp_mapped, memory_order_relaxed) > 0u); a++) {
+        fastmem_arena_t *ar = &fm_arenas[a];
+        if ((ar->agp_cnt == 0u) || (ar->agp_bm == NULL))
+            continue;
+        for (uint32_t w = 0; (w < 16u) && (ar->agp_cnt > 0u); w++) {
+            uint64_t pbits = ar->pidx_bm[w];
+            while (pbits && (ar->agp_cnt > 0u)) {
+                const uint32_t pb   = (uint32_t) __builtin_ctzll(pbits);
+                const uint32_t pidx = (w << 6) | pb;
+                pbits &= pbits - 1ULL;
+                if (ar->pidx_agp_cnt[pidx] == 0u)
+                    continue;
+                const uint32_t base_w = pidx << 4;
+                for (uint32_t j = 0; j < 16u; j++) {
+                    uint64_t bits = ar->agp_bm[base_w + j];
+                    while (bits) {
+                        const uint32_t b     = (uint32_t) __builtin_ctzll(bits);
+                        const uint32_t vpage = ((base_w + j) << 6) | b;
+                        bits &= bits - 1ULL;
+                        fm_unmap_page_locked(ar, vpage, 0);
+                        flushed++;
+                    }
+                }
+            }
+        }
+    }
+    memset(fm_agp_pfn_churn, 0, sizeof(fm_agp_pfn_churn));
+    if (flushed > 0u)
+        fm_stat_agp_flushes++;
+    fm_lock_release();
+}
+
+void
 mem_fastmem_on_cr3(int pde_changed)
 {
     if (!mem_fastmem_active)
@@ -1764,6 +2153,7 @@ mem_fastmem_flush_all(void)
     uint32_t flushed = 0u;
     for (uint32_t a = 0; a < fm_num_arenas; a++)
         flushed += fm_flush_arena_locked(&fm_arenas[a]);
+    memset(fm_agp_pfn_churn, 0, sizeof(fm_agp_pfn_churn));
     if (flushed > 0u) {
         fm_stat_flushes++;
         fm_stat_unmap_flush += flushed;
@@ -1937,6 +2327,25 @@ mem_fastmem_log_stats(void)
           fm_stat_unmap_reval, fm_stat_unmap_invlpg, fm_stat_unmap_evict_ar,
           fm_stat_unmap_flush, fm_stat_flushes, fm_stat_evictions,
           fm_stat_split_fail, fm_stat_map_fail);
+
+    pclog("FASTMEM BP_REASONS: r1(nr)=%" PRIu64 " r2(miss)=%" PRIu64 " r3(grd)=%" PRIu64 " r4(ch)=%" PRIu64
+          " w11(nr)=%" PRIu64 " w12(miss)=%" PRIu64 " w13(grd)=%" PRIu64 " w14(ch)=%" PRIu64 " w15(trk)=%" PRIu64
+          " pend(r=%" PRIu64 ",w=%" PRIu64 ") eager_fail(r=%" PRIu64 ",w=%" PRIu64 ")"
+          " agp(maps=%" PRIu64 ",fl=%" PRIu64 ",s_unm=%" PRIu64 ",ch_sk=%" PRIu64 ",cur=%u) ad_ev=%" PRIu64 " pde_rv=%" PRIu64 "\n",
+          fm_stat_bp_reason[1], fm_stat_bp_reason[2], fm_stat_bp_reason[3], fm_stat_bp_reason[4],
+          fm_stat_bp_reason[11], fm_stat_bp_reason[12], fm_stat_bp_reason[13], fm_stat_bp_reason[14], fm_stat_bp_reason[15],
+          fm_stat_nr_pending_r, fm_stat_nr_pending_w, fm_stat_nr_eager_r, fm_stat_nr_eager_w,
+          fm_stat_agp_maps, fm_stat_agp_flushes, fm_stat_agp_unmap_single, fm_stat_agp_churn_skips,
+          (unsigned) atomic_load_explicit(&fm_total_agp_mapped, memory_order_relaxed),
+          fm_stat_ad_evicts, fm_stat_pde_revals);
+    pclog("FASTMEM NR_SUB_R: dec=%" PRIu64 " pd0=%" PRIu64 " pde_f=%" PRIu64 " sh_pde=%" PRIu64 " pse=%" PRIu64
+          " pt0=%" PRIu64 " pte_f=%" PRIu64 " pa_mis=%" PRIu64 " wr_trk=%" PRIu64 " wr_fl=%" PRIu64 "\n",
+          fm_stat_nr_sub[0][0], fm_stat_nr_sub[0][1], fm_stat_nr_sub[0][2], fm_stat_nr_sub[0][3], fm_stat_nr_sub[0][4],
+          fm_stat_nr_sub[0][5], fm_stat_nr_sub[0][6], fm_stat_nr_sub[0][7], fm_stat_nr_sub[0][8], fm_stat_nr_sub[0][9]);
+    pclog("FASTMEM NR_SUB_W: dec=%" PRIu64 " pd0=%" PRIu64 " pde_f=%" PRIu64 " sh_pde=%" PRIu64 " pse=%" PRIu64
+          " pt0=%" PRIu64 " pte_f=%" PRIu64 " pa_mis=%" PRIu64 " wr_trk=%" PRIu64 " wr_fl=%" PRIu64 "\n",
+          fm_stat_nr_sub[1][0], fm_stat_nr_sub[1][1], fm_stat_nr_sub[1][2], fm_stat_nr_sub[1][3], fm_stat_nr_sub[1][4],
+          fm_stat_nr_sub[1][5], fm_stat_nr_sub[1][6], fm_stat_nr_sub[1][7], fm_stat_nr_sub[1][8], fm_stat_nr_sub[1][9]);
 
     for (uint32_t a = 0; a < fm_num_arenas; a++) {
         const fastmem_arena_t *ar = &fm_arenas[a];

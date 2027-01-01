@@ -723,7 +723,7 @@ extern void mem_flush_write_page(uint32_t addr, uint32_t virt);
 extern void mem_reset_page_blocks(void);
 extern void mem_page_track_set(uint32_t pfn);
 extern void mem_page_track_update(uint32_t pfn);
-extern void mem_agp_gart_watch(uint32_t gart_base, uint32_t gart_len);
+extern void mem_agp_gart_watch(uint32_t gart_base, uint32_t gart_len, uint32_t ap_base, uint32_t ap_mask);
 extern void mem_agp_gart_unwatch(void);
 
 extern void flushmmucache(void);
