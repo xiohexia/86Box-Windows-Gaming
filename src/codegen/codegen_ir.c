@@ -2731,6 +2731,7 @@ codegen_mem_l0_tlb_pass(ir_data_t *ir, const codeblock_t *block)
 
             if ((is_load_reg || is_store_reg)
                 && !(is_load_reg && codegen_uop_fastmem_read_ok(block, u))
+                && !(is_store_reg && codegen_uop_fastmem_write_ok(block, u))
                 && ir_reg_is_invalid(u->src_reg_a) && !u->is_a16
                 && !ir_reg_is_invalid(u->src_reg_b) && (IREG_GET_SIZE(u->src_reg_b.reg) == IREG_SIZE_L)
                 && ((sz == 1) || (sz == 2) || (sz == 4) || ((sz == 16) && u->mem_align16))) {
@@ -3263,15 +3264,17 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
     if (block->flags & CODEBLOCK_NO_IMMEDIATES) {
         codegen_reg_reserve_host_reg(REG_R12);
     } else if (mem_fastmem_active) {
-        int fm_loads = 0;
+        int fm_ops = 0;
 
         for (c = 0; c < ir->wr_pos; c++) {
-            if (((ir->uops[c].type & UOP_MASK) != UOP_INVALID) && codegen_uop_fastmem_read_ok(block, &ir->uops[c])) {
-                if (++fm_loads >= 2)
+            if (((ir->uops[c].type & UOP_MASK) != UOP_INVALID)
+                && (codegen_uop_fastmem_read_ok(block, &ir->uops[c])
+                    || codegen_uop_fastmem_write_ok(block, &ir->uops[c]))) {
+                if (++fm_ops >= 2)
                     break;
             }
         }
-        if (fm_loads >= 2) {
+        if (fm_ops >= 2) {
             codegen_reg_reserve_host_reg(REG_R12);
             codegen_fastmem_r12_active = 1;
         }

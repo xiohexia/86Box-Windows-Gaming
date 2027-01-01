@@ -163,6 +163,10 @@ writelookup2_set(uint32_t page, uintptr_t ptr)
     if (lookup_hi_used && (page >= LOOKUP_HI_FIRST))
         writelookup2_hi[page] = ptr;
 #endif
+#ifdef USE_FASTMEM
+    if (UNLIKELY(page == mem_fastmem_pending_write_vpage))
+        mem_fastmem_on_write_install(page, ptr);
+#endif
 }
 
 static __inline void
@@ -299,6 +303,7 @@ mem_page_track_set(uint32_t pfn)
 {
     if ((mem_page_tracked_bm != NULL) && (pfn < mem_page_tracked_sz))
         mem_page_tracked_bm[pfn >> 6] |= (1ull << (pfn & 63u));
+    mem_fastmem_protect_pfn_ro(pfn);
 }
 
 void
@@ -316,9 +321,10 @@ mem_page_track_update(uint32_t pfn)
         || (pages[pfn].write_w != mem_write_ramw_page)
         || (pages[pfn].write_l != mem_write_raml_page);
 
-    if (tracked)
+    if (tracked) {
         mem_page_tracked_bm[pfn >> 6] |= (1ull << (pfn & 63u));
-    else
+        mem_fastmem_protect_pfn_ro(pfn);
+    } else
         mem_page_tracked_bm[pfn >> 6] &= ~(1ull << (pfn & 63u));
 }
 
@@ -1301,6 +1307,7 @@ void
 flushmmucache_write(void)
 {
     flush_write_lookup();
+    mem_fastmem_on_wp_change();
     mmuflush++;
 }
 
@@ -1494,6 +1501,7 @@ mem_flush_write_page(uint32_t addr, UNUSED(uint32_t virt))
     /* Where the page is stored, if not at ram[addr] (remapped RAM). */
     const uint8_t *mem        = ((page_target->mem != NULL) && (page_target->mem != page_ff)) ? page_target->mem : NULL;
 
+    mem_fastmem_protect_pfn_ro(addr >> 12);
     mmut_hit_w = (uintptr_t) LOOKUP_INV;
 
     const uint32_t addr_page = addr & ~0xfffu;
@@ -6811,6 +6819,21 @@ mem_fastmem_pt_watch_check_arm(uint32_t pt_pfn)
     if (mem_pt_watch_arm_one(pt_pfn))
         mem_flush_write_page(pt_pfn << 12, 0);
     return 0;
+}
+
+int
+mem_fastmem_pfn_is_writable_ram(uint32_t pfn)
+{
+    if (mem_page_is_tracked(pfn))
+        return 0;
+    const uint32_t g = pfn >> (MEM_GRANULARITY_BITS - 12);
+    if (UNLIKELY((g >= MEM_MAPPINGS_NO)
+                 || !((mem_exec_ram_bitmap[g >> 6] >> (g & 63u)) & 1u)
+                 || (read_mapping[g] == NULL)
+                 || (read_mapping[g] != write_mapping[g])
+                 || _mem_wp[g]))
+        return 0;
+    return 1;
 }
 #endif
 

@@ -111,6 +111,7 @@ extern int codegen_has_fma;
 extern int codegen_has_avx2;
 extern int codegen_fastmem_r12_active;
 int        codegen_uop_fastmem_read_ok(const codeblock_t *block, const struct uop_t *uop);
+int        codegen_uop_fastmem_write_ok(const codeblock_t *block, const struct uop_t *uop);
 extern void *(*codegen_enter_rout)(const void *entry);
 /*LOAD_PTR_IDX, STORE_PTR_IDX and STORE_PTR_REG: what compiles softfloat x87
   instructions (codegen_ops_fpu_sf.c)*/

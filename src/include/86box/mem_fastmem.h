@@ -19,21 +19,25 @@
 #    define USE_FASTMEM 1
 #endif
 
-extern int mem_fastmem_enabled;
+extern int       mem_fastmem_enabled;
+extern uintptr_t mem_fastmem_read_base;
 
 #ifdef USE_FASTMEM
 
 extern int       mem_fastmem_active;
 extern int       mem_fastmem_sites_full;
-extern uintptr_t mem_fastmem_read_base;
 extern uint32_t  mem_fastmem_active_cpl3;
 extern uint32_t  mem_fastmem_pending_vpage;
+extern uint32_t  mem_fastmem_pending_write_vpage;
 
 extern uint8_t *mem_fastmem_alloc_ram(size_t size);
 extern void     mem_fastmem_free_ram(uint8_t *ptr, size_t size);
 extern int      mem_fastmem_ram_is_section(void);
 
 extern void mem_fastmem_on_slow_install(uint32_t vpage, uintptr_t readlookup2_ptr);
+extern void mem_fastmem_on_write_install(uint32_t vpage, uintptr_t writelookup2_ptr);
+extern void mem_fastmem_protect_pfn_ro(uint32_t pfn);
+extern void mem_fastmem_on_wp_change(void);
 extern void mem_fastmem_unmap_vpage_all(uint32_t vpage);
 extern void mem_fastmem_on_cr3(int pde_changed);
 extern void mem_fastmem_sync_cpl(uint32_t cpl3);
@@ -45,8 +49,9 @@ extern void mem_fastmem_pt_note_all_dirty(void);
 /* Implemented in src/mem/mem.c */
 extern const uint32_t *mem_fastmem_pt_ptr(uint32_t phys_addr);
 extern int             mem_fastmem_pt_watch_check_arm(uint32_t pt_pfn);
+extern int             mem_fastmem_pfn_is_writable_ram(uint32_t pfn);
 
-extern int  mem_fastmem_register_site(uintptr_t insn_rip, uintptr_t slow_stub_rip);
+extern int  mem_fastmem_register_site(uintptr_t insn_rip, uintptr_t slow_stub_rip, int is_write);
 extern void mem_fastmem_clear_chunk(uint32_t chunk_idx);
 extern void mem_fastmem_clear_all(void);
 extern void mem_fastmem_log_stats(void);
@@ -54,11 +59,11 @@ extern void mem_fastmem_format_stats(char *buf, size_t len);
 
 #else /* !USE_FASTMEM */
 
-#    define mem_fastmem_active        0
-#    define mem_fastmem_sites_full    0
-#    define mem_fastmem_read_base     ((uintptr_t) 0)
-#    define mem_fastmem_active_cpl3   0xffffffffu
-#    define mem_fastmem_pending_vpage 0xffffffffu
+#    define mem_fastmem_active              0
+#    define mem_fastmem_sites_full          0
+#    define mem_fastmem_active_cpl3         0xffffffffu
+#    define mem_fastmem_pending_vpage       0xffffffffu
+#    define mem_fastmem_pending_write_vpage 0xffffffffu
 
 static inline uint8_t *
 mem_fastmem_alloc_ram(size_t size)
@@ -85,6 +90,24 @@ mem_fastmem_on_slow_install(uint32_t vpage, uintptr_t readlookup2_ptr)
 {
     (void) vpage;
     (void) readlookup2_ptr;
+}
+
+static inline void
+mem_fastmem_on_write_install(uint32_t vpage, uintptr_t writelookup2_ptr)
+{
+    (void) vpage;
+    (void) writelookup2_ptr;
+}
+
+static inline void
+mem_fastmem_protect_pfn_ro(uint32_t pfn)
+{
+    (void) pfn;
+}
+
+static inline void
+mem_fastmem_on_wp_change(void)
+{
 }
 
 static inline void
@@ -122,10 +145,11 @@ mem_fastmem_pt_note_all_dirty(void)
 }
 
 static inline int
-mem_fastmem_register_site(uintptr_t insn_rip, uintptr_t slow_stub_rip)
+mem_fastmem_register_site(uintptr_t insn_rip, uintptr_t slow_stub_rip, int is_write)
 {
     (void) insn_rip;
     (void) slow_stub_rip;
+    (void) is_write;
     return 0;
 }
 

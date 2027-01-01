@@ -9,23 +9,30 @@
  *          Fastmem 4 GB multi-ASID / dual-CPL virtual-memory shadow arenas
  *          for Windows x64 dynarec.
  *
- *          Architecture (Phase 1 + Phase 2 Read-Only Flat-32):
+ *          Architecture (Phase 1 + Phase 2 Reads + Phase 3 Writes, Flat-32):
  *          - Guest RAM is backed by a pagefile section (CreateFileMappingW)
  *            mapped linearly at ram[] for full CPU/DMA/snapshot coherence.
  *          - Up to FASTMEM_NUM_ARENAS (8) separate 4 GB + 128 KB placeholder
  *            arenas (64 KB pre-guard + 4 GB linear space + 64 KB post-guard)
  *            are reserved via VirtualAlloc2 (0 physical commit).
- *          - Each arena caches a distinct (CPL3, paging, PSE, process PDE set)
- *            context: Ring-0 and Ring-3 never evict each other's mappings, and
- *            Win98 PDE-swap / Win2k CR3 process switches preserve hot game
+ *          - Each arena caches a distinct (CPL3, WP, paging, PSE, process PDE
+ *            set) context: Ring-0 and Ring-3 never evict each other's mappings,
+ *            and Win98 PDE-swap / Win2k CR3 process switches preserve hot game
  *            mappings across context switches with zero UnmapViewOfFile2 calls.
+ *          - Each mapped 4 KB page lives in one of 3 hardware states via
+ *            mapped_bm + writable_bm: PAGE_NOACCESS (unmapped), PAGE_READONLY
+ *            (code/PT/GART/RO/clean pages), or PAGE_READWRITE (untracked dirty
+ *            writable RAM). SMC, PT-watch, and GART-watch hooks downgrade any
+ *            writable alias of a physical PFN to PAGE_READONLY in O(1) fast-path
+ *            via fm_pfn_writable_cnt[] + VirtualProtect without losing reads.
  *          - Re-entering a cached arena validates only its active PDEs against
  *            live guest page tables (2 ns skip when write-watched PT is clean;
- *            surgical per-page unmap when a PTE actually changed).
- *          - A Vectored Exception Handler (VEH) intercepts read faults from
- *            registered JIT load sites, maps valid RAM pages directly or
- *            redirects to the site's slow stub, and backpatches persistent
- *            non-RAM (MMIO/VRAM/ROM/guard) sites in-place to JMP rel32.
+ *            surgical per-page unmap or RW->RO downgrade when a PTE changed).
+ *          - A Vectored Exception Handler (VEH) intercepts read and write faults
+ *            from registered JIT sites, maps/upgrades valid RAM pages directly
+ *            or redirects to the site's slow stub, and backpatches persistent
+ *            non-RAM / tracked (MMIO/VRAM/ROM/AGP/SMC/guard) sites in-place to
+ *            JMP rel32.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -40,7 +47,8 @@
 #ifdef USE_FASTMEM
 int mem_fastmem_enabled = 1;
 #else
-int mem_fastmem_enabled = 0;
+int       mem_fastmem_enabled   = 0;
+uintptr_t mem_fastmem_read_base = 0;
 #endif
 
 #ifdef USE_FASTMEM
@@ -118,6 +126,7 @@ typedef struct fastmem_arena_t {
     /* Lazily allocated on first activation of this arena. */
     uint64_t *split_bm;
     uint64_t *mapped_bm;
+    uint64_t *writable_bm;
     uint32_t *mapped_pfn;
     uint32_t *ring;
     uint8_t  *vpage_churn;
@@ -126,16 +135,19 @@ typedef struct fastmem_arena_t {
     uint32_t  pt_seq[1024];
     uint32_t  pt_global_gen[1024];
     uint16_t  pidx_cnt[1024];
+    uint16_t  pidx_writable_cnt[1024];
     uint64_t  pidx_bm[16];
 
     uint32_t  ring_head;
     uint32_t  ring_tail;
     uint32_t  mapped_cnt;
+    uint32_t  writable_cnt;
 
     uint8_t   valid;
     uint8_t   paging;
     uint8_t   pse_on;
     uint8_t   cpl3;
+    uint8_t   wp_on;
     uint32_t  cr3_phys;
     uint64_t  pd_sig;
     uint64_t  last_use;
@@ -149,14 +161,16 @@ typedef struct fastmem_site_t {
     uint16_t  nonram_faults;
     uint8_t   backpatched;
     uint8_t   in_use;
-    uint32_t  pad;
+    uint8_t   is_write;
+    uint8_t   pad[3];
 } fastmem_site_t;
 
-int       mem_fastmem_active        = 0;
-int       mem_fastmem_sites_full    = 0;
-uintptr_t mem_fastmem_read_base     = 0;
-uint32_t  mem_fastmem_active_cpl3   = 0xffffffffu;
-uint32_t  mem_fastmem_pending_vpage = 0xffffffffu;
+int       mem_fastmem_active              = 0;
+int       mem_fastmem_sites_full          = 0;
+uintptr_t mem_fastmem_read_base           = 0;
+uint32_t  mem_fastmem_active_cpl3         = 0xffffffffu;
+uint32_t  mem_fastmem_pending_vpage       = 0xffffffffu;
+uint32_t  mem_fastmem_pending_write_vpage = 0xffffffffu;
 
 static pfn_VirtualAlloc2_t    pVirtualAlloc2    = NULL;
 static pfn_MapViewOfFile3_t   pMapViewOfFile3   = NULL;
@@ -178,33 +192,50 @@ static PVOID     fm_veh_handle      = NULL;
 static uintptr_t fm_jit_base        = 0;
 static uintptr_t fm_jit_end         = 0;
 
-/* Multi-ASID arena pool (protected by fm_lock). */
-static atomic_flag     fm_lock            = ATOMIC_FLAG_INIT;
+/* Multi-ASID arena pool (protected by re-entrant fm_lock, since
+   mem_fastmem_pt_watch_check_arm -> mem_page_track_set ->
+   mem_fastmem_protect_pfn_ro can re-enter on the CPU thread while fm_lock is
+   already held). */
+static atomic_flag            fm_lock            = ATOMIC_FLAG_INIT;
+static _Thread_local uint32_t fm_lock_depth      = 0u;
 static fastmem_arena_t fm_arenas[FASTMEM_NUM_ARENAS];
 static uint32_t        fm_num_arenas      = 0;
 static uint32_t        fm_cur_arena       = 0;
 static int             fm_cpl_fast_idx[2] = { -1, -1 };
 static int             fm_cpl_last_idx[2] = { -1, -1 };
-static uint64_t        fm_lru_clock       = 0;
-static uint32_t        fm_total_mapped    = 0;
+static uint64_t          fm_lru_clock         = 0;
+static uint32_t          fm_total_mapped      = 0;
+static uint32_t          fm_total_writable    = 0;
+static _Atomic uint16_t *fm_pfn_writable_cnt  = NULL;
+static uint32_t          fm_pfn_cnt           = 0;
 
 /* Page-table write sequence numbers (bumped by mem_pt_on_write / disarm). */
 static uint32_t        fm_pt_write_seq[FM_PT_SEQ_SIZE];
 static uint32_t        fm_pt_global_gen   = 1u;
 
 /* JIT site hash table + per-chunk linked lists (CPU thread only). */
-static fastmem_site_t *fm_sites          = NULL;
-static uint32_t       *fm_hash           = NULL;
-static uint32_t       *fm_chunk_head     = NULL;
-static uint32_t        fm_site_free_head = FASTMEM_SITE_NONE;
-static uint32_t        fm_site_live      = 0;
-static uint32_t        fm_site_peak      = 0;
-static uint32_t        fm_pending_idx    = FASTMEM_SITE_NONE;
+static fastmem_site_t *fm_sites             = NULL;
+static uint32_t       *fm_hash              = NULL;
+static uint32_t       *fm_chunk_head        = NULL;
+static uint32_t        fm_site_free_head    = FASTMEM_SITE_NONE;
+static uint32_t        fm_site_live         = 0;
+static uint32_t        fm_site_peak         = 0;
+static uint32_t        fm_pending_idx       = FASTMEM_SITE_NONE;
+static uint32_t        fm_pending_write_idx = FASTMEM_SITE_NONE;
 
 /* Telemetry counters (printed when FASTMEM_LOG=1). */
 static uint64_t fm_stat_veh_total        = 0;
 static uint64_t fm_stat_veh_map_direct   = 0;
 static uint64_t fm_stat_map_eager        = 0;
+static uint64_t fm_stat_veh_w_direct     = 0;
+static uint64_t fm_stat_veh_w_upgrade    = 0;
+static uint64_t fm_stat_veh_w_miss       = 0;
+static uint64_t fm_stat_veh_w_nonram     = 0;
+static uint64_t fm_stat_map_w_eager      = 0;
+static uint64_t fm_stat_w_prot_smc       = 0;
+static uint64_t fm_stat_w_prot_reval     = 0;
+static uint64_t fm_stat_w_upg_vp         = 0;
+static uint64_t fm_stat_w_upg_remap      = 0;
 static uint64_t fm_stat_veh_slow_miss    = 0;
 static uint64_t fm_stat_veh_slow_guard   = 0;
 static uint64_t fm_stat_veh_slow_nonram  = 0;
@@ -239,17 +270,20 @@ static uint32_t fm_stat_bp_logged        = 0;
 static inline void
 fm_lock_acquire(void)
 {
-    while (atomic_flag_test_and_set_explicit(&fm_lock, memory_order_acquire)) {
+    if (fm_lock_depth++ == 0u) {
+        while (atomic_flag_test_and_set_explicit(&fm_lock, memory_order_acquire)) {
 #    if defined(__GNUC__) || defined(__clang__)
-        __builtin_ia32_pause();
+            __builtin_ia32_pause();
 #    endif
+        }
     }
 }
 
 static inline void
 fm_lock_release(void)
 {
-    atomic_flag_clear_explicit(&fm_lock, memory_order_release);
+    if (--fm_lock_depth == 0u)
+        atomic_flag_clear_explicit(&fm_lock, memory_order_release);
 }
 
 static inline uint32_t
@@ -341,22 +375,80 @@ fm_arena_ensure_tables_locked(fastmem_arena_t *ar)
 
     ar->split_bm    = (uint64_t *) calloc(FASTMEM_BM_WORDS, sizeof(uint64_t));
     ar->mapped_bm   = (uint64_t *) calloc(FASTMEM_BM_WORDS, sizeof(uint64_t));
+    ar->writable_bm = (uint64_t *) calloc(FASTMEM_BM_WORDS, sizeof(uint64_t));
     ar->mapped_pfn  = (uint32_t *) calloc(FASTMEM_NUM_VPAGES, sizeof(uint32_t));
     ar->ring        = (uint32_t *) calloc(FASTMEM_RING_SIZE, sizeof(uint32_t));
     ar->vpage_churn = ar->cpl3 ? NULL : (uint8_t *) calloc(FASTMEM_NUM_VPAGES, sizeof(uint8_t));
 
-    if (!ar->split_bm || !ar->mapped_bm || !ar->mapped_pfn || !ar->ring || (!ar->cpl3 && !ar->vpage_churn)) {
+    if (!ar->split_bm || !ar->mapped_bm || !ar->writable_bm || !ar->mapped_pfn || !ar->ring || (!ar->cpl3 && !ar->vpage_churn)) {
         free(ar->split_bm);
         free(ar->mapped_bm);
+        free(ar->writable_bm);
         free(ar->mapped_pfn);
         free(ar->ring);
         free(ar->vpage_churn);
-        ar->split_bm = ar->mapped_bm = NULL;
+        ar->split_bm = ar->mapped_bm = ar->writable_bm = NULL;
         ar->mapped_pfn = ar->ring = NULL;
         ar->vpage_churn           = NULL;
         return 0;
     }
     return 1;
+}
+
+static inline void
+fm_pfn_writable_inc_locked(uint32_t pfn)
+{
+    if ((fm_pfn_writable_cnt != NULL) && (pfn < fm_pfn_cnt))
+        atomic_fetch_add_explicit(&fm_pfn_writable_cnt[pfn], 1u, memory_order_release);
+}
+
+static inline void
+fm_pfn_writable_dec_locked(uint32_t pfn)
+{
+    if ((fm_pfn_writable_cnt != NULL) && (pfn < fm_pfn_cnt)) {
+        uint16_t cur = atomic_load_explicit(&fm_pfn_writable_cnt[pfn], memory_order_relaxed);
+        if (cur > 0u)
+            atomic_store_explicit(&fm_pfn_writable_cnt[pfn], (uint16_t) (cur - 1u), memory_order_release);
+    }
+}
+
+static inline void
+fm_clear_writable_meta_locked(fastmem_arena_t *ar, uint32_t vpage)
+{
+    if (ar->writable_bm == NULL)
+        return;
+
+    const uint32_t word = vpage >> 6;
+    const uint64_t bit  = 1ULL << (vpage & 63u);
+
+    if (!(ar->writable_bm[word] & bit))
+        return;
+
+    ar->writable_bm[word] &= ~bit;
+    if (ar->writable_cnt > 0u)
+        ar->writable_cnt--;
+    if (fm_total_writable > 0u)
+        fm_total_writable--;
+    const uint32_t pidx = vpage >> 10;
+    if (ar->pidx_writable_cnt[pidx] > 0u)
+        ar->pidx_writable_cnt[pidx]--;
+    fm_pfn_writable_dec_locked(ar->mapped_pfn[vpage]);
+}
+
+static inline void
+fm_set_writable_meta_locked(fastmem_arena_t *ar, uint32_t vpage, uint32_t pfn)
+{
+    const uint32_t word = vpage >> 6;
+    const uint64_t bit  = 1ULL << (vpage & 63u);
+
+    if (ar->writable_bm[word] & bit)
+        return;
+
+    ar->writable_bm[word] |= bit;
+    ar->writable_cnt++;
+    fm_total_writable++;
+    ar->pidx_writable_cnt[vpage >> 10]++;
+    fm_pfn_writable_inc_locked(pfn);
 }
 
 static inline int
@@ -380,6 +472,8 @@ fm_unmap_page_locked(fastmem_arena_t *ar, uint32_t vpage, int count_churn)
     if (!(ar->mapped_bm[word] & bit))
         return;
 
+    fm_clear_writable_meta_locked(ar, vpage);
+
     ar->mapped_bm[word] &= ~bit;
     if (ar->mapped_cnt > 0u)
         ar->mapped_cnt--;
@@ -400,6 +494,103 @@ fm_unmap_page_locked(fastmem_arena_t *ar, uint32_t vpage, int count_churn)
     void *target = (void *) (ar->read_base + ((uintptr_t) vpage << 12));
     pUnmapViewOfFile2(GetCurrentProcess(), target, MEM_PRESERVE_PLACEHOLDER);
     fm_stat_unmaps++;
+}
+
+static void
+fm_protect_page_ro_locked(fastmem_arena_t *ar, uint32_t vpage)
+{
+    if ((ar->writable_bm == NULL) || (ar->mapped_bm == NULL))
+        return;
+
+    const uint32_t word = vpage >> 6;
+    const uint64_t bit  = 1ULL << (vpage & 63u);
+    if (!(ar->writable_bm[word] & bit))
+        return;
+
+    DWORD old_prot = 0;
+    void *target   = (void *) (ar->read_base + ((uintptr_t) vpage << 12));
+    if (VirtualProtect(target, 4096, PAGE_READONLY, &old_prot)) {
+        fm_clear_writable_meta_locked(ar, vpage);
+    } else {
+        /* Fallback: unmap completely if VirtualProtect ever fails. */
+        fm_unmap_page_locked(ar, vpage, 0);
+    }
+}
+
+static uint32_t
+fm_protect_pidx_ro_locked(fastmem_arena_t *ar, uint32_t pidx)
+{
+    uint32_t cnt = 0u;
+
+    if ((ar->writable_bm == NULL) || (ar->pidx_writable_cnt[pidx] == 0u))
+        return 0u;
+
+    const uint32_t base_w = pidx << 4;
+    for (uint32_t j = 0; j < 16u; j++) {
+        uint64_t bits = ar->writable_bm[base_w + j];
+        while (bits) {
+            const uint32_t b     = (uint32_t) __builtin_ctzll(bits);
+            const uint32_t vpage = ((base_w + j) << 6) | b;
+            bits &= bits - 1ULL;
+            fm_protect_page_ro_locked(ar, vpage);
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+static int
+fm_upgrade_page_rw_locked(fastmem_arena_t *ar, uint32_t vpage, uint64_t ram_offset)
+{
+    if (!fm_arena_ready || (fm_section == NULL) || !ar->valid || (ar->mapped_bm == NULL) || (ar->writable_bm == NULL))
+        return 0;
+
+    const uint32_t word = vpage >> 6;
+    const uint64_t bit  = 1ULL << (vpage & 63u);
+    if (!(ar->mapped_bm[word] & bit))
+        return 0;
+    if (ar->writable_bm[word] & bit)
+        return 1;
+
+    const uint32_t pfn = (uint32_t) (ram_offset >> 12);
+    if (ar->mapped_pfn[vpage] != pfn)
+        return 0;
+
+    void *target   = (void *) (ar->read_base + ((uintptr_t) vpage << 12));
+    DWORD old_prot = 0;
+    if (VirtualProtect(target, 4096, PAGE_READWRITE, &old_prot)) {
+        fm_set_writable_meta_locked(ar, vpage, pfn);
+        fm_stat_w_upg_vp++;
+        return 1;
+    }
+
+    /* View was originally created PAGE_READONLY; replace with a PAGE_READWRITE view. */
+    pUnmapViewOfFile2(GetCurrentProcess(), target, MEM_PRESERVE_PLACEHOLDER);
+    void *mapped = pMapViewOfFile3(fm_section, GetCurrentProcess(), target,
+                                   ram_offset, 4096,
+                                   MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE,
+                                   NULL, 0);
+    if (mapped == NULL) {
+        fm_stat_map_fail++;
+        /* Placeholder is now unmapped; clean up read metadata so state stays exact. */
+        ar->mapped_bm[word] &= ~bit;
+        if (ar->mapped_cnt > 0u)
+            ar->mapped_cnt--;
+        if (fm_total_mapped > 0u)
+            fm_total_mapped--;
+        const uint32_t pidx = vpage >> 10;
+        if (ar->pidx_cnt[pidx] > 0u) {
+            if (--ar->pidx_cnt[pidx] == 0u) {
+                ar->pidx_bm[pidx >> 6] &= ~(1ULL << (pidx & 63u));
+                ar->shadow_pde[pidx] = 0u;
+            }
+        }
+        return 0;
+    }
+
+    fm_set_writable_meta_locked(ar, vpage, pfn);
+    fm_stat_w_upg_remap++;
+    return 1;
 }
 
 static uint32_t
@@ -478,7 +669,7 @@ fm_evict_if_needed_locked(fastmem_arena_t *ar)
 
 static int
 fm_map_page_locked(fastmem_arena_t *ar, uint32_t vpage, uint64_t ram_offset,
-                   uint32_t pde_masked, uint32_t pt_pfn, int record_pde)
+                   uint32_t pde_masked, uint32_t pt_pfn, int record_pde, int want_write)
 {
     if (!fm_arena_ready || (fm_section == NULL) || !ar->valid)
         return 0;
@@ -492,8 +683,11 @@ fm_map_page_locked(fastmem_arena_t *ar, uint32_t vpage, uint64_t ram_offset,
     const uint32_t word = vpage >> 6;
     const uint64_t bit  = 1ULL << (vpage & 63u);
 
-    if (ar->mapped_bm[word] & bit)
+    if (ar->mapped_bm[word] & bit) {
+        if (want_write && !(ar->writable_bm[word] & bit))
+            return fm_upgrade_page_rw_locked(ar, vpage, ram_offset);
         return 1;
+    }
 
     fm_evict_if_needed_locked(ar);
 
@@ -512,21 +706,26 @@ fm_map_page_locked(fastmem_arena_t *ar, uint32_t vpage, uint64_t ram_offset,
         fm_stat_splits++;
     }
 
-    void *mapped = pMapViewOfFile3(fm_section, GetCurrentProcess(), target,
-                                   ram_offset, 4096,
-                                   MEM_REPLACE_PLACEHOLDER, PAGE_READONLY,
-                                   NULL, 0);
+    const ULONG prot   = want_write ? PAGE_READWRITE : PAGE_READONLY;
+    void       *mapped = pMapViewOfFile3(fm_section, GetCurrentProcess(), target,
+                                         ram_offset, 4096,
+                                         MEM_REPLACE_PLACEHOLDER, prot,
+                                         NULL, 0);
     if (mapped == NULL) {
         fm_stat_map_fail++;
         return 0;
     }
 
+    const uint32_t pfn = (uint32_t) (ram_offset >> 12);
     ar->mapped_bm[word] |= bit;
-    ar->mapped_pfn[vpage] = (uint32_t) (ram_offset >> 12);
+    ar->mapped_pfn[vpage] = pfn;
     ar->mapped_cnt++;
     fm_total_mapped++;
     if (fm_total_mapped > fm_stat_map_peak)
         fm_stat_map_peak = fm_total_mapped;
+
+    if (want_write)
+        fm_set_writable_meta_locked(ar, vpage, pfn);
 
     const uint32_t pidx = vpage >> 10;
     if (ar->pidx_cnt[pidx]++ == 0u) {
@@ -572,27 +771,38 @@ fm_decode_ram_offset(uint32_t vpage, uintptr_t rl_ptr, uint64_t *ram_offset_out)
 }
 
 /* Verify that vpage -> ram_off matches the live guest page table of arena `ar`
-   (including Present, Accessed, and Ring-3 User bits). */
+   (including Present, Accessed, and Ring-3 User bits). Sets *can_write_out to 1
+   iff the page also already satisfies write permissions (Writable, Dirty, and
+   untracked writable RAM) so a read fault can map PAGE_READWRITE immediately
+   and avoid a follow-up write fault. If require_write != 0, returns 0 unless
+   *can_write_out == 1. */
 static int
 fm_verify_live_pt_for_map(const fastmem_arena_t *ar, uint32_t vpage, uint64_t ram_off,
-                          uint32_t *pde_masked_out, uint32_t *pt_pfn_out)
+                          int require_write, uint32_t *pde_masked_out,
+                          uint32_t *pt_pfn_out, int *can_write_out)
 {
+    const uint32_t pfn        = (uint32_t) (ram_off >> 12);
+    const int      pfn_ram_wr = mem_fastmem_pfn_is_writable_ram(pfn);
+
     if (!ar->paging) {
         *pde_masked_out = 0u;
         *pt_pfn_out     = 0xffffffffu;
-        return 1;
+        *can_write_out  = pfn_ram_wr;
+        return require_write ? pfn_ram_wr : 1;
     }
 
     const uint32_t *pd = mem_fastmem_pt_ptr(ar->cr3_phys);
     if (pd == NULL)
         return 0;
 
-    const uint32_t pidx     = vpage >> 10;
-    const uint32_t pde      = pd[pidx];
-    const uint32_t need     = ar->cpl3 ? 0x25u : 0x21u; /* Present | Accessed [| User] */
-    const uint32_t pde_mask = pde & ~0x40u;
+    const uint32_t pidx       = vpage >> 10;
+    const uint32_t pde        = pd[pidx];
+    const uint32_t r_need     = ar->cpl3 ? 0x25u : 0x21u; /* Present | Accessed [| User] */
+    const uint32_t w_pde_need = r_need | ((ar->cpl3 || ar->wp_on) ? 0x02u : 0x00u);
+    const uint32_t w_pte_need = w_pde_need | 0x40u;       /* + Dirty */
+    const uint32_t pde_mask   = pde & ~0x40u;
 
-    if ((pde & need) != need)
+    if ((pde & r_need) != r_need)
         return 0;
 
     if ((ar->pidx_cnt[pidx] > 0u) && (ar->shadow_pde[pidx] != pde_mask))
@@ -604,9 +814,11 @@ fm_verify_live_pt_for_map(const fastmem_arena_t *ar, uint32_t vpage, uint64_t ra
         const uint32_t pse_pa = (pde & ~0x3fffffu) | ((vpage & 0x3ffu) << 12);
         if ((uint64_t) pse_pa != ram_off)
             return 0;
+        const int cw    = pfn_ram_wr && ((pde & w_pte_need) == w_pte_need);
         *pde_masked_out = pde_mask;
         *pt_pfn_out     = 0xffffffffu;
-        return 1;
+        *can_write_out  = cw;
+        return require_write ? cw : 1;
     }
 
     const uint32_t  pt_phys = pde & ~0xfffu;
@@ -615,14 +827,16 @@ fm_verify_live_pt_for_map(const fastmem_arena_t *ar, uint32_t vpage, uint64_t ra
         return 0;
 
     const uint32_t pte = pt[vpage & 0x3ffu];
-    if ((pte & need) != need)
+    if ((pte & r_need) != r_need)
         return 0;
     if ((uint64_t) (pte & ~0xfffu) != ram_off)
         return 0;
 
+    const int cw    = pfn_ram_wr && ((pde & w_pde_need) == w_pde_need) && ((pte & w_pte_need) == w_pte_need);
     *pde_masked_out = pde_mask;
     *pt_pfn_out     = pt_phys >> 12;
-    return 1;
+    *can_write_out  = cw;
+    return require_write ? cw : 1;
 }
 
 static uint64_t
@@ -647,6 +861,9 @@ fm_revalidate_arena_locked(fastmem_arena_t *ar, const uint32_t *pd, uint32_t cur
     if (ar->mapped_cnt == 0u)
         return;
 
+    const uint32_t w_pde_need = need | ((ar->cpl3 || ar->wp_on) ? 0x02u : 0x00u);
+    const uint32_t w_pte_need = w_pde_need | 0x40u;
+
     for (uint32_t w = 0; w < 16u; w++) {
         uint64_t pbits = ar->pidx_bm[w];
         while (pbits) {
@@ -665,6 +882,8 @@ fm_revalidate_arena_locked(fastmem_arena_t *ar, const uint32_t *pd, uint32_t cur
                 if (((cpu_features & CPU_FEATURE_PSE36) && (pde & 0x1e000u))
                     || (ar->shadow_pde[pidx] != pde_mask)) {
                     fm_stat_unmap_reval += fm_unmap_pidx_locked(ar, pidx, 1);
+                } else if ((ar->pidx_writable_cnt[pidx] > 0u) && ((pde & w_pte_need) != w_pte_need)) {
+                    fm_stat_w_prot_reval += fm_protect_pidx_ro_locked(ar, pidx);
                 } else {
                     fm_stat_pt_skips++;
                 }
@@ -689,6 +908,7 @@ fm_revalidate_arena_locked(fastmem_arena_t *ar, const uint32_t *pd, uint32_t cur
                 continue;
             }
 
+            const int      pde_w_ok  = ((pde & w_pde_need) == w_pde_need);
             const uint32_t base_need = ar->cpl3 ? 0x05u : 0x01u;
             const uint32_t base_w    = pidx << 4;
             for (uint32_t j = 0; j < 16u; j++) {
@@ -708,6 +928,12 @@ fm_revalidate_arena_locked(fastmem_arena_t *ar, const uint32_t *pd, uint32_t cur
                                                 || ((pte >> 12) != ar->mapped_pfn[vpage])) ? 1 : 0;
                         fm_unmap_page_locked(ar, vpage, real_remap);
                         fm_stat_unmap_reval++;
+                    } else if ((ar->writable_bm != NULL) && (ar->writable_bm[base_w + j] & (1ULL << b))) {
+                        if (!pde_w_ok || ((pte & w_pte_need) != w_pte_need)
+                            || !mem_fastmem_pfn_is_writable_ram(ar->mapped_pfn[vpage])) {
+                            fm_protect_page_ro_locked(ar, vpage);
+                            fm_stat_w_prot_reval++;
+                        }
                     }
                 }
             }
@@ -721,7 +947,7 @@ fm_revalidate_arena_locked(fastmem_arena_t *ar, const uint32_t *pd, uint32_t cur
     }
 }
 
-/* Select or switch to the best arena for the current (CPL3, paging, CR3, PD)
+/* Select or switch to the best arena for the current (CPL3, WP, paging, CR3, PD)
    state and validate only its active PDEs against the live guest page tables. */
 static void
 fm_select_and_validate_context(uint32_t cur_cpl3, int pde_unchanged_hint)
@@ -729,25 +955,30 @@ fm_select_and_validate_context(uint32_t cur_cpl3, int pde_unchanged_hint)
     if (!fm_arena_ready || !mem_fastmem_active)
         return;
 
-    mem_fastmem_pending_vpage = 0xffffffffu;
-    fm_pending_idx            = FASTMEM_SITE_NONE;
+    mem_fastmem_pending_vpage       = 0xffffffffu;
+    mem_fastmem_pending_write_vpage = 0xffffffffu;
+    fm_pending_idx                  = FASTMEM_SITE_NONE;
+    fm_pending_write_idx            = FASTMEM_SITE_NONE;
 
-    const int paging_on = ((cr0 >> 31) && !(cr4 & CR4_PAE) && !mem_held_num
-                           && mem_a20_state && !cpu_dr_armed) ? 1 : 0;
+    const int paging_on    = ((cr0 >> 31) && !(cr4 & CR4_PAE) && !mem_held_num
+                              && mem_a20_state && !cpu_dr_armed) ? 1 : 0;
     const uint32_t cur_cr3 = cr3 & ~0xfffu;
     const uint32_t cur_pse = (cr4 & CR4_PSE) ? 1u : 0u;
+    const uint8_t  cur_wp  = ((is486 || isibm486) && (cr0 & WP_FLAG)) ? 1u : 0u;
+    const uint8_t  ar_wp   = cur_cpl3 ? 1u : cur_wp;
     const uint32_t *pd     = paging_on ? mem_fastmem_pt_ptr(cur_cr3) : NULL;
 
     fm_lock_acquire();
 
     /* Fast path when PDEs did not change since the last CR3 and this CPL's
-       cached arena still matches (paging, CPL3, CR3, PSE): skip PD hashing
+       cached arena still matches (paging, CPL3, WP, CR3, PSE): skip PD hashing
        and the 8-arena overlap scan, and validate only this arena's active PDEs. */
     if (pde_unchanged_hint && paging_on && (pd != NULL)) {
         const int last_a = fm_cpl_last_idx[cur_cpl3];
         if (last_a >= 0) {
             fastmem_arena_t *ar = &fm_arenas[last_a];
             if (ar->valid && ar->paging && (ar->cpl3 == (uint8_t) cur_cpl3)
+                && (ar->wp_on == ar_wp)
                 && (ar->cr3_phys == cur_cr3) && (ar->pse_on == (uint8_t) cur_pse)) {
                 const uint32_t need = cur_cpl3 ? 0x25u : 0x21u;
                 fm_stat_cr3_fast++;
@@ -768,12 +999,13 @@ fm_select_and_validate_context(uint32_t cur_cpl3, int pde_unchanged_hint)
     if (!paging_on || (pd == NULL)) {
         /* Paging off / PAE / special mode: use arena 0 in non-paged mode. */
         fastmem_arena_t *ar = &fm_arenas[0];
-        if (!ar->valid || ar->paging || (ar->cpl3 != (uint8_t) cur_cpl3)) {
+        if (!ar->valid || ar->paging || (ar->cpl3 != (uint8_t) cur_cpl3) || (ar->wp_on != ar_wp)) {
             fm_stat_unmap_evict_ar += fm_flush_arena_locked(ar);
             ar->valid    = 1u;
             ar->paging   = 0u;
             ar->pse_on   = 0u;
             ar->cpl3     = (uint8_t) cur_cpl3;
+            ar->wp_on    = ar_wp;
             ar->cr3_phys = 0xffffffffu;
             ar->pd_sig   = 0ULL;
         }
@@ -807,7 +1039,7 @@ fm_select_and_validate_context(uint32_t cur_cpl3, int pde_unchanged_hint)
             lru_use = ar->last_use;
             lru_idx = a;
         }
-        if (!ar->paging || (ar->cpl3 != (uint8_t) cur_cpl3) || (ar->pse_on != (uint8_t) cur_pse))
+        if (!ar->paging || (ar->cpl3 != (uint8_t) cur_cpl3) || (ar->wp_on != ar_wp) || (ar->pse_on != (uint8_t) cur_pse))
             continue;
 
         if (ar->mapped_cnt == 0u) {
@@ -871,6 +1103,7 @@ fm_select_and_validate_context(uint32_t cur_cpl3, int pde_unchanged_hint)
         ar->paging = 1u;
         ar->pse_on = (uint8_t) cur_pse;
         ar->cpl3   = (uint8_t) cur_cpl3;
+        ar->wp_on  = ar_wp;
     }
 
     ar->cr3_phys              = cur_cr3;
@@ -917,8 +1150,9 @@ fastmem_veh(PEXCEPTION_POINTERS ep)
     const EXCEPTION_RECORD *er = ep->ExceptionRecord;
     if ((er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) || (er->NumberParameters < 2))
         return EXCEPTION_CONTINUE_SEARCH;
-    /* Phase 2 is read-only Fastmem: only intercept read access violations. */
-    if (er->ExceptionInformation[0] != 0)
+    /* Intercept read (0) and write (1) access violations; ignore DEP/exec (8). */
+    const ULONG_PTR access_type = er->ExceptionInformation[0];
+    if ((access_type != 0) && (access_type != 1))
         return EXCEPTION_CONTINUE_SEARCH;
 
     const uintptr_t rip        = (uintptr_t) ep->ContextRecord->Rip;
@@ -937,6 +1171,9 @@ fastmem_veh(PEXCEPTION_POINTERS ep)
         return EXCEPTION_CONTINUE_SEARCH;
 
     fastmem_site_t *site = &fm_sites[site_idx];
+    if (UNLIKELY((uint8_t) access_type != site->is_write))
+        return EXCEPTION_CONTINUE_SEARCH;
+
     fm_stat_veh_total++;
 
     if (fm_pending_idx != FASTMEM_SITE_NONE) {
@@ -946,9 +1183,18 @@ fastmem_veh(PEXCEPTION_POINTERS ep)
         fm_pending_idx            = FASTMEM_SITE_NONE;
         mem_fastmem_pending_vpage = 0xffffffffu;
     }
+    if (fm_pending_write_idx != FASTMEM_SITE_NONE) {
+        fastmem_site_t *prev = &fm_sites[fm_pending_write_idx];
+        if (prev->in_use && (prev->nonram_faults < 0xffffu))
+            prev->nonram_faults++;
+        fm_pending_write_idx            = FASTMEM_SITE_NONE;
+        mem_fastmem_pending_write_vpage = 0xffffffffu;
+    }
 
     const uint32_t cur_cpl3 = (CPL == 3) ? 1u : 0u;
+    const uint8_t  cur_wp   = ((is486 || isibm486) && (cr0 & WP_FLAG)) ? 1u : 0u;
     if (UNLIKELY(!ar->valid || (ar->cpl3 != (uint8_t) cur_cpl3)
+                 || (!ar->cpl3 && (ar->wp_on != cur_wp))
                  || (ar->paging && (ar->cr3_phys != (cr3 & ~0xfffu))))) {
         if (!ar->valid)
             fm_stat_veh_inv++;
@@ -958,9 +1204,10 @@ fastmem_veh(PEXCEPTION_POINTERS ep)
             fm_stat_veh_cr3_mis++;
         if (fm_log_enabled && (fm_stat_mis_logged < 8u)) {
             fm_stat_mis_logged++;
-            pclog("FASTMEM MIS #%u: pc=0x%08x valid=%u ar_cpl3=%u cur_cpl3=%u ar_cr3=0x%08x cr3=0x%08x\n",
+            pclog("FASTMEM MIS #%u: pc=0x%08x wr=%u valid=%u ar_cpl3=%u cur_cpl3=%u wp=%u/%u ar_cr3=0x%08x cr3=0x%08x\n",
                   fm_stat_mis_logged, codegen_allocator_guest_pc_at((const void *) rip),
-                  (unsigned) ar->valid, (unsigned) ar->cpl3, cur_cpl3, ar->cr3_phys, cr3 & ~0xfffu);
+                  (unsigned) site->is_write, (unsigned) ar->valid, (unsigned) ar->cpl3, cur_cpl3,
+                  (unsigned) ar->wp_on, (unsigned) cur_wp, ar->cr3_phys, cr3 & ~0xfffu);
         }
         ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -977,63 +1224,137 @@ fastmem_veh(PEXCEPTION_POINTERS ep)
             if (site->nonram_faults < 0xffffu)
                 site->nonram_faults++;
             if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD)
-                fm_backpatch_site(site, 4u, fault_addr, ar->read_base);
+                fm_backpatch_site(site, site->is_write ? 14u : 4u, fault_addr, ar->read_base);
             ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
 
-        const uintptr_t rl = readlookup2[vpage];
+        if (site->is_write) {
+            const uintptr_t wl = writelookup2[vpage];
 
-        if (rl != (uintptr_t) LOOKUP_INV) {
-            uint64_t ram_off    = 0;
-            uint32_t pde_masked = 0;
-            uint32_t pt_pfn     = 0xffffffffu;
+            if (wl != (uintptr_t) LOOKUP_INV) {
+                uint64_t ram_off    = 0;
+                uint32_t pde_masked = 0;
+                uint32_t pt_pfn     = 0xffffffffu;
+                int      can_write  = 0;
 
-            if (fm_decode_ram_offset(vpage, rl, &ram_off)
-                && fm_verify_live_pt_for_map(ar, vpage, ram_off, &pde_masked, &pt_pfn)) {
-                int already = 0;
-                int mapped  = 0;
+                if (fm_decode_ram_offset(vpage, wl, &ram_off)
+                    && fm_verify_live_pt_for_map(ar, vpage, ram_off, 1, &pde_masked, &pt_pfn, &can_write)) {
+                    int already  = 0;
+                    int upgraded = 0;
+                    int mapped   = 0;
 
-                fm_lock_acquire();
-                if ((ar->mapped_bm != NULL) && (ar->mapped_bm[vpage >> 6] & (1ULL << (vpage & 63u))))
-                    already = 1;
-                else
-                    mapped = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging);
-                fm_lock_release();
+                    fm_lock_acquire();
+                    if ((ar->mapped_bm != NULL) && (ar->mapped_bm[vpage >> 6] & (1ULL << (vpage & 63u)))) {
+                        if ((ar->writable_bm != NULL) && (ar->writable_bm[vpage >> 6] & (1ULL << (vpage & 63u))))
+                            already = 1;
+                        else if (ar->mapped_pfn[vpage] == (uint32_t) (ram_off >> 12))
+                            upgraded = fm_upgrade_page_rw_locked(ar, vpage, ram_off);
+                        else {
+                            fm_unmap_page_locked(ar, vpage, 0);
+                            mapped = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, 1);
+                        }
+                    } else {
+                        mapped = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, 1);
+                    }
+                    fm_lock_release();
 
-                if (mapped) {
-                    site->nonram_faults = 0;
-                    fm_stat_veh_map_direct++;
+                    if (upgraded) {
+                        site->nonram_faults = 0;
+                        fm_stat_veh_w_upgrade++;
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    if (mapped) {
+                        site->nonram_faults = 0;
+                        fm_stat_veh_w_direct++;
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    if (already)
+                        fm_stat_veh_slow_already++;
+                } else {
+                    fm_stat_veh_w_nonram++;
+                    if (site->nonram_faults < 0xffffu)
+                        site->nonram_faults++;
+                    if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD)
+                        fm_backpatch_site(site, 11u, fault_addr, ar->read_base);
+                    ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
-                if (already)
-                    fm_stat_veh_slow_already++;
-            } else {
-                fm_stat_veh_slow_nonram++;
+            } else if (page_lookup[vpage] != NULL) {
+                /* Known write-tracked code / PT / GART page: never enters writelookup2. */
+                fm_stat_veh_w_nonram++;
                 if (site->nonram_faults < 0xffffu)
                     site->nonram_faults++;
                 if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD)
-                    fm_backpatch_site(site, 1u, fault_addr, ar->read_base);
+                    fm_backpatch_site(site, 15u, fault_addr, ar->read_base);
+                ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            } else {
+                fm_stat_veh_w_miss++;
+                if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD) {
+                    fm_backpatch_site(site, 12u, fault_addr, ar->read_base);
+                } else {
+                    fm_pending_write_idx            = site_idx;
+                    mem_fastmem_pending_write_vpage = vpage;
+                }
                 ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         } else {
-            fm_stat_veh_slow_miss++;
-            if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD) {
-                fm_backpatch_site(site, 2u, fault_addr, ar->read_base);
+            const uintptr_t rl = readlookup2[vpage];
+
+            if (rl != (uintptr_t) LOOKUP_INV) {
+                uint64_t ram_off    = 0;
+                uint32_t pde_masked = 0;
+                uint32_t pt_pfn     = 0xffffffffu;
+                int      can_write  = 0;
+
+                if (fm_decode_ram_offset(vpage, rl, &ram_off)
+                    && fm_verify_live_pt_for_map(ar, vpage, ram_off, 0, &pde_masked, &pt_pfn, &can_write)) {
+                    int already = 0;
+                    int mapped  = 0;
+
+                    fm_lock_acquire();
+                    if ((ar->mapped_bm != NULL) && (ar->mapped_bm[vpage >> 6] & (1ULL << (vpage & 63u))))
+                        already = 1;
+                    else
+                        mapped = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, can_write);
+                    fm_lock_release();
+
+                    if (mapped) {
+                        site->nonram_faults = 0;
+                        fm_stat_veh_map_direct++;
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    if (already)
+                        fm_stat_veh_slow_already++;
+                } else {
+                    fm_stat_veh_slow_nonram++;
+                    if (site->nonram_faults < 0xffffu)
+                        site->nonram_faults++;
+                    if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD)
+                        fm_backpatch_site(site, 1u, fault_addr, ar->read_base);
+                    ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
             } else {
-                fm_pending_idx            = site_idx;
-                mem_fastmem_pending_vpage = vpage;
+                fm_stat_veh_slow_miss++;
+                if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD) {
+                    fm_backpatch_site(site, 2u, fault_addr, ar->read_base);
+                } else {
+                    fm_pending_idx            = site_idx;
+                    mem_fastmem_pending_vpage = vpage;
+                }
+                ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
-            ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
-            return EXCEPTION_CONTINUE_EXECUTION;
         }
     } else {
         fm_stat_veh_slow_guard++;
         if (site->nonram_faults < 0xffffu)
             site->nonram_faults++;
         if (site->nonram_faults >= FASTMEM_BACKPATCH_THRESHOLD)
-            fm_backpatch_site(site, 3u, fault_addr, ar->read_base);
+            fm_backpatch_site(site, site->is_write ? 13u : 3u, fault_addr, ar->read_base);
     }
 
     ep->ContextRecord->Rip = (DWORD64) site->slow_stub_rip;
@@ -1180,6 +1501,17 @@ mem_fastmem_alloc_ram(size_t size)
         return NULL;
     }
 
+    const uint32_t new_pfn_cnt = (uint32_t) (sec_size >> 12);
+    free(fm_pfn_writable_cnt);
+    fm_pfn_writable_cnt = (_Atomic uint16_t *) calloc(new_pfn_cnt, sizeof(_Atomic uint16_t));
+    if (fm_pfn_writable_cnt == NULL) {
+        UnmapViewOfFile(view);
+        CloseHandle(hsec);
+        fm_pfn_cnt         = 0u;
+        mem_fastmem_active = 0;
+        return NULL;
+    }
+    fm_pfn_cnt              = new_pfn_cnt;
     fm_section              = hsec;
     fm_ram_view             = view;
     fm_section_size         = sec_size;
@@ -1206,8 +1538,11 @@ mem_fastmem_free_ram(uint8_t *ptr, size_t size)
         CloseHandle(fm_section);
         fm_section = NULL;
     }
-    fm_section_size   = 0;
-    fm_ram_is_section = 0;
+    free(fm_pfn_writable_cnt);
+    fm_pfn_writable_cnt = NULL;
+    fm_pfn_cnt          = 0u;
+    fm_section_size     = 0;
+    fm_ram_is_section   = 0;
 }
 
 int
@@ -1229,19 +1564,22 @@ mem_fastmem_on_slow_install(uint32_t vpage, uintptr_t readlookup2_ptr)
 
     fastmem_arena_t *ar       = &fm_arenas[fm_cur_arena];
     const uint32_t   cur_cpl3 = (CPL == 3) ? 1u : 0u;
+    const uint8_t    cur_wp   = ((is486 || isibm486) && (cr0 & WP_FLAG)) ? 1u : 0u;
     if (UNLIKELY(!ar->valid || (ar->cpl3 != (uint8_t) cur_cpl3)
+                 || (!ar->cpl3 && (ar->wp_on != cur_wp))
                  || (ar->paging && (ar->cr3_phys != (cr3 & ~0xfffu)))))
         return;
 
     uint64_t ram_off    = 0;
     uint32_t pde_masked = 0;
     uint32_t pt_pfn     = 0xffffffffu;
+    int      can_write  = 0;
 
     if (!fm_vpage_is_churning(ar, vpage)
         && fm_decode_ram_offset(vpage, readlookup2_ptr, &ram_off)
-        && fm_verify_live_pt_for_map(ar, vpage, ram_off, &pde_masked, &pt_pfn)) {
+        && fm_verify_live_pt_for_map(ar, vpage, ram_off, 0, &pde_masked, &pt_pfn, &can_write)) {
         fm_lock_acquire();
-        const int ok = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging);
+        const int ok = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, can_write);
         fm_lock_release();
         if (ok) {
             fm_stat_map_eager++;
@@ -1252,6 +1590,106 @@ mem_fastmem_on_slow_install(uint32_t vpage, uintptr_t readlookup2_ptr)
         if (fm_sites[pending].nonram_faults < 0xffffu)
             fm_sites[pending].nonram_faults++;
     }
+}
+
+void
+mem_fastmem_on_write_install(uint32_t vpage, uintptr_t writelookup2_ptr)
+{
+    const uint32_t pending = fm_pending_write_idx;
+
+    mem_fastmem_pending_write_vpage = 0xffffffffu;
+    fm_pending_write_idx            = FASTMEM_SITE_NONE;
+
+    if (!mem_fastmem_active || (vpage < LOOKUP_HI_FIRST) || (vpage >= FASTMEM_NUM_VPAGES))
+        return;
+
+    fastmem_arena_t *ar       = &fm_arenas[fm_cur_arena];
+    const uint32_t   cur_cpl3 = (CPL == 3) ? 1u : 0u;
+    const uint8_t    cur_wp   = ((is486 || isibm486) && (cr0 & WP_FLAG)) ? 1u : 0u;
+    if (UNLIKELY(!ar->valid || (ar->cpl3 != (uint8_t) cur_cpl3)
+                 || (!ar->cpl3 && (ar->wp_on != cur_wp))
+                 || (ar->paging && (ar->cr3_phys != (cr3 & ~0xfffu)))))
+        return;
+
+    uint64_t ram_off    = 0;
+    uint32_t pde_masked = 0;
+    uint32_t pt_pfn     = 0xffffffffu;
+    int      can_write  = 0;
+
+    if (!fm_vpage_is_churning(ar, vpage)
+        && fm_decode_ram_offset(vpage, writelookup2_ptr, &ram_off)
+        && fm_verify_live_pt_for_map(ar, vpage, ram_off, 1, &pde_masked, &pt_pfn, &can_write)) {
+        fm_lock_acquire();
+        const int ok = fm_map_page_locked(ar, vpage, ram_off, pde_masked, pt_pfn, ar->paging, 1);
+        fm_lock_release();
+        if (ok) {
+            fm_stat_map_w_eager++;
+            if ((pending != FASTMEM_SITE_NONE) && fm_sites[pending].in_use)
+                fm_sites[pending].nonram_faults = 0;
+        }
+    } else if ((pending != FASTMEM_SITE_NONE) && fm_sites[pending].in_use) {
+        if (fm_sites[pending].nonram_faults < 0xffffu)
+            fm_sites[pending].nonram_faults++;
+    }
+}
+
+void
+mem_fastmem_protect_pfn_ro(uint32_t pfn)
+{
+    if (!fm_arena_ready || (fm_pfn_writable_cnt == NULL) || (pfn >= fm_pfn_cnt))
+        return;
+    if (LIKELY(atomic_load_explicit(&fm_pfn_writable_cnt[pfn], memory_order_acquire) == 0u))
+        return;
+
+    fm_lock_acquire();
+    for (uint32_t a = 0; (a < fm_num_arenas)
+         && (atomic_load_explicit(&fm_pfn_writable_cnt[pfn], memory_order_relaxed) > 0u); a++) {
+        fastmem_arena_t *ar = &fm_arenas[a];
+        if ((ar->writable_cnt == 0u) || (ar->writable_bm == NULL))
+            continue;
+        for (uint32_t w = 0; (w < 16u) && (ar->writable_cnt > 0u); w++) {
+            uint64_t pbits = ar->pidx_bm[w];
+            while (pbits) {
+                const uint32_t pb   = (uint32_t) __builtin_ctzll(pbits);
+                const uint32_t pidx = (w << 6) | pb;
+                pbits &= pbits - 1ULL;
+                if (ar->pidx_writable_cnt[pidx] == 0u)
+                    continue;
+                const uint32_t base_w = pidx << 4;
+                for (uint32_t j = 0; j < 16u; j++) {
+                    uint64_t bits = ar->writable_bm[base_w + j];
+                    while (bits) {
+                        const uint32_t b     = (uint32_t) __builtin_ctzll(bits);
+                        const uint32_t vpage = ((base_w + j) << 6) | b;
+                        bits &= bits - 1ULL;
+                        if (ar->mapped_pfn[vpage] == pfn) {
+                            fm_protect_page_ro_locked(ar, vpage);
+                            fm_stat_w_prot_smc++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fm_lock_release();
+}
+
+void
+mem_fastmem_on_wp_change(void)
+{
+    if (!mem_fastmem_active)
+        return;
+    /* MOV CR0 calls flushmmucache_write() before updating cr0 = new_cr0 and
+       ends the JIT block. Invalidating Ring-0 fast/last indices and active_cpl3
+       forces codegen_prepare_chain_state() to re-select/validate the Ring-0
+       arena under the new CR0.WP before the next JIT block executes. */
+    fm_cpl_fast_idx[0]              = -1;
+    fm_cpl_last_idx[0]              = -1;
+    mem_fastmem_active_cpl3         = 0xffffffffu;
+    mem_fastmem_pending_vpage       = 0xffffffffu;
+    mem_fastmem_pending_write_vpage = 0xffffffffu;
+    fm_pending_idx                  = FASTMEM_SITE_NONE;
+    fm_pending_write_idx            = FASTMEM_SITE_NONE;
 }
 
 void
@@ -1298,11 +1736,13 @@ mem_fastmem_sync_cpl(uint32_t cpl3)
     const int      fast_a = fm_cpl_fast_idx[c];
 
     if (LIKELY((fast_a >= 0) && fm_arenas[fast_a].valid)) {
-        fm_cur_arena              = (uint32_t) fast_a;
-        mem_fastmem_read_base     = fm_arenas[fast_a].read_base;
-        mem_fastmem_active_cpl3   = c;
-        mem_fastmem_pending_vpage = 0xffffffffu;
-        fm_pending_idx            = FASTMEM_SITE_NONE;
+        fm_cur_arena                    = (uint32_t) fast_a;
+        mem_fastmem_read_base           = fm_arenas[fast_a].read_base;
+        mem_fastmem_active_cpl3         = c;
+        mem_fastmem_pending_vpage       = 0xffffffffu;
+        mem_fastmem_pending_write_vpage = 0xffffffffu;
+        fm_pending_idx                  = FASTMEM_SITE_NONE;
+        fm_pending_write_idx            = FASTMEM_SITE_NONE;
         fm_stat_cpl_fast++;
         return;
     }
@@ -1315,8 +1755,10 @@ mem_fastmem_flush_all(void)
     if (!fm_arena_ready)
         return;
 
-    mem_fastmem_pending_vpage = 0xffffffffu;
-    fm_pending_idx            = FASTMEM_SITE_NONE;
+    mem_fastmem_pending_vpage       = 0xffffffffu;
+    mem_fastmem_pending_write_vpage = 0xffffffffu;
+    fm_pending_idx                  = FASTMEM_SITE_NONE;
+    fm_pending_write_idx            = FASTMEM_SITE_NONE;
 
     fm_lock_acquire();
     uint32_t flushed = 0u;
@@ -1350,7 +1792,7 @@ mem_fastmem_pt_note_all_dirty(void)
 }
 
 int
-mem_fastmem_register_site(uintptr_t insn_rip, uintptr_t slow_stub_rip)
+mem_fastmem_register_site(uintptr_t insn_rip, uintptr_t slow_stub_rip, int is_write)
 {
     if (!fm_arena_ready || !fm_jit_bounds_ready())
         return 0;
@@ -1377,6 +1819,7 @@ mem_fastmem_register_site(uintptr_t insn_rip, uintptr_t slow_stub_rip)
     site->nonram_faults      = 0;
     site->backpatched        = 0;
     site->in_use             = 1;
+    site->is_write           = is_write ? 1u : 0u;
     site->next_in_chunk      = fm_chunk_head[chunk_idx];
     fm_chunk_head[chunk_idx] = idx;
 
@@ -1408,8 +1851,13 @@ mem_fastmem_clear_chunk(uint32_t chunk_idx)
             fm_pending_idx            = FASTMEM_SITE_NONE;
             mem_fastmem_pending_vpage = 0xffffffffu;
         }
+        if (idx == fm_pending_write_idx) {
+            fm_pending_write_idx            = FASTMEM_SITE_NONE;
+            mem_fastmem_pending_write_vpage = 0xffffffffu;
+        }
         fm_hash_delete(site->insn_rip);
         site->in_use        = 0;
+        site->is_write      = 0;
         site->insn_rip      = 0;
         site->slow_stub_rip = 0;
         site->next_in_chunk = fm_site_free_head;
@@ -1428,9 +1876,11 @@ mem_fastmem_clear_all(void)
     if (!fm_arena_ready)
         return;
 
-    fm_pending_idx            = FASTMEM_SITE_NONE;
-    mem_fastmem_pending_vpage = 0xffffffffu;
-    mem_fastmem_sites_full    = 0;
+    fm_pending_idx                  = FASTMEM_SITE_NONE;
+    fm_pending_write_idx            = FASTMEM_SITE_NONE;
+    mem_fastmem_pending_vpage       = 0xffffffffu;
+    mem_fastmem_pending_write_vpage = 0xffffffffu;
+    mem_fastmem_sites_full          = 0;
 
     if (fm_site_live == 0u)
         return;
@@ -1440,11 +1890,13 @@ mem_fastmem_clear_all(void)
         fm_chunk_head[c] = FASTMEM_SITE_NONE;
     for (uint32_t i = 0; i < (FASTMEM_SITE_MAX - 1u); i++) {
         fm_sites[i].in_use        = 0;
+        fm_sites[i].is_write      = 0;
         fm_sites[i].insn_rip      = 0;
         fm_sites[i].slow_stub_rip = 0;
         fm_sites[i].next_in_chunk = i + 1u;
     }
     fm_sites[FASTMEM_SITE_MAX - 1u].in_use        = 0;
+    fm_sites[FASTMEM_SITE_MAX - 1u].is_write      = 0;
     fm_sites[FASTMEM_SITE_MAX - 1u].insn_rip      = 0;
     fm_sites[FASTMEM_SITE_MAX - 1u].slow_stub_rip = 0;
     fm_sites[FASTMEM_SITE_MAX - 1u].next_in_chunk = FASTMEM_SITE_NONE;
@@ -1465,6 +1917,9 @@ mem_fastmem_log_stats(void)
           " veh(tot=%" PRIu64 " dir=%" PRIu64 " miss=%" PRIu64 " grd=%" PRIu64
           " nonram=%" PRIu64 " churn=%" PRIu64 " alr=%" PRIu64 " inv=%" PRIu64
           " cplm=%" PRIu64 " cr3m=%" PRIu64 ") eager=%" PRIu64
+          " wr(dir=%" PRIu64 " upg=%" PRIu64 "[vp=%" PRIu64 ",rm=%" PRIu64
+          "] miss=%" PRIu64 " nr=%" PRIu64 " eager=%" PRIu64 " ro=%" PRIu64 "/%" PRIu64
+          " cur=%u)"
           " pages(cur=%u peak=%u splits=%" PRIu64 " unmaps=%" PRIu64
           "[reval=%" PRIu64 " invlpg=%" PRIu64 " ev_ar=%" PRIu64 " fl=%" PRIu64 "(%" PRIu64
           ") ev_pg=%" PRIu64 "] fail=%" PRIu64 "/%" PRIu64 ")\n",
@@ -1475,6 +1930,9 @@ mem_fastmem_log_stats(void)
           fm_stat_veh_slow_guard, fm_stat_veh_slow_nonram, fm_stat_veh_slow_churn,
           fm_stat_veh_slow_already, fm_stat_veh_inv, fm_stat_veh_cpl_mis, fm_stat_veh_cr3_mis,
           fm_stat_map_eager,
+          fm_stat_veh_w_direct, fm_stat_veh_w_upgrade, fm_stat_w_upg_vp, fm_stat_w_upg_remap,
+          fm_stat_veh_w_miss, fm_stat_veh_w_nonram, fm_stat_map_w_eager,
+          fm_stat_w_prot_smc, fm_stat_w_prot_reval, fm_total_writable,
           fm_total_mapped, fm_stat_map_peak, fm_stat_splits, fm_stat_unmaps,
           fm_stat_unmap_reval, fm_stat_unmap_invlpg, fm_stat_unmap_evict_ar,
           fm_stat_unmap_flush, fm_stat_flushes, fm_stat_evictions,
@@ -1483,9 +1941,9 @@ mem_fastmem_log_stats(void)
     for (uint32_t a = 0; a < fm_num_arenas; a++) {
         const fastmem_arena_t *ar = &fm_arenas[a];
         if (ar->valid || ar->mapped_cnt) {
-            pclog("FASTMEM ARENA[%u]: valid=%u paging=%u cpl3=%u cr3=0x%08x mapped=%u\n",
+            pclog("FASTMEM ARENA[%u]: valid=%u paging=%u cpl3=%u wp=%u cr3=0x%08x mapped=%u wr=%u\n",
                   a, (unsigned) ar->valid, (unsigned) ar->paging, (unsigned) ar->cpl3,
-                  ar->cr3_phys, ar->mapped_cnt);
+                  (unsigned) ar->wp_on, ar->cr3_phys, ar->mapped_cnt, ar->writable_cnt);
         }
     }
 }
@@ -1501,14 +1959,17 @@ mem_fastmem_format_stats(char *buf, size_t len)
     }
     snprintf(buf, len,
              "sites=%u/%u(peak=%u,ovf=%" PRIu64 ") bp=%" PRIu64
-             " veh=%" PRIu64 "(dir=%" PRIu64 ",miss=%" PRIu64 ",nr=%" PRIu64
-             ",ch=%" PRIu64 ",cplm=%" PRIu64 ") pages=%u/%u(unm=%" PRIu64
+             " veh=%" PRIu64 "(r=%" PRIu64 "/%" PRIu64 ",w=%" PRIu64 "+%" PRIu64 "/%" PRIu64
+             ",nr=%" PRIu64 "+%" PRIu64 ",ch=%" PRIu64 ",cplm=%" PRIu64 ")"
+             " pages=%u/%u(wr=%u,ro=%" PRIu64 "+%" PRIu64 ",unm=%" PRIu64
              ",ev=%" PRIu64 ",fail=%" PRIu64 "/%" PRIu64 ")",
              fm_site_live, FASTMEM_SITE_MAX, fm_site_peak, fm_stat_site_overflow,
              fm_stat_backpatched,
              fm_stat_veh_total, fm_stat_veh_map_direct, fm_stat_veh_slow_miss,
-             fm_stat_veh_slow_nonram, fm_stat_veh_slow_churn, fm_stat_veh_cpl_mis,
-             fm_total_mapped, FASTMEM_MAX_PAGES, fm_stat_unmaps,
+             fm_stat_veh_w_direct, fm_stat_veh_w_upgrade, fm_stat_veh_w_miss,
+             fm_stat_veh_slow_nonram, fm_stat_veh_w_nonram, fm_stat_veh_slow_churn, fm_stat_veh_cpl_mis,
+             fm_total_mapped, FASTMEM_MAX_PAGES, fm_total_writable,
+             fm_stat_w_prot_smc, fm_stat_w_prot_reval, fm_stat_unmaps,
              fm_stat_evictions, fm_stat_split_fail, fm_stat_map_fail);
 }
 
