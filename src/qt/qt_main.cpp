@@ -832,6 +832,7 @@ main(int argc, char *argv[])
         QObject::connect(main_window, &MainWindow::vmmRunningStateChanged, &manager_socket, &VMManagerClientSocket::clientRunningStateChanged);
         QObject::connect(main_window, &MainWindow::vmmConfigurationChanged, &manager_socket, &VMManagerClientSocket::configurationChanged);
         QObject::connect(main_window, &MainWindow::vmmGlobalConfigurationChanged, &manager_socket, &VMManagerClientSocket::globalConfigurationChanged);
+        QObject::connect(main_window, &MainWindow::vmmGuestAppChanged, &manager_socket, &VMManagerClientSocket::guestAppChanged);
         main_window->installEventFilter(&manager_socket);
         QObject::connect(&app, &QGuiApplication::applicationStateChanged, &manager_socket, [&manager_socket](Qt::ApplicationState state) {
             if (state == Qt::ApplicationActive)

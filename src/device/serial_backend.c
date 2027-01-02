@@ -36,7 +36,7 @@ chardev_read_byte(void *priv)
     if (port->chardev.read(&val, 1, port->chardev.priv) > 0)
         return (int) val;
 
-    return -1;
+    return (port->chardev.flags & CHAR_COM_IDLE_BACKOFF) ? -2 : -1;
 }
 
 static void

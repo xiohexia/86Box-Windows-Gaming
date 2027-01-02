@@ -20,6 +20,7 @@ add_library(char OBJECT
     char.c
     char_file.c
     char_fujinet.c
+    char_guest_bridge.c
     char_loopback.c
     char_midi.c
     char_modem.c

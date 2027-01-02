@@ -48,6 +48,7 @@ public slots:
     void configurationChanged() const;
     void globalConfigurationChanged() const;
     void windowActivated() const;
+    void guestAppChanged(const QString &app, const QString &exe) const;
 
 private:
     QString       server_name;

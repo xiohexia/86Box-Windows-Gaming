@@ -1365,6 +1365,12 @@ VMManagerSystem::startServer()
         connect(socket_server, &VMManagerServerSocket::globalConfigurationChanged, this, &VMManagerSystem::globalConfigurationChanged);
         connect(socket_server, &VMManagerServerSocket::winIdReceived, this, [this](WId id) { this->id = id; });
         connect(socket_server, &VMManagerServerSocket::windowActivated, this, &VMManagerSystem::windowActivated);
+        connect(socket_server, &VMManagerServerSocket::guestAppChanged, this, [this](const QString &app, const QString &) {
+            if (guest_app != app) {
+                guest_app = app;
+                emit guestAppChanged();
+            }
+        });
         return true;
     } else
         return false;
@@ -1443,6 +1449,7 @@ VMManagerSystem::processStatusChanged()
         process_status  = VMManagerSystem::ProcessStatus::Stopped;
         window_obscured = false;
         settingsOnly    = false;
+        guest_app.clear();
         // Clean up the manager socket after the VM process exits
         if (socket_server && serverIsRunning) {
             socket_server->stopServer();

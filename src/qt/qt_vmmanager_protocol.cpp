@@ -108,6 +108,8 @@ VMManagerProtocol::getClientMessageType(const QJsonObject &json_document)
         return VMManagerProtocol::ClientMessage::GlobalConfigurationChanged;
     else if (message_type == "WindowActivated")
         return VMManagerProtocol::ClientMessage::WindowActivated;
+    else if (message_type == "GuestAppChanged")
+        return VMManagerProtocol::ClientMessage::GuestAppChanged;
 
     return VMManagerProtocol::ClientMessage::UnknownMessage;
 }

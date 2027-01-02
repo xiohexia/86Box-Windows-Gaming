@@ -263,8 +263,6 @@ serial_receive_timer(void *priv)
         return;
     }
 
-    timer_on_auto(&dev->receive_timer, serial_receive_period(dev));
-
     /* This timer runs once per bit, and a character takes dev->bits of them. */
     if (dev->rx_wait > 0)
         dev->rx_wait--;
@@ -272,19 +270,24 @@ serial_receive_timer(void *priv)
     /* Only read when the receive shift register is free: it still holds the
        previous byte until the code below moves it into the FIFO, so reading
        unconditionally can overwrite input that was never delivered. */
+    int idle_backoff = 0;
     if ((dev->ep.be != NULL) && (dev->ep.be->read_byte != NULL) && (dev->out_new == 0xffff) && (dev->rx_wait == 0)) {
         int val = dev->ep.be->read_byte(dev->ep.be->priv);
         if (val >= 0) {
             serial_write_fifo(dev, (uint8_t) val);
             dev->rx_wait = dev->bits;
+        } else if (val == -2) {
+            idle_backoff = 1;
         }
     }
+
+    timer_on_auto(&dev->receive_timer, idle_backoff ? 2000.0 : serial_receive_period(dev));
 
     /* The modem status lines do not change thousands of times a second, and
        querying them is not free on every host. Diagnostic loopback disconnects
        them from the MSR, so what is plugged in must not overwrite it. */
     dev->status_divider++;
-    if (!(dev->mctrl & 0x10) && (dev->ep.be != NULL) && (dev->ep.be->status != NULL) && !(dev->status_divider & 0x3f))
+    if (!(dev->mctrl & 0x10) && (dev->ep.be != NULL) && (dev->ep.be->status != NULL) && !(dev->status_divider & (idle_backoff ? 0x07 : 0x3f)))
         serial_poll_status(dev);
 
     if (dev->fifo_enabled) {

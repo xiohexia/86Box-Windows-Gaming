@@ -77,6 +77,7 @@ signals:
     void globalConfigurationChanged();
     void winIdReceived(WId id);
     void windowActivated();
+    void guestAppChanged(const QString &app, const QString &exe);
 };
 
 #endif // QT_VMMANAGER_SERVERSOCKET_H

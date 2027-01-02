@@ -36,6 +36,7 @@
 
 #include <QPointer>
 #include <QFileDialog>
+#include <QFileInfo>
 
 #include "qt_rendererstack.hpp"
 #include "qt_renderercommon.hpp"
@@ -67,6 +68,7 @@ extern "C" {
 #include <86box/midi.h>
 #include <86box/midi_lcd.h>
 #include <86box/snapshot.h>
+#include <86box/guest_bridge.h>
 #ifdef USE_RTMIDI
 #    include <86box/midi_rtmidi.h>
 #endif
@@ -100,6 +102,8 @@ extern bool cpu_thread_running;
 #include <QMessageBox>
 #include <QFocusEvent>
 #include <QApplication>
+#include <QClipboard>
+#include <QMimeData>
 #include <QPushButton>
 #include <QDesktopServices>
 #include <QUrl>
@@ -554,6 +558,139 @@ MainWindow::MainWindow(QWidget *parent)
         perf_dlg->raise();
         perf_dlg->activateWindow();
     });
+
+    /* 86Box Guest Bridge (Clipboard Sync, Outbox/Inbox File Transfer, Discord App Presence). */
+    auto *gbMenu       = ui->menuTools->addMenu(tr("Guest Bridge"));
+    auto *act_gb_stat  = gbMenu->addAction(tr("Status: Not attached"));
+    act_gb_stat->setEnabled(false);
+    gbMenu->addSeparator();
+    auto *act_gb_outbox = gbMenu->addAction(tr("Open Outbox Folder"));
+    auto *act_gb_send   = gbMenu->addAction(tr("Send File to Guest..."));
+    auto *act_gb_clip   = gbMenu->addAction(tr("Sync Host Clipboard Now"));
+
+    connect(gbMenu, &QMenu::aboutToShow, this, [act_gb_stat, act_gb_send, act_gb_clip]() {
+        int  attached  = 0;
+        int  connected = 0;
+        char info[128] = { 0 };
+        char app[128]  = { 0 };
+        guest_bridge_get_status(&attached, &connected, info, sizeof(info), nullptr, 0, app, sizeof(app));
+        if (!attached) {
+            act_gb_stat->setText(tr("Not attached (add on COM1-COM4 in Settings → Ports)"));
+        } else if (!connected) {
+            act_gb_stat->setText(tr("Waiting for 86BoxGuest.exe in VM..."));
+        } else if (app[0]) {
+            act_gb_stat->setText(tr("Connected (%1) — %2").arg(QString::fromUtf8(info), QString::fromUtf8(app)));
+        } else {
+            act_gb_stat->setText(tr("Connected (%1)").arg(QString::fromUtf8(info)));
+        }
+        act_gb_send->setEnabled(connected != 0);
+        act_gb_clip->setEnabled(connected != 0);
+    });
+
+    connect(act_gb_outbox, &QAction::triggered, this, []() {
+        char outbox[1024] = { 0 };
+        guest_bridge_get_status(nullptr, nullptr, nullptr, 0, outbox, sizeof(outbox), nullptr, 0);
+        const QString dir = QString::fromUtf8(outbox);
+        if (!dir.isEmpty()) {
+            static_cast<void>(QDir(dir).mkpath("."));
+            QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+        }
+    });
+
+    connect(act_gb_send, &QAction::triggered, this, [this]() {
+        const QString path = QFileDialog::getOpenFileName(this, tr("Send File to Guest Inbox"));
+        if (path.isEmpty())
+            return;
+        const QByteArray utf8 = path.toUtf8();
+        const int        rc   = guest_bridge_send_file_to_guest(utf8.constData());
+        if (rc == 0) {
+            emit statusBarMessage(tr("Guest Bridge: sending %1...").arg(QFileInfo(path).fileName()));
+        } else if (rc == -6) {
+            emit statusBarMessage(tr("Guest Bridge: another file transfer is already in progress"));
+        } else {
+            emit statusBarMessage(tr("Guest Bridge: failed to start transfer (code %1)").arg(rc));
+        }
+    });
+
+    connect(act_gb_clip, &QAction::triggered, this, [this]() {
+        const auto *clip = QApplication::clipboard();
+        if (!clip)
+            return;
+        const auto *mime = clip->mimeData();
+        if (!mime || !mime->hasText())
+            return;
+        const QByteArray utf8 = clip->text().toUtf8();
+        if (!utf8.isEmpty()) {
+            if (guest_bridge_send_host_clipboard(utf8.constData(), static_cast<size_t>(utf8.size())))
+                emit statusBarMessage(tr("Guest Bridge: synced %1 bytes to guest clipboard").arg(utf8.size()));
+        }
+    });
+
+    if (auto *clip = QApplication::clipboard()) {
+        connect(clip, &QClipboard::dataChanged, this, [this, clip]() {
+            if (gb_applying_guest_clip || !guest_bridge_is_connected())
+                return;
+            const auto *mime = clip->mimeData();
+            if (!mime || !mime->hasText())
+                return;
+            const QByteArray utf8 = clip->text().toUtf8();
+            if (!utf8.isEmpty())
+                guest_bridge_send_host_clipboard(utf8.constData(), static_cast<size_t>(utf8.size()));
+        });
+    }
+
+    {
+        guest_bridge_host_callbacks_t gb_cb {};
+        gb_cb.ctx = this;
+        gb_cb.on_clip_from_guest = [](const char *utf8_text, size_t len, void *ctx) {
+            auto         *mw   = static_cast<MainWindow *>(ctx);
+            const QString text = QString::fromUtf8(utf8_text, static_cast<int>(len));
+            QMetaObject::invokeMethod(mw, [mw, text]() {
+                if (auto *clip = QApplication::clipboard()) {
+                    mw->gb_applying_guest_clip = true;
+                    clip->setText(text);
+                    mw->gb_applying_guest_clip = false;
+                }
+            }, Qt::QueuedConnection);
+        };
+        gb_cb.on_file_received = [](const char *, const char *filename, uint32_t size, void *ctx) {
+            auto         *mw   = static_cast<MainWindow *>(ctx);
+            const QString name = QString::fromUtf8(filename ? filename : "");
+            QMetaObject::invokeMethod(mw, [mw, name, size]() {
+                emit mw->statusBarMessage(tr("Guest Bridge: saved %1 (%2 bytes) to outbox").arg(name).arg(size));
+            }, Qt::QueuedConnection);
+        };
+        gb_cb.on_file_sent = [](const char *filename, int ok, const char *err_msg, void *ctx) {
+            auto         *mw   = static_cast<MainWindow *>(ctx);
+            const QString name = QString::fromUtf8(filename ? filename : "");
+            const QString err  = QString::fromUtf8(err_msg ? err_msg : "");
+            QMetaObject::invokeMethod(mw, [mw, name, ok, err]() {
+                if (ok)
+                    emit mw->statusBarMessage(tr("Guest Bridge: sent %1 to guest inbox").arg(name));
+                else
+                    emit mw->statusBarMessage(tr("Guest Bridge: send %1 failed (%2)").arg(name, err));
+            }, Qt::QueuedConnection);
+        };
+        gb_cb.on_app_changed = [](const char *display_name, const char *exe_name, const char *, void *ctx) {
+            auto         *mw  = static_cast<MainWindow *>(ctx);
+            const QString app = QString::fromUtf8(display_name ? display_name : "");
+            const QString exe = QString::fromUtf8(exe_name ? exe_name : "");
+            QMetaObject::invokeMethod(mw, [mw, app, exe]() {
+                emit mw->vmmGuestAppChanged(app, exe);
+            }, Qt::QueuedConnection);
+        };
+        gb_cb.on_connection_changed = [](int connected, const char *guest_info, void *ctx) {
+            auto         *mw   = static_cast<MainWindow *>(ctx);
+            const QString info = QString::fromUtf8(guest_info ? guest_info : "");
+            QMetaObject::invokeMethod(mw, [mw, connected, info]() {
+                if (connected)
+                    emit mw->statusBarMessage(tr("Guest Bridge connected (%1)").arg(info));
+                else
+                    emit mw->statusBarMessage(tr("Guest Bridge disconnected"));
+            }, Qt::QueuedConnection);
+        };
+        guest_bridge_set_callbacks(&gb_cb);
+    }
 
     connect(this, &MainWindow::forceInterpretationCompleted, this, [this]() {
         const auto fi_icon      = cpu_force_interpreter ? QIcon(":/menuicons/qt/icons/recompiler.ico") : QIcon(":/menuicons/qt/icons/interpreter.ico");
@@ -1721,6 +1858,7 @@ MainWindow::destroyRendererMonitorSlot(int monitor_index)
 
 MainWindow::~MainWindow()
 {
+    guest_bridge_set_callbacks(nullptr);
     delete ui;
 }
 

@@ -142,6 +142,7 @@ VMManagerDiscord::trackSystem(VMManagerSystem *system)
     // Display name, icon and hardware changes
     connect(system, &VMManagerSystem::itemDataChanged, this, &VMManagerDiscord::update);
     connect(system, &VMManagerSystem::configurationChanged, this, &VMManagerDiscord::update);
+    connect(system, &VMManagerSystem::guestAppChanged, this, &VMManagerDiscord::update);
     connect(system, &QObject::destroyed, this, [this, system] {
         tracked.remove(system);
         update();
@@ -331,18 +332,30 @@ VMManagerDiscord::buildActivity(VMManagerSystem *system, int others)
         if (end >= 0)
             machine = machine.mid(end + 2);
     }
-    const auto cpu = system->getDisplayValue(VMManager::Display::Name::CPU);
+    const auto cpu      = system->getDisplayValue(VMManager::Display::Name::CPU);
+    const auto guestApp = system->getGuestApp();
 
     QString details;
     QString status;
     switch (privacy) {
         case Privacy::NameAndHardware:
-            details = system->displayName;
-            status  = machine.isEmpty() ? cpu : QString("%1 · %2").arg(machine, cpu);
+            if (!guestApp.isEmpty()) {
+                details = tr("Playing %1").arg(guestApp);
+                status  = machine.isEmpty() ? QString("%1 · %2").arg(system->displayName, cpu)
+                                            : QString("%1 · %2 · %3").arg(system->displayName, machine, cpu);
+            } else {
+                details = system->displayName;
+                status  = machine.isEmpty() ? cpu : QString("%1 · %2").arg(machine, cpu);
+            }
             break;
         case Privacy::HardwareOnly:
-            details = machine;
-            status  = cpu;
+            if (!guestApp.isEmpty()) {
+                details = tr("Playing %1").arg(guestApp);
+                status  = machine.isEmpty() ? cpu : QString("%1 · %2").arg(machine, cpu);
+            } else {
+                details = machine;
+                status  = cpu;
+            }
             break;
         case Privacy::Minimal:
             details = tr("Using %1").arg(EMU_NAME);

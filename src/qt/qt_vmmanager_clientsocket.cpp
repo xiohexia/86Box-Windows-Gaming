@@ -284,3 +284,12 @@ VMManagerClientSocket::windowActivated() const
 {
     sendMessage(VMManagerProtocol::ClientMessage::WindowActivated);
 }
+
+void
+VMManagerClientSocket::guestAppChanged(const QString &app, const QString &exe) const
+{
+    QJsonObject extra_object;
+    extra_object["app"] = app;
+    extra_object["exe"] = exe;
+    sendMessageWithObject(VMManagerProtocol::ClientMessage::GuestAppChanged, extra_object);
+}

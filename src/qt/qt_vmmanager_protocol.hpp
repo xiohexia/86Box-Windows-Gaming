@@ -57,6 +57,7 @@ public:
         WinIdMessage,
         GlobalConfigurationChanged,
         WindowActivated,
+        GuestAppChanged,
         UnknownMessage,
     };
     Q_ENUM(ClientMessage);

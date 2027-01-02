@@ -87,6 +87,7 @@ signals:
     void vmmRunningStateChanged(VMManagerProtocol::RunningState state);
     void vmmConfigurationChanged();
     void vmmGlobalConfigurationChanged();
+    void vmmGuestAppChanged(const QString &app, const QString &exe);
 public slots:
     void emitVmmSignal();
     void setVmmSupervised(bool supervised);
@@ -286,6 +287,7 @@ private:
 
     bool isNonPause     = false;
     bool window_blocked = false;
+    bool gb_applying_guest_clip = false;
 
     bool skip_exit_confirmation = false;
 };

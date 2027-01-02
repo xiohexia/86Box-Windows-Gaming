@@ -162,6 +162,7 @@ public:
     ProcessStatus               process_status;
     [[nodiscard]] QString       getProcessStatusString() const;
     [[nodiscard]] ProcessStatus getProcessStatus() const;
+    [[nodiscard]] QString       getGuestApp() const { return guest_app; }
 
 signals:
     void windowStatusChanged();
@@ -170,6 +171,7 @@ signals:
     void configurationChanged(VMManagerSystem *sysconfig);
     void globalConfigurationChanged();
     void windowActivated();
+    void guestAppChanged();
 
 private:
     void loadSettings();
@@ -188,6 +190,7 @@ private:
     QDir screenshot_directory;
 
     QString   unique_name;
+    QString   guest_app;
     QDateTime lastUsedTimestamp;
 
     VMManagerServerSocket            *socket_server;

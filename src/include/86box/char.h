@@ -33,7 +33,8 @@ enum { /* port hotunpluggability tracking */
 enum { /* device flags */
        CHAR_LPT_USESTROBE = 0x1, /* only issue SPP write when STROBE is asserted */
        CHAR_LPT_NIBBLE    = 0x2, /* use nibble/4-bit/LapLink system for bidirectional communication over SPP */
-       CHAR_LPT_PTI       = 0x4  /* emulate Parallel Technologies DirectParallel FAST (Windows DCC) active cable */
+       CHAR_LPT_PTI       = 0x4, /* emulate Parallel Technologies DirectParallel FAST (Windows DCC) active cable */
+       CHAR_COM_IDLE_BACKOFF = 0x8 /* UART may back off RX polling to 2 ms while read() returns 0 */
 };
 
 enum { /* port types */
@@ -161,6 +162,7 @@ extern const device_t char_loopback_com_device;
 extern const device_t char_loopback_lpt_device;
 extern const device_t char_fujinet_com_device;
 extern const device_t char_midi_com_device;
+extern const device_t char_guest_bridge_com_device;
 #ifdef USE_AUTOMATION
 extern const device_t char_automation_com_device;
 #endif
