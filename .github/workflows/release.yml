@@ -75,7 +75,7 @@ jobs:
           set -euo pipefail
           pacman -S --noconfirm --needed mingw-w64-i686-gcc
           mkdir -p tools/guest_agent/build
-          /mingw32/bin/i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
+          PATH="/mingw32/bin:$PATH" /mingw32/bin/i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
             -Isrc/include \
             -march=i586 -mno-mmx -mno-sse -mno-sse2 -mfpmath=387 \
             -fno-stack-protector -fno-ident -fno-asynchronous-unwind-tables \
