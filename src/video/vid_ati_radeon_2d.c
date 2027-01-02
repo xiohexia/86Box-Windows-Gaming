@@ -242,13 +242,14 @@ r100_bpp_mask(int bpp)
  * Returns: 0 = draw normally, 1 = reject (skip pixel),
  *          2 = CLR_CMP_FCN_SRC 7 match (store src ^ dp_src_frgd_clr).
  * Per ATI RRG (CLR_CMP_CNTL):
- *   bits [2:0]   CLR_CMP_FCN_SRC: 0=always draw, 1=never draw,
- *                                 4=draw if EQ (reject NE),
- *                                 5=draw if NE (reject EQ),
+ *   bits [2:0]   CLR_CMP_FCN_SRC: 0=FALSE (never reject / always draw),
+ *                                 1=TRUE  (always reject / never draw),
+ *                                 4=EQ    (reject if src == key; src color-key),
+ *                                 5=NE    (reject if src != key),
  *                                 7=XOR src with dp_src_frgd_clr if EQ.
- *   bits [10:8]  CLR_CMP_FCN_DST: 0=always draw, 1=never draw,
- *                                 4=draw if EQ (reject NE),
- *                                 5=draw if NE (reject EQ).
+ *   bits [10:8]  CLR_CMP_FCN_DST: 0=FALSE (never reject), 1=TRUE (always reject),
+ *                                 4=EQ    (reject if dst == key),
+ *                                 5=NE    (reject if dst != key).
  *   bits [25:24] CLR_CMP_SRC:     0=DST only, 1=SRC only, 2=BOTH, 3=always draw. */
 static int
 r100_clr_cmp_eval(const radeon_t *dev, uint32_t src, uint32_t dst, int bpp)
@@ -265,14 +266,14 @@ r100_clr_cmp_eval(const radeon_t *dev, uint32_t src, uint32_t dst, int bpp)
 
     if ((sel == 1u || sel == 2u) && fs != 0u) {
         int eq = ((src & msk) == (dev->clr_cmp_clr_src & msk));
-        if (fs == 1u || (fs == 4u && !eq) || (fs == 5u && eq))
+        if (fs == 1u || (fs == 4u && eq) || (fs == 5u && !eq))
             return 1;
         if (fs == 7u && eq)
             flip = 1;
     }
     if ((sel == 0u || sel == 2u) && fd != 0u) {
         int eq = ((dst & msk) == (dev->clr_cmp_clr_dst & msk));
-        if (fd == 1u || (fd == 4u && !eq) || (fd == 5u && eq))
+        if (fd == 1u || (fd == 4u && eq) || (fd == 5u && !eq))
             return 1;
     }
     return flip ? 2 : 0;
@@ -390,8 +391,14 @@ r100_2d_sync_3d(radeon_t *dev, int skip_fc_materialize_dst, int uses_src)
     radeon_3d_rt_dims(dev, &rt_w, &rt_h);
     uint32_t col_p   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
     uint32_t zb_p    = dev->r3d.rb3d_depthpitch & RADEON_DEPTHPITCH_MASK;
-    uint32_t col_sz  = (col_p ? col_p : (rt_w ? rt_w : 1024u)) * 4u * (rt_h ? rt_h : 768u);
-    uint32_t zb_sz   = (zb_p ? zb_p : (rt_w ? rt_w : 1024u)) * 4u * (rt_h ? rt_h : 768u);
+    uint32_t col_fmt = (dev->r3d.rb3d_cntl >> RADEON_RB3D_COLOR_FORMAT_SHIFT) & 0x0fu;
+    uint32_t col_cpp = (col_fmt == RADEON_COLOR_FORMAT_RGB332 || col_fmt == RADEON_COLOR_FORMAT_Y8) ? 1u
+        : ((col_fmt == RADEON_COLOR_FORMAT_RGB565 || col_fmt == RADEON_COLOR_FORMAT_ARGB1555
+            || col_fmt == RADEON_COLOR_FORMAT_ARGB4444) ? 2u : 4u);
+    uint32_t zb_fmt  = dev->r3d.rb3d_zstencilcntl & RADEON_DEPTH_FORMAT_MASK;
+    uint32_t zb_cpp  = (zb_fmt == RADEON_DEPTH_FORMAT_16BIT_INT_Z) ? 2u : 4u;
+    uint32_t col_sz  = (col_p ? col_p : (rt_w ? rt_w : 1024u)) * col_cpp * (rt_h ? rt_h : 768u);
+    uint32_t zb_sz   = (zb_p ? zb_p : (rt_w ? rt_w : 1024u)) * zb_cpp * (rt_h ? rt_h : 768u);
 
     int      ydir  = (dev->dp_cntl & RADEON_DST_Y_TOP_TO_BOTTOM) ? 1 : -1;
     int      h     = (dev->dst_height > 0) ? dev->dst_height : 1;

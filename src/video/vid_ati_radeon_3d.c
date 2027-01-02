@@ -478,10 +478,10 @@ radeon_3d_rt_dims(const radeon_t *dev, uint32_t *out_w, uint32_t *out_h)
     uint32_t re_w = dev->r3d.re_width_height & 0x7ffu;
     uint32_t re_h = (dev->r3d.re_width_height >> 16) & 0x7ffu;
 
-    if (re_w > 0u && (re_w & 1u) && (cp == 0u || cp >= re_w + 1u)) {
+    if (re_w > 0u && (re_w & 1u) && (cp == 0u || cp >= re_w + 1u))
         re_w += 1u;
+    if (re_h > 0u && (re_h & 1u))
         re_h += 1u;
-    }
 
     uint32_t disp_w = (dev->svga.hdisp >= 320) ? (uint32_t) dev->svga.hdisp : 0u;
     uint32_t disp_h = (dev->svga.dispend >= 200) ? (uint32_t) dev->svga.dispend : 0u;
@@ -4093,10 +4093,66 @@ r200_3d_submit_verts(radeon_t *dev, uint32_t op, uint32_t vf_cntl,
                    verts[0].attr[6][0], verts[0].attr[6][1]);
     }
 
+    /* Catalyst 6.2 R200 dual-pipe color clear: splits a solid color clear horizontally
+       across both render pipes at double fillrate -- the color pipe writes rows [y0, y1)
+       to RB3D_COLOROFFSET while the Z pipe simultaneously writes the same clear color to
+       RB3D_DEPTHOFFSET = col_off + dy * row_bytes (Z_ENABLE=1, Z_TEST=ALWAYS,
+       Z_WRITE_ENABLE=0, bit 31 set, matching pitch & bpp, non-zero RB3D_PLANEMASK).
+       Expand the quad vertically by +dy and mask off Z_ENABLE so Vulkan clears the full
+       target without binding the color midpoint as a depth buffer. */
+    uint32_t saved_rb3d_cntl = dev->r3d.rb3d_cntl;
+    int      dual_pipe_clear = 0;
+    if (!tcl_en && op == RADEON_PKT3_3D_DRAW_IMMD
+        && prim_type == RADEON_VF_PRIM_TYPE_RECTANGLE_LIST && out_verts == 4u
+        && (dev->r3d.rb3d_cntl & (RADEON_Z_ENABLE | RADEON_STENCIL_ENABLE | RADEON_ALPHA_BLEND_ENABLE)) == RADEON_Z_ENABLE
+        && dev->r3d.rb3d_planemask != 0u
+        && (dev->r3d.se_cntl & RADEON_DIFFUSE_SHADE_MASK) == RADEON_DIFFUSE_SHADE_SOLID
+        && !(dev->r200.se_vte_cntl & (R200_VPORT_Y_SCALE_ENA | R200_VPORT_Y_OFFSET_ENA))
+        && !(dev->r3d.rb3d_zstencilcntl & RADEON_Z_WRITE_ENABLE)
+        && (dev->r3d.rb3d_zstencilcntl & 0x80000000u)
+        && ((dev->r3d.rb3d_zstencilcntl >> RADEON_Z_TEST_SHIFT) & 7u) == 7u) {
+        uint32_t col_off = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
+        uint32_t zb_off  = dev->r3d.rb3d_depthoffset & RADEON_COLOROFFSET_MASK;
+        uint32_t col_p   = dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK;
+        uint32_t zb_p    = dev->r3d.rb3d_depthpitch & RADEON_DEPTHPITCH_MASK;
+        uint32_t col_fmt = (dev->r3d.rb3d_cntl >> RADEON_RB3D_COLOR_FORMAT_SHIFT) & 0x0fu;
+        uint32_t col_cpp = (col_fmt == RADEON_COLOR_FORMAT_RGB332 || col_fmt == RADEON_COLOR_FORMAT_Y8) ? 1u
+            : ((col_fmt == RADEON_COLOR_FORMAT_RGB565 || col_fmt == RADEON_COLOR_FORMAT_ARGB1555
+                || col_fmt == RADEON_COLOR_FORMAT_ARGB4444) ? 2u : 4u);
+        uint32_t zb_fmt  = dev->r3d.rb3d_zstencilcntl & RADEON_DEPTH_FORMAT_MASK;
+        uint32_t zb_cpp  = (zb_fmt == RADEON_DEPTH_FORMAT_16BIT_INT_Z) ? 2u : 4u;
+        uint32_t row_b   = col_p * col_cpp;
+        if (col_p > 0u && col_p == zb_p && col_cpp == zb_cpp && row_b > 0u
+            && zb_off > col_off && ((zb_off - col_off) % row_b) == 0u
+            && fabsf(verts[0].attr[0][3] - 1.0f) < 1e-4f) {
+            uint32_t rt_w = 0u, rt_h = 0u;
+            radeon_3d_rt_dims(dev, &rt_w, &rt_h);
+            uint32_t dy    = (zb_off - col_off) / row_b;
+            float    min_y = verts[0].attr[0][1];
+            float    max_y = verts[0].attr[0][1];
+            for (uint32_t k = 1u; k < 4u; k++) {
+                if (verts[k].attr[0][1] < min_y) min_y = verts[k].attr[0][1];
+                if (verts[k].attr[0][1] > max_y) max_y = verts[k].attr[0][1];
+            }
+            if (dy > 0u && dy <= rt_h && max_y > min_y
+                && (float) dy <= (max_y - min_y) + 1.5f
+                && max_y + (float) dy <= (float) rt_h + 1.5f) {
+                for (uint32_t k = 0u; k < 4u; k++) {
+                    if (verts[k].attr[0][1] >= max_y - 0.5f)
+                        verts[k].attr[0][1] += (float) dy;
+                }
+                dev->r3d.rb3d_cntl &= ~RADEON_Z_ENABLE;
+                dual_pipe_clear     = 1;
+            }
+        }
+    }
+
     if (num_inds > 0u || out_verts > 0u) {
         radeon_vk_draw(dev, vk_prim, tcl_en, 6 /* R200 256B vertex */,
                        verts, out_verts, (num_inds > 0u) ? inds : NULL, num_inds, 0);
     }
+    if (dual_pipe_clear)
+        dev->r3d.rb3d_cntl = saved_rb3d_cntl;
 }
 
 static void

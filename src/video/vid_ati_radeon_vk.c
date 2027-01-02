@@ -5107,41 +5107,42 @@ radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en, int compact_vtx,
         ? !!(dev->r200.re_cntl & R200_RE_SCISSOR_ENABLE)
         : !!(dev->r3d.pp_cntl & RADEON_SCISSOR_ENABLE);
 
-    if (scissor_on) {
-        if (dev->r3d.re_width_height != 0u) {
-            int32_t rx0 = (int32_t) (dev->r3d.re_top_left & 0x7ffu);
-            int32_t ry0 = (int32_t) ((dev->r3d.re_top_left >> 16) & 0x7ffu);
-            int32_t rx1 = (int32_t) (dev->r3d.re_width_height & 0x7ffu) + 1;
-            int32_t ry1 = (int32_t) ((dev->r3d.re_width_height >> 16) & 0x7ffu) + 1;
-            if (rx0 > sx0) sx0 = rx0;
-            if (ry0 > sy0) sy0 = ry0;
-            if (rx1 < sx1) sx1 = rx1;
-            if (ry1 < sy1) sy1 = ry1;
-        }
-        if (dev->is_r200) {
-            for (int sc_i = 0; sc_i < 3; sc_i++) {
-                if ((dev->r200.re_aux_scissor_cntl & (R200_SCISSOR_ENABLE_0 << sc_i))
-                    && dev->r200.re_scissor_br[sc_i] != 0u) {
-                    int32_t cx0 = (int32_t) (dev->r200.re_scissor_tl[sc_i] & 0x7ffu);
-                    int32_t cy0 = (int32_t) ((dev->r200.re_scissor_tl[sc_i] >> 16) & 0x7ffu);
-                    int32_t cx1 = (int32_t) (dev->r200.re_scissor_br[sc_i] & 0x7ffu) + 1;
-                    int32_t cy1 = (int32_t) ((dev->r200.re_scissor_br[sc_i] >> 16) & 0x7ffu) + 1;
-                    if (cx0 > sx0) sx0 = cx0;
-                    if (cy0 > sy0) sy0 = cy0;
-                    if (cx1 < sx1) sx1 = cx1;
-                    if (cy1 < sy1) sy1 = cy1;
-                }
+    if (scissor_on && dev->r3d.re_width_height != 0u) {
+        int32_t rx0 = (int32_t) (dev->r3d.re_top_left & 0x7ffu);
+        int32_t ry0 = (int32_t) ((dev->r3d.re_top_left >> 16) & 0x7ffu);
+        int32_t rx1 = (int32_t) (dev->r3d.re_width_height & 0x7ffu) + 1;
+        int32_t ry1 = (int32_t) ((dev->r3d.re_width_height >> 16) & 0x7ffu) + 1;
+        if (rx0 > sx0) sx0 = rx0;
+        if (ry0 > sy0) sy0 = ry0;
+        if (rx1 < sx1) sx1 = rx1;
+        if (ry1 < sy1) sy1 = ry1;
+    }
+    if (dev->is_r200) {
+        /* R200 aux scissors 0..2 are gated independently by RE_AUX_SCISSOR_CNTL bits 28..30
+           (e.g. Catalyst D3D9 SetScissorRect sets RE_AUX_SCISSOR_CNTL without RE_CNTL.SCISSOR_ENABLE). */
+        for (int sc_i = 0; sc_i < 3; sc_i++) {
+            if ((dev->r200.re_aux_scissor_cntl & (R200_SCISSOR_ENABLE_0 << sc_i))
+                && !(dev->r200.re_aux_scissor_cntl & (1u << (24u + (uint32_t) sc_i)))
+                && dev->r200.re_scissor_br[sc_i] != 0u) {
+                int32_t cx0 = (int32_t) (dev->r200.re_scissor_tl[sc_i] & 0x7ffu);
+                int32_t cy0 = (int32_t) ((dev->r200.re_scissor_tl[sc_i] >> 16) & 0x7ffu);
+                int32_t cx1 = (int32_t) (dev->r200.re_scissor_br[sc_i] & 0x7ffu) + 1;
+                int32_t cy1 = (int32_t) ((dev->r200.re_scissor_br[sc_i] >> 16) & 0x7ffu) + 1;
+                if (cx0 > sx0) sx0 = cx0;
+                if (cy0 > sy0) sy0 = cy0;
+                if (cx1 < sx1) sx1 = cx1;
+                if (cy1 < sy1) sy1 = cy1;
             }
-        } else if (dev->r3d.re_scissor_br != 0u) {
-            int32_t cx0 = (int32_t) (dev->r3d.re_scissor_tl & 0x7ffu);
-            int32_t cy0 = (int32_t) ((dev->r3d.re_scissor_tl >> 16) & 0x7ffu);
-            int32_t cx1 = (int32_t) (dev->r3d.re_scissor_br & 0x7ffu) + 1;
-            int32_t cy1 = (int32_t) ((dev->r3d.re_scissor_br >> 16) & 0x7ffu) + 1;
-            if (cx0 > sx0) sx0 = cx0;
-            if (cy0 > sy0) sy0 = cy0;
-            if (cx1 < sx1) sx1 = cx1;
-            if (cy1 < sy1) sy1 = cy1;
         }
+    } else if (scissor_on && dev->r3d.re_scissor_br != 0u) {
+        int32_t cx0 = (int32_t) (dev->r3d.re_scissor_tl & 0x7ffu);
+        int32_t cy0 = (int32_t) ((dev->r3d.re_scissor_tl >> 16) & 0x7ffu);
+        int32_t cx1 = (int32_t) (dev->r3d.re_scissor_br & 0x7ffu) + 1;
+        int32_t cy1 = (int32_t) ((dev->r3d.re_scissor_br >> 16) & 0x7ffu) + 1;
+        if (cx0 > sx0) sx0 = cx0;
+        if (cy0 > sy0) sy0 = cy0;
+        if (cx1 < sx1) sx1 = cx1;
+        if (cy1 < sy1) sy1 = cy1;
     }
 
     if (sx0 < 0) sx0 = 0;
