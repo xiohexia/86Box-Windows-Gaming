@@ -505,6 +505,12 @@
 #define UOP_FRNDINT        (UOP_TYPE_PARAMS_REGS | 0xe2)
 /*UOP_FPU_CALL - dest_reg_D = fn(src_reg_a_D [, src_reg_b_D]) via C math helper*/
 #define UOP_FPU_CALL       (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_POINTER | 0xe3 | UOP_TYPE_ORDER_BARRIER)
+/*UOP_SHIFT_CL_FLAGS - if (src_reg_c != 0) write lazy shift flags
+  (flags_op1 = src_reg_a, flags_res = src_reg_b, flags_op2 = src_reg_c,
+  flags_op = imm_data) directly to cpu_state without spilling unrelated regs*/
+#define UOP_SHIFT_CL_FLAGS (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | UOP_TYPE_ORDER_BARRIER | 0xe4)
+/*UOP_ADD_DF_STEP - dest_reg = src_reg_a + ((src_reg_b & D_FLAG) ? -imm_data : +imm_data)*/
+#define UOP_ADD_DF_STEP    (UOP_TYPE_PARAMS_REGS | UOP_TYPE_PARAMS_IMM | 0xe5)
 
 #define UOP_MAX            0xe8
 
@@ -1661,6 +1667,8 @@ uop_gen_mem_seg_addr_src_imm(uint32_t uop_type, ir_data_t *ir, int seg_reg, int 
 #define uop_BSR(ir, dst_reg, src_reg, old_reg)                           uop_gen_reg_dst_src2(UOP_BSR, ir, dst_reg, src_reg, old_reg)
 #define uop_DIV32(ir, dst_reg, lo_reg, hi_reg, div_reg, p)               uop_gen_reg_dst_src3_pointer(UOP_DIV32, ir, dst_reg, lo_reg, hi_reg, div_reg, p)
 #define uop_IDIV32(ir, dst_reg, lo_reg, hi_reg, div_reg, p)              uop_gen_reg_dst_src3_pointer(UOP_IDIV32, ir, dst_reg, lo_reg, hi_reg, div_reg, p)
+#define uop_SHIFT_CL_FLAGS(ir, old_reg, new_reg, cnt_reg, flags_op_imm)  uop_gen_reg_src3_imm(UOP_SHIFT_CL_FLAGS, ir, old_reg, new_reg, cnt_reg, flags_op_imm)
+#define uop_ADD_DF_STEP(ir, dst_reg, src_reg, flags_reg, step)           uop_gen_reg_dst_src2_imm(UOP_ADD_DF_STEP, ir, dst_reg, src_reg, flags_reg, step)
 
 #ifdef DEBUG_EXTRA
 #    define uop_LOG_INSTR(ir, imm) uop_gen_imm(UOP_LOG_INSTR, ir, imm)
@@ -1713,6 +1721,9 @@ void codegen_direct_write_double_stack(codeblock_t *block, int stack_offset, int
 void codegen_set_jump_dest(codeblock_t *block, void *p);
 
 void codegen_direct_write_8_imm(codeblock_t *block, void *p, uint8_t imm_data);
+#ifdef CODEGEN_BACKEND_HAS_MOV_IMM_ST_BYTE
+void codegen_direct_write_st_8_imm(codeblock_t *block, void *base, int reg_idx, uint8_t imm_data);
+#endif
 void codegen_direct_write_16_imm(codeblock_t *block, void *p, uint16_t imm_data);
 void codegen_direct_write_32_imm(codeblock_t *block, void *p, uint32_t imm_data);
 void codegen_direct_write_32_imm_stack(codeblock_t *block, int stack_offset, uint32_t imm_data);

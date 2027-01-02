@@ -1008,6 +1008,35 @@ ropD3_l(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fetc
     if ((fetchdat & 0xc0) == 0xc0) {
         int dest_reg = fetchdat & 7;
 
+#ifdef CODEGEN_BACKEND_HAS_SHIFT_CL_FLAGS
+        switch (fetchdat & 0x38) {
+            case 0x20:
+            case 0x30: /*SHL*/
+                uop_MOV(ir, IREG_temp0, IREG_32(dest_reg));
+                uop_SHL(ir, IREG_32(dest_reg), IREG_32(dest_reg), IREG_temp2);
+                uop_SHIFT_CL_FLAGS(ir, IREG_temp0, IREG_32(dest_reg), IREG_temp2, FLAGS_SHL32);
+                codegen_flags_changed = 0;
+                return op_pc + 1;
+
+            case 0x28: /*SHR*/
+                uop_MOV(ir, IREG_temp0, IREG_32(dest_reg));
+                uop_SHR(ir, IREG_32(dest_reg), IREG_32(dest_reg), IREG_temp2);
+                uop_SHIFT_CL_FLAGS(ir, IREG_temp0, IREG_32(dest_reg), IREG_temp2, FLAGS_SHR32);
+                codegen_flags_changed = 0;
+                return op_pc + 1;
+
+            case 0x38: /*SAR*/
+                uop_MOV(ir, IREG_temp0, IREG_32(dest_reg));
+                uop_SAR(ir, IREG_32(dest_reg), IREG_32(dest_reg), IREG_temp2);
+                uop_SHIFT_CL_FLAGS(ir, IREG_temp0, IREG_32(dest_reg), IREG_temp2, FLAGS_SAR32);
+                codegen_flags_changed = 0;
+                return op_pc + 1;
+
+            default:
+                break;
+        }
+#endif
+
         jump_uop = uop_CMP_IMM_JZ_DEST(ir, IREG_temp2, 0);
         switch (fetchdat & 0x38) {
             case 0x00: /*ROL*/

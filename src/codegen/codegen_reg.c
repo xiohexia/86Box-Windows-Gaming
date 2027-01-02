@@ -384,6 +384,22 @@ ireg_mark_if_byte(ir_reg_t r)
     }
 }
 
+static inline void
+ireg_temp_mark_wider_src(const ir_data_t *ir, ir_reg_t r)
+{
+    if (ir_reg_is_invalid(r) || !r.version || !codegen_reg_is_temp(r.reg))
+        return;
+    const int id = IREG_GET_REG(r.reg);
+    if (ireg_data[id].type != REG_INTEGER)
+        return;
+    const int sz = IREG_GET_SIZE(r.reg);
+    const int w_uop = reg_version[id][r.version].parent_uop;
+    const int w_sz  = (w_uop < ir->wr_pos) ? IREG_GET_SIZE(ir->uops[w_uop].dest_reg_a.reg) : IREG_SIZE_L;
+
+    if ((sz == IREG_SIZE_L) || (sz == IREG_SIZE_BH) || ((sz == IREG_SIZE_W) && (w_sz == IREG_SIZE_B)))
+        reg_version[id][r.version].flags |= REG_FLAGS_WIDER_USE;
+}
+
 void
 codegen_reg_scan_byte_access(const ir_data_t *ir)
 {
@@ -398,6 +414,23 @@ codegen_reg_scan_byte_access(const ir_data_t *ir)
         ireg_mark_if_byte(u->src_reg_a);
         ireg_mark_if_byte(u->src_reg_b);
         ireg_mark_if_byte(u->src_reg_c);
+        if (!ir_reg_is_invalid(u->dest_reg_a) && codegen_reg_is_temp(u->dest_reg_a.reg))
+            reg_version[IREG_GET_REG(u->dest_reg_a.reg)][u->dest_reg_a.version].flags &= (uint8_t) ~REG_FLAGS_WIDER_USE;
+    }
+    for (int c = ir->wr_pos - 1; c >= 0; c--) {
+        const uop_t *u = &ir->uops[c];
+
+        if ((u->type & UOP_MASK) == UOP_INVALID)
+            continue;
+        ireg_temp_mark_wider_src(ir, u->src_reg_a);
+        ireg_temp_mark_wider_src(ir, u->src_reg_b);
+        ireg_temp_mark_wider_src(ir, u->src_reg_c);
+        if (!ir_reg_is_invalid(u->dest_reg_a) && (u->dest_reg_a.version > 1) && codegen_reg_is_temp(u->dest_reg_a.reg)) {
+            const int id = IREG_GET_REG(u->dest_reg_a.reg);
+            if ((ireg_data[id].type == REG_INTEGER) && !reg_is_native_size(u->dest_reg_a)
+                && (reg_version[id][u->dest_reg_a.version].flags & REG_FLAGS_WIDER_USE))
+                reg_version[id][u->dest_reg_a.version - 1].flags |= REG_FLAGS_WIDER_USE;
+        }
     }
 }
 
@@ -823,7 +856,11 @@ codegen_reg_can_write_imm(const codeblock_t *block, ir_reg_t ir_reg)
             return 1;
 
         case REG_FPU_ST_BYTE:
+#    ifdef CODEGEN_BACKEND_HAS_MOV_IMM_ST_BYTE
+            return 1;
+#    else
             return (block->flags & CODEBLOCK_STATIC_TOP) != 0;
+#    endif
 
         default:
             return 0;
@@ -846,11 +883,14 @@ codegen_reg_write_imm(codeblock_t *block, ir_reg_t ir_reg, uint32_t imm_data)
             break;
 
         case REG_FPU_ST_BYTE:
-#    ifndef RELEASE_BUILD
-            if (!(block->flags & CODEBLOCK_STATIC_TOP))
+            if (block->flags & CODEBLOCK_STATIC_TOP)
+                codegen_direct_write_8_imm(block, &cpu_state.tag[reg_idx - IREG_tag0], imm_data);
+            else
+#    ifdef CODEGEN_BACKEND_HAS_MOV_IMM_ST_BYTE
+                codegen_direct_write_st_8_imm(block, &cpu_state.tag[0], reg_idx - IREG_tag0, imm_data);
+#    else
                 fatal("codegen_reg_write_imm - REG_FPU_ST_BYTE non-static\n");
 #    endif
-            codegen_direct_write_8_imm(block, &cpu_state.tag[reg_idx - IREG_tag0], imm_data);
             break;
 
         case REG_WORD:
@@ -1276,8 +1316,16 @@ codegen_reg_alloc_write_reg(codeblock_t *block, ir_reg_t ir_reg)
     int             c;
 
     /*An x87 tag is a byte written as 32 bits, the whole of its host register:
-      nothing of the old one is left to read in*/
-    if (!reg_is_native_size(ir_reg) && !((ireg_data[IREG_GET_REG(ir_reg.reg)].native_size == REG_FPU_ST_BYTE) && (IREG_GET_SIZE(ir_reg.reg) == IREG_SIZE_L))) {
+      nothing of the old one is left to read in. Likewise, a REG_POINTER write
+      (e.g. UOP_MOV_PTR to IREG_ea_seg) writes all 64 bits, and a volatile
+      temporary written at B/W width whose upper bits are never read needs no
+      parent stack reload.*/
+    const int skip_parent_reload = ((ireg_data[IREG_GET_REG(ir_reg.reg)].native_size == REG_FPU_ST_BYTE) && (IREG_GET_SIZE(ir_reg.reg) == IREG_SIZE_L))
+                                   || (ireg_data[IREG_GET_REG(ir_reg.reg)].native_size == REG_POINTER)
+                                   || (codegen_reg_is_temp(ir_reg.reg)
+                                       && ((IREG_GET_SIZE(ir_reg.reg) == IREG_SIZE_B) || (IREG_GET_SIZE(ir_reg.reg) == IREG_SIZE_W))
+                                       && !(reg_version[IREG_GET_REG(ir_reg.reg)][ir_reg.version].flags & REG_FLAGS_WIDER_USE));
+    if (!reg_is_native_size(ir_reg) && !skip_parent_reload) {
         /*Read in parent register so we can do partial accesses to it*/
         ir_reg_t parent_reg;
 
@@ -1352,7 +1400,47 @@ codegen_reg_is_loaded(ir_reg_t ir_reg)
     }
     return 0;
 }
+
+#    ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
+/*Return 1 if a dead native-size UOP_MOV_IMM can bypass host-register
+  allocation and defer directly to lazy_pending. For REG_FPU_ST_BYTE (x87
+  tags, which have no partial sub-registers), drop any dead host slot holding
+  an older version so we free a precious GPR and let subsequent tag stores
+  (e.g. FLD->FSTP) overwrite the deferred immediate with zero hot insns.*/
+int
+codegen_reg_try_drop_for_imm(ir_reg_t ir_reg)
+{
+    const int       ireg    = IREG_GET_REG(ir_reg.reg);
+    host_reg_set_t *reg_set = get_reg_set(ir_reg);
+    uint16_t        slots   = reg_set->slots[ireg];
+
+    if (!slots)
+        return 1;
+    if (ireg_data[ireg].native_size != REG_FPU_ST_BYTE)
+        return 0;
+    for (uint16_t s = slots; s; s &= s - 1) {
+        int c = __builtin_ctz(s);
+
+        if ((reg_set->regs[c].version > ir_reg.version - 1)
+            || reg_version[ireg][reg_set->regs[c].version].refcount)
+            return 0;
+    }
+    for (uint16_t s = slots; s; s &= s - 1) {
+        int c = __builtin_ctz(s);
+
+        host_reg_assign(reg_set, c, invalid_ir_reg);
+        reg_set->dirty[c] = 0;
+    }
+    return 1;
+}
+#    endif
 #endif
+
+int
+codegen_reg_has_slot(int ireg)
+{
+    return host_reg_set.slots[IREG_GET_REG(ireg)] != 0;
+}
 
 void
 codegen_reg_rename(codeblock_t *block, ir_reg_t src, ir_reg_t dst, int src_dead)
@@ -1444,6 +1532,59 @@ codegen_reg_flush(UNUSED(ir_data_t *ir), codeblock_t *block)
             codegen_reg_writeback(reg_set, block, c, 0);
         }
         if (reg_set->reg_list[c].flags & HOST_REG_FLAG_VOLATILE) {
+            host_reg_assign(reg_set, c, invalid_ir_reg);
+            reg_set->dirty[c] = 0;
+        }
+    }
+}
+
+static inline int
+ireg_is_lazy_flag_field(int ireg)
+{
+    return (ireg == IREG_flags_op) || (ireg == IREG_flags_res) || (ireg == IREG_flags_op1) || (ireg == IREG_flags_op2);
+}
+
+void
+codegen_reg_flush_flags_helper(UNUSED(ir_data_t *ir), codeblock_t *block, int flush_flags_reg, int inv_mask, int may_call_c)
+{
+    host_reg_set_t *reg_set;
+    int             c;
+
+#ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
+    lazy_pending_store_overlapping(block, IREG_flags_op);
+    lazy_pending_store_overlapping(block, IREG_flags_res);
+    lazy_pending_store_overlapping(block, IREG_flags_op1);
+    lazy_pending_store_overlapping(block, IREG_flags_op2);
+    if (flush_flags_reg)
+        lazy_pending_store_overlapping(block, IREG_flagsx);
+#endif
+
+    reg_set = &host_reg_set;
+    for (c = 0; c < reg_set->nr_regs; c++) {
+        if (ir_reg_is_invalid(reg_set->regs[c]))
+            continue;
+        const int ireg    = IREG_GET_REG(reg_set->regs[c].reg);
+        const int is_lazy = ireg_is_lazy_flag_field(ireg);
+        const int is_fl   = (ireg == IREG_flagsx);
+        const int is_vol  = may_call_c && ((reg_set->reg_list[c].flags & HOST_REG_FLAG_VOLATILE) != 0);
+
+        if (is_lazy || (flush_flags_reg && is_fl) || is_vol) {
+            if (reg_set->dirty[c])
+                codegen_reg_writeback(reg_set, block, c, 0);
+            if (is_vol || ((inv_mask & 1) && is_lazy) || ((inv_mask & 2) && is_fl)) {
+                host_reg_assign(reg_set, c, invalid_ir_reg);
+                reg_set->dirty[c] = 0;
+            }
+        }
+    }
+
+    if (may_call_c) {
+        reg_set = &host_fp_reg_set;
+        for (c = 0; c < reg_set->nr_regs; c++) {
+            if (!(reg_set->reg_list[c].flags & HOST_REG_FLAG_VOLATILE))
+                continue;
+            if (!ir_reg_is_invalid(reg_set->regs[c]) && reg_set->dirty[c])
+                codegen_reg_writeback(reg_set, block, c, 0);
             host_reg_assign(reg_set, c, invalid_ir_reg);
             reg_set->dirty[c] = 0;
         }

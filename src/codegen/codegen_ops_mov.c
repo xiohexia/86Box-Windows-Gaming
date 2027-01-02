@@ -1054,6 +1054,22 @@ string_common(codeblock_t *block, ir_data_t *ir, uint8_t opcode, uint32_t op_32,
         uop_MEM_STORE_REG(ir, IREG_ES_base, IREG_temp1, t0);
     }
 
+    /*Step [E]SI/[E]DI by +size (DF=0) or -size (DF=1)*/
+#ifdef CODEGEN_BACKEND_HAS_DF_STEP
+    (void) shift;
+    if (kind != STR_STOS) {
+        if (a32)
+            uop_ADD_DF_STEP(ir, IREG_ESI, IREG_ESI, IREG_flags, size);
+        else
+            uop_ADD_DF_STEP(ir, IREG_SI, IREG_SI, IREG_flags, size);
+    }
+    if (kind != STR_LODS) {
+        if (a32)
+            uop_ADD_DF_STEP(ir, IREG_EDI, IREG_EDI, IREG_flags, size);
+        else
+            uop_ADD_DF_STEP(ir, IREG_DI, IREG_DI, IREG_flags, size);
+    }
+#else
     /*temp2 = size - (DF ? 2 * size : 0)*/
     uop_MOVZX(ir, IREG_temp2, IREG_flags);
     uop_SHR_IMM(ir, IREG_temp2, IREG_temp2, 10);
@@ -1073,6 +1089,7 @@ string_common(codeblock_t *block, ir_data_t *ir, uint8_t opcode, uint32_t op_32,
         else
             uop_ADD(ir, IREG_DI, IREG_DI, IREG_temp2_W);
     }
+#endif
 
     return op_pc;
 }
@@ -1151,6 +1168,20 @@ string_compare(codeblock_t *block, ir_data_t *ir, uint8_t opcode, uint32_t op_32
     uop_MOV_IMM(ir, IREG_flags_op, (size == 1) ? FLAGS_SUB8 : ((size == 2) ? FLAGS_SUB16 : FLAGS_SUB32));
     codegen_flags_changed = 1;
 
+    /*Step [E]SI/[E]DI by +size (DF=0) or -size (DF=1)*/
+#ifdef CODEGEN_BACKEND_HAS_DF_STEP
+    (void) shift;
+    if (is_cmps) {
+        if (a32)
+            uop_ADD_DF_STEP(ir, IREG_ESI, IREG_ESI, IREG_flags, size);
+        else
+            uop_ADD_DF_STEP(ir, IREG_SI, IREG_SI, IREG_flags, size);
+    }
+    if (a32)
+        uop_ADD_DF_STEP(ir, IREG_EDI, IREG_EDI, IREG_flags, size);
+    else
+        uop_ADD_DF_STEP(ir, IREG_DI, IREG_DI, IREG_flags, size);
+#else
     /*temp2 = size - (DF ? 2 * size : 0), then step*/
     uop_MOVZX(ir, IREG_temp2, IREG_flags);
     uop_SHR_IMM(ir, IREG_temp2, IREG_temp2, 10);
@@ -1168,6 +1199,7 @@ string_compare(codeblock_t *block, ir_data_t *ir, uint8_t opcode, uint32_t op_32
         uop_ADD(ir, IREG_EDI, IREG_EDI, IREG_temp3);
     else
         uop_ADD(ir, IREG_DI, IREG_DI, IREG_temp3_W);
+#endif
 
     return op_pc;
 }

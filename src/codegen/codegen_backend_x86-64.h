@@ -34,6 +34,7 @@
 #define BLOCK_MAX   0x3c0
 
 #define CODEGEN_BACKEND_HAS_MOV_IMM
+#define CODEGEN_BACKEND_HAS_MOV_IMM_ST_BYTE
 #define CODEGEN_BACKEND_HAS_ADD_CYCLES_MEM
 void codegen_backend_add_cycles_mem(codeblock_t *block, int32_t delta);
 /* Native x86-64 SSE1 JIT: 128-bit XMM registers (IREG_XMM0..7) and SSE1 uops. */
@@ -106,6 +107,8 @@ void  codegen_ir_emit_cold_regions(codeblock_t *block);
 #define CODEGEN_BACKEND_HAS_FRNDINT_UOP
 #define CODEGEN_BACKEND_HAS_FPU_CALL_UOP
 #define CODEGEN_BACKEND_HAS_FPU_F32
+#define CODEGEN_BACKEND_HAS_SHIFT_CL_FLAGS
+#define CODEGEN_BACKEND_HAS_DF_STEP
 extern int codegen_has_sse41;
 extern int codegen_has_fma;
 extern int codegen_has_avx2;

@@ -764,7 +764,8 @@ flags_unknown_holds(ir_data_t *ir)
         }
         if ((type == (UOP_CALL_FUNC & UOP_MASK)) || (type == (UOP_CALL_FUNC_ORDERED & UOP_MASK)) || (type == (UOP_CALL_FUNC_RESULT & UOP_MASK)) ||
             (type == (UOP_CALL_FUNC_RESULT_ORDERED & UOP_MASK)) || (type == (UOP_CALL_INSTRUCTION_FUNC & UOP_MASK)) ||
-            (type == (UOP_LOAD_SEG & UOP_MASK)) || (type == (UOP_CALL_REP_STRING & UOP_MASK)))
+            (type == (UOP_LOAD_SEG & UOP_MASK)) || (type == (UOP_CALL_REP_STRING & UOP_MASK)) ||
+            (type == (UOP_SHIFT_CL_FLAGS & UOP_MASK)))
             return 0;
         if (!ir_reg_is_invalid(uop->dest_reg_a) && (IREG_GET_REG(uop->dest_reg_a.reg) == IREG_GET_REG(IREG_flags_op)))
             return 0;
@@ -816,6 +817,8 @@ flags_op_set_from(ir_data_t *ir, int start, int incdec_too)
         uint32_t type = ir->uops[c].type & UOP_MASK;
         uint32_t op;
 
+        if (type == (UOP_SHIFT_CL_FLAGS & UOP_MASK))
+            return 1;
         if (incdec_too && ((type == (UOP_CALL_FUNC & UOP_MASK)) || (type == (UOP_CALL_FUNC_ORDERED & UOP_MASK)) ||
                            (type == (UOP_CALL_FUNC_RESULT & UOP_MASK)) || (type == (UOP_CALL_FUNC_RESULT_ORDERED & UOP_MASK))))
             return 1;

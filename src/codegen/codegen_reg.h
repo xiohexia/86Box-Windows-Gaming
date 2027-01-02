@@ -388,6 +388,10 @@ ireg_is_permanent(int reg)
   register holds an exact IEEE-754 binary32 float in the low 32 bits of its
   XMM host register rather than a 64-bit double.*/
 #define REG_FLAGS_F32 (1 << 2)
+/*Set by codegen_reg_scan_byte_access() when a volatile temporary's sub-native
+  write has a wider consumer (or feeds a later sub-native write that does), so
+  its upper bits must be preserved from the previous version.*/
+#define REG_FLAGS_WIDER_USE (1 << 3)
 
 typedef struct {
     /*Refcount of pending reads on this register version. Wider than
@@ -590,16 +594,24 @@ void codegen_reg_reset(void);
 void codegen_reg_reserve_host_reg(int reg);
 /*Write back all dirty registers*/
 void codegen_reg_flush(struct ir_data_t *ir, codeblock_t *block);
+/*Write back only lazy-flag state (and volatile host regs if may_call_c),
+  preserving unrelated GPRs and callee-saved FP/XMM regs across flags helpers*/
+void codegen_reg_flush_flags_helper(struct ir_data_t *ir, codeblock_t *block, int flush_flags_reg, int inv_mask, int may_call_c);
 /*Write back and evict all registers*/
 void codegen_reg_flush_invalidate(struct ir_data_t *ir, codeblock_t *block);
 /*Evict IREG_cycles if it is cached and clean*/
 void codegen_reg_drop_cycles(void);
+/*Check whether an integer IR register currently occupies any host register slot*/
+int codegen_reg_has_slot(int ireg);
 
 /*Register ir_reg usage for this uOP. This ensures that required registers aren't evicted*/
 void codegen_reg_alloc_register(ir_reg_t dest_reg_a, ir_reg_t src_reg_a, ir_reg_t src_reg_b, ir_reg_t src_reg_c);
 
 #ifdef CODEGEN_BACKEND_HAS_MOV_IMM
 int  codegen_reg_is_loaded(ir_reg_t ir_reg);
+#    ifdef CODEGEN_BACKEND_HAS_LAZY_WRITEBACK
+int  codegen_reg_try_drop_for_imm(ir_reg_t ir_reg);
+#    endif
 int  codegen_reg_can_write_imm(const codeblock_t *block, ir_reg_t ir_reg);
 void codegen_reg_write_imm(codeblock_t *block, ir_reg_t ir_reg, uint32_t imm_data);
 #endif
