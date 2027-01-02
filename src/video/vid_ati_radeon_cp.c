@@ -240,6 +240,9 @@ radeon_scratch_write(radeon_t *dev, int idx, uint32_t val)
 {
     if (idx < 0 || idx >= 8)
         return;
+    /* Ensure any 3D render targeting host AGP/GART memory completes and writes back
+       before publishing a CP fence in SCRATCH writeback RAM. */
+    radeon_3d_flush_host_rt(dev);
     dev->scratch_reg[idx] = val;
     if ((dev->scratch_umsk & (1u << idx)) && dev->scratch_addr)
         radeon_mc_writel(dev, (dev->scratch_addr & ~3u) + ((uint32_t) idx << 2), val);
@@ -396,6 +399,9 @@ radeon_pm4_dispatch_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_
             return;
 
         case RADEON_PKT3_WAIT_FOR_IDLE:
+            radeon_3d_flush_host_rt(dev);
+            return;
+
         case 0x2d: /* PURGE pixel cache (no-op on coherent Vulkan RT) */
             return;
 
@@ -421,14 +427,30 @@ radeon_pm4_dispatch_pkt3(radeon_t *dev, uint32_t op, const uint32_t *pl, uint32_
                 uint32_t n   = count - 1u;
                 if (n > max)
                     n = max;
+                uint32_t hi  = 0u;
+                uint32_t any = 0u;
+                for (uint32_t i = 0; i < n; i++) {
+                    hi  |= pl[i + 1u] >> 16;
+                    any |= pl[i + 1u];
+                }
+                /* Win9x ATI2DRAG.DRV pre-packs LOAD_PALETTE entries directly into
+                   15/16-bit destination pixel format (high 16 bits all zero) when
+                   running at 15/16 bpp, whereas 24/32 bpp paths send 0x00RRGGBB.
+                   Tag pre-packed 16-bit entries in bit 31 so r100_2d_clut_rect()
+                   uses them verbatim without re-packing. */
+                uint32_t crtc_dt  = (dev->crtc_gen_cntl >> 8) & 0x0fu;
+                uint32_t dst_dt   = dev->dp_datatype & 0x0fu;
+                int      is_16bpp = (crtc_dt == RADEON_DST_15BPP || crtc_dt == RADEON_DST_16BPP
+                                     || dst_dt == RADEON_DST_15BPP || dst_dt == RADEON_DST_16BPP);
+                uint32_t tag      = (hi == 0u && any != 0u && is_16bpp) ? 0x80000000u : 0u;
                 for (uint32_t i = 0; i < n; i++)
-                    dev->scl_palette[i] = pl[i + 1u];
+                    dev->scl_palette[i] = (pl[i + 1u] & 0x00ffffffu) | tag;
                 if (radeon_do_log) {
                     static uint32_t lp_logs = 0;
                     if (lp_logs < 8u) {
                         lp_logs++;
-                        radeon_log("RADEON CP PKT3: LOAD_PALETTE(2D CLUT) cnt=%u fmt=0x%08x n=%u p0=0x%08x p1=0x%08x\n",
-                                   count, pl[0], n, pl[1], count > 2 ? pl[2] : 0u);
+                        radeon_log("RADEON CP PKT3: LOAD_PALETTE(2D CLUT) cnt=%u fmt=0x%08x n=%u packed16=%d p0=0x%08x p1=0x%08x\n",
+                                   count, pl[0], n, tag != 0u, pl[1], count > 2 ? pl[2] : 0u);
                     }
                 }
             }
@@ -1064,6 +1086,7 @@ radeon_cp_ring_drain(radeon_t *dev)
         }
     }
 
+    radeon_3d_flush_host_rt(dev);
     radeon_cp_rptr_writeback(dev);
 }
 
@@ -1136,6 +1159,8 @@ radeon_cp_reset(radeon_t *dev)
     dev->cp_rb_wptr_delay = 0;
     dev->cp_ib_base       = 0;
     dev->cp_ib_bufsz      = 0;
+    dev->cp_ib2_base      = 0;
+    dev->cp_ib2_bufsz     = 0;
     dev->cp_csq_cntl      = 0;
     dev->cp_csq_mode      = 0;
     dev->cp_csq_addr      = 0;
@@ -1172,6 +1197,10 @@ radeon_cp_read(radeon_t *dev, uint32_t addr, int *handled)
             return dev->cp_rb_wptr;
         case RADEON_CP_RB_WPTR_DELAY:
             return dev->cp_rb_wptr_delay;
+        case RADEON_CP_IB2_BASE:
+            return dev->cp_ib2_base;
+        case RADEON_CP_IB2_BUFSZ:
+            return dev->cp_ib2_bufsz;
         case RADEON_CP_IB_BASE:
             return dev->cp_ib_base;
         case RADEON_CP_DMA_SRC:
@@ -1292,6 +1321,21 @@ radeon_cp_write(radeon_t *dev, uint32_t addr, uint32_t val)
             return 1;
         case RADEON_CP_DMA_CMD:
             radeon_3d_cp_dma_exec(dev, dev->cp_dma_src, dev->cp_dma_dst, val);
+            return 1;
+        case RADEON_CP_IB2_BASE:
+            dev->cp_ib2_base = val;
+            return 1;
+        case RADEON_CP_IB2_BUFSZ:
+            dev->cp_ib2_bufsz = val;
+            if (radeon_do_log) {
+                static uint32_t ib2_logs = 0;
+                if (ib2_logs < 8u) {
+                    ib2_logs++;
+                    radeon_log("RADEON CP: IB2_EXEC base=0x%08x bufsz=0x%08x\n", dev->cp_ib2_base, val);
+                }
+            }
+            if (val & 0x000fffffu)
+                radeon_cp_ib_exec(dev, dev->cp_ib2_base, val & 0x000fffffu);
             return 1;
         case RADEON_CP_IB_BASE:
             dev->cp_ib_base = val;

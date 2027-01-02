@@ -3940,29 +3940,42 @@ rvk_upload_color_from_vram(radeon_t *dev, uint32_t w, uint32_t h,
 {
     radeon_vk_t *vk       = dev->r3d.vk;
     uint32_t     cpp      = rvk_color_cpp(fmt);
-    uint32_t     vram_off = radeon_mc_to_vram(dev, mc_off);
+    int          is_vram  = radeon_mc_is_vram(dev, mc_off);
+    uint32_t     vram_off = is_vram ? radeon_mc_to_vram(dev, mc_off) : 0u;
     uint32_t     stride   = (pitch_px >= w ? pitch_px : w) * cpp;
     uint32_t     up_end   = mc_off + h * stride;
     /* If direct_fb[0..1] holds un-materialized pixels for this exact target
        (e.g. an earlier presented backbuffer whose svga.vram copy still holds a
        stale pause menu), materialize it to svga.vram BEFORE releasing cur_slot
        and uploading from svga.vram! */
-    for (int s = 0; s < 2; s++) {
-        if (dev->r3d.direct_fb[s].valid
-            && mc_off < dev->r3d.direct_fb[s].mc + dev->r3d.direct_fb[s].size
-            && up_end > dev->r3d.direct_fb[s].mc) {
-            radeon_vk_materialize_direct_fb_slot(dev, s);
+    if (is_vram) {
+        for (int s = 0; s < 2; s++) {
+            if (dev->r3d.direct_fb[s].valid
+                && mc_off < dev->r3d.direct_fb[s].mc + dev->r3d.direct_fb[s].size
+                && up_end > dev->r3d.direct_fb[s].mc) {
+                radeon_vk_materialize_direct_fb_slot(dev, s);
+            }
         }
     }
     rvk_release_staging_slot(dev, vk->cur_slot);
-    uint32_t    *dst_base = (uint32_t *) vk->rt_color_staging[vk->cur_slot].mapped;
+    uint32_t *dst_base = (uint32_t *) vk->rt_color_staging[vk->cur_slot].mapped;
+    uint8_t   row_tmp[RVK_MAX_RT_W * 4u];
 
     for (uint32_t y = 0; y < h; y++) {
-        uint32_t off = vram_off + y * stride;
-        if (off + w * cpp > dev->vram_size)
-            break;
-        const uint8_t *src = &dev->svga.vram[off];
-        uint32_t      *dst = dst_base + y * w;
+        const uint8_t *src;
+        if (is_vram) {
+            uint32_t off = vram_off + y * stride;
+            if (off + w * cpp > dev->vram_size)
+                break;
+            src = &dev->svga.vram[off];
+        } else {
+            uint32_t row_bytes = w * cpp;
+            if (row_bytes > sizeof(row_tmp))
+                row_bytes = sizeof(row_tmp);
+            radeon_mc_read_bytes(dev, mc_off + y * stride, row_tmp, row_bytes);
+            src = row_tmp;
+        }
+        uint32_t *dst = dst_base + y * w;
 
         switch (fmt) {
             case RADEON_COLOR_FORMAT_ARGB8888:
@@ -3990,6 +4003,21 @@ rvk_upload_color_from_vram(radeon_t *dev, uint32_t w, uint32_t h,
                     dst[x]     = (a << 24) | (r << 16) | (g << 8) | b;
                 }
                 break;
+            case RADEON_COLOR_FORMAT_RGB332:
+                for (uint32_t x = 0; x < w; x++) {
+                    uint8_t  p = src[x];
+                    uint32_t r = ((uint32_t) ((p >> 5) & 7u) * 255u) / 7u;
+                    uint32_t g = ((uint32_t) ((p >> 2) & 7u) * 255u) / 7u;
+                    uint32_t b = ((uint32_t) (p & 3u) * 255u) / 3u;
+                    dst[x]     = 0xff000000u | (r << 16) | (g << 8) | b;
+                }
+                break;
+            case RADEON_COLOR_FORMAT_Y8:
+                for (uint32_t x = 0; x < w; x++) {
+                    uint32_t yv = src[x];
+                    dst[x]      = 0xff000000u | (yv << 16) | (yv << 8) | yv;
+                }
+                break;
             default:
                 memcpy(dst, src, w * 4u);
                 break;
@@ -4003,9 +4031,80 @@ rvk_readback_color_to_vram(radeon_t *dev, uint32_t stg_slot, uint32_t w, uint32_
 {
     radeon_vk_t    *vk       = dev->r3d.vk;
     uint32_t        cpp      = rvk_color_cpp(fmt);
-    uint32_t        vram_off = radeon_mc_to_vram(dev, mc_off);
+    int             is_vram  = radeon_mc_is_vram(dev, mc_off);
     uint32_t        stride   = (pitch_px >= w ? pitch_px : w) * cpp;
     const uint32_t *src_base = (const uint32_t *) vk->rt_color_staging[stg_slot].mapped;
+
+    if (!is_vram) {
+        /* Host-memory (AGP / PCI GART) render target readback (e.g. Catalyst R200
+           OpenGL glReadPixels detiling/converting directly into an AGP scratch buffer). */
+        uint8_t row_tmp[RVK_MAX_RT_W * 4u];
+        for (uint32_t y = 0; y < h; y++) {
+            const uint32_t *src = src_base + y * w;
+            uint32_t        dst_mc = mc_off + y * stride;
+            switch (fmt) {
+                case RADEON_COLOR_FORMAT_ARGB8888:
+                    radeon_mc_write_bytes(dev, dst_mc, (const uint8_t *) src, w * 4u);
+                    break;
+                case RADEON_COLOR_FORMAT_RGB565: {
+                    uint16_t *p16 = (uint16_t *) row_tmp;
+                    for (uint32_t x = 0; x < w; x++) {
+                        uint32_t c = src[x];
+                        uint16_t r = (uint16_t) ((c >> 19) & 31u);
+                        uint16_t g = (uint16_t) ((c >> 10) & 63u);
+                        uint16_t b = (uint16_t) ((c >> 3) & 31u);
+                        p16[x]     = (uint16_t) ((r << 11) | (g << 5) | b);
+                    }
+                    radeon_mc_write_bytes(dev, dst_mc, row_tmp, w * 2u);
+                    break;
+                }
+                case RADEON_COLOR_FORMAT_ARGB1555: {
+                    uint16_t *p16 = (uint16_t *) row_tmp;
+                    for (uint32_t x = 0; x < w; x++) {
+                        uint32_t c = src[x];
+                        uint16_t a = (c & 0x80000000u) ? 0x8000u : 0u;
+                        uint16_t r = (uint16_t) ((c >> 19) & 31u);
+                        uint16_t g = (uint16_t) ((c >> 11) & 31u);
+                        uint16_t b = (uint16_t) ((c >> 3) & 31u);
+                        p16[x]     = (uint16_t) (a | (r << 10) | (g << 5) | b);
+                    }
+                    radeon_mc_write_bytes(dev, dst_mc, row_tmp, w * 2u);
+                    break;
+                }
+                case RADEON_COLOR_FORMAT_ARGB4444: {
+                    uint16_t *p16 = (uint16_t *) row_tmp;
+                    for (uint32_t x = 0; x < w; x++) {
+                        uint32_t c = src[x];
+                        uint16_t a = (uint16_t) ((c >> 28) & 15u);
+                        uint16_t r = (uint16_t) ((c >> 20) & 15u);
+                        uint16_t g = (uint16_t) ((c >> 12) & 15u);
+                        uint16_t b = (uint16_t) ((c >> 4) & 15u);
+                        p16[x]     = (uint16_t) ((a << 12) | (r << 8) | (g << 4) | b);
+                    }
+                    radeon_mc_write_bytes(dev, dst_mc, row_tmp, w * 2u);
+                    break;
+                }
+                case RADEON_COLOR_FORMAT_RGB332:
+                    for (uint32_t x = 0; x < w; x++) {
+                        uint32_t c = src[x];
+                        row_tmp[x] = (uint8_t) (((c >> 16) & 0xe0u) | ((c >> 11) & 0x1cu) | ((c >> 6) & 0x03u));
+                    }
+                    radeon_mc_write_bytes(dev, dst_mc, row_tmp, w);
+                    break;
+                case RADEON_COLOR_FORMAT_Y8:
+                    for (uint32_t x = 0; x < w; x++)
+                        row_tmp[x] = (uint8_t) (src[x] & 0xffu);
+                    radeon_mc_write_bytes(dev, dst_mc, row_tmp, w);
+                    break;
+                default:
+                    radeon_mc_write_bytes(dev, dst_mc, (const uint8_t *) src, w * 4u);
+                    break;
+            }
+        }
+        return;
+    }
+
+    uint32_t vram_off = radeon_mc_to_vram(dev, mc_off);
 
     if (fmt == RADEON_COLOR_FORMAT_ARGB8888 && stride == w * 4u
         && vram_off + h * stride <= dev->vram_size) {
@@ -6221,7 +6320,12 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
         rvk_sync_slot_vram(dev, vk->cur_rt_idx);
     }
 
-    int do_readback = need_vram_readback;
+    int is_host_rt = (vk->batch_color_offset != 0u && !radeon_mc_is_vram(dev, vk->batch_color_offset));
+    int do_readback = need_vram_readback || is_host_rt;
+    if (is_host_rt) {
+        force_submit = 1;
+        async        = 0;
+    }
 
     int use_fc_color = dev->r3d.rt_fast_clear
         && dev->r3d.rt_fast_clear_off == vk->batch_color_offset
@@ -6451,9 +6555,12 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
     if (radeon_do_log)
         vk->perf_rec_us += rvk_now_us() - t_rec0;
 
-    /* Update GPU RT slot state (valid immediately for subsequent GPU passes in this cmd_buf!) */
+    /* Update GPU RT slot state (valid immediately for subsequent GPU passes in this cmd_buf!).
+       Host-memory (AGP/GART) RTs are synchronously read back to guest RAM and left
+       un-cached in GPU slot state so subsequent CPU writes or scratch-buffer reuse
+       are never shadowed by stale Vulkan RT contents. */
     vk->vram_dirty      = do_readback ? 0 : 1;
-    vk->gpu_color_valid = 1;
+    vk->gpu_color_valid = is_host_rt ? 0 : 1;
     vk->gpu_color_off   = save_c_off;
     vk->gpu_color_pitch = save_c_ptch;
     vk->gpu_color_fmt   = save_c_fmt;
@@ -6497,11 +6604,12 @@ radeon_vk_flush_ex(radeon_t *dev, int need_vram_readback, int force_submit, int 
     vk->total_flushes++;
     vk->perf_flushes++;
     vk->perf_draws += num_draws;
-    if (radeon_do_log && vk->total_flushes <= 16u) {
-        radeon_log("RADEON VK: flush #%llu draws=%u tex_up=%u rt=%ux%u col=0x%08x(p=%u,fmt=%u) z=%d fc=(%d,%d)\n",
+    if (radeon_do_log && vk->total_flushes <= 24u) {
+        radeon_log("RADEON VK: flush #%llu draws=%u tex_up=%u rt=%ux%u col=0x%08x(p=%u,fmt=%u) z=%d fc=(%d,%d)%s\n",
                    (unsigned long long) vk->total_flushes, num_draws, num_tex_up,
                    w, h, save_c_off, save_c_ptch, save_c_fmt,
-                   vk->batch_uses_depth, use_fc_color, use_fc_depth);
+                   vk->batch_uses_depth, use_fc_color, use_fc_depth,
+                   is_host_rt ? " [HOST_RT]" : "");
     }
 
     /* Reset per-pass draw queue (keep streaming vb/ib/ubo/cmd_buf live until submit!) */
@@ -6565,6 +6673,18 @@ void
 radeon_vk_flush(radeon_t *dev)
 {
     radeon_vk_flush_ex(dev, 0, 0, 0);
+}
+
+void
+radeon_vk_flush_host_rt(radeon_t *dev)
+{
+    radeon_vk_t *vk = dev->r3d.vk;
+    if (!vk || !vk->ready)
+        return;
+    if (vk->num_draws > 0u && vk->batch_color_offset != 0u
+        && !radeon_mc_is_vram(dev, vk->batch_color_offset)) {
+        radeon_vk_flush_ex(dev, 1, 1, 0);
+    }
 }
 
 void
@@ -8137,6 +8257,11 @@ radeon_vk_draw(UNUSED(radeon_t *dev), UNUSED(uint32_t prim_type), UNUSED(int tcl
 
 void
 radeon_vk_flush(UNUSED(radeon_t *dev))
+{
+}
+
+void
+radeon_vk_flush_host_rt(UNUSED(radeon_t *dev))
 {
 }
 

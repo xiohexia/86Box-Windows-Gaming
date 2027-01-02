@@ -712,9 +712,12 @@ void main()
         bool radial = ((ucp_blend & (1u << 10u)) != 0u);
         if (fog_mode == 3u) {
             /* Linear fog: R200 VS_FOG_PARAM (0x5d) stores fp.z = +/-1/(end-start), fp.y = end/(end-start).
-             * OpenGL passes eye_pos.z < 0 with fp.z > 0; D3D passes eye_pos.z > 0 with fp.z < 0. */
-            float fz = radial ? ((fp.z >= 0.0) ? -length(eye_pos.xyz) : length(eye_pos.xyz)) : eye_pos.z;
-            fog_val  = clamp(fz * fp.z + fp.y, 0.0, 1.0);
+             * R200 HW linear fog feeds unsigned eye distance |eye_pos.z| (or radial length) when
+             * fp.z < 0 (used by both Catalyst D3D and Catalyst OpenGL), and signed eye_pos.z when
+             * fp.z >= 0 with eye_pos.z < 0 (Mesa OpenGL). */
+            float dist = radial ? length(eye_pos.xyz) : abs(eye_pos.z);
+            float fz   = (fp.z >= 0.0 && eye_pos.z < 0.0) ? -dist : dist;
+            fog_val    = clamp(fz * fp.z + fp.y, 0.0, 1.0);
         } else {
             /* EXP stores fp.z = +/-density; EXP2 pre-squares fp.z = -density^2 (base-e via ME_EXP_BASEE_FF). */
             float fz = radial ? length(eye_pos.xyz) : abs(eye_pos.z);

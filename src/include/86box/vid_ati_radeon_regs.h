@@ -309,6 +309,8 @@
 #define RADEON_CP_DMA_SRC           0x0720
 #define RADEON_CP_DMA_DST           0x0724
 #define RADEON_CP_DMA_CMD           0x0728
+#define RADEON_CP_IB2_BASE          0x0730
+#define RADEON_CP_IB2_BUFSZ         0x0734
 #define RADEON_CP_IB_BASE           0x0738
 #define RADEON_CP_IB_BUFSZ          0x073c
 #define RADEON_CP_CSQ_CNTL          0x0740
@@ -512,6 +514,7 @@
 #define RADEON_SC_BOTTOM_RIGHT      0x16f0
 #define RADEON_SRC_SC_BOTTOM_RIGHT  0x16f4
 #define RADEON_DST_TILE             0x1700
+#define RADEON_FLUSH_1              0x1704
 #define RADEON_DSTCACHE_CTLSTAT     0x1714
 #define RADEON_WAIT_UNTIL           0x1720
 #define RADEON_ISYNC_CNTL           0x1724

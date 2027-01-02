@@ -411,6 +411,18 @@ radeon_3d_flush(radeon_t *dev)
 }
 
 void
+radeon_3d_flush_host_rt(radeon_t *dev)
+{
+    if (dev->is_r200 && dev->r200_imm.count > 0u) {
+        uint32_t col = dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK;
+        if (col && !radeon_mc_is_vram(dev, col))
+            r200_imm_flush(dev);
+    }
+    if (dev->r3d.vk)
+        radeon_vk_flush_host_rt(dev);
+}
+
+void
 radeon_3d_flush_vram(radeon_t *dev)
 {
     if (dev->r3d.vk)
@@ -498,6 +510,18 @@ radeon_3d_rt_dims(const radeon_t *dev, uint32_t *out_w, uint32_t *out_h)
         else
             w = cp ? cp : (re_w ? re_w : disp_w);
         h = re_h ? re_h : disp_h;
+    }
+
+    /* If a full-RT 2D fast-clear is armed for this color target, never shrink the
+       RT dimensions below the cleared extent on an initial scissored draw (which
+       would otherwise consume rt_fast_clear and leave rows outside the scissor
+       rect uncleared when the scissor later expands). */
+    if (dev->r3d.rt_fast_clear
+        && (dev->r3d.rb3d_coloroffset & RADEON_COLOROFFSET_MASK) == dev->r3d.rt_fast_clear_off) {
+        if ((uint32_t) dev->r3d.rt_fast_clear_w > w && (cp == 0u || (uint32_t) dev->r3d.rt_fast_clear_w <= cp))
+            w = (uint32_t) dev->r3d.rt_fast_clear_w;
+        if ((uint32_t) dev->r3d.rt_fast_clear_h > h)
+            h = (uint32_t) dev->r3d.rt_fast_clear_h;
     }
 
     *out_w = w;
@@ -4051,11 +4075,13 @@ r200_3d_submit_verts(radeon_t *dev, uint32_t op, uint32_t vf_cntl,
         if (mp0 >= R200_VS_VEC_COUNT)
             mp0 = 0x88u;
         radeon_log("R200 3D DRAW #%llu: op=0x%02x fmt=(0x%08x,0x%08x) vfc=0x%08x prim=%u walk=%u nv=%u ni=%u "
-                   "vap=0x%08x vte=0x%08x pp=0x%08x ppx=0x%08x rb=0x%08x t0=(0x%08x,0x%08x) cb0=0x%08x ms2=0x%08x "
-                   "mvp0=(%.2f,%.2f,%.2f,%.2f) v0=(%.2f,%.2f,%.2f,%.2f) uv0=(%.2f,%.2f)\n",
+                   "col=0x%08x(p=%u) se=0x%08x vap=0x%08x vte=0x%08x pp=0x%08x ppx=0x%08x rb=0x%08x t0=(0x%08x,0x%08x) cb0=0x%08x ms2=0x%08x "
+                   "mvp0=(%.2f,%.2f,%.2f,%.2f) v0=(%.2f,%.2f,%.2f,%.2f) c0=(%.2f,%.2f,%.2f,%.2f) uv0=(%.2f,%.2f)\n",
                    (unsigned long long) dev->r3d.draw_count, op,
                    dev->r200.se_vtx_fmt_0, dev->r200.se_vtx_fmt_1, vf_cntl,
                    prim_type, prim_walk, out_verts, num_inds,
+                   dev->r3d.rb3d_coloroffset, dev->r3d.rb3d_colorpitch & RADEON_COLORPITCH_MASK,
+                   dev->r3d.se_cntl,
                    dev->r200.se_vap_cntl, dev->r200.se_vte_cntl,
                    dev->r3d.pp_cntl, dev->r200.pp_cntl_x, dev->r3d.rb3d_cntl,
                    dev->r200.tex[0].offset, dev->r200.tex[0].format,
@@ -4063,6 +4089,7 @@ r200_3d_submit_verts(radeon_t *dev, uint32_t op, uint32_t vf_cntl,
                    r100_u32_to_f32(dev->r200.tcl_vec[mp0][0]), r100_u32_to_f32(dev->r200.tcl_vec[mp0][1]),
                    r100_u32_to_f32(dev->r200.tcl_vec[mp0][2]), r100_u32_to_f32(dev->r200.tcl_vec[mp0][3]),
                    verts[0].attr[0][0], verts[0].attr[0][1], verts[0].attr[0][2], verts[0].attr[0][3],
+                   verts[0].attr[2][0], verts[0].attr[2][1], verts[0].attr[2][2], verts[0].attr[2][3],
                    verts[0].attr[6][0], verts[0].attr[6][1]);
     }
 
@@ -4085,6 +4112,12 @@ r200_imm_emit(radeon_t *dev)
             return;
         dev->r200_imm.verts = nv;
         dev->r200_imm.cap   = ncap;
+    }
+    uint32_t vf_cntl = dev->r200_imm.vf_cntl ? dev->r200_imm.vf_cntl : dev->r3d.se_vf_cntl;
+    int      is_rgba = !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA);
+    for (uint32_t ci = 0u; ci < 4u; ci++) {
+        if (dev->r200_imm.pk_clr_valid[ci])
+            r100_unpack_pkcolor(dev->r200_imm.pk_clr[ci], is_rgba, dev->r200_imm.attr[2u + ci]);
     }
     memcpy(dev->r200_imm.verts[dev->r200_imm.count].attr,
            dev->r200_imm.attr, sizeof(dev->r200_imm.attr));
@@ -4127,6 +4160,12 @@ r200_imm_write(radeon_t *dev, uint32_t addr, uint32_t val)
         uint32_t off = addr - 0x2320u;
         uint32_t idx = off >> 4;
         uint32_t c   = (off >> 2) & 3u;
+        if (dev->r200_imm.pk_clr_valid[idx]) {
+            uint32_t vf_cntl = dev->r200_imm.vf_cntl ? dev->r200_imm.vf_cntl : dev->r3d.se_vf_cntl;
+            r100_unpack_pkcolor(dev->r200_imm.pk_clr[idx], !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA),
+                                dev->r200_imm.attr[2u + idx]);
+            dev->r200_imm.pk_clr_valid[idx] = 0u;
+        }
         dev->r200_imm.attr[2u + idx][c] = f;
         return;
     }
@@ -4134,13 +4173,22 @@ r200_imm_write(radeon_t *dev, uint32_t addr, uint32_t val)
         uint32_t off = addr - 0x2440u;
         uint32_t idx = off >> 4;
         uint32_t c   = (off >> 2) & 3u;
+        if (dev->r200_imm.pk_clr_valid[idx]) {
+            uint32_t vf_cntl = dev->r200_imm.vf_cntl ? dev->r200_imm.vf_cntl : dev->r3d.se_vf_cntl;
+            r100_unpack_pkcolor(dev->r200_imm.pk_clr[idx], !!(vf_cntl & RADEON_VF_COLOR_ORDER_RGBA),
+                                dev->r200_imm.attr[2u + idx]);
+            dev->r200_imm.pk_clr_valid[idx] = 0u;
+        }
         dev->r200_imm.attr[2u + idx][c] = f;
         return;
     }
     if (addr >= 0x2460u && addr <= 0x246cu) {
-        uint32_t idx     = (addr - 0x2460u) >> 2;
-        int      is_rgba = !!((dev->r200_imm.vf_cntl | dev->r3d.se_vf_cntl) & RADEON_VF_COLOR_ORDER_RGBA);
-        r100_unpack_pkcolor(val, is_rgba, dev->r200_imm.attr[2u + idx]);
+        uint32_t idx = (addr - 0x2460u) >> 2;
+        /* Defer packed color byte-order unpack until r200_imm_emit() so a glColor3ub()
+           written before the first glBegin() (SE_VF_CNTL) uses the primitive's active
+           RADEON_VF_COLOR_ORDER_RGBA bit rather than stale pre-draw SE_VF_CNTL state. */
+        dev->r200_imm.pk_clr[idx]       = val;
+        dev->r200_imm.pk_clr_valid[idx] = 1u;
         return;
     }
     switch (addr) {
@@ -4174,11 +4222,10 @@ r200_imm_write(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->r200_imm.attr[0][3] = 1.0f;
             r200_imm_emit(dev);
             return;
-        case 0x248cu: {
-            int is_rgba = !!((dev->r200_imm.vf_cntl | dev->r3d.se_vf_cntl) & RADEON_VF_COLOR_ORDER_RGBA);
-            r100_unpack_pkcolor(val, is_rgba, dev->r200_imm.attr[2]);
+        case 0x248cu:
+            dev->r200_imm.pk_clr[0]       = val;
+            dev->r200_imm.pk_clr_valid[0] = 1u;
             return;
-        }
         case 0x2490u: dev->r200_imm.attr[0][0] = f; return; /* POS_0_X_3 */
         case 0x2494u: dev->r200_imm.attr[0][1] = f; return; /* POS_0_Y_3 */
         case 0x2498u:
@@ -5731,5 +5778,24 @@ radeon_3d_cp_dma_exec(radeon_t *dev, uint32_t src, uint32_t dst, uint32_t cmd)
         radeon_mc_read_bytes(dev, src, (uint8_t *) dev->r3d.scratch_ib_dw, ndw * 4u);
         for (uint32_t i = 0; i < ndw; i++)
             radeon_3d_write(dev, dst, dev->r3d.scratch_ib_dw[i]);
+        return;
+    }
+
+    /* General MC memory-to-memory CP DMA (e.g. VRAM <-> AGP/PCI GART readback/upload). */
+    if (radeon_mc_is_vram(dev, src))
+        radeon_3d_sync_vram_range(dev, src, src + nbytes);
+    else
+        radeon_3d_flush_host_rt(dev);
+    uint8_t  dma_buf[4096];
+    uint32_t rem = nbytes;
+    uint32_t sa  = src;
+    uint32_t da  = dst;
+    while (rem > 0u) {
+        uint32_t chunk = (rem > sizeof(dma_buf)) ? (uint32_t) sizeof(dma_buf) : rem;
+        radeon_mc_read_bytes(dev, sa, dma_buf, chunk);
+        radeon_mc_write_bytes(dev, da, dma_buf, chunk);
+        sa  += chunk;
+        da  += chunk;
+        rem -= chunk;
     }
 }

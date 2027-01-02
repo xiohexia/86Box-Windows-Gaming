@@ -598,15 +598,19 @@ typedef struct radeon_t {
     /* Ephemeral R200 SE_VTX_ST_* immediate-mode vertex state (outside snapshotted r200 POD) */
     struct {
         float                        attr[16][4];
+        uint32_t                     pk_clr[4];
+        uint8_t                      pk_clr_valid[4];
         uint32_t                     vf_cntl;
         uint32_t                     count;
         uint32_t                     cap;
         struct radeon_r200_vertex_t *verts;
     } r200_imm;
 
-    /* Ephemeral CP DMA staging registers (0x0720/0x0724, outside snapshotted POD) */
+    /* Ephemeral CP DMA & IB2 staging registers (0x0720..0x0734, outside snapshotted POD) */
     uint32_t cp_dma_src;
     uint32_t cp_dma_dst;
+    uint32_t cp_ib2_base;
+    uint32_t cp_ib2_bufsz;
 } radeon_t;
 
 /* R200 full 16-attribute vertex (256 bytes, matches PVS 1.1 attr[0..15] 1:1) */
@@ -761,6 +765,7 @@ void     radeon_3d_reset(radeon_t *dev);
 void     radeon_3d_imm_reset(radeon_t *dev);
 void     radeon_3d_soft_reset(radeon_t *dev);
 void     radeon_3d_flush(radeon_t *dev);
+void     radeon_3d_flush_host_rt(radeon_t *dev);
 void     radeon_3d_flush_vram(radeon_t *dev);
 void     radeon_3d_flush_target_vram(radeon_t *dev, uint32_t target_mc);
 void     radeon_3d_flush_target_vram_async(radeon_t *dev, uint32_t target_mc);
@@ -802,6 +807,7 @@ void                radeon_vk_draw(radeon_t *dev, uint32_t prim_type, int tcl_en
                                    const void *verts, uint32_t num_verts,
                                    const uint16_t *indices, uint32_t num_indices, int32_t vtx_bias);
 void                radeon_vk_flush(radeon_t *dev);
+void                radeon_vk_flush_host_rt(radeon_t *dev);
 void                radeon_vk_flush_vram(radeon_t *dev);
 void                radeon_vk_flush_target_vram(radeon_t *dev, uint32_t target_mc);
 void                radeon_vk_flush_target_vram_async(radeon_t *dev, uint32_t target_mc);

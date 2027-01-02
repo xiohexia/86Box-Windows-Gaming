@@ -226,25 +226,56 @@ r100_brush_pixel(const radeon_t *dev, int x, int y, int bpp, uint32_t *out_clr)
     return 1;
 }
 
+static inline uint32_t
+r100_bpp_mask(int bpp)
+{
+    if (bpp == 1)
+        return 0x000000ffu;
+    if (bpp == 2)
+        return 0x0000ffffu;
+    if (bpp == 3)
+        return 0x00ffffffu;
+    return 0xffffffffu;
+}
+
+/* Evaluate R100/R200 2D color compare (CLR_CMP_CNTL).
+ * Returns: 0 = draw normally, 1 = reject (skip pixel),
+ *          2 = CLR_CMP_FCN_SRC 7 match (store src ^ dp_src_frgd_clr).
+ * Per ATI RRG (CLR_CMP_CNTL):
+ *   bits [2:0]   CLR_CMP_FCN_SRC: 0=always draw, 1=never draw,
+ *                                 4=draw if EQ (reject NE),
+ *                                 5=draw if NE (reject EQ),
+ *                                 7=XOR src with dp_src_frgd_clr if EQ.
+ *   bits [10:8]  CLR_CMP_FCN_DST: 0=always draw, 1=never draw,
+ *                                 4=draw if EQ (reject NE),
+ *                                 5=draw if NE (reject EQ).
+ *   bits [25:24] CLR_CMP_SRC:     0=DST only, 1=SRC only, 2=BOTH, 3=always draw. */
 static int
-r100_clr_cmp_reject(const radeon_t *dev, uint32_t src, uint32_t dst)
+r100_clr_cmp_eval(const radeon_t *dev, uint32_t src, uint32_t dst, int bpp)
 {
     if (dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS)
         return 0;
-    uint32_t fn = dev->clr_cmp_cntl & 0x07u;
-    if (fn == 0)
-        return 0;
-    int      use_src = !!(dev->clr_cmp_cntl & (1u << 24));
-    uint32_t msk     = dev->clr_cmp_mask;
-    uint32_t val     = (use_src ? src : dst) & msk;
-    uint32_t ref     = (use_src ? dev->clr_cmp_clr_src : dev->clr_cmp_clr_dst) & msk;
 
-    /* R100 CLR_CMP_FCN_SRC: 4 = EQ (reject on equal), 5 = NE (reject on not equal). */
-    if (fn == 4)
-        return val == ref;
-    if (fn == 5)
-        return val != ref;
-    return 0;
+    uint32_t cntl = dev->clr_cmp_cntl;
+    uint32_t sel  = (cntl >> 24) & 0x03u;
+    uint32_t fs   = cntl & 0x07u;
+    uint32_t fd   = (cntl >> 8) & 0x07u;
+    uint32_t msk  = dev->clr_cmp_mask & r100_bpp_mask(bpp);
+    int      flip = 0;
+
+    if ((sel == 1u || sel == 2u) && fs != 0u) {
+        int eq = ((src & msk) == (dev->clr_cmp_clr_src & msk));
+        if (fs == 1u || (fs == 4u && !eq) || (fs == 5u && eq))
+            return 1;
+        if (fs == 7u && eq)
+            flip = 1;
+    }
+    if ((sel == 0u || sel == 2u) && fd != 0u) {
+        int eq = ((dst & msk) == (dev->clr_cmp_clr_dst & msk));
+        if (fd == 1u || (fd == 4u && !eq) || (fd == 5u && eq))
+            return 1;
+    }
+    return flip ? 2 : 0;
 }
 
 static void
@@ -264,10 +295,11 @@ r100_plot_pixel(radeon_t *dev, int x, int y, uint32_t src, int bpp,
     int      wmsk_on = !(dev->dp_gui_master_cntl & RADEON_GMC_WR_MSK_DIS);
     uint32_t dst     = r100_read_pixel(dev, dst_base, dst_pitch, x, y, bpp);
 
-    if (r100_clr_cmp_reject(dev, src, dst))
+    int cc = r100_clr_cmp_eval(dev, src, dst, bpp);
+    if (cc == 1)
         return;
 
-    uint32_t out = r100_apply_rop3(rop, dst, src, pat);
+    uint32_t out = (cc == 2) ? (src ^ dev->dp_src_frgd_clr) : r100_apply_rop3(rop, dst, src, pat);
     if (wmsk_on)
         out = (out & dev->dp_write_mask) | (dst & ~dev->dp_write_mask);
 
@@ -385,8 +417,14 @@ r100_2d_sync_3d(radeon_t *dev, int skip_fc_materialize_dst, int uses_src)
        direct_fb frames from leaking into textures or backbuffers. */
     if (radeon_mc_is_vram(dev, d_off))
         radeon_3d_sync_vram_range(dev, d_off, d_end);
-    if (uses_src && radeon_mc_is_vram(dev, s_off))
-        radeon_3d_sync_vram_range(dev, s_off, s_end);
+    else
+        radeon_3d_flush_host_rt(dev);
+    if (uses_src) {
+        if (radeon_mc_is_vram(dev, s_off))
+            radeon_3d_sync_vram_range(dev, s_off, s_end);
+        else
+            radeon_3d_flush_host_rt(dev);
+    }
 
     int touch_col_dst = (d_off < col_off + col_sz && d_end > col_off);
     int touch_zb      = (zb_off != 0u && d_off < zb_off + zb_sz && d_end > zb_off);
@@ -412,7 +450,7 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
     uint8_t rop    = r100_rop3(dev);
     int     bdt    = r100_brush_dt(dev);
     int     wmsk_on = !(dev->dp_gui_master_cntl & RADEON_GMC_WR_MSK_DIS);
-    int     cmp_on  = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 7u);
+    int     cmp_on  = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 0x0707u);
     int     uses_src = r100_rop3_uses_src(rop)
         && src_op != RADEON_SRC_SOURCE_HOST_DATA
         && src_op != RADEON_SRC_SOURCE_HOST_DATA_ALIGN;
@@ -754,8 +792,9 @@ r100_2d_blt(radeon_t *dev, int allow_hostdata)
                 uint32_t pat = 0;
                 if (r100_brush_pixel(dev, dx, dy, bpp, &pat)) {
                     uint32_t dst = r100_mc_read_pixel(dev, dev->dst_offset, dst_pitch, dx, dy, bpp);
-                    if (!r100_clr_cmp_reject(dev, src, dst)) {
-                        uint32_t out = r100_apply_rop3(rop, dst, src, pat);
+                    int      cc  = r100_clr_cmp_eval(dev, src, dst, bpp);
+                    if (cc != 1) {
+                        uint32_t out = (cc == 2) ? (src ^ dev->dp_src_frgd_clr) : r100_apply_rop3(rop, dst, src, pat);
                         if (wmsk_on)
                             out = (out & dev->dp_write_mask) | (dst & ~dev->dp_write_mask);
                         r100_mc_write_pixel(dev, dev->dst_offset, dst_pitch, dx, dy, bpp, out);
@@ -810,7 +849,7 @@ r100_2d_hostdata_dword(radeon_t *dev, uint32_t dw, int is_last)
         /* Fast path for unclipped left-to-right SRCCOPY color HOST_DATA (e.g. video/texture upload). */
         uint8_t rop     = r100_rop3(dev);
         int     wmsk_on = !(dev->dp_gui_master_cntl & RADEON_GMC_WR_MSK_DIS);
-        int     cmp_on  = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 7u);
+        int     cmp_on  = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 0x0707u);
         if (rop == 0xcc && !cmp_on && (!wmsk_on || dev->dp_write_mask == 0xffffffffu)
             && hd->xdir > 0 && hd->byte_cnt == 0 && hd->cur_y < hd->height
             && (hd->bpp == 4 || hd->bpp == 2 || hd->bpp == 1)) {
@@ -882,7 +921,7 @@ radeon_2d_hostdata_bulk(radeon_t *dev, const uint32_t *dws, uint32_t count, int 
 
     uint8_t rop     = r100_rop3(dev);
     int     wmsk_on = !(dev->dp_gui_master_cntl & RADEON_GMC_WR_MSK_DIS);
-    int     cmp_on  = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 7u);
+    int     cmp_on  = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 0x0707u);
     if (hd->src_dt != RADEON_SRC_DATATYPE_MONO_FG_BG && hd->src_dt != RADEON_SRC_DATATYPE_MONO_FG_LA
         && rop == 0xcc && !cmp_on && (!wmsk_on || dev->dp_write_mask == 0xffffffffu)
         && hd->xdir > 0 && hd->byte_cnt == 0 && hd->cur_y < hd->height
@@ -1197,6 +1236,7 @@ radeon_2d_read(radeon_t *dev, uint32_t addr, int *handled)
                 | (((uint32_t) dev->src_sc_bottom & 0x3fffu) << 16);
         case RADEON_DST_TILE:
             return dev->dst_tile;
+        case RADEON_FLUSH_1:
         case RADEON_DSTCACHE_CTLSTAT:
         case RADEON_RB2D_DSTCACHE_CTLSTAT:
         case RADEON_RB3D_ZCACHE_CTLSTAT:
@@ -1458,14 +1498,19 @@ radeon_2d_write(radeon_t *dev, uint32_t addr, uint32_t val)
             dev->src_sc_right  = r100_sx14(val);
             dev->src_sc_bottom = r100_sx14(val >> 16);
             return 1;
+        case RADEON_FLUSH_1:
         case RADEON_DSTCACHE_CTLSTAT:
         case RADEON_RB2D_DSTCACHE_CTLSTAT:
         case RADEON_RB3D_ZCACHE_CTLSTAT:
         case RADEON_RB3D_DSTCACHE_CTLSTAT:
-            /* Internal on-chip pixel/Z cache flush: Vulkan RT stays coherent without
-               forcing a mid-frame GPU submit + VRAM readback. */
+            /* Internal on-chip pixel/Z cache flush: VRAM Vulkan RTs stay coherent
+               without forcing a mid-frame submit, while host AGP/GART RTs must
+               read back before guest CPU reads them directly from system RAM. */
+            radeon_3d_flush_host_rt(dev);
             return 1;
         case RADEON_WAIT_UNTIL:
+            if (val & (RADEON_WAIT_3D_IDLE | RADEON_WAIT_3D_IDLECLEAN | RADEON_WAIT_HOST_IDLECLEAN))
+                radeon_3d_flush_host_rt(dev);
             if ((val & (1u << 0)) && dev->crtc_pflip_pending && dev->cp_ib_depth <= 1) {
                 uint32_t flip_mc = dev->display_base_addr + (dev->crtc_offset & 0x07fffff8u);
                 radeon_3d_flush_target_vram_async(dev, flip_mc);
@@ -1696,7 +1741,7 @@ r100_2d_color_rect(radeon_t *dev, int x, int y, int w, int h,
     uint32_t row_bytes = (uint32_t) w * (uint32_t) bpp;
     uint8_t  rop       = r100_rop3(dev);
     int      wmsk_on   = !(dev->dp_gui_master_cntl & RADEON_GMC_WR_MSK_DIS);
-    int      cmp_on    = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 7u);
+    int      cmp_on    = !(dev->dp_gui_master_cntl & RADEON_GMC_CLR_CMP_CNTL_DIS) && (dev->clr_cmp_cntl & 0x0707u);
     int      fast_copy = (rop == 0xcc && !cmp_on && (!wmsk_on || dev->dp_write_mask == 0xffffffffu));
 
     for (int row = 0; row < h; row++) {
@@ -1756,13 +1801,26 @@ static void
 r100_2d_clut_rect(radeon_t *dev, int x, int y, int w, int h,
                   const uint8_t *indices, uint32_t data_bytes)
 {
+    r100_2d_sync_3d(dev, 0, 0);
     int bpp = r100_dst_bpp(dev);
     if (bpp == 0 || w <= 0 || h <= 0 || dev->dst_pitch == 0)
         return;
 
+    int      dst_vram  = radeon_mc_is_vram(dev, dev->dst_offset);
     uint32_t dst_base  = radeon_mc_to_vram(dev, dev->dst_offset);
     uint32_t dst_pitch = dev->dst_pitch;
     uint32_t dst_dt    = dev->dp_datatype & 0x0fu;
+
+    if (dev->r3d.vk && dst_vram) {
+        int y0 = (y < dev->sc_top) ? dev->sc_top : y;
+        int y1 = (y + h - 1 > dev->sc_bottom) ? dev->sc_bottom : (y + h - 1);
+        if (y0 < 0)
+            y0 = 0;
+        if (y0 <= y1)
+            radeon_vk_invalidate_mc(dev,
+                                    dev->dst_offset + (uint32_t) y0 * dst_pitch,
+                                    dev->dst_offset + (uint32_t) (y1 + 1) * dst_pitch);
+    }
 
     for (int row = 0; row < h; row++) {
         uint32_t row_off = (uint32_t) row * (uint32_t) w;
@@ -1779,18 +1837,24 @@ r100_2d_clut_rect(radeon_t *dev, int x, int y, int w, int h,
             if (dx < dev->sc_left || dx > dev->sc_right || dx < 0)
                 continue;
             uint8_t  idx = indices[off];
-            uint32_t rgb = dev->scl_palette[idx];
+            uint32_t raw = dev->scl_palette[idx];
+            uint32_t rgb = raw & 0x00ffffffu;
             uint32_t px  = rgb;
             if (dst_dt == RADEON_DST_8BPP_CI) {
                 px = idx;
             } else if (dst_dt == RADEON_DST_15BPP) {
-                px = (((rgb >> 19) & 0x1fu) << 10) | (((rgb >> 11) & 0x1fu) << 5) | ((rgb >> 3) & 0x1fu);
+                px = (raw & 0x80000000u)
+                    ? (rgb & 0x7fffu)
+                    : ((((rgb >> 19) & 0x1fu) << 10) | (((rgb >> 11) & 0x1fu) << 5) | ((rgb >> 3) & 0x1fu));
             } else if (dst_dt == RADEON_DST_16BPP) {
-                px = (((rgb >> 19) & 0x1fu) << 11) | (((rgb >> 10) & 0x3fu) << 5) | ((rgb >> 3) & 0x1fu);
+                px = (raw & 0x80000000u)
+                    ? (rgb & 0xffffu)
+                    : ((((rgb >> 19) & 0x1fu) << 11) | (((rgb >> 10) & 0x3fu) << 5) | ((rgb >> 3) & 0x1fu));
             }
             r100_plot_pixel(dev, dx, dy, px, bpp, dst_base, dst_pitch);
         }
     }
+    dev->r3d.tex_gen++;
 }
 
 static void
